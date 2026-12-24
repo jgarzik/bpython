@@ -28,6 +28,7 @@ Install the Blood toolchain (see the Blood README), then:
 
 ```sh
 blood build -o bpython              # build ./bpython
+python3.12 tools/vendor_stdlib.py --compile   # once: compile stdlib/
 python3.12 -m py_compile script.py  # bpython runs CPython 3.12 bytecode
 ./bpython script.py                 # finds __pycache__/script.cpython-312.pyc
 ```
