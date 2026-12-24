@@ -1,0 +1,417 @@
+/// The dict core: an insertion-ordered hash table in CPython's compact
+/// form, a sparse index table over a dense entry array.
+///
+/// Lookups return owned references. A borrowed one could be freed by
+/// another thread, or by a key's `__eq__`, before the caller used it.
+namespace bpython
+
+pub const DICT_USED: u64 = 3
+pub const DICT_KEYS: u64 = 4
+/// Bumped whenever a key is added or removed, so an iterator can tell.
+pub const DICT_VERSION: u64 = 5
+pub const DICT_WORDS: u64 = 6
+
+// The keys block. Index slots are 32 bits: 0 is empty, 1 marks a deleted
+// entry, and anything else is an entry number plus 2.
+pub const DK_SIZE: u64 = 0
+pub const DK_USABLE: u64 = 1
+pub const DK_NENTRIES: u64 = 2
+/// Nonzero once any key is not an exact str, so lookups may run `__eq__`.
+pub const DK_GENERAL: u64 = 3
+pub const DK_INDEX: u64 = 4
+
+pub const E_HASH: u64 = 0
+pub const E_KEY: u64 = 1
+pub const E_VALUE: u64 = 2
+pub const E_WORDS: u64 = 3
+
+pub const DK_MIN_SIZE: u64 = 8
+pub const IX_EMPTY: u32 = 0
+pub const IX_DUMMY: u32 = 1
+
+@inline(always)
+pub fn dict_len(w: World, d: u64) -> u64 { ld(w, d + DICT_USED) }
+
+@inline(always)
+fn dk_usable_for(size: u64) -> u64 { (size << 1) / 3 }
+
+@inline(always)
+fn dk_entries(w: World, keys: u64) -> u64 {
+    keys + DK_INDEX + (ld(w, keys + DK_SIZE) >> 1)
+}
+
+@inline(always)
+fn dk_entry(w: World, keys: u64, ix: u32) -> u64 {
+    dk_entries(w, keys) + (ix.to_u64() - 2) * E_WORDS
+}
+
+fn dk_new(w: World, mut t: Thread, size: u64) -> u64 needs { Sys } {
+    let usable = dk_usable_for(size)
+    let n = DK_INDEX + (size >> 1) + usable * E_WORDS
+    let keys = alloc_words(w, mut t, PRE_PLAIN, n)
+    st(w, keys + DK_SIZE, size)
+    st(w, keys + DK_USABLE, usable)
+    keys
+}
+
+pub fn dict_new(w: World, mut t: Thread) -> Val needs { Sys } {
+    let d = obj_new(w, mut t, T_DICT)
+    gc_track(w, d)
+    ptr(d)
+}
+
+// ---- probing -----------------------------------------------------------
+
+/// The probe sequence CPython uses, so a table never needs tombstone
+/// compaction to terminate a miss.
+@inline(always)
+@overflow(wrap)
+fn probe_next(i: u64, perturb: u64, mask: u64) -> u64 {
+    (i * 5 + perturb + 1) & mask
+}
+
+/// Finds a key by identity or, for exact strs, by content. Never runs
+/// user code. Returns the entry address, or 0.
+pub fn dict_find_str(w: World, d: u64, key: u64, hash: i64) -> u64 {
+    let keys = ld(w, d + DICT_KEYS)
+    if keys == 0 { return 0 }
+    let mask = ld(w, keys + DK_SIZE) - 1
+    let perturb = hash.to_u64()
+    let i = perturb & mask
+    loop {
+        let ix = ld32(w, keys + DK_INDEX, i)
+        if ix == IX_EMPTY { return 0 }
+        if ix != IX_DUMMY {
+            let e = dk_entry(w, keys, ix)
+            let k = ld(w, e + E_KEY)
+            if k == key { return e }
+            if ldi(w, e + E_HASH) == hash && obj_type(w, k) == T_STR
+                && str_eq(w, k, key) {
+                return e
+            }
+        }
+        perturb = perturb >> 5
+        i = probe_next(i, perturb, mask)
+    }
+}
+
+/// Compares a stored key with the wanted one. The stored key is kept
+/// alive across `__eq__`, which may delete it from the dict.
+fn key_matches(w: World, mut t: Thread, stored: Val, key: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    incref(w, t, stored)
+    defer decref(w, mut t, stored)
+    obj_eq(w, mut t, stored, key)?
+}
+
+/// Finds a key of any type. Returns the entry address, or 0. `__eq__` may
+/// change the dict; the search then starts over, as CPython's does.
+pub fn dict_find(w: World, mut t: Thread, d: u64, key: Val, hash: i64) -> u64
+    needs { Sys } fails { PyErr } {
+    let keys = ld(w, d + DICT_KEYS)
+    if keys == 0 { return 0 }
+    if ld(w, keys + DK_GENERAL) == 0 && is_exact(w, key, T_STR) {
+        return dict_find_str(w, d, key.bits, hash)
+    }
+    let mask = ld(w, keys + DK_SIZE) - 1
+    let perturb = hash.to_u64()
+    let i = perturb & mask
+    loop {
+        let ix = ld32(w, keys + DK_INDEX, i)
+        if ix == IX_EMPTY { return 0 }
+        if ix != IX_DUMMY {
+            let e = dk_entry(w, keys, ix)
+            let k = ldv(w, e + E_KEY)
+            if k.bits == key.bits { return e }
+            if ldi(w, e + E_HASH) == hash {
+                let same = key_matches(w, mut t, k, key)?
+                if ld(w, d + DICT_KEYS) != keys || ld(w, e + E_KEY) != k.bits {
+                    return dict_find(w, mut t, d, key, hash)?
+                }
+                if same { return e }
+            }
+        }
+        perturb = perturb >> 5
+        i = probe_next(i, perturb, mask)
+    }
+}
+
+/// The index slot that refers to entry number `ix`.
+fn dk_slot_of(w: World, keys: u64, hash: i64, ix: u32) -> u64 {
+    let mask = ld(w, keys + DK_SIZE) - 1
+    let perturb = hash.to_u64()
+    let i = perturb & mask
+    loop {
+        if ld32(w, keys + DK_INDEX, i) == ix { return i }
+        perturb = perturb >> 5
+        i = probe_next(i, perturb, mask)
+    }
+}
+
+fn dk_empty_slot(w: World, keys: u64, hash: i64) -> u64 {
+    let mask = ld(w, keys + DK_SIZE) - 1
+    let perturb = hash.to_u64()
+    let i = perturb & mask
+    while ld32(w, keys + DK_INDEX, i) != IX_EMPTY {
+        perturb = perturb >> 5
+        i = probe_next(i, perturb, mask)
+    }
+    i
+}
+
+// ---- growth ------------------------------------------------------------
+
+fn dk_size_for(want: u64) -> u64 {
+    let size = DK_MIN_SIZE
+    while size < want { size = size << 1 }
+    size
+}
+
+/// Moves the live entries into a keys block sized for `want` index slots,
+/// dropping deleted ones and keeping insertion order.
+fn dict_resize(w: World, mut t: Thread, d: u64, want: u64) needs { Sys } {
+    let old = ld(w, d + DICT_KEYS)
+    let keys = dk_new(w, mut t, dk_size_for(want))
+    let n: u64 = 0
+    if old != 0 {
+        st(w, keys + DK_GENERAL, ld(w, old + DK_GENERAL))
+        let src = dk_entries(w, old)
+        let dst = dk_entries(w, keys)
+        for j in 0..ld(w, old + DK_NENTRIES) {
+            let from = src + j * E_WORDS
+            if ld(w, from + E_KEY) == 0 { continue }
+            let to = dst + n * E_WORDS
+            mem_copy(w, to, from, E_WORDS)
+            let slot = dk_empty_slot(w, keys, ldi(w, to + E_HASH))
+            st32(w, keys + DK_INDEX, slot, (n + 2).to_u32())
+            n += 1
+        }
+        free_words(w, mut t, old)
+    }
+    st(w, keys + DK_NENTRIES, n)
+    st(w, keys + DK_USABLE, ld(w, keys + DK_USABLE) - n)
+    st(w, d + DICT_KEYS, keys)
+}
+
+/// Appends an entry for a key known to be absent. Takes its own
+/// references to the key and the value.
+fn dict_append(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
+    value: Val) needs { Sys } {
+    let keys = ld(w, d + DICT_KEYS)
+    if keys == 0 || ld(w, keys + DK_USABLE) == 0 {
+        dict_resize(w, mut t, d, ld(w, d + DICT_USED) * 3)
+        keys = ld(w, d + DICT_KEYS)
+    }
+    if !is_exact(w, key, T_STR) { st(w, keys + DK_GENERAL, 1) }
+    let n = ld(w, keys + DK_NENTRIES)
+    let e = dk_entries(w, keys) + n * E_WORDS
+    incref(w, t, key)
+    incref(w, t, value)
+    sti(w, e + E_HASH, hash)
+    stv(w, e + E_KEY, key)
+    stv(w, e + E_VALUE, value)
+    let slot = dk_empty_slot(w, keys, hash)
+    st32(w, keys + DK_INDEX, slot, (n + 2).to_u32())
+    st(w, keys + DK_NENTRIES, n + 1)
+    st(w, keys + DK_USABLE, ld(w, keys + DK_USABLE) - 1)
+    st(w, d + DICT_USED, ld(w, d + DICT_USED) + 1)
+    st(w, d + DICT_VERSION, ld(w, d + DICT_VERSION) + 1)
+}
+
+/// Replaces an entry's value with a new reference to `value`.
+fn entry_set(w: World, mut t: Thread, e: u64, value: Val) needs { Sys } {
+    let old = ldv(w, e + E_VALUE)
+    incref(w, t, value)
+    stv(w, e + E_VALUE, value)
+    decref(w, mut t, old)
+}
+
+/// Removes an entry, dropping the dict's references after the table is
+/// consistent again, since dropping them may run user code.
+fn dict_remove(w: World, mut t: Thread, d: u64, e: u64) needs { Sys } {
+    let keys = ld(w, d + DICT_KEYS)
+    let ix = ((e - dk_entries(w, keys)) / E_WORDS + 2).to_u32()
+    let slot = dk_slot_of(w, keys, ldi(w, e + E_HASH), ix)
+    st32(w, keys + DK_INDEX, slot, IX_DUMMY)
+    let key = ldv(w, e + E_KEY)
+    let value = ldv(w, e + E_VALUE)
+    st(w, e + E_KEY, 0)
+    st(w, e + E_VALUE, 0)
+    st(w, d + DICT_USED, ld(w, d + DICT_USED) - 1)
+    st(w, d + DICT_VERSION, ld(w, d + DICT_VERSION) + 1)
+    decref(w, mut t, key)
+    decref(w, mut t, value)
+}
+
+// ---- keys of any type --------------------------------------------------
+
+/// The value for `key` as a new reference, or NULL when absent.
+pub fn dict_get(w: World, mut t: Thread, d: u64, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let hash = obj_hash(w, mut t, key)?
+    let e = dict_find(w, mut t, d, key, hash)?
+    if e == 0 { return NULL }
+    newref(w, t, ldv(w, e + E_VALUE))
+}
+
+pub fn dict_contains(w: World, mut t: Thread, d: u64, key: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let hash = obj_hash(w, mut t, key)?
+    dict_find(w, mut t, d, key, hash)? != 0
+}
+
+pub fn dict_set_hashed(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
+    value: Val) needs { Sys } fails { PyErr } {
+    let e = dict_find(w, mut t, d, key, hash)?
+    if e != 0 {
+        entry_set(w, mut t, e, value)
+    } else {
+        dict_append(w, mut t, d, key, hash, value)
+    }
+}
+
+pub fn dict_set(w: World, mut t: Thread, d: u64, key: Val, value: Val)
+    needs { Sys } fails { PyErr } {
+    let hash = obj_hash(w, mut t, key)?
+    dict_set_hashed(w, mut t, d, key, hash, value)?
+}
+
+/// Removes `key`. Returns false when it was absent.
+pub fn dict_del(w: World, mut t: Thread, d: u64, key: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let hash = obj_hash(w, mut t, key)?
+    let e = dict_find(w, mut t, d, key, hash)?
+    if e == 0 { return false }
+    dict_remove(w, mut t, d, e)
+    true
+}
+
+/// Removes `key` and returns its value as a new reference, or NULL.
+pub fn dict_pop(w: World, mut t: Thread, d: u64, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let hash = obj_hash(w, mut t, key)?
+    let e = dict_find(w, mut t, d, key, hash)?
+    if e == 0 { return NULL }
+    let value = newref(w, t, ldv(w, e + E_VALUE))
+    dict_remove(w, mut t, d, e)
+    value
+}
+
+// ---- str keys, for dicts the runtime owns --------------------------------
+//
+// These take an exact str and cannot fail. A key of another type that
+// happens to share the hash is not compared, so a dict whose keys Python
+// code controls goes through the functions above instead.
+
+pub fn dict_get_str(w: World, t: Thread, d: u64, key: Val) -> Val {
+    let e = dict_find_str(w, d, key.bits, str_hash(w, key.bits))
+    if e == 0 { return NULL }
+    newref(w, t, ldv(w, e + E_VALUE))
+}
+
+pub fn dict_has_str(w: World, d: u64, key: Val) -> bool {
+    dict_find_str(w, d, key.bits, str_hash(w, key.bits)) != 0
+}
+
+pub fn dict_set_str(w: World, mut t: Thread, d: u64, key: Val, value: Val)
+    needs { Sys } {
+    let hash = str_hash(w, key.bits)
+    let e = dict_find_str(w, d, key.bits, hash)
+    if e != 0 {
+        entry_set(w, mut t, e, value)
+    } else {
+        dict_append(w, mut t, d, key, hash, value)
+    }
+}
+
+pub fn dict_del_str(w: World, mut t: Thread, d: u64, key: Val) -> bool
+    needs { Sys } {
+    let e = dict_find_str(w, d, key.bits, str_hash(w, key.bits))
+    if e == 0 { return false }
+    dict_remove(w, mut t, d, e)
+    true
+}
+
+// ---- whole-dict operations ---------------------------------------------
+
+/// Steps an iteration. `pos` is an entry number; returns the address of
+/// the next live entry and the position after it, or (0, pos) at the end.
+pub fn dict_next(w: World, d: u64, pos: u64) -> (u64, u64) {
+    let keys = ld(w, d + DICT_KEYS)
+    if keys == 0 { return (0, pos) }
+    let n = ld(w, keys + DK_NENTRIES)
+    let base = dk_entries(w, keys)
+    let i = pos
+    while i < n {
+        let e = base + i * E_WORDS
+        if ld(w, e + E_KEY) != 0 { return (e, i + 1) }
+        i += 1
+    }
+    (0, i)
+}
+
+/// The last live entry, or 0 for an empty dict.
+pub fn dict_last(w: World, d: u64) -> u64 {
+    let keys = ld(w, d + DICT_KEYS)
+    if keys == 0 { return 0 }
+    let base = dk_entries(w, keys)
+    let i = ld(w, keys + DK_NENTRIES)
+    while i > 0 {
+        i -= 1
+        let e = base + i * E_WORDS
+        if ld(w, e + E_KEY) != 0 { return e }
+    }
+    0
+}
+
+pub fn dict_remove_entry(w: World, mut t: Thread, d: u64, e: u64)
+    needs { Sys } {
+    dict_remove(w, mut t, d, e)
+}
+
+/// Empties the dict. The table is detached first, so code that runs while
+/// the old contents are released sees an empty dict.
+pub fn dict_clear(w: World, mut t: Thread, d: u64) needs { Sys } {
+    let keys = ld(w, d + DICT_KEYS)
+    if keys == 0 { return }
+    st(w, d + DICT_KEYS, 0)
+    st(w, d + DICT_USED, 0)
+    st(w, d + DICT_VERSION, ld(w, d + DICT_VERSION) + 1)
+    let base = dk_entries(w, keys)
+    for j in 0..ld(w, keys + DK_NENTRIES) {
+        let e = base + j * E_WORDS
+        decref(w, mut t, ldv(w, e + E_KEY))
+        decref(w, mut t, ldv(w, e + E_VALUE))
+    }
+    free_words(w, mut t, keys)
+}
+
+/// A new dict with the same items in the same order.
+pub fn dict_copy(w: World, mut t: Thread, d: u64) -> Val needs { Sys } {
+    let out = dict_new(w, mut t)
+    let used = dict_len(w, d)
+    if used == 0 { return out }
+    dict_resize(w, mut t, out.bits, used * 3)
+    let pos: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, d, pos)
+        if e == 0 { break }
+        dict_append(w, mut t, out.bits, ldv(w, e + E_KEY),
+            ldi(w, e + E_HASH), ldv(w, e + E_VALUE))
+        pos = next
+    }
+    out
+}
+
+// @slot T_DICT.tp_dealloc
+pub fn dict_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    dict_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @setup
+pub fn dict_setup(w: World) {
+    type_spec(w, T_DICT, DICT_WORDS, PRE_GC,
+        TPF_BASETYPE | TPF_DICT | TPF_MAPPING)
+}

@@ -1,0 +1,516 @@
+/// Type objects: static type setup, method resolution order, attribute
+/// lookup along it, and instance allocation.
+namespace bpython
+
+pub fn type_name(w: World, tp: u64) -> str {
+    let name = ld(w, tp + TP_NAME)
+    if name == 0 { return "?" }
+    str_text(w, name)
+}
+
+@inline(always)
+pub fn is_type(w: World, v: Val) -> bool {
+    v.is_ptr() && (type_flags(w, obj_type(w, v.bits)) & TPF_TYPE) != 0
+}
+
+@inline(always)
+pub fn type_is_heap(w: World, tp: u64) -> bool {
+    (type_flags(w, tp) & TPF_HEAPTYPE) != 0
+}
+
+/// True when `a` is `b` or inherits from it.
+pub fn type_is_subtype(w: World, a: u64, b: u64) -> bool {
+    if a == b || b == T_OBJECT { return true }
+    let mro = ld(w, a + TP_MRO)
+    if mro == 0 {
+        // A type still being built has no order yet; follow its bases.
+        let base = ld(w, a + TP_BASE)
+        while base != 0 {
+            if base == b { return true }
+            base = ld(w, base + TP_BASE)
+        }
+        return false
+    }
+    for i in 1..tuple_len(w, mro) {
+        if ld(w, mro + TUPLE_ITEMS + i) == b { return true }
+    }
+    false
+}
+
+// ---- static types ------------------------------------------------------
+
+/// Declares the instance layout and flags of a static type. A type that
+/// is never declared inherits its base's.
+pub fn type_spec(w: World, tp: u64, basicsize: u64, pre: u64, flags: u64) {
+    st(w, tp + TP_BASICSIZE, basicsize)
+    st(w, tp + TP_PRE, pre)
+    st(w, tp + TP_FLAGS, ld(w, tp + TP_FLAGS) | flags | TPF_SOLID)
+}
+
+fn static_type_header(w: World, mut t: Thread, i: u64) needs { Sys } {
+    let tp = STATIC_TYPES + i * TYPE_STRIDE + TYPE_PRE
+    st(w, tp + OB_TYPE, T_TYPE)
+    obj_immortalize(w, tp)
+    let full = static_type_name(i)
+    let cut = (full.rfind(".") ?? full.len()) + 1
+    let from = if cut > full.len() { 0 } else { cut }
+    let short: view str = full[from..]
+    let name = intern_new(w, mut t, short)
+    stv(w, tp + TP_NAME, name)
+    stv(w, tp + TP_QUALNAME, name)
+    if from != 0 {
+        let module: view str = full[..from - 1]
+        stv(w, tp + TP_MODULE, intern_new(w, mut t, module))
+    }
+    st(w, tp + TP_BASE, static_type_base(i))
+    st(w, tp + TP_FLAGS, TPF_IMMUTABLE)
+}
+
+/// Fills in what a static type did not declare from its base, then builds
+/// its dict and method resolution order.
+fn static_type_ready(w: World, mut t: Thread, tp: u64) needs { Sys } {
+    let base = ld(w, tp + TP_BASE)
+    if ld(w, tp + TP_BASICSIZE) == 0 {
+        st(w, tp + TP_BASICSIZE,
+            if base == 0 { OB_HEAD } else { ld(w, base + TP_BASICSIZE) })
+    }
+    if ld(w, tp + TP_PRE) == 0 {
+        st(w, tp + TP_PRE,
+            if base == 0 { PRE_PLAIN } else { ld(w, base + TP_PRE) })
+    }
+    let flags = ld(w, tp + TP_FLAGS) | TPF_READY
+    if base != 0 { flags |= ld(w, base + TP_FLAGS) & TPF_INHERITED }
+    if ld(w, tp + TP_PRE) >= PRE_GC { flags |= TPF_HAVE_GC }
+    st(w, tp + TP_FLAGS, flags)
+
+    stv(w, tp + TP_DICT, dict_new(w, mut t))
+    static_type_mro(w, mut t, tp)
+    add_operators(w, mut t, tp)
+    if base != 0 {
+        inherit_slots(w, tp, base)
+        type_add_subclass(w, mut t, base, tp)
+    }
+}
+
+fn static_type_mro(w: World, mut t: Thread, tp: u64) needs { Sys } {
+    let base = ld(w, tp + TP_BASE)
+    if base == 0 {
+        stv(w, tp + TP_BASES, tuple_empty(w))
+        stv(w, tp + TP_MRO, tuple1(w, mut t, ptr(tp)))
+        return
+    }
+    if tp == T_EXCEPTION_GROUP {
+        stv(w, tp + TP_BASES, tuple2(w, mut t, ptr(T_BASE_EXCEPTION_GROUP),
+            ptr(T_EXCEPTION)))
+        let mro = tuple_alloc(w, mut t, 5)
+        tuple_put(w, mro, 0, ptr(tp))
+        tuple_put(w, mro, 1, ptr(T_BASE_EXCEPTION_GROUP))
+        tuple_put(w, mro, 2, ptr(T_EXCEPTION))
+        tuple_put(w, mro, 3, ptr(T_BASE_EXCEPTION))
+        tuple_put(w, mro, 4, ptr(T_OBJECT))
+        st(w, tp + TP_MRO, mro)
+        return
+    }
+    stv(w, tp + TP_BASES, tuple1(w, mut t, ptr(base)))
+    let above = ld(w, base + TP_MRO)
+    let n = tuple_len(w, above)
+    let mro = tuple_alloc(w, mut t, n + 1)
+    tuple_put(w, mro, 0, ptr(tp))
+    mem_copy(w, mro + TUPLE_ITEMS + 1, above + TUPLE_ITEMS, n)
+    st(w, tp + TP_MRO, mro)
+}
+
+/// Copies every slot a type leaves empty from its base. Hashing and
+/// comparison travel together: a type that defines either keeps both.
+pub fn inherit_slots(w: World, tp: u64, base: u64) {
+    let own_cmp = ld(w, tp + TP_RICHCMP) != 0 || ld(w, tp + TP_HASH) != 0
+    for off in TP_DEALLOC..TP_SLOTS_END {
+        if ld(w, tp + off) != 0 { continue }
+        if own_cmp && (off == TP_RICHCMP || off == TP_HASH) { continue }
+        if off == TP_NEW && !type_is_heap(w, tp) && base == T_OBJECT {
+            // A static type that defines no constructor has none.
+            st(w, tp + TP_FLAGS, ld(w, tp + TP_FLAGS) | TPF_NO_INSTANCES)
+            continue
+        }
+        st(w, tp + off, ld(w, base + off))
+    }
+}
+
+/// Creates the static types. Runs once, before any other object exists
+/// except the static names. Their slots are already filled, because
+/// interning a duplicate name frees a str.
+pub fn types_init(w: World, mut t: Thread) needs { Sys } {
+    for i in 0..N_STATIC_TYPES { static_type_header(w, mut t, i) }
+    natives_setup_types(w)
+    for i in 0..N_STATIC_TYPES {
+        static_type_ready(w, mut t, STATIC_TYPES + i * TYPE_STRIDE + TYPE_PRE)
+    }
+    natives_install_types(w, mut t)
+}
+
+// @setup
+pub fn object_setup(w: World) {
+    type_spec(w, T_OBJECT, OB_HEAD, PRE_PLAIN, TPF_BASETYPE)
+    type_spec(w, T_TYPE, TYPE_WORDS, TYPE_PRE,
+        TPF_BASETYPE | TPF_TYPE | TPF_HAVE_GC)
+}
+
+// ---- subclass lists ----------------------------------------------------
+//
+// A type knows its direct subclasses by address only, in a block of
+// [capacity, count, addresses...]. A subclass removes itself when it is
+// freed, so the list holds no references and keeps no class alive.
+
+pub fn type_add_subclass(w: World, mut t: Thread, base: u64, sub: u64)
+    needs { Sys } {
+    let block = ld(w, base + TP_SUBCLASSES)
+    let cap = if block == 0 { 0 } else { ld(w, block) }
+    let n = if block == 0 { 0 } else { ld(w, block + 1) }
+    if n == cap {
+        let bigger = if cap == 0 { 4 } else { cap * 2 }
+        let grown = alloc_words(w, mut t, PRE_PLAIN, bigger + 2)
+        st(w, grown, bigger)
+        if block != 0 {
+            mem_copy(w, grown + 2, block + 2, n)
+            free_words(w, mut t, block)
+        }
+        st(w, base + TP_SUBCLASSES, grown)
+        block = grown
+    }
+    st(w, block + 2 + n, sub)
+    st(w, block + 1, n + 1)
+}
+
+pub fn type_remove_subclass(w: World, base: u64, sub: u64) {
+    let block = ld(w, base + TP_SUBCLASSES)
+    if block == 0 { return }
+    let n = ld(w, block + 1)
+    for i in 0..n {
+        if ld(w, block + 2 + i) == sub {
+            st(w, block + 2 + i, ld(w, block + 2 + n - 1))
+            st(w, block + 1, n - 1)
+            return
+        }
+    }
+}
+
+/// Appends the direct subclasses of a type.
+pub fn type_subclasses(w: World, tp: u64, mut out: Vec<u64>) {
+    let block = ld(w, tp + TP_SUBCLASSES)
+    if block == 0 { return }
+    for i in 0..ld(w, block + 1) { out.push(ld(w, block + 2 + i)) }
+}
+
+/// Notes that a type's attributes changed, for anything that caches a
+/// lookup under the type's version tag.
+pub fn type_modified(w: World, tp: u64) {
+    if ld(w, tp + TP_VERSION) == 0 { return }
+    st(w, tp + TP_VERSION, 0)
+    let block = ld(w, tp + TP_SUBCLASSES)
+    if block == 0 { return }
+    for i in 0..ld(w, block + 1) { type_modified(w, ld(w, block + 2 + i)) }
+}
+
+// ---- lookup ------------------------------------------------------------
+
+/// Finds a name along a type's method resolution order. Returns a new
+/// reference, or NULL. Never runs Python code and never fails.
+pub fn type_lookup(w: World, t: Thread, tp: u64, name: Val) -> Val {
+    let mro = ld(w, tp + TP_MRO)
+    if mro == 0 { return NULL }
+    let hash = str_hash(w, name.bits)
+    for i in 0..tuple_len(w, mro) {
+        let dict = ld(w, ld(w, mro + TUPLE_ITEMS + i) + TP_DICT)
+        if dict == 0 { continue }
+        let e = dict_find_str(w, dict, name.bits, hash)
+        if e != 0 { return newref(w, t, ldv(w, e + E_VALUE)) }
+    }
+    NULL
+}
+
+pub fn type_lookup_id(w: World, t: Thread, tp: u64, name: u64) -> Val {
+    type_lookup(w, t, tp, nm(w, name))
+}
+
+/// Stores into a type's own dict during setup, with no slot update.
+pub fn type_dict_set(w: World, mut t: Thread, tp: u64, name: u64, v: Val)
+    needs { Sys } {
+    dict_set_str(w, mut t, ld(w, tp + TP_DICT), nm(w, name), v)
+}
+
+// ---- instances ---------------------------------------------------------
+
+/// Allocates an instance of any type, with `extra` words after its basic
+/// size. An instance of a heap type holds a reference to its type.
+pub fn type_alloc(w: World, mut t: Thread, tp: u64, extra: u64) -> u64
+    needs { Sys } {
+    let flags = type_flags(w, tp)
+    let n = ld(w, tp + TP_BASICSIZE) + extra
+    if n == extra { fatal("instance of an unready type") }
+    let a = alloc_words(w, mut t, ld(w, tp + TP_PRE), n)
+    obj_init(w, t, a, tp)
+    if (flags & TPF_HEAPTYPE) != 0 { incref(w, t, ptr(tp)) }
+    if (flags & TPF_HAVE_GC) != 0 { gc_track(w, a) }
+    a
+}
+
+/// The address of the word holding an instance's `__dict__`, or 0 when
+/// its type gives instances none.
+@inline
+pub fn dict_slot(w: World, v: Val) -> u64 {
+    if !v.is_ptr() { return 0 }
+    if (type_flags(w, obj_type(w, v.bits)) & TPF_MANAGED_DICT) == 0 {
+        return 0
+    }
+    v.bits - PRE_DICT
+}
+
+/// An instance's `__dict__`, created on first use. Borrowed.
+pub fn dict_ensure(w: World, mut t: Thread, slot: u64) -> u64
+    needs { Sys } {
+    let d = ld(w, slot)
+    if d != 0 { return d }
+    let fresh = dict_new(w, mut t)
+    st(w, slot, fresh.bits)
+    fresh.bits
+}
+
+/// Looks an attribute name up in a dict. The name may be an instance of
+/// a str subclass, which compares through `__eq__`.
+fn dict_get_name(w: World, mut t: Thread, d: u64, name: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if obj_type(w, name.bits) == T_STR { return dict_get_str(w, t, d, name) }
+    dict_get(w, mut t, d, name)?
+}
+
+fn check_attr_name(w: World, mut t: Thread, name: Val)
+    needs { Sys } fails { PyErr } {
+    if !has_flag(w, name, TPF_STR) {
+        fail type_error(w, mut t,
+            "attribute name must be string, not '${tname(w, name)}'")
+    }
+}
+
+// ---- generic attribute access ------------------------------------------
+
+/// `object.__getattribute__`. With `quiet`, a missing attribute gives
+/// NULL and builds no exception.
+pub fn generic_getattr_ex(w: World, mut t: Thread, obj: Val, name: Val,
+    quiet: bool) -> Val needs { Sys } fails { PyErr } {
+    check_attr_name(w, mut t, name)?
+    let tp = type_of(w, obj)
+    let descr = type_lookup(w, t, tp, name)
+    let get: u64 = 0
+    if descr.bits != 0 {
+        let dtp = type_of(w, descr)
+        get = ld(w, dtp + TP_DESCR_GET)
+        if get != 0 && ld(w, dtp + TP_DESCR_SET) != 0 {
+            defer decref(w, mut t, descr)
+            return call_ternary(w, mut t, get, descr, obj, ptr(tp))?
+        }
+    }
+    let slot = dict_slot(w, obj)
+    if slot != 0 && ld(w, slot) != 0 {
+        let v = dict_get_name(w, mut t, ld(w, slot), name)?
+        if v.bits != 0 {
+            decref(w, mut t, descr)
+            return v
+        }
+    }
+    if get != 0 {
+        defer decref(w, mut t, descr)
+        return call_ternary(w, mut t, get, descr, obj, ptr(tp))?
+    }
+    if descr.bits != 0 || quiet { return descr }
+    fail attribute_error2(w, mut t, "'${type_name(w, tp)}' object has no ",
+        "attribute '${str_text(w, name.bits)}'", obj, name)
+}
+
+// @slot T_OBJECT.tp_getattro
+pub fn generic_getattr(w: World, mut t: Thread, obj: Val, name: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    generic_getattr_ex(w, mut t, obj, name, false)?
+}
+
+fn no_attribute(w: World, mut t: Thread, obj: Val, name: Val) -> PyErr
+    needs { Sys } {
+    attribute_error2(w, mut t, "'${tname(w, obj)}' object has no attribute ",
+        "'${str_text(w, name.bits)}'", obj, name)
+}
+
+/// `object.__setattr__` and, with a NULL value, `object.__delattr__`.
+// @slot T_OBJECT.tp_setattro
+pub fn generic_setattr(w: World, mut t: Thread, obj: Val, name: Val,
+    value: Val) needs { Sys } fails { PyErr } {
+    check_attr_name(w, mut t, name)?
+    let tp = type_of(w, obj)
+    let descr = type_lookup(w, t, tp, name)
+    defer decref(w, mut t, descr)
+    if descr.bits != 0 {
+        let set = ld(w, type_of(w, descr) + TP_DESCR_SET)
+        if set != 0 {
+            return call_setattr(w, mut t, set, descr, obj, value)?
+        }
+    }
+    let slot = dict_slot(w, obj)
+    if slot == 0 {
+        if descr.bits == 0 { fail no_attribute(w, mut t, obj, name) }
+        fail raise_msg2(w, mut t, T_ATTRIBUTE_ERROR,
+            "'${type_name(w, tp)}' object attribute ",
+            "'${str_text(w, name.bits)}' is read-only")
+    }
+    if value.bits != 0 {
+        let d = dict_ensure(w, mut t, slot)
+        let key = intern(w, mut t, newref(w, t, name))
+        return dict_set(w, mut t, d, key, value)?
+    }
+    let d = ld(w, slot)
+    if d == 0 || !dict_del(w, mut t, d, name)? {
+        fail no_attribute(w, mut t, obj, name)
+    }
+}
+
+// ---- attribute access on types -----------------------------------------
+
+/// `type.__getattribute__`: the metatype's data descriptors, then the
+/// type's own order, then the rest of the metatype.
+pub fn type_getattr_ex(w: World, mut t: Thread, tv: Val, name: Val,
+    quiet: bool) -> Val needs { Sys } fails { PyErr } {
+    check_attr_name(w, mut t, name)?
+    let meta = obj_type(w, tv.bits)
+    let meta_attr = type_lookup(w, t, meta, name)
+    let meta_get: u64 = 0
+    if meta_attr.bits != 0 {
+        let mtp = type_of(w, meta_attr)
+        meta_get = ld(w, mtp + TP_DESCR_GET)
+        if meta_get != 0 && ld(w, mtp + TP_DESCR_SET) != 0 {
+            defer decref(w, mut t, meta_attr)
+            return call_ternary(w, mut t, meta_get, meta_attr, tv,
+                ptr(meta))?
+        }
+    }
+    let attr = type_lookup(w, t, tv.bits, name)
+    if attr.bits != 0 {
+        decref(w, mut t, meta_attr)
+        let get = ld(w, type_of(w, attr) + TP_DESCR_GET)
+        if get == 0 { return attr }
+        defer decref(w, mut t, attr)
+        return call_ternary(w, mut t, get, attr, NULL, tv)?
+    }
+    if meta_get != 0 {
+        defer decref(w, mut t, meta_attr)
+        return call_ternary(w, mut t, meta_get, meta_attr, tv, ptr(meta))?
+    }
+    if meta_attr.bits != 0 || quiet { return meta_attr }
+    fail attribute_error2(w, mut t, "type object '${type_name(w, tv.bits)}' ",
+        "has no attribute '${str_text(w, name.bits)}'", tv, name)
+}
+
+// @slot T_TYPE.tp_getattro
+pub fn type_getattro(w: World, mut t: Thread, tv: Val, name: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    type_getattr_ex(w, mut t, tv, name, false)?
+}
+
+// @slot T_TYPE.tp_setattro
+pub fn type_setattro(w: World, mut t: Thread, tv: Val, name: Val,
+    value: Val) needs { Sys } fails { PyErr } {
+    check_attr_name(w, mut t, name)?
+    let tp = tv.bits
+    if (type_flags(w, tp) & TPF_IMMUTABLE) != 0 {
+        let verb = if value.bits == 0 { "delete" } else { "set" }
+        fail type_error3(w, mut t, "cannot $verb ",
+            "'${str_text(w, name.bits)}' attribute of immutable type ",
+            "'${type_name(w, tp)}'")
+    }
+    let meta = obj_type(w, tp)
+    let descr = type_lookup(w, t, meta, name)
+    defer decref(w, mut t, descr)
+    if descr.bits != 0 {
+        let set = ld(w, type_of(w, descr) + TP_DESCR_SET)
+        if set != 0 {
+            return call_setattr(w, mut t, set, descr, tv, value)?
+        }
+    }
+    let d = ld(w, tp + TP_DICT)
+    if value.bits != 0 {
+        let key = intern(w, mut t, newref(w, t, name))
+        dict_set(w, mut t, d, key, value)?
+    } else if !dict_del(w, mut t, d, name)? {
+        fail attribute_error3(w, mut t, "type object ",
+            "'${type_name(w, tp)}' has no attribute ",
+            "'${str_text(w, name.bits)}'", tv, name)
+    }
+    type_modified(w, tp)
+    update_slots_for(w, mut t, tp, name)
+}
+
+// ---- method resolution order -------------------------------------------
+
+/// True when `cand` appears in the tail of any pending list.
+fn mro_in_tail(w: World, lists: Vec<u64>, at: Vec<u64>, cand: u64) -> bool {
+    for k in 0..lists.len() {
+        let n = tuple_len(w, lists[k])
+        let j = at[k] + 1
+        while j < n {
+            if ld(w, lists[k] + TUPLE_ITEMS + j) == cand { return true }
+            j += 1
+        }
+    }
+    false
+}
+
+/// C3 linearization of a new type over its bases. Returns a tuple, or
+/// fails when the bases admit no consistent order.
+pub fn mro_compute(w: World, mut t: Thread, tp: u64, bases: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let nb = tuple_len(w, bases)
+    // The lists to merge: each base's order, then the bases themselves.
+    let lists: Vec<u64> = []
+    let at: Vec<u64> = []
+    for i in 0..nb {
+        let base = ld(w, bases + TUPLE_ITEMS + i)
+        for j in 0..i {
+            if ld(w, bases + TUPLE_ITEMS + j) == base {
+                fail type_error(w, mut t,
+                    "duplicate base class ${type_name(w, base)}")
+            }
+        }
+        lists.push(ld(w, base + TP_MRO))
+        at.push(0)
+    }
+    lists.push(bases)
+    at.push(0)
+
+    let order: Vec<u64> = [tp]
+    loop {
+        let found: u64 = 0
+        let pending = false
+        for k in 0..lists.len() {
+            if at[k] >= tuple_len(w, lists[k]) { continue }
+            pending = true
+            let cand = ld(w, lists[k] + TUPLE_ITEMS + at[k])
+            if !mro_in_tail(w, lists, at, cand) {
+                found = cand
+                break
+            }
+        }
+        if !pending { break }
+        if found == 0 {
+            fail type_error2(w, mut t, "Cannot create a consistent method ",
+                "resolution order (MRO) for bases")
+        }
+        order.push(found)
+        for k in 0..lists.len() {
+            if at[k] < tuple_len(w, lists[k])
+                && ld(w, lists[k] + TUPLE_ITEMS + at[k]) == found {
+                at[k] += 1
+            }
+        }
+    }
+    let mro = tuple_alloc(w, mut t, order.len())
+    for i in 0..order.len() {
+        tuple_put(w, mro, i, newref(w, t, ptr(order[i])))
+    }
+    ptr(mro)
+}

@@ -1,0 +1,857 @@
+/// The object protocol: the operations every value supports, dispatched
+/// through its type's slots. This is the layer CPython calls "abstract".
+namespace bpython
+
+pub const NATIVE_DEPTH_MAX: u64 = 2_000
+
+/// Enters a native call that may recurse through Python code.
+@inline
+pub fn enter(w: World, mut t: Thread, what: str)
+    needs { Sys } fails { PyErr } {
+    if t.native_depth >= NATIVE_DEPTH_MAX {
+        fail recursion_error(w, mut t, what)
+    }
+    t.native_depth += 1
+}
+
+@inline(always)
+pub fn leave(mut t: Thread) { t.native_depth -= 1 }
+
+/// The name of a value's type, for messages.
+pub fn tname(w: World, v: Val) -> str { type_name(w, type_of(w, v)) }
+
+// ---- hashing and comparison --------------------------------------------
+
+/// The hash of a small integer. CPython reduces modulo 2^61 - 1, which
+/// leaves every immediate unchanged; -1 is reserved for errors.
+@inline
+pub fn hash_imm(i: i64) -> i64 { if i == -1 { -2 } else { i } }
+
+pub fn obj_hash(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    if !v.is_ptr() {
+        if v.is_int() { return hash_imm(v.int()) }
+        return float_hash(v.f64())
+    }
+    let tp = ld(w, v.bits + OB_TYPE)
+    if tp == T_STR { return str_hash(w, v.bits) }
+    let f = ld(w, tp + TP_HASH)
+    if f == 0 {
+        fail type_error(w, mut t, "unhashable type: '${type_name(w, tp)}'")
+    }
+    call_hash(w, mut t, f, v)?
+}
+
+// @native hash
+pub fn hash_not_implemented(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    fail type_error(w, mut t, "unhashable type: '${tname(w, v)}'")
+}
+
+/// Hashes by identity.
+@inline
+@overflow(wrap)
+pub fn hash_addr(a: u64) -> i64 {
+    let h = ((a >> 4) | (a << 60)).to_i64()
+    if h == -1 { -2 } else { h }
+}
+
+/// The operator to use when the operands trade places.
+@inline
+pub fn cmp_swapped(op: u64) -> u64 {
+    match op {
+        CMP_LT => CMP_GT,
+        CMP_LE => CMP_GE,
+        CMP_GT => CMP_LT,
+        CMP_GE => CMP_LE,
+        _ => op,
+    }
+}
+
+pub fn cmp_symbol(op: u64) -> str {
+    match op {
+        CMP_LT => "<",
+        CMP_LE => "<=",
+        CMP_EQ => "==",
+        CMP_NE => "!=",
+        CMP_GT => ">",
+        _ => ">=",
+    }
+}
+
+fn richcmp_slots(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let ta = type_of(w, a)
+    let tb = type_of(w, b)
+    let fa = ld(w, ta + TP_RICHCMP)
+    let fb = ld(w, tb + TP_RICHCMP)
+    let tried_b = false
+    // A subclass on the right gets the first say.
+    if ta != tb && fb != 0 && type_is_subtype(w, tb, ta) {
+        tried_b = true
+        let r = call_richcmp(w, mut t, fb, b, a, cmp_swapped(op))?
+        if r.bits != NOTIMPL.bits { return r }
+    }
+    if fa != 0 {
+        let r = call_richcmp(w, mut t, fa, a, b, op)?
+        if r.bits != NOTIMPL.bits { return r }
+    }
+    if !tried_b && fb != 0 {
+        let r = call_richcmp(w, mut t, fb, b, a, cmp_swapped(op))?
+        if r.bits != NOTIMPL.bits { return r }
+    }
+    if op == CMP_EQ { return bool_val(a.bits == b.bits) }
+    if op == CMP_NE { return bool_val(a.bits != b.bits) }
+    let sym = cmp_symbol(op)
+    fail type_error2(w, mut t, "'$sym' not supported between instances of ",
+        "'${type_name(w, ta)}' and '${type_name(w, tb)}'")
+}
+
+/// `a <op> b` as an object.
+pub fn obj_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    enter(w, mut t, " in comparison")?
+    defer leave(mut t)
+    richcmp_slots(w, mut t, a, b, op)?
+}
+
+/// `a <op> b` as a truth value. Identical objects are equal without
+/// asking them, as in CPython's containers.
+pub fn obj_cmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> bool
+    needs { Sys } fails { PyErr } {
+    if a.bits == b.bits {
+        if op == CMP_EQ { return true }
+        if op == CMP_NE { return false }
+    }
+    let r = obj_richcmp(w, mut t, a, b, op)?
+    defer decref(w, mut t, r)
+    obj_truth(w, mut t, r)?
+}
+
+pub fn obj_eq(w: World, mut t: Thread, a: Val, b: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    if a.bits == b.bits { return true }
+    if a.is_ptr() && b.is_ptr() {
+        let ta = ld(w, a.bits + OB_TYPE)
+        if ta == T_STR && ld(w, b.bits + OB_TYPE) == T_STR {
+            return str_eq(w, a.bits, b.bits)
+        }
+    } else if a.is_int() && b.is_int() {
+        return false
+    }
+    obj_cmp(w, mut t, a, b, CMP_EQ)?
+}
+
+// ---- truth, length, text -----------------------------------------------
+
+pub fn obj_truth(w: World, mut t: Thread, v: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    if v.bits == TRUE.bits { return true }
+    if v.bits == FALSE.bits || v.bits == NONE.bits { return false }
+    if !v.is_ptr() {
+        if v.is_int() { return v.int() != 0 }
+        return v.f64() != 0.0
+    }
+    let tp = ld(w, v.bits + OB_TYPE)
+    let f = ld(w, tp + NB_BOOL)
+    if f != 0 { return call_bool(w, mut t, f, v)? }
+    f = ld(w, tp + MP_LENGTH)
+    if f == 0 { f = ld(w, tp + SQ_LENGTH) }
+    if f == 0 { return true }
+    call_len(w, mut t, f, v)? != 0
+}
+
+pub fn obj_not(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(!obj_truth(w, mut t, v)?)
+}
+
+/// `len(v)`.
+pub fn obj_len(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let tp = type_of(w, v)
+    let f = ld(w, tp + SQ_LENGTH)
+    if f == 0 { f = ld(w, tp + MP_LENGTH) }
+    if f == 0 {
+        fail type_error(w, mut t,
+            "object of type '${type_name(w, tp)}' has no len()")
+    }
+    call_len(w, mut t, f, v)?
+}
+
+pub fn obj_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let f = ld(w, type_of(w, v) + TP_REPR)
+    enter(w, mut t, " while getting the repr of an object")?
+    defer leave(mut t)
+    let r = call_unary(w, mut t, f, v)?
+    if !has_flag(w, r, TPF_STR) {
+        let got = tname(w, r)
+        decref(w, mut t, r)
+        fail type_error(w, mut t,
+            "__repr__ returned non-string (type $got)")
+    }
+    r
+}
+
+pub fn obj_str(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if is_exact(w, v, T_STR) { return newref(w, t, v) }
+    let f = ld(w, type_of(w, v) + TP_STR)
+    if f == 0 { return obj_repr(w, mut t, v)? }
+    enter(w, mut t, " while getting the str of an object")?
+    defer leave(mut t)
+    let r = call_unary(w, mut t, f, v)?
+    if !has_flag(w, r, TPF_STR) {
+        let got = tname(w, r)
+        decref(w, mut t, r)
+        fail type_error(w, mut t, "__str__ returned non-string (type $got)")
+    }
+    r
+}
+
+/// The repr of a value as Blood text, for messages.
+pub fn repr_text(w: World, mut t: Thread, v: Val) -> str
+    needs { Sys } fails { PyErr } {
+    let r = obj_repr(w, mut t, v)?
+    let s = str_text(w, r.bits)
+    decref(w, mut t, r)
+    s
+}
+
+// ---- attributes --------------------------------------------------------
+
+pub fn obj_getattr(w: World, mut t: Thread, v: Val, name: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let f = ld(w, type_of(w, v) + TP_GETATTRO)
+    if f == N_GENERIC_GETATTR {
+        return generic_getattr_ex(w, mut t, v, name, false)?
+    }
+    call_binary(w, mut t, f, v, name)?
+}
+
+/// Like `obj_getattr`, but a missing attribute gives NULL, not an error.
+pub fn obj_lookup_attr(w: World, mut t: Thread, v: Val, name: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let f = ld(w, type_of(w, v) + TP_GETATTRO)
+    if f == N_GENERIC_GETATTR {
+        return generic_getattr_ex(w, mut t, v, name, true)?
+    }
+    if f == N_TYPE_GETATTRO {
+        return type_getattr_ex(w, mut t, v, name, true)?
+    }
+    let r = try { call_binary(w, mut t, f, v, name)? } catch {
+        PyErr { .. } => {
+            if !err_is(w, t, T_ATTRIBUTE_ERROR) { fail PyErr {} }
+            err_clear(w, mut t)
+            NULL
+        }
+    }
+    r
+}
+
+/// Sets an attribute, or deletes it when `value` is NULL.
+pub fn obj_setattr(w: World, mut t: Thread, v: Val, name: Val, value: Val)
+    needs { Sys } fails { PyErr } {
+    let tp = type_of(w, v)
+    let f = ld(w, tp + TP_SETATTRO)
+    if f == 0 {
+        let what = if value.bits == 0 { "del" } else { "assign to" }
+        fail type_error2(w, mut t, "'${type_name(w, tp)}' object has no ",
+            "attributes ($what .${str_text(w, name.bits)})")
+    }
+    call_setattr(w, mut t, f, v, name, value)?
+}
+
+pub fn getattr_id(w: World, mut t: Thread, v: Val, name: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    obj_getattr(w, mut t, v, nm(w, name))?
+}
+
+pub fn lookup_attr_id(w: World, mut t: Thread, v: Val, name: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    obj_lookup_attr(w, mut t, v, nm(w, name))?
+}
+
+pub fn setattr_id(w: World, mut t: Thread, v: Val, name: u64, value: Val)
+    needs { Sys } fails { PyErr } {
+    obj_setattr(w, mut t, v, nm(w, name), value)?
+}
+
+/// Looks up a special method on the type of `v` and binds it. NULL when
+/// the type has none; instance attributes are never consulted.
+pub fn lookup_special(w: World, mut t: Thread, v: Val, name: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let tp = type_of(w, v)
+    let descr = type_lookup(w, t, tp, nm(w, name))
+    if descr.bits == 0 { return NULL }
+    let get = ld(w, type_of(w, descr) + TP_DESCR_GET)
+    if get == 0 { return descr }
+    defer decref(w, mut t, descr)
+    call_ternary(w, mut t, get, descr, v, ptr(tp))?
+}
+
+// ---- calls -------------------------------------------------------------
+
+pub const NO_ARGS: Args = Args { base: 0, n: 0, kw: NULL }
+
+@inline(always)
+pub fn arg(w: World, args: Args, i: u64) -> Val { ldv(w, args.base + i) }
+
+/// Number of keyword arguments.
+@inline
+pub fn args_nkw(w: World, args: Args) -> u64 {
+    if args.kw.bits == 0 { 0 } else { tuple_len(w, args.kw.bits) }
+}
+
+/// Reserves `n` words on the thread's argument stack.
+pub fn args_push(w: World, mut t: Thread, n: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    if t.asp + n > t.aend {
+        fail recursion_error(w, mut t, ": argument stack overflow")
+    }
+    let base = t.asp
+    t.asp += n
+    base
+}
+
+@inline(always)
+pub fn args_pop(mut t: Thread, base: u64) { t.asp = base }
+
+pub fn obj_call(w: World, mut t: Thread, f: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let tp = type_of(w, f)
+    let c = ld(w, tp + TP_CALL)
+    if c == 0 {
+        fail type_error(w, mut t,
+            "'${type_name(w, tp)}' object is not callable")
+    }
+    enter(w, mut t, " while calling a Python object")?
+    defer leave(mut t)
+    call_call(w, mut t, c, f, args)?
+}
+
+pub fn call0(w: World, mut t: Thread, f: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    obj_call(w, mut t, f, NO_ARGS)?
+}
+
+pub fn call1(w: World, mut t: Thread, f: Val, a: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let base = args_push(w, mut t, 1)?
+    defer args_pop(mut t, base)
+    stv(w, base, a)
+    obj_call(w, mut t, f, Args { base, n: 1, kw: NULL })?
+}
+
+pub fn call2(w: World, mut t: Thread, f: Val, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let base = args_push(w, mut t, 2)?
+    defer args_pop(mut t, base)
+    stv(w, base, a)
+    stv(w, base + 1, b)
+    obj_call(w, mut t, f, Args { base, n: 2, kw: NULL })?
+}
+
+pub fn call3(w: World, mut t: Thread, f: Val, a: Val, b: Val, c: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let base = args_push(w, mut t, 3)?
+    defer args_pop(mut t, base)
+    stv(w, base, a)
+    stv(w, base + 1, b)
+    stv(w, base + 2, c)
+    obj_call(w, mut t, f, Args { base, n: 3, kw: NULL })?
+}
+
+/// Calls `f` with `first` placed in front of the caller's arguments.
+pub fn call_prepend(w: World, mut t: Thread, f: Val, first: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let total = args.n + args_nkw(w, args)
+    let base = args_push(w, mut t, total + 1)?
+    defer args_pop(mut t, base)
+    stv(w, base, first)
+    mem_copy(w, base + 1, args.base, total)
+    obj_call(w, mut t, f, Args { base, n: args.n + 1, kw: args.kw })?
+}
+
+/// Calls a tuple of positional arguments and an optional dict of
+/// keyword arguments.
+pub fn call_tuple_dict(w: World, mut t: Thread, f: Val, pos: Val, kw: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let n = tuple_len(w, pos.bits)
+    let nkw = if kw.bits == 0 { 0 } else { dict_len(w, kw.bits) }
+    let base = args_push(w, mut t, n + nkw)?
+    defer args_pop(mut t, base)
+    mem_copy(w, base, pos.bits + TUPLE_ITEMS, n)
+    if nkw == 0 {
+        return obj_call(w, mut t, f, Args { base, n, kw: NULL })?
+    }
+    let names = tuple_alloc(w, mut t, nkw)
+    defer decref(w, mut t, ptr(names))
+    let at: u64 = 0
+    let k: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, kw.bits, at)
+        if e == 0 || k == nkw { break }
+        let key = ldv(w, e + E_KEY)
+        if !has_flag(w, key, TPF_STR) {
+            fail type_error(w, mut t, "keywords must be strings")
+        }
+        tuple_put(w, names, k, newref(w, t, key))
+        st(w, base + n + k, ld(w, e + E_VALUE))
+        k += 1
+        at = next
+    }
+    obj_call(w, mut t, f, Args { base, n, kw: ptr(names) })?
+}
+
+pub fn call_method0(w: World, mut t: Thread, v: Val, name: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let f = getattr_id(w, mut t, v, name)?
+    defer decref(w, mut t, f)
+    call0(w, mut t, f)?
+}
+
+pub fn call_method1(w: World, mut t: Thread, v: Val, name: u64, a: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let f = getattr_id(w, mut t, v, name)?
+    defer decref(w, mut t, f)
+    call1(w, mut t, f, a)?
+}
+
+pub fn call_method2(w: World, mut t: Thread, v: Val, name: u64, a: Val,
+    b: Val) -> Val needs { Sys } fails { PyErr } {
+    let f = getattr_id(w, mut t, v, name)?
+    defer decref(w, mut t, f)
+    call2(w, mut t, f, a, b)?
+}
+
+pub fn is_callable(w: World, v: Val) -> bool {
+    ld(w, type_of(w, v) + TP_CALL) != 0
+}
+
+// ---- iteration ---------------------------------------------------------
+
+pub fn obj_iter(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tp = type_of(w, v)
+    let f = ld(w, tp + TP_ITER)
+    if f == 0 {
+        if ld(w, tp + SQ_ITEM) != 0 { return seq_iter_new(w, mut t, v) }
+        fail type_error(w, mut t,
+            "'${type_name(w, tp)}' object is not iterable")
+    }
+    let it = call_unary(w, mut t, f, v)?
+    if ld(w, type_of(w, it) + TP_ITERNEXT) == 0 {
+        let got = tname(w, it)
+        decref(w, mut t, it)
+        fail type_error(w, mut t,
+            "iter() returned non-iterator of type '$got'")
+    }
+    it
+}
+
+pub fn is_iterator(w: World, v: Val) -> bool {
+    ld(w, type_of(w, v) + TP_ITERNEXT) != 0
+}
+
+/// The next item, or NULL when the iterator is exhausted. A native
+/// iterator signals exhaustion by returning NULL; a Python `__next__`
+/// raises StopIteration, which is swallowed here.
+pub fn iter_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let f = ld(w, type_of(w, it) + TP_ITERNEXT)
+    let r = try { call_unary(w, mut t, f, it)? } catch {
+        PyErr { .. } => {
+            if !err_is(w, t, T_STOP_ITERATION) { fail PyErr {} }
+            err_clear(w, mut t)
+            NULL
+        }
+    }
+    r
+}
+
+// ---- numbers -----------------------------------------------------------
+
+/// Tries a binary slot on both operands, CPython's `binary_op1`. Gives
+/// NotImplemented when neither type handles the pair.
+pub fn binop1(w: World, mut t: Thread, a: Val, b: Val, slot: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let ta = type_of(w, a)
+    let tb = type_of(w, b)
+    let fa = ld(w, ta + slot)
+    let fb = if tb != ta { ld(w, tb + slot) } else { 0 }
+    if fb == fa { fb = 0 }
+    if fa != 0 {
+        if fb != 0 && type_is_subtype(w, tb, ta) {
+            let r = call_binary(w, mut t, fb, a, b)?
+            if r.bits != NOTIMPL.bits { return r }
+            fb = 0
+        }
+        let r = call_binary(w, mut t, fa, a, b)?
+        if r.bits != NOTIMPL.bits { return r }
+    }
+    if fb != 0 {
+        let r = call_binary(w, mut t, fb, a, b)?
+        if r.bits != NOTIMPL.bits { return r }
+    }
+    NOTIMPL
+}
+
+fn binop_error(w: World, mut t: Thread, a: Val, b: Val, sym: str) -> PyErr
+    needs { Sys } {
+    type_error2(w, mut t, "unsupported operand type(s) for $sym: ",
+        "'${tname(w, a)}' and '${tname(w, b)}'")
+}
+
+pub fn number_binop(w: World, mut t: Thread, a: Val, b: Val, slot: u64,
+    sym: str) -> Val needs { Sys } fails { PyErr } {
+    let r = binop1(w, mut t, a, b, slot)?
+    if r.bits == NOTIMPL.bits { fail binop_error(w, mut t, a, b, sym) }
+    r
+}
+
+pub fn number_add(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let r = binop1(w, mut t, a, b, NB_ADD)?
+    if r.bits != NOTIMPL.bits { return r }
+    let f = ld(w, type_of(w, a) + SQ_CONCAT)
+    if f == 0 { fail binop_error(w, mut t, a, b, "+") }
+    call_binary(w, mut t, f, a, b)?
+}
+
+/// `seq * count` through the sequence slot.
+fn seq_repeat(w: World, mut t: Thread, f: u64, s: Val, count: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if ld(w, type_of(w, count) + NB_INDEX) == 0 {
+        fail type_error2(w, mut t, "can't multiply sequence by non-int of ",
+            "type '${tname(w, count)}'")
+    }
+    let n = as_ssize(w, mut t, count, T_OVERFLOW_ERROR)?
+    call_ssizearg(w, mut t, f, s, n)?
+}
+
+pub fn number_mul(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let r = binop1(w, mut t, a, b, NB_MUL)?
+    if r.bits != NOTIMPL.bits { return r }
+    let fa = ld(w, type_of(w, a) + SQ_REPEAT)
+    if fa != 0 { return seq_repeat(w, mut t, fa, a, b)? }
+    let fb = ld(w, type_of(w, b) + SQ_REPEAT)
+    if fb != 0 { return seq_repeat(w, mut t, fb, b, a)? }
+    fail binop_error(w, mut t, a, b, "*")
+}
+
+/// Tries the in-place slot, then the ordinary one.
+pub fn iop1(w: World, mut t: Thread, a: Val, b: Val, islot: u64, slot: u64)
+    -> Val needs { Sys } fails { PyErr } {
+    let f = ld(w, type_of(w, a) + islot)
+    if f != 0 {
+        let r = call_binary(w, mut t, f, a, b)?
+        if r.bits != NOTIMPL.bits { return r }
+    }
+    binop1(w, mut t, a, b, slot)?
+}
+
+pub fn number_iop(w: World, mut t: Thread, a: Val, b: Val, islot: u64,
+    slot: u64, sym: str) -> Val needs { Sys } fails { PyErr } {
+    let r = iop1(w, mut t, a, b, islot, slot)?
+    if r.bits == NOTIMPL.bits { fail binop_error(w, mut t, a, b, sym) }
+    r
+}
+
+pub fn number_iadd(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let r = iop1(w, mut t, a, b, NB_IADD, NB_ADD)?
+    if r.bits != NOTIMPL.bits { return r }
+    let tp = type_of(w, a)
+    let f = ld(w, tp + SQ_ICONCAT)
+    if f == 0 { f = ld(w, tp + SQ_CONCAT) }
+    if f == 0 { fail binop_error(w, mut t, a, b, "+=") }
+    call_binary(w, mut t, f, a, b)?
+}
+
+pub fn number_imul(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let r = iop1(w, mut t, a, b, NB_IMUL, NB_MUL)?
+    if r.bits != NOTIMPL.bits { return r }
+    let tp = type_of(w, a)
+    let f = ld(w, tp + SQ_IREPEAT)
+    if f == 0 { f = ld(w, tp + SQ_REPEAT) }
+    if f != 0 { return seq_repeat(w, mut t, f, a, b)? }
+    let fb = ld(w, type_of(w, b) + SQ_REPEAT)
+    if fb != 0 { return seq_repeat(w, mut t, fb, b, a)? }
+    fail binop_error(w, mut t, a, b, "*=")
+}
+
+/// `pow(a, b, c)`; `c` is None for the two-argument form.
+pub fn number_pow(w: World, mut t: Thread, a: Val, b: Val, c: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let ta = type_of(w, a)
+    let tb = type_of(w, b)
+    let fa = ld(w, ta + NB_POW)
+    let fb = if tb != ta { ld(w, tb + NB_POW) } else { 0 }
+    if fb == fa { fb = 0 }
+    if fa != 0 {
+        if fb != 0 && type_is_subtype(w, tb, ta) {
+            let r = call_ternary(w, mut t, fb, a, b, c)?
+            if r.bits != NOTIMPL.bits { return r }
+            fb = 0
+        }
+        let r = call_ternary(w, mut t, fa, a, b, c)?
+        if r.bits != NOTIMPL.bits { return r }
+    }
+    if fb != 0 {
+        let r = call_ternary(w, mut t, fb, a, b, c)?
+        if r.bits != NOTIMPL.bits { return r }
+    }
+    let fc = ld(w, type_of(w, c) + NB_POW)
+    if fc != 0 && fc != fa && fc != fb {
+        let r = call_ternary(w, mut t, fc, a, b, c)?
+        if r.bits != NOTIMPL.bits { return r }
+    }
+    if c.bits == NONE.bits {
+        fail binop_error(w, mut t, a, b, "** or pow()")
+    }
+    fail type_error2(w, mut t, "unsupported operand type(s) for ** or ",
+        "pow(): '${tname(w, a)}', '${tname(w, b)}', '${tname(w, c)}'")
+}
+
+pub fn number_ipow(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let f = ld(w, type_of(w, a) + NB_IPOW)
+    if f != 0 {
+        let r = call_ternary(w, mut t, f, a, b, NONE)?
+        if r.bits != NOTIMPL.bits { return r }
+    }
+    let r = try { number_pow(w, mut t, a, b, NONE)? } catch {
+        PyErr { .. } => {
+            if !err_is(w, t, T_TYPE_ERROR) { fail PyErr {} }
+            err_clear(w, mut t)
+            fail binop_error(w, mut t, a, b, "**=")
+        }
+    }
+    r
+}
+
+pub fn number_unary(w: World, mut t: Thread, v: Val, slot: u64, what: str)
+    -> Val needs { Sys } fails { PyErr } {
+    let f = ld(w, type_of(w, v) + slot)
+    if f == 0 {
+        fail type_error(w, mut t,
+            "bad operand type for $what: '${tname(w, v)}'")
+    }
+    call_unary(w, mut t, f, v)?
+}
+
+/// `operator.index(v)`: an int, as a new reference.
+pub fn number_index(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if v.is_int() { return v }
+    if has_flag(w, v, TPF_INT) { return newref(w, t, v) }
+    let f = ld(w, type_of(w, v) + NB_INDEX)
+    if f == 0 {
+        fail type_error2(w, mut t, "'${tname(w, v)}' object cannot be ",
+            "interpreted as an integer")
+    }
+    let r = call_unary(w, mut t, f, v)?
+    if !has_flag(w, r, TPF_INT) {
+        let got = tname(w, r)
+        decref(w, mut t, r)
+        fail type_error(w, mut t, "__index__ returned non-int (type $got)")
+    }
+    r
+}
+
+pub fn has_index(w: World, v: Val) -> bool {
+    v.is_int() || ld(w, type_of(w, v) + NB_INDEX) != 0
+}
+
+/// `v` as a machine integer through `__index__`. A value that does not
+/// fit raises `exc`, or is clipped to the nearest bound when `exc` is 0.
+pub fn as_ssize(w: World, mut t: Thread, v: Val, exc: u64) -> i64
+    needs { Sys } fails { PyErr } {
+    if v.is_int() { return v.int() }
+    let i = number_index(w, mut t, v)?
+    if i.is_int() { return i.int() }
+    defer decref(w, mut t, i)
+    let (value, fits) = int_as_i64(w, i)
+    if fits { return value }
+    if exc == 0 {
+        return if int_sign(w, i) < 0 { std.i64.MIN } else { std.i64.MAX }
+    }
+    fail raise_msg2(w, mut t, exc, "cannot fit '${tname(w, v)}' into an ",
+        "index-sized integer")
+}
+
+// ---- items -------------------------------------------------------------
+
+/// Calls a sequence slot with an index, adding the length to a negative
+/// one as CPython's sequence API does.
+fn seq_index(w: World, mut t: Thread, o: Val, key: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let i = as_ssize(w, mut t, key, T_INDEX_ERROR)?
+    if i >= 0 { return i }
+    let f = ld(w, type_of(w, o) + SQ_LENGTH)
+    if f == 0 { return i }
+    i + call_len(w, mut t, f, o)?
+}
+
+pub fn obj_getitem(w: World, mut t: Thread, o: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tp = type_of(w, o)
+    let f = ld(w, tp + MP_SUBSCRIPT)
+    if f != 0 { return call_binary(w, mut t, f, o, key)? }
+    f = ld(w, tp + SQ_ITEM)
+    if f != 0 {
+        if !has_index(w, key) {
+            fail type_error2(w, mut t, "sequence index must be integer, ",
+                "not '${tname(w, key)}'")
+        }
+        let i = seq_index(w, mut t, o, key)?
+        return call_ssizearg(w, mut t, f, o, i)?
+    }
+    if (type_flags(w, tp) & TPF_TYPE) != 0 {
+        return type_subscript(w, mut t, o, key)?
+    }
+    fail type_error(w, mut t,
+        "'${type_name(w, tp)}' object is not subscriptable")
+}
+
+/// Stores an item, or deletes it when `value` is NULL.
+pub fn obj_setitem(w: World, mut t: Thread, o: Val, key: Val, value: Val)
+    needs { Sys } fails { PyErr } {
+    let tp = type_of(w, o)
+    let f = ld(w, tp + MP_ASS_SUBSCRIPT)
+    if f != 0 { return call_setattr(w, mut t, f, o, key, value)? }
+    f = ld(w, tp + SQ_ASS_ITEM)
+    if f != 0 {
+        if !has_index(w, key) {
+            fail type_error2(w, mut t, "sequence index must be integer, ",
+                "not '${tname(w, key)}'")
+        }
+        let i = seq_index(w, mut t, o, key)?
+        return call_ssizeobjarg(w, mut t, f, o, i, value)?
+    }
+    let what = if value.bits == 0 { "deletion" } else { "assignment" }
+    fail type_error(w, mut t,
+        "'${type_name(w, tp)}' object does not support item $what")
+}
+
+/// `item in container`.
+pub fn obj_contains(w: World, mut t: Thread, container: Val, item: Val)
+    -> bool needs { Sys } fails { PyErr } {
+    let tp = type_of(w, container)
+    let f = ld(w, tp + SQ_CONTAINS)
+    if f != 0 { return call_contains(w, mut t, f, container, item)? }
+    if ld(w, tp + TP_ITER) == 0 && ld(w, tp + SQ_ITEM) == 0 {
+        fail type_error(w, mut t,
+            "argument of type '${type_name(w, tp)}' is not iterable")
+    }
+    let it = obj_iter(w, mut t, container)?
+    defer decref(w, mut t, it)
+    loop {
+        let x = iter_next(w, mut t, it)?
+        if x.bits == 0 { return false }
+        defer decref(w, mut t, x)
+        if obj_eq(w, mut t, x, item)? { return true }
+    }
+}
+
+// ---- instance and subclass checks --------------------------------------
+
+/// `isinstance(v, cls)` for a class that is a real type object, with no
+/// `__instancecheck__` hook.
+pub fn is_instance_plain(w: World, v: Val, cls: u64) -> bool {
+    type_is_subtype(w, type_of(w, v), cls)
+}
+
+/// `isinstance(v, cls)`.
+pub fn obj_is_instance(w: World, mut t: Thread, v: Val, cls: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    if type_of(w, v) == cls.bits { return true }
+    let meta = type_of(w, cls)
+    if meta == T_TYPE {
+        if is_instance_plain(w, v, cls.bits) { return true }
+        return instance_by_class_attr(w, mut t, v, cls)?
+    }
+    if meta == T_TUPLE {
+        enter(w, mut t, " in __instancecheck__")?
+        defer leave(mut t)
+        for i in 0..tuple_len(w, cls.bits) {
+            let c = tuple_get(w, cls.bits, i)
+            if obj_is_instance(w, mut t, v, c)? { return true }
+        }
+        return false
+    }
+    let check = lookup_special(w, mut t, cls, SD_INSTANCECHECK)?
+    if check.bits != 0 {
+        defer decref(w, mut t, check)
+        enter(w, mut t, " in __instancecheck__")?
+        defer leave(mut t)
+        let r = call1(w, mut t, check, v)?
+        defer decref(w, mut t, r)
+        return obj_truth(w, mut t, r)?
+    }
+    fail type_error2(w, mut t, "isinstance() arg 2 must be a type, a tuple ",
+        "of types, or a union")
+}
+
+/// The fallback of `type.__instancecheck__`: a proxy object may claim a
+/// class through its `__class__` attribute.
+pub fn instance_by_class_attr(w: World, mut t: Thread, v: Val, cls: Val)
+    -> bool needs { Sys } fails { PyErr } {
+    if !v.is_ptr() { return false }
+    let c = lookup_attr_id(w, mut t, v, SD_CLASS)?
+    if c.bits == 0 { return false }
+    defer decref(w, mut t, c)
+    c.bits != type_of(w, v) && has_flag(w, c, TPF_TYPE)
+        && type_is_subtype(w, c.bits, cls.bits)
+}
+
+/// `issubclass(sub, cls)`.
+pub fn obj_is_subclass(w: World, mut t: Thread, sub: Val, cls: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let meta = type_of(w, cls)
+    if meta == T_TYPE && has_flag(w, sub, TPF_TYPE) {
+        return type_is_subtype(w, sub.bits, cls.bits)
+    }
+    if meta == T_TUPLE {
+        enter(w, mut t, " in __subclasscheck__")?
+        defer leave(mut t)
+        for i in 0..tuple_len(w, cls.bits) {
+            let c = tuple_get(w, cls.bits, i)
+            if obj_is_subclass(w, mut t, sub, c)? { return true }
+        }
+        return false
+    }
+    let check = lookup_special(w, mut t, cls, SD_SUBCLASSCHECK)?
+    if check.bits != 0 {
+        defer decref(w, mut t, check)
+        enter(w, mut t, " in __subclasscheck__")?
+        defer leave(mut t)
+        let r = call1(w, mut t, check, sub)?
+        defer decref(w, mut t, r)
+        return obj_truth(w, mut t, r)?
+    }
+    if !has_flag(w, sub, TPF_TYPE) {
+        fail type_error(w, mut t, "issubclass() arg 1 must be a class")
+    }
+    fail type_error2(w, mut t, "issubclass() arg 2 must be a class, a tuple ",
+        "of classes, or a union")
+}
+
+/// True when the exception class or tuple of classes in `pattern` matches
+/// the class `exc_type`, as an `except` clause decides it.
+pub fn exc_class_matches(w: World, exc_type: u64, pattern: Val) -> bool {
+    if is_exact(w, pattern, T_TUPLE) {
+        for i in 0..tuple_len(w, pattern.bits) {
+            if exc_class_matches(w, exc_type, tuple_get(w, pattern.bits, i)) {
+                return true
+            }
+        }
+        return false
+    }
+    has_flag(w, pattern, TPF_TYPE)
+        && type_is_subtype(w, exc_type, pattern.bits)
+}

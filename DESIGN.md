@@ -100,6 +100,53 @@ number.
 The same script generates the static type addresses and the static name
 strings, so each fact is stated once.
 
+## Types
+
+A type object is a fixed block of words: identity fields, then one word
+per slot (`tp_repr`, `nb_add`, `sq_item`, ...). Built-in types live at
+constant addresses in the static region and are immortal. `tools/types.txt`
+lists them; a module declares the instance layout of its types in a
+`// @setup` function and fills slots with `// @slot T_X.tp_repr`
+annotations.
+
+`pyo/typeslots.blood` holds the one table that ties a special method name
+to a slot. It is used in both directions:
+
+- A static type gets a wrapper descriptor for each slot it defines, so
+  `int.__add__` exists and calls the native.
+- A class defined in Python gets, for each special method found along its
+  method resolution order, either the base's native (when the method is
+  still the base's wrapper) or a generic native that calls the method.
+
+Assigning a special method on a class recomputes the affected slots of
+that class and its subclasses.
+
+A type lists its direct subclasses by address, without holding references;
+a class removes itself when freed.
+
+Every exception instance has the same layout, so any two exception classes
+can be combined by multiple inheritance.
+
+## Calls
+
+A call passes `Args`: the address of the first positional argument word,
+the positional count, and a tuple of keyword names whose values follow the
+positionals. Arguments are borrowed; the caller keeps them alive. Native
+code that calls back into Python builds its arguments on a per-thread
+argument stack.
+
+Native recursion is counted in `Thread.native_depth` and raises
+`RecursionError` at a fixed bound, because a native stack overflow is not
+recoverable.
+
+## Integers
+
+An integer in `[-2^50, 2^50)` is an immediate. Anything larger is a heap
+object holding a sign and 64-bit limbs. `core/bigint.blood` implements the
+arithmetic on Blood vectors with no knowledge of the heap, which keeps it
+testable on its own; `std.bigint` is not used because its limbs cannot be
+read or written from outside it.
+
 ## Errors
 
 A runtime function that can raise declares `fails { PyErr }`. `PyErr`
