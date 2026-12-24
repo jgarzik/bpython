@@ -1,0 +1,956 @@
+/// The `_functools` accelerator module: `reduce`, `cmp_to_key` (with
+/// `KeyWrapper`), `partial`, and `_lru_cache_wrapper` (with `_lru_list_elem`).
+namespace bpython
+
+// ---- layouts -----------------------------------------------------------
+
+pub const PART_FN: u64 = 3
+pub const PART_ARGS: u64 = 4
+pub const PART_KW: u64 = 5
+pub const PART_WORDS: u64 = 6
+
+pub const KW_CMP: u64 = 3
+pub const KW_OBJ: u64 = 4
+pub const KW_WORDS: u64 = 5
+
+/// Doubly-linked list node for `_lru_cache_wrapper`. `LLE_PREV` and
+/// `LLE_NEXT` sit at words 3 and 4 so the wrapper itself doubles as the
+/// circular sentinel root, matching CPython's embedded `root`.
+pub const LLE_PREV: u64 = 3
+pub const LLE_NEXT: u64 = 4
+pub const LLE_HASH: u64 = 5
+pub const LLE_KEY: u64 = 6
+pub const LLE_RESULT: u64 = 7
+pub const LLE_WORDS: u64 = 8
+
+pub const LRU_PREV: u64 = LLE_PREV
+pub const LRU_NEXT: u64 = LLE_NEXT
+pub const LRU_MODE: u64 = 5
+pub const LRU_TYPED: u64 = 6
+pub const LRU_CACHE: u64 = 7
+pub const LRU_HITS: u64 = 8
+pub const LRU_MISSES: u64 = 9
+pub const LRU_MAXSIZE: u64 = 10
+pub const LRU_FUNC: u64 = 11
+pub const LRU_KWD_MARK: u64 = 12
+pub const LRU_CACHE_INFO_TYPE: u64 = 13
+pub const LRU_WORDS: u64 = 14
+
+const LRU_UNCACHED: u64 = 0
+const LRU_INFINITE: u64 = 1
+const LRU_BOUNDED: u64 = 2
+
+// @setup
+pub fn functools_setup(w: World) {
+    type_spec(w, T_PARTIAL, PART_WORDS, PRE_GC_DICT,
+        TPF_BASETYPE | TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_KEY_WRAPPER, KW_WORDS, PRE_GC, TPF_DOTTED)
+    coll_unhashable(w, T_KEY_WRAPPER)
+    type_spec(w, T_LRU_LIST_ELEM, LLE_WORDS, PRE_PLAIN, TPF_DOTTED)
+    type_spec(w, T_LRU_CACHE_WRAPPER, LRU_WORDS, PRE_GC_DICT,
+        TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_METHOD_DESCR | TPF_DOTTED)
+}
+
+// ---- partial -----------------------------------------------------------
+
+/// Concatenates an optional existing tuple `pargs` with `n` borrowed
+/// words starting at `base`.
+fn partial_merge_pos(w: World, mut t: Thread, pargs: u64, base: u64, n: u64)
+    -> Val needs { Sys } {
+    if pargs == 0 { return tuple_from_words(w, mut t, base, n) }
+    let pn = tuple_len(w, pargs)
+    let r = tuple_alloc(w, mut t, pn + n)
+    for i in 0..pn {
+        tuple_put(w, r, i, newref(w, t, tuple_get(w, pargs, i)))
+    }
+    for i in 0..n {
+        tuple_put(w, r, pn + i, newref(w, t, ldv(w, base + i)))
+    }
+    ptr(r)
+}
+
+/// Copies `pkw` (if non-empty) and overlays the keyword arguments of `args`.
+fn partial_merge_kw(w: World, mut t: Thread, pkw: u64, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let out = if pkw == 0 || dict_len(w, pkw) == 0 {
+        dict_new(w, mut t)
+    } else {
+        dict_copy(w, mut t, pkw)
+    }
+    errdefer decref(w, mut t, out)
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let key = tuple_get(w, args.kw.bits, j)
+        let val = ldv(w, args.base + args.n + j)
+        dict_set(w, mut t, out.bits, key, val)?
+    }
+    out
+}
+
+// @slot T_PARTIAL.tp_new
+pub fn partial_tp_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n < 1 {
+        fail type_error(w, mut t,
+            "type 'partial' takes at least one argument")
+    }
+    let func = arg(w, args, 0)
+    let pargs: u64 = 0
+    let pkw: u64 = 0
+    if ld(w, type_of(w, func) + TP_CALL) == N_PARTIAL_CALL
+        && ld(w, func.bits - PRE_DICT) == 0 {
+        pargs = ld(w, func.bits + PART_ARGS)
+        pkw = ld(w, func.bits + PART_KW)
+        func = ldv(w, func.bits + PART_FN)
+    }
+    if !is_callable(w, func) {
+        fail type_error(w, mut t, "the first argument must be callable")
+    }
+    let merged_kw = partial_merge_kw(w, mut t, pkw, args)?
+    let merged_args = partial_merge_pos(w, mut t, pargs, args.base + 1,
+        args.n - 1)
+    let a = type_alloc(w, mut t, tp.bits, 0)
+    stv(w, a + PART_FN, newref(w, t, func))
+    stv(w, a + PART_ARGS, merged_args)
+    stv(w, a + PART_KW, merged_kw)
+    ptr(a)
+}
+
+// @slot T_PARTIAL.tp_dealloc
+pub fn partial_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    partial_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_PARTIAL.tp_traverse
+pub fn partial_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + PART_FN))
+    out.push(ld(w, a + PART_ARGS))
+    out.push(ld(w, a + PART_KW))
+    if obj_type(w, a) == T_PARTIAL {
+        out.push(ld(w, a - PRE_DICT))
+    }
+}
+
+// @slot T_PARTIAL.tp_clear
+pub fn partial_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + PART_FN)
+    clear_slot(w, mut t, a + PART_ARGS)
+    clear_slot(w, mut t, a + PART_KW)
+    clear_slot(w, mut t, a - PRE_DICT)
+}
+
+/// Calls `fn` with positional arguments from `pargs` followed by `args`
+/// and keyword arguments from `kw`.
+fn partial_call_with_kw(w: World, mut t: Thread, f: Val, pargs: Val,
+    args: Args, kw: Val) -> Val needs { Sys } fails { PyErr } {
+    let pn = tuple_len(w, pargs.bits)
+    let nkw = dict_len(w, kw.bits)
+    let base = args_push(w, mut t, pn + args.n + nkw)?
+    defer args_pop(mut t, base)
+    mem_copy(w, base, pargs.bits + TUPLE_ITEMS, pn)
+    mem_copy(w, base + pn, args.base, args.n)
+    let names = tuple_alloc(w, mut t, nkw)
+    defer decref(w, mut t, ptr(names))
+    let at: u64 = 0
+    let k: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, kw.bits, at)
+        if e == 0 || k == nkw { break }
+        let key = ldv(w, e + E_KEY)
+        if !has_flag(w, key, TPF_STR) {
+            fail type_error(w, mut t, "keywords must be strings")
+        }
+        tuple_put(w, names, k, newref(w, t, key))
+        st(w, base + pn + args.n + k, ld(w, e + E_VALUE))
+        k += 1
+        at = next
+    }
+    obj_call(w, mut t, f, Args { base, n: pn + args.n, kw: ptr(names) })?
+}
+
+// @slot T_PARTIAL.tp_call
+pub fn partial_call(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let f = newref(w, t, ldv(w, slf.bits + PART_FN))
+    defer decref(w, mut t, f)
+    let pargs = newref(w, t, ldv(w, slf.bits + PART_ARGS))
+    defer decref(w, mut t, pargs)
+    let pkw = newref(w, t, ldv(w, slf.bits + PART_KW))
+    defer decref(w, mut t, pkw)
+
+    if dict_len(w, pkw.bits) == 0 {
+        let pn = tuple_len(w, pargs.bits)
+        let nkw = args_nkw(w, args)
+        let base = args_push(w, mut t, pn + args.n + nkw)?
+        defer args_pop(mut t, base)
+        mem_copy(w, base, pargs.bits + TUPLE_ITEMS, pn)
+        mem_copy(w, base + pn, args.base, args.n + nkw)
+        return obj_call(w, mut t, f,
+            Args { base, n: pn + args.n, kw: args.kw })?
+    }
+    let kw = partial_merge_kw(w, mut t, pkw.bits, args)?
+    defer decref(w, mut t, kw)
+    partial_call_with_kw(w, mut t, f, pargs, args, kw)?
+}
+
+// @slot T_PARTIAL.tp_repr
+pub fn partial_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !repr_enter(mut t, slf.bits) { return str_new(w, mut t, "...") }
+    defer repr_leave(mut t, slf.bits)
+    let f = newref(w, t, ldv(w, slf.bits + PART_FN))
+    defer decref(w, mut t, f)
+    let pargs = newref(w, t, ldv(w, slf.bits + PART_ARGS))
+    defer decref(w, mut t, pargs)
+    let pkw = newref(w, t, ldv(w, slf.bits + PART_KW))
+    defer decref(w, mut t, pkw)
+
+    let out: Vec<u32> = []
+    seq_push_text(mut out, "${tname(w, slf)}(")
+    seq_push_text(mut out, repr_text(w, mut t, f)?)
+    for i in 0..tuple_len(w, pargs.bits) {
+        seq_push_text(mut out, ", ")
+        let item = tuple_get(w, pargs.bits, i)
+        seq_push_text(mut out, repr_text(w, mut t, item)?)
+    }
+
+    // Snapshot keyword items so mutating keywords during repr is safe.
+    let pairs: Vec<Val> = []
+    let at: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, pkw.bits, at)
+        if e == 0 { break }
+        pairs.push(newref(w, t, ldv(w, e + E_KEY)))
+        pairs.push(newref(w, t, ldv(w, e + E_VALUE)))
+        at = next
+    }
+    let failed = false
+    let j: u64 = 0
+    while j < pairs.len() {
+        let k = pairs[j]
+        let v = pairs[j + 1]
+        if !failed {
+            let ks = try { obj_str(w, mut t, k)? } catch {
+                PyErr { .. } => {
+                    failed = true
+                    NULL
+                }
+            }
+            if !failed {
+                let vr = try { obj_repr(w, mut t, v)? } catch {
+                    PyErr { .. } => {
+                        failed = true
+                        NULL
+                    }
+                }
+                if !failed {
+                    seq_push_text(mut out, ", ")
+                    seq_push_text(mut out, str_text(w, ks.bits))
+                    seq_push_text(mut out, "=")
+                    seq_push_text(mut out, str_text(w, vr.bits))
+                    decref(w, mut t, vr)
+                }
+                decref(w, mut t, ks)
+            }
+        }
+        decref(w, mut t, k)
+        decref(w, mut t, v)
+        j += 2
+    }
+    if failed { fail PyErr {} }
+    seq_push_text(mut out, ")")
+    str_from_chars(w, mut t, out)
+}
+
+// @getter T_PARTIAL.func
+pub fn partial_get_func(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let v = ldv(w, slf.bits + PART_FN)
+    if v.bits == 0 { NONE } else { newref(w, t, v) }
+}
+
+// @getter T_PARTIAL.args
+pub fn partial_get_args(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let v = ldv(w, slf.bits + PART_ARGS)
+    if v.bits == 0 { NONE } else { newref(w, t, v) }
+}
+
+// @getter T_PARTIAL.keywords
+pub fn partial_get_keywords(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let v = ldv(w, slf.bits + PART_KW)
+    if v.bits == 0 { NONE } else { newref(w, t, v) }
+}
+
+// @setter T_PARTIAL.func
+// @setter T_PARTIAL.args
+// @setter T_PARTIAL.keywords
+pub fn partial_readonly(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR, "readonly attribute")
+}
+
+// @getter T_PARTIAL.__dict__
+pub fn partial_get_dict(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    instance_get_dict(w, mut t, slf)?
+}
+
+// @setter T_PARTIAL.__dict__
+pub fn partial_set_dict(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail type_error(w, mut t, "cannot delete __dict__")
+    }
+    instance_set_dict(w, mut t, slf, v)?
+}
+
+// @meth0 T_PARTIAL.__reduce__
+pub fn partial_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let f = ldv(w, slf.bits + PART_FN)
+    let pargs = ldv(w, slf.bits + PART_ARGS)
+    let pkw = ldv(w, slf.bits + PART_KW)
+    let d = ldv(w, slf.bits - PRE_DICT)
+    let dval = if d.bits == 0 { NONE } else { d }
+    let ctor_args = tuple1(w, mut t, f)
+    defer decref(w, mut t, ctor_args)
+    let state = tuple_alloc(w, mut t, 4)
+    tuple_put(w, state, 0, newref(w, t, f))
+    tuple_put(w, state, 1, newref(w, t, pargs))
+    tuple_put(w, state, 2, newref(w, t, pkw))
+    tuple_put(w, state, 3, newref(w, t, dval))
+    defer decref(w, mut t, ptr(state))
+    tuple3(w, mut t, ptr(type_of(w, slf)), ctor_args, ptr(state))
+}
+
+// @meth1 T_PARTIAL.__setstate__
+pub fn partial_setstate(w: World, mut t: Thread, slf: Val, state: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !has_flag(w, state, TPF_TUPLE) || tuple_len(w, state.bits) != 4 {
+        fail type_error(w, mut t, "invalid partial state")
+    }
+    let f = tuple_get(w, state.bits, 0)
+    let fnargs = tuple_get(w, state.bits, 1)
+    let kw = tuple_get(w, state.bits, 2)
+    let d = tuple_get(w, state.bits, 3)
+    if !is_callable(w, f) || !has_flag(w, fnargs, TPF_TUPLE)
+        || (kw.bits != NONE.bits && !has_flag(w, kw, TPF_DICT))
+        || (d.bits != NONE.bits && !has_flag(w, d, TPF_DICT)) {
+        fail type_error(w, mut t, "invalid partial state")
+    }
+    let new_args = if is_exact(w, fnargs, T_TUPLE) {
+        newref(w, t, fnargs)
+    } else {
+        exc_seq_tuple(w, mut t, fnargs)?
+    }
+    let new_kw = if kw.bits == NONE.bits {
+        dict_new(w, mut t)
+    } else if is_exact(w, kw, T_DICT) {
+        newref(w, t, kw)
+    } else {
+        dict_copy(w, mut t, kw.bits)
+    }
+    set_slot(w, mut t, slf.bits + PART_FN, newref(w, t, f))
+    set_slot(w, mut t, slf.bits + PART_ARGS, new_args)
+    set_slot(w, mut t, slf.bits + PART_KW, new_kw)
+    if d.bits == NONE.bits {
+        clear_slot(w, mut t, slf.bits - PRE_DICT)
+    } else {
+        set_slot(w, mut t, slf.bits - PRE_DICT, newref(w, t, d))
+    }
+    NONE
+}
+
+// @meth1 T_PARTIAL.__class_getitem__ class
+pub fn partial_class_getitem(w: World, mut t: Thread, cls: Val, key: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    type_subscript(w, mut t, cls, key)?
+}
+
+// ---- cmp_to_key and KeyWrapper -----------------------------------------
+
+// @slot T_KEY_WRAPPER.tp_dealloc
+pub fn keywrap_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    keywrap_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_KEY_WRAPPER.tp_traverse
+pub fn keywrap_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + KW_CMP))
+    out.push(ld(w, a + KW_OBJ))
+}
+
+// @slot T_KEY_WRAPPER.tp_clear
+pub fn keywrap_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + KW_CMP)
+    clear_slot(w, mut t, a + KW_OBJ)
+}
+
+// @slot T_KEY_WRAPPER.tp_call
+pub fn keywrap_call(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_OBJ]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "K", names, 0, 1, 1, mut out)?
+    let a = type_alloc(w, mut t, T_KEY_WRAPPER, 0)
+    stv(w, a + KW_CMP, newref(w, t, ldv(w, slf.bits + KW_CMP)))
+    stv(w, a + KW_OBJ, newref(w, t, out[0]))
+    ptr(a)
+}
+
+// @slot T_KEY_WRAPPER.tp_richcompare
+pub fn keywrap_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64)
+    -> Val needs { Sys } fails { PyErr } {
+    if !is_exact(w, b, T_KEY_WRAPPER) {
+        fail type_error(w, mut t, "other argument must be K instance")
+    }
+    let x = ldv(w, a.bits + KW_OBJ)
+    let y = ldv(w, b.bits + KW_OBJ)
+    if x.bits == 0 || y.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR, "object")
+    }
+    let cmp = newref(w, t, ldv(w, a.bits + KW_CMP))
+    defer decref(w, mut t, cmp)
+    let res = call2(w, mut t, cmp, x, y)?
+    defer decref(w, mut t, res)
+    obj_richcmp(w, mut t, res, imm(0), op)?
+}
+
+// @getter T_KEY_WRAPPER.obj
+pub fn keywrap_get_obj(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let v = ldv(w, slf.bits + KW_OBJ)
+    if v.bits == 0 { NONE } else { newref(w, t, v) }
+}
+
+// @setter T_KEY_WRAPPER.obj
+pub fn keywrap_set_obj(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        clear_slot(w, mut t, slf.bits + KW_OBJ)
+    } else {
+        set_slot(w, mut t, slf.bits + KW_OBJ, newref(w, t, v))
+    }
+}
+
+// @func _functools.cmp_to_key
+pub fn functools_cmp_to_key(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_MYCMP]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "cmp_to_key", names, 0, 1, 1, mut out)?
+    let a = type_alloc(w, mut t, T_KEY_WRAPPER, 0)
+    stv(w, a + KW_CMP, newref(w, t, out[0]))
+    ptr(a)
+}
+
+// ---- reduce ------------------------------------------------------------
+
+// @func _functools.reduce
+pub fn functools_reduce(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "reduce", 2, 3)?
+    let func = arg(w, args, 0)
+    let seq = arg(w, args, 1)
+    let result = if args.n == 3 { newref(w, t, arg(w, args, 2)) } else { NULL }
+    let it = try { obj_iter(w, mut t, seq)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, result)
+            if err_is(w, t, T_TYPE_ERROR) {
+                err_clear(w, mut t)
+                fail type_error(w, mut t,
+                    "reduce() arg 2 must support iteration")
+            }
+            fail PyErr {}
+        }
+    }
+    defer decref(w, mut t, it)
+    loop {
+        let item = try { iter_next(w, mut t, it)? } catch {
+            PyErr { .. } => {
+                decref(w, mut t, result)
+                fail PyErr {}
+            }
+        }
+        if item.bits == 0 { break }
+        if result.bits == 0 {
+            result = item
+        } else {
+            let next = try { call2(w, mut t, func, result, item)? } catch {
+                PyErr { .. } => {
+                    decref(w, mut t, result)
+                    decref(w, mut t, item)
+                    fail PyErr {}
+                }
+            }
+            decref(w, mut t, result)
+            decref(w, mut t, item)
+            result = next
+        }
+    }
+    if result.bits == 0 {
+        fail type_error(w, mut t,
+            "reduce() of empty iterable with no initial value")
+    }
+    result
+}
+
+// ---- _lru_list_elem and _lru_cache_wrapper -----------------------------
+
+// @slot T_LRU_LIST_ELEM.tp_dealloc
+pub fn lru_elem_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + LLE_KEY)
+    clear_slot(w, mut t, a + LLE_RESULT)
+    obj_free(w, mut t, a)
+}
+
+@inline
+fn lru_extract_link(w: World, link: u64) {
+    let prev = ld(w, link + LLE_PREV)
+    let next = ld(w, link + LLE_NEXT)
+    st(w, prev + LLE_NEXT, next)
+    st(w, next + LLE_PREV, prev)
+}
+
+@inline
+fn lru_append_link(w: World, root: u64, link: u64) {
+    let last = ld(w, root + LRU_PREV)
+    st(w, last + LLE_NEXT, link)
+    st(w, root + LRU_PREV, link)
+    st(w, link + LLE_PREV, last)
+    st(w, link + LLE_NEXT, root)
+}
+
+@inline
+fn lru_prepend_link(w: World, root: u64, link: u64) {
+    let first = ld(w, root + LRU_NEXT)
+    st(w, first + LLE_PREV, link)
+    st(w, root + LRU_NEXT, link)
+    st(w, link + LLE_PREV, root)
+    st(w, link + LLE_NEXT, first)
+}
+
+/// Detaches the doubly-linked list from `root` and returns the first node,
+/// or 0 when empty.
+fn lru_unlink_list(w: World, root: u64) -> u64 {
+    let first = ld(w, root + LRU_NEXT)
+    if first == 0 || first == root { return 0 }
+    let last = ld(w, root + LRU_PREV)
+    st(w, last + LLE_NEXT, 0)
+    st(w, root + LRU_NEXT, root)
+    st(w, root + LRU_PREV, root)
+    first
+}
+
+/// Releases the list's reference to every node in a detached chain.
+fn lru_clear_list(w: World, mut t: Thread, first: u64) needs { Sys } {
+    let cur = first
+    while cur != 0 {
+        let next = ld(w, cur + LLE_NEXT)
+        decref(w, mut t, ptr(cur))
+        cur = next
+    }
+}
+
+/// Builds the cache key tuple (or scalar shortcut) for `args`.
+fn lru_make_key(w: World, mut t: Thread, kwd_mark: Val, args: Args,
+    typed: bool) -> Val needs { Sys } {
+    let nkw = args_nkw(w, args)
+    if !typed && nkw == 0 {
+        if args.n == 1 {
+            let k0 = arg(w, args, 0)
+            let tp = type_of(w, k0)
+            if tp == T_STR || tp == T_INT { return newref(w, t, k0) }
+        }
+        return tuple_from_words(w, mut t, args.base, args.n)
+    }
+    let key_size = args.n
+    if nkw > 0 { key_size += nkw * 2 + 1 }
+    if typed { key_size += args.n + nkw }
+    let key = tuple_alloc(w, mut t, key_size)
+    let pos: u64 = 0
+    for i in 0..args.n {
+        tuple_put(w, key, pos, newref(w, t, arg(w, args, i)))
+        pos += 1
+    }
+    if nkw > 0 {
+        tuple_put(w, key, pos, newref(w, t, kwd_mark))
+        pos += 1
+        for j in 0..nkw {
+            tuple_put(w, key, pos, newref(w, t, tuple_get(w, args.kw.bits, j)))
+            pos += 1
+            tuple_put(w, key, pos, newref(w, t, ldv(w, args.base + args.n + j)))
+            pos += 1
+        }
+    }
+    if typed {
+        for i in 0..args.n {
+            tuple_put(w, key, pos, ptr(type_of(w, arg(w, args, i))))
+            pos += 1
+        }
+        for j in 0..nkw {
+            let v = ldv(w, args.base + args.n + j)
+            tuple_put(w, key, pos, ptr(type_of(w, v)))
+            pos += 1
+        }
+    }
+    ptr(key)
+}
+
+fn lru_dict_pop_hashed(w: World, mut t: Thread, d: u64, key: Val, hash: i64)
+    -> Val needs { Sys } fails { PyErr } {
+    let e = dict_find(w, mut t, d, key, hash)?
+    if e == 0 { return NULL }
+    let v = newref(w, t, ldv(w, e + E_VALUE))
+    dict_remove_entry(w, mut t, d, e)
+    v
+}
+
+fn lru_call_uncached(w: World, mut t: Thread, slf: u64, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    sti(w, slf + LRU_MISSES, ldi(w, slf + LRU_MISSES) + 1)
+    let f = newref(w, t, ldv(w, slf + LRU_FUNC))
+    defer decref(w, mut t, f)
+    obj_call(w, mut t, f, args)?
+}
+
+fn lru_call_infinite(w: World, mut t: Thread, slf: u64, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let typed = ld(w, slf + LRU_TYPED) != 0
+    let key = lru_make_key(w, mut t, ldv(w, slf + LRU_KWD_MARK), args, typed)
+    defer decref(w, mut t, key)
+    let hash = obj_hash(w, mut t, key)?
+    let cache = ld(w, slf + LRU_CACHE)
+    let e = dict_find(w, mut t, cache, key, hash)?
+    if e != 0 {
+        sti(w, slf + LRU_HITS, ldi(w, slf + LRU_HITS) + 1)
+        return newref(w, t, ldv(w, e + E_VALUE))
+    }
+    sti(w, slf + LRU_MISSES, ldi(w, slf + LRU_MISSES) + 1)
+    let f = newref(w, t, ldv(w, slf + LRU_FUNC))
+    let result = try { obj_call(w, mut t, f, args)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, f)
+            fail PyErr {}
+        }
+    }
+    decref(w, mut t, f)
+    errdefer decref(w, mut t, result)
+    dict_set_hashed(w, mut t, cache, key, hash, result)?
+    result
+}
+
+/// Inserts `(key, hash, result)` into a non-full bounded cache. Takes
+/// ownership of `key` and `result`; returns a new reference to `result`.
+fn lru_bounded_insert(w: World, mut t: Thread, slf: u64, cache: u64, key: Val,
+    hash: i64, result: Val) -> Val needs { Sys } fails { PyErr } {
+    let link = type_alloc(w, mut t, T_LRU_LIST_ELEM, 0)
+    sti(w, link + LLE_HASH, hash)
+    stv(w, link + LLE_KEY, key)
+    stv(w, link + LLE_RESULT, result)
+    let ok = try {
+        dict_set_hashed(w, mut t, cache, key, hash, ptr(link))?
+        true
+    } catch {
+        PyErr { .. } => false
+    }
+    if !ok {
+        decref(w, mut t, ptr(link))
+        fail PyErr {}
+    }
+    lru_append_link(w, slf, link)
+    newref(w, t, result)
+}
+
+/// Evicts the oldest link from a full bounded cache and reuses it for
+/// `(key, hash, result)`. Takes ownership of `key` and `result`; returns
+/// a new reference to `result`.
+fn lru_bounded_evict(w: World, mut t: Thread, slf: u64, cache: u64, key: Val,
+    hash: i64, result: Val) -> Val needs { Sys } fails { PyErr } {
+    let link = ld(w, slf + LRU_NEXT)
+    lru_extract_link(w, link)
+    let pop = try {
+        lru_dict_pop_hashed(w, mut t, cache, ldv(w, link + LLE_KEY),
+            ldi(w, link + LLE_HASH))?
+    } catch {
+        PyErr { .. } => {
+            lru_prepend_link(w, slf, link)
+            decref(w, mut t, key)
+            decref(w, mut t, result)
+            fail PyErr {}
+        }
+    }
+    if pop.bits == 0 {
+        decref(w, mut t, ptr(link))
+        decref(w, mut t, key)
+        return result
+    }
+    let oldkey = ldv(w, link + LLE_KEY)
+    let oldres = ldv(w, link + LLE_RESULT)
+    sti(w, link + LLE_HASH, hash)
+    stv(w, link + LLE_KEY, key)
+    stv(w, link + LLE_RESULT, result)
+    let ok = try {
+        dict_set_hashed(w, mut t, cache, key, hash, ptr(link))?
+        true
+    } catch {
+        PyErr { .. } => false
+    }
+    if !ok {
+        decref(w, mut t, pop)
+        decref(w, mut t, ptr(link))
+        decref(w, mut t, oldkey)
+        decref(w, mut t, oldres)
+        fail PyErr {}
+    }
+    lru_append_link(w, slf, link)
+    let ret = newref(w, t, result)
+    decref(w, mut t, pop)
+    decref(w, mut t, oldkey)
+    decref(w, mut t, oldres)
+    ret
+}
+
+fn lru_call_bounded(w: World, mut t: Thread, slf: u64, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let typed = ld(w, slf + LRU_TYPED) != 0
+    let key = lru_make_key(w, mut t, ldv(w, slf + LRU_KWD_MARK), args, typed)
+    let hash = try { obj_hash(w, mut t, key)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, key)
+            fail PyErr {}
+        }
+    }
+    let cache = ld(w, slf + LRU_CACHE)
+    let e = try { dict_find(w, mut t, cache, key, hash)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, key)
+            fail PyErr {}
+        }
+    }
+    if e != 0 {
+        let link = ld(w, e + E_VALUE)
+        lru_extract_link(w, link)
+        lru_append_link(w, slf, link)
+        sti(w, slf + LRU_HITS, ldi(w, slf + LRU_HITS) + 1)
+        let res = newref(w, t, ldv(w, link + LLE_RESULT))
+        decref(w, mut t, key)
+        return res
+    }
+    sti(w, slf + LRU_MISSES, ldi(w, slf + LRU_MISSES) + 1)
+    let f = newref(w, t, ldv(w, slf + LRU_FUNC))
+    let result = try { obj_call(w, mut t, f, args)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, f)
+            decref(w, mut t, key)
+            fail PyErr {}
+        }
+    }
+    decref(w, mut t, f)
+    let e2 = try { dict_find(w, mut t, cache, key, hash)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, key)
+            decref(w, mut t, result)
+            fail PyErr {}
+        }
+    }
+    if e2 != 0 {
+        decref(w, mut t, key)
+        return result
+    }
+    let maxsize = ldi(w, slf + LRU_MAXSIZE)
+    if dict_len(w, cache).to_i64() < maxsize || ld(w, slf + LRU_NEXT) == slf {
+        return lru_bounded_insert(w, mut t, slf, cache, key, hash, result)?
+    }
+    lru_bounded_evict(w, mut t, slf, cache, key, hash, result)?
+}
+
+// @slot T_LRU_CACHE_WRAPPER.tp_new
+pub fn lru_tp_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_USER_FUNCTION, S_MAXSIZE, S_TYPED,
+        S_CACHE_INFO_TYPE]
+    let out: Vec<Val> = [NULL, NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "lru_cache", names, 0, 4, 4, mut out)?
+    let func = out[0]
+    let maxsize_o = out[1]
+    let typed = obj_truth(w, mut t, out[2])?
+    let info_type = out[3]
+
+    if !is_callable(w, func) {
+        fail type_error(w, mut t, "the first argument must be callable")
+    }
+    let mode: u64 = LRU_BOUNDED
+    let maxsize: i64 = 0
+    if maxsize_o.bits == NONE.bits {
+        mode = LRU_INFINITE
+        maxsize = -1
+    } else if has_index(w, maxsize_o) {
+        maxsize = as_ssize(w, mut t, maxsize_o, T_OVERFLOW_ERROR)?
+        if maxsize < 0 { maxsize = 0 }
+        mode = if maxsize == 0 { LRU_UNCACHED } else { LRU_BOUNDED }
+    } else {
+        fail type_error(w, mut t, "maxsize should be integer or None")
+    }
+
+    let a = type_alloc(w, mut t, tp.bits, 0)
+    st(w, a + LRU_PREV, a)
+    st(w, a + LRU_NEXT, a)
+    st(w, a + LRU_MODE, mode)
+    st(w, a + LRU_TYPED, if typed { 1 } else { 0 })
+    stv(w, a + LRU_CACHE, dict_new(w, mut t))
+    sti(w, a + LRU_HITS, 0)
+    sti(w, a + LRU_MISSES, 0)
+    sti(w, a + LRU_MAXSIZE, maxsize)
+    stv(w, a + LRU_FUNC, newref(w, t, func))
+    stv(w, a + LRU_KWD_MARK, ptr(type_alloc(w, mut t, T_OBJECT, 0)))
+    stv(w, a + LRU_CACHE_INFO_TYPE, newref(w, t, info_type))
+    ptr(a)
+}
+
+// @slot T_LRU_CACHE_WRAPPER.tp_dealloc
+pub fn lru_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    lru_tp_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_LRU_CACHE_WRAPPER.tp_traverse
+pub fn lru_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let link = ld(w, a + LRU_NEXT)
+    while link != 0 && link != a {
+        let next = ld(w, link + LLE_NEXT)
+        out.push(ld(w, link + LLE_KEY))
+        out.push(ld(w, link + LLE_RESULT))
+        link = next
+    }
+    out.push(ld(w, a + LRU_CACHE))
+    out.push(ld(w, a + LRU_FUNC))
+    out.push(ld(w, a + LRU_KWD_MARK))
+    out.push(ld(w, a + LRU_CACHE_INFO_TYPE))
+    out.push(ld(w, a - PRE_DICT))
+}
+
+// @slot T_LRU_CACHE_WRAPPER.tp_clear
+pub fn lru_tp_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let list = lru_unlink_list(w, a)
+    clear_slot(w, mut t, a + LRU_CACHE)
+    clear_slot(w, mut t, a + LRU_FUNC)
+    clear_slot(w, mut t, a + LRU_KWD_MARK)
+    clear_slot(w, mut t, a + LRU_CACHE_INFO_TYPE)
+    clear_slot(w, mut t, a - PRE_DICT)
+    lru_clear_list(w, mut t, list)
+}
+
+// @slot T_LRU_CACHE_WRAPPER.tp_call
+pub fn lru_call(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let mode = ld(w, slf.bits + LRU_MODE)
+    if mode == LRU_UNCACHED {
+        return lru_call_uncached(w, mut t, slf.bits, args)?
+    }
+    if mode == LRU_INFINITE {
+        return lru_call_infinite(w, mut t, slf.bits, args)?
+    }
+    lru_call_bounded(w, mut t, slf.bits, args)?
+}
+
+// @slot T_LRU_CACHE_WRAPPER.tp_descr_get
+pub fn lru_descr_get(w: World, mut t: Thread, slf: Val, obj: Val, tp: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    if obj.bits == 0 || obj.bits == NONE.bits {
+        return newref(w, t, slf)
+    }
+    method_new(w, mut t, slf, obj)
+}
+
+// @meth0 T_LRU_CACHE_WRAPPER.cache_info
+pub fn lru_cache_info(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let hits = int_from_i64(w, mut t, ldi(w, a + LRU_HITS))
+    defer decref(w, mut t, hits)
+    let misses = int_from_i64(w, mut t, ldi(w, a + LRU_MISSES))
+    defer decref(w, mut t, misses)
+    let ms = ldi(w, a + LRU_MAXSIZE)
+    let maxsize = if ms == -1 { NONE } else { int_from_i64(w, mut t, ms) }
+    defer decref(w, mut t, maxsize)
+    let curr = int_from_i64(w, mut t,
+        dict_len(w, ld(w, a + LRU_CACHE)).to_i64())
+    defer decref(w, mut t, curr)
+
+    let base = args_push(w, mut t, 4)?
+    defer args_pop(mut t, base)
+    stv(w, base, hits)
+    stv(w, base + 1, misses)
+    stv(w, base + 2, maxsize)
+    stv(w, base + 3, curr)
+    let info_type = newref(w, t, ldv(w, a + LRU_CACHE_INFO_TYPE))
+    defer decref(w, mut t, info_type)
+    obj_call(w, mut t, info_type, Args { base, n: 4, kw: NULL })?
+}
+
+// @meth0 T_LRU_CACHE_WRAPPER.cache_clear
+pub fn lru_cache_clear(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let list = lru_unlink_list(w, a)
+    sti(w, a + LRU_HITS, 0)
+    sti(w, a + LRU_MISSES, 0)
+    dict_clear(w, mut t, ld(w, a + LRU_CACHE))
+    lru_clear_list(w, mut t, list)
+    NONE
+}
+
+// @meth0 T_LRU_CACHE_WRAPPER.__reduce__
+pub fn lru_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    getattr_id(w, mut t, slf, SD_QUALNAME)?
+}
+
+// @meth T_LRU_CACHE_WRAPPER.__copy__
+pub fn lru_copy(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "__copy__")?
+    newref(w, t, slf)
+}
+
+// @meth T_LRU_CACHE_WRAPPER.__deepcopy__
+pub fn lru_deepcopy(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "__deepcopy__")?
+    newref(w, t, slf)
+}
+
+// @getter T_LRU_CACHE_WRAPPER.__dict__
+pub fn lru_get_dict(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    instance_get_dict(w, mut t, slf)?
+}
+
+// @setter T_LRU_CACHE_WRAPPER.__dict__
+pub fn lru_set_dict(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail type_error(w, mut t, "cannot delete __dict__")
+    }
+    instance_set_dict(w, mut t, slf, v)?
+}
+
+// ---- module init -------------------------------------------------------
+
+// @modinit _functools
+pub fn functools_modinit(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    dict_set_str(w, mut t, d, nm(w, S_PARTIAL), ptr(T_PARTIAL))
+    dict_set_str(w, mut t, d, nm(w, S_LRU_CACHE_WRAPPER),
+        ptr(T_LRU_CACHE_WRAPPER))
+}
