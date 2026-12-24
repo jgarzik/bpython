@@ -1,0 +1,794 @@
+/// Native `select` module (`Modules/selectmodule.c`): `select()`, `poll()`,
+/// and `epoll()` implemented in pure safe Blood over `std.sys.Poll`.
+namespace bpython
+
+const SEL_POLLIN: i64 = 0x0001
+const SEL_POLLPRI: i64 = 0x0002
+const SEL_POLLOUT: i64 = 0x0004
+const SEL_POLLERR: i64 = 0x0008
+const SEL_POLLHUP: i64 = 0x0010
+const SEL_POLLNVAL: i64 = 0x0020
+const SEL_POLLRDNORM: i64 = 0x0040
+const SEL_POLLRDBAND: i64 = 0x0080
+const SEL_POLLWRNORM: i64 = 0x0100
+const SEL_POLLWRBAND: i64 = 0x0200
+const SEL_POLLMSG: i64 = 0x0400
+const SEL_POLLRDHUP: i64 = 0x2000
+
+const SEL_EPOLLEXCLUSIVE: i64 = 1 << 28
+const SEL_EPOLLWAKEUP: i64 = 1 << 29
+const SEL_EPOLLONESHOT: i64 = 1 << 30
+const SEL_EPOLLET: i64 = 1 << 31
+const SEL_EPOLL_CLOEXEC: i64 = 0x80000
+
+// ---- poll object layout ------------------------------------------------
+
+const POLL_FDS: u64 = 3    // dict: int(fd) -> int(eventmask)
+const POLL_WORDS: u64 = 4
+
+// ---- epoll object layout -----------------------------------------------
+
+const EP_FD: u64 = 3       // i64 OS fd (>2 while open, -1 when closed)
+const EP_FDS: u64 = 4      // dict: int(fd) -> int(eventmask)
+const EP_WORDS: u64 = 5
+
+// @setup
+pub fn select_mod_setup(w: World) {
+    type_spec(w, T_SELECT_POLL, POLL_WORDS, PRE_GC,
+        TPF_NO_INSTANCES | TPF_DOTTED)
+    type_spec(w, T_SELECT_EPOLL, EP_WORDS, PRE_GC, TPF_DOTTED)
+}
+
+// @modinit select
+pub fn select_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    dict_put_text(w, mut t, d, "error", ptr(T_OS_ERROR))
+    dict_put_text(w, mut t, d, "PIPE_BUF", imm(4096))
+    dict_put_text(w, mut t, d, "POLLIN", imm(SEL_POLLIN))
+    dict_put_text(w, mut t, d, "POLLPRI", imm(SEL_POLLPRI))
+    dict_put_text(w, mut t, d, "POLLOUT", imm(SEL_POLLOUT))
+    dict_put_text(w, mut t, d, "POLLERR", imm(SEL_POLLERR))
+    dict_put_text(w, mut t, d, "POLLHUP", imm(SEL_POLLHUP))
+    dict_put_text(w, mut t, d, "POLLNVAL", imm(SEL_POLLNVAL))
+    dict_put_text(w, mut t, d, "POLLRDNORM", imm(SEL_POLLRDNORM))
+    dict_put_text(w, mut t, d, "POLLRDBAND", imm(SEL_POLLRDBAND))
+    dict_put_text(w, mut t, d, "POLLWRNORM", imm(SEL_POLLWRNORM))
+    dict_put_text(w, mut t, d, "POLLWRBAND", imm(SEL_POLLWRBAND))
+    dict_put_text(w, mut t, d, "POLLMSG", imm(SEL_POLLMSG))
+    dict_put_text(w, mut t, d, "POLLRDHUP", imm(SEL_POLLRDHUP))
+
+    dict_put_text(w, mut t, d, "EPOLLIN", imm(SEL_POLLIN))
+    dict_put_text(w, mut t, d, "EPOLLPRI", imm(SEL_POLLPRI))
+    dict_put_text(w, mut t, d, "EPOLLOUT", imm(SEL_POLLOUT))
+    dict_put_text(w, mut t, d, "EPOLLERR", imm(SEL_POLLERR))
+    dict_put_text(w, mut t, d, "EPOLLHUP", imm(SEL_POLLHUP))
+    dict_put_text(w, mut t, d, "EPOLLRDNORM", imm(SEL_POLLRDNORM))
+    dict_put_text(w, mut t, d, "EPOLLRDBAND", imm(SEL_POLLRDBAND))
+    dict_put_text(w, mut t, d, "EPOLLWRNORM", imm(SEL_POLLWRNORM))
+    dict_put_text(w, mut t, d, "EPOLLWRBAND", imm(SEL_POLLWRBAND))
+    dict_put_text(w, mut t, d, "EPOLLMSG", imm(SEL_POLLMSG))
+    dict_put_text(w, mut t, d, "EPOLLRDHUP", imm(SEL_POLLRDHUP))
+    dict_put_text(w, mut t, d, "EPOLLEXCLUSIVE", imm(SEL_EPOLLEXCLUSIVE))
+    dict_put_text(w, mut t, d, "EPOLLWAKEUP", imm(SEL_EPOLLWAKEUP))
+    dict_put_text(w, mut t, d, "EPOLLONESHOT", imm(SEL_EPOLLONESHOT))
+    dict_put_text(w, mut t, d, "EPOLLET", imm(SEL_EPOLLET))
+    dict_put_text(w, mut t, d, "EPOLL_CLOEXEC", imm(SEL_EPOLL_CLOEXEC))
+    dict_put_text(w, mut t, d, "epoll", ptr(T_SELECT_EPOLL))
+}
+
+// ---- Shared fd & timeout helpers ---------------------------------------
+
+/// Extracts an OS file descriptor from an int or an object exposing `.fileno()`.
+pub fn sel_obj_fd(w: World, mut t: Thread, v: Val) -> i32
+    needs { Sys } fails { PyErr } {
+    let fdv = if is_int(w, v) {
+        newref(w, t, v)
+    } else {
+        let fn_m = try { getattr_id(w, mut t, v, S_FILENO)? } catch {
+            PyErr { .. } => {
+                err_clear(w, mut t)
+                fail type_error(w, mut t,
+                    "argument must be an int, or have a fileno() method.")
+            }
+        }
+        defer decref(w, mut t, fn_m)
+        let r = call0(w, mut t, fn_m)?
+        if !is_int(w, r) {
+            decref(w, mut t, r)
+            fail type_error(w, mut t, "fileno() returned a non-integer")
+        }
+        r
+    }
+    defer decref(w, mut t, fdv)
+    let fd = as_ssize(w, mut t, fdv, T_OVERFLOW_ERROR)?
+    if fd < 0 {
+        fail value_error(w, mut t,
+            "file descriptor cannot be a negative integer ($fd)")
+    }
+    if fd > 2147483647 {
+        fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
+            "Python int too large to convert to C int")
+    }
+    fd.to_i32()
+}
+
+fn sel_mask_to_interest(mask: i64) -> std.sys.Interest {
+    let it = std.sys.Interest.empty()
+    if (mask & (SEL_POLLIN | SEL_POLLPRI | SEL_POLLRDNORM | SEL_POLLRDBAND)) != 0 {
+        it = std.sys.Interest.with(it, .Readable)
+    }
+    if (mask & (SEL_POLLOUT | SEL_POLLWRNORM | SEL_POLLWRBAND)) != 0 {
+        it = std.sys.Interest.with(it, .Writable)
+    }
+    it
+}
+
+fn sel_event_to_mask(ev: std.sys.PollEvent, req: i64) -> i64 {
+    let out: i64 = 0
+    if ev.readable && (req & (SEL_POLLIN | SEL_POLLRDNORM)) != 0 {
+        out |= SEL_POLLIN
+    }
+    if ev.writable && (req & (SEL_POLLOUT | SEL_POLLWRNORM)) != 0 {
+        out |= SEL_POLLOUT
+    }
+    if ev.hangup { out |= SEL_POLLHUP }
+    if ev.error { out |= SEL_POLLERR }
+    out
+}
+
+fn sel_is_ebadf(kind: std.sys.IoKind) -> bool {
+    io_kind_errno(kind) == 9
+}
+
+fn sel_is_eperm(kind: std.sys.IoKind) -> bool {
+    let e = io_kind_errno(kind)
+    e == 1 || e == 13
+}
+
+/// Polls `(fd, mask)` pairs with `timeout_ns` (`.None` = infinite).
+/// Returns `(fd, revents)` pairs; regular files (epoll `EPERM`) are treated
+/// as immediately ready for requested read/write bits.
+fn sel_run_poll(w: World, mut t: Thread, fds: [i32], masks: [i64],
+    timeout_ns: Option<u64>, raise_ebadf: bool) -> Vec<(i32, i64)>
+    needs { Sys } fails { PyErr } {
+    let n = fds.len()
+    let ready: Vec<(i32, i64)> = []
+    if n == 0 {
+        match timeout_ns {
+            .Some(ns) => {
+                if ns > 0 {
+                    std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() })
+                }
+            },
+            .None => (),
+        }
+        return ready
+    }
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { kind, path } => {
+            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+        }
+    }
+    let registered: u64 = 0
+    for i in 0..n {
+        let fd = fds[i]
+        let interest = sel_mask_to_interest(masks[i])
+        let tok = std.sys.Token { raw: i }
+        let ok = try {
+            std.sys.Poll.register(mut poller, fd, tok, interest)?
+            true
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if sel_is_eperm(kind) {
+                    // Regular file: always ready for requested R/W bits
+                    let m = masks[i] & (SEL_POLLIN | SEL_POLLOUT)
+                    if m != 0 { ready.push((fd, m)) }
+                    false
+                } else if sel_is_ebadf(kind) {
+                    if raise_ebadf {
+                        let _ = try { std.sys.Poll.close(mut poller)? } catch {
+                            std.sys.IoError { .. } => ()
+                        }
+                        fail io_os_error(w, mut t,
+                            std.sys.IoError { kind, path }, NULL)
+                    }
+                    ready.push((fd, SEL_POLLNVAL))
+                    false
+                } else {
+                    let _ = try { std.sys.Poll.close(mut poller)? } catch {
+                        std.sys.IoError { .. } => ()
+                    }
+                    fail io_os_error(w, mut t,
+                        std.sys.IoError { kind, path }, NULL)
+                }
+            }
+        }
+        if ok { registered += 1 }
+    }
+    if registered > 0 {
+        let eff_timeout: Option<u64> = if ready.len() > 0 { .Some(0u64) } else { timeout_ns }
+        let evs: Vec<std.sys.PollEvent> = []
+        let _ = try {
+            std.sys.Poll.wait(mut poller, mut evs, eff_timeout)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                let _ = try { std.sys.Poll.close(mut poller)? } catch {
+                    std.sys.IoError { .. } => ()
+                }
+                if io_kind_errno(kind) == 4 {
+                    // EINTR: return what we have
+                    return ready
+                }
+                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+            }
+        }
+        for ev in evs {
+            let idx = ev.token.raw
+            if idx < n {
+                let rev = sel_event_to_mask(ev, masks[idx])
+                if rev != 0 { ready.push((fds[idx], rev)) }
+            }
+        }
+    }
+    let _ = try { std.sys.Poll.close(mut poller)? } catch {
+        std.sys.IoError { .. } => ()
+    }
+    ready
+}
+
+// ---- select.select() ---------------------------------------------------
+
+fn sel_collect_list(w: World, mut t: Thread, seq: Val) -> (Vec<Val>, Vec<i32>)
+    needs { Sys } fails { PyErr } {
+    let it = obj_iter(w, mut t, seq)?
+    defer decref(w, mut t, it)
+    let objs: Vec<Val> = []
+    let fds: Vec<i32> = []
+    errdefer {
+        for i in 0..objs.len() { decref(w, mut t, objs[i]) }
+    }
+    loop {
+        let el = iter_next(w, mut t, it)?
+        if el.bits == 0 { break }
+        let fd = try { sel_obj_fd(w, mut t, el)? } catch {
+            PyErr { .. } => { decref(w, mut t, el); fail PyErr {} }
+        }
+        objs.push(el)
+        fds.push(fd)
+    }
+    (objs, fds)
+}
+
+fn sel_parse_timeout_sec(w: World, mut t: Thread, v: Val) -> Option<u64>
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 || v.bits == NONE.bits { return .None }
+    let f = if is_int(w, v) { int_to_f64(w, mut t, v)? }
+        else if has_flag(w, v, TPF_FLOAT) { float_val(w, v) }
+        else {
+            fail type_error(w, mut t,
+                "timeout must be a float or None")
+        }
+    if f.is_nan() {
+        fail value_error(w, mut t, "timeout must be non-negative")
+    }
+    if f < 0.0 {
+        fail value_error(w, mut t, "timeout must be non-negative")
+    }
+    if f.is_infinite() { return .None }
+    let ns = (f * 1_000_000_000.0).to_u64()
+    .Some(ns)
+}
+
+// @func select.select
+pub fn select_select_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "select", 3, 4)?
+    let (robjs, rfds) = sel_collect_list(w, mut t, arg(w, args, 0))?
+    defer { for i in 0..robjs.len() { decref(w, mut t, robjs[i]) } }
+    let (wobjs, wfds) = sel_collect_list(w, mut t, arg(w, args, 1))?
+    defer { for i in 0..wobjs.len() { decref(w, mut t, wobjs[i]) } }
+    let (xobjs, xfds) = sel_collect_list(w, mut t, arg(w, args, 2))?
+    defer { for i in 0..xobjs.len() { decref(w, mut t, xobjs[i]) } }
+    let timeout_ns: Option<u64> = if args.n == 4 {
+        sel_parse_timeout_sec(w, mut t, arg(w, args, 3))?
+    } else {
+        .None
+    }
+
+    // Deduplicate fds into combined interest masks
+    let uniq_fds: Vec<i32> = []
+    let uniq_masks: Vec<i64> = []
+    for fd in rfds {
+        let found = false
+        for j in 0..uniq_fds.len() {
+            if uniq_fds[j] == fd { uniq_masks[j] |= SEL_POLLIN; found = true; break }
+        }
+        if !found { uniq_fds.push(fd); uniq_masks.push(SEL_POLLIN) }
+    }
+    for fd in wfds {
+        let found = false
+        for j in 0..uniq_fds.len() {
+            if uniq_fds[j] == fd { uniq_masks[j] |= SEL_POLLOUT; found = true; break }
+        }
+        if !found { uniq_fds.push(fd); uniq_masks.push(SEL_POLLOUT) }
+    }
+    for fd in xfds {
+        let found = false
+        for j in 0..uniq_fds.len() {
+            if uniq_fds[j] == fd { uniq_masks[j] |= SEL_POLLPRI; found = true; break }
+        }
+        if !found { uniq_fds.push(fd); uniq_masks.push(SEL_POLLPRI) }
+    }
+
+    let events = sel_run_poll(w, mut t, uniq_fds.view_of(),
+        uniq_masks.view_of(), timeout_ns, true)?
+
+    let rout = list_new(w, mut t)
+    errdefer decref(w, mut t, rout)
+    let wout = list_new(w, mut t)
+    errdefer decref(w, mut t, wout)
+    let xout = list_new(w, mut t)
+    errdefer decref(w, mut t, xout)
+
+    for i in 0..rfds.len() {
+        let fd = rfds[i]
+        for (efd, rev) in events {
+            if efd == fd && (rev & (SEL_POLLIN | SEL_POLLHUP | SEL_POLLERR)) != 0 {
+                list_append(w, mut t, rout.bits, robjs[i])
+                break
+            }
+        }
+    }
+    for i in 0..wfds.len() {
+        let fd = wfds[i]
+        for (efd, rev) in events {
+            if efd == fd && (rev & (SEL_POLLOUT | SEL_POLLERR)) != 0 {
+                list_append(w, mut t, wout.bits, wobjs[i])
+                break
+            }
+        }
+    }
+    for i in 0..xfds.len() {
+        let fd = xfds[i]
+        for (efd, rev) in events {
+            if efd == fd && (rev & (SEL_POLLPRI | SEL_POLLERR)) != 0 {
+                list_append(w, mut t, xout.bits, xobjs[i])
+                break
+            }
+        }
+    }
+    let tup = tuple_alloc(w, mut t, 3)
+    tuple_put(w, tup, 0, rout)
+    tuple_put(w, tup, 1, wout)
+    tuple_put(w, tup, 2, xout)
+    ptr(tup)
+}
+
+// ---- select.poll() -----------------------------------------------------
+
+// @func0 select.poll
+pub fn select_poll_f(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, T_SELECT_POLL, 0)
+    stv(w, a + POLL_FDS, dict_new(w, mut t))
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_SELECT_POLL.tp_traverse
+pub fn poll_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    zlib_gc_push(w, ldv(w, a + POLL_FDS), mut out)
+}
+
+// @slot T_SELECT_POLL.tp_clear
+pub fn poll_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + POLL_FDS)
+}
+
+// @slot T_SELECT_POLL.tp_dealloc
+pub fn poll_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    poll_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @meth T_SELECT_POLL.register
+pub fn poll_register_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "register", 1, 2)?
+    let fd = sel_obj_fd(w, mut t, arg(w, args, 0))?
+    let mask: i64 = if args.n == 2 {
+        as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    } else {
+        SEL_POLLIN | SEL_POLLPRI | SEL_POLLOUT
+    }
+    let d = ldv(w, slf.bits + POLL_FDS)
+    let k = int_from_i64(w, mut t, fd.to_i64())
+    defer decref(w, mut t, k)
+    let mv = int_from_i64(w, mut t, mask)
+    defer decref(w, mut t, mv)
+    dict_set(w, mut t, d.bits, k, mv)?
+    NONE
+}
+
+// @meth T_SELECT_POLL.modify
+pub fn poll_modify_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "modify", 2, 2)?
+    let fd = sel_obj_fd(w, mut t, arg(w, args, 0))?
+    let mask = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    let d = ldv(w, slf.bits + POLL_FDS)
+    let k = int_from_i64(w, mut t, fd.to_i64())
+    defer decref(w, mut t, k)
+    let existing = dict_get(w, mut t, d.bits, k)?
+    if existing.bits == 0 {
+        fail io_os_error_errno(w, mut t, 2, "No such file or directory", NULL)
+    }
+    decref(w, mut t, existing)
+    let mv = int_from_i64(w, mut t, mask)
+    defer decref(w, mut t, mv)
+    dict_set(w, mut t, d.bits, k, mv)?
+    NONE
+}
+
+// @meth1 T_SELECT_POLL.unregister
+pub fn poll_unregister_m(w: World, mut t: Thread, slf: Val, fd_obj: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let fd = sel_obj_fd(w, mut t, fd_obj)?
+    let d = ldv(w, slf.bits + POLL_FDS)
+    let k = int_from_i64(w, mut t, fd.to_i64())
+    defer decref(w, mut t, k)
+    let removed = dict_del(w, mut t, d.bits, k)?
+    if !removed { fail key_error(w, mut t, k) }
+    NONE
+}
+
+// @meth T_SELECT_POLL.poll
+pub fn poll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "poll", 0, 1)?
+    let timeout_ns: Option<u64> = if args.n == 0
+        || arg(w, args, 0).bits == NONE.bits {
+        .None
+    } else {
+        let tv = arg(w, args, 0)
+        let ms = if is_int(w, tv) { int_to_f64(w, mut t, tv)? }
+            else if has_flag(w, tv, TPF_FLOAT) { float_val(w, tv) }
+            else { fail type_error(w, mut t, "timeout must be a float or None") }
+        if ms < 0.0 || ms.is_infinite() { .None }
+        else { .Some((ms * 1_000_000.0).to_u64()) }
+    }
+    let d = ldv(w, slf.bits + POLL_FDS)
+    let fds: Vec<i32> = []
+    let masks: Vec<i64> = []
+    let lk = obj_lock(w, mut t, d.bits)
+    let p: u64 = 0
+    loop {
+        let (e, np) = dict_next(w, d.bits, p)
+        if e == 0 { break }
+        let (fd_i, _) = int_as_i64(w, ldv(w, e + E_KEY))
+        let (m_i, _) = int_as_i64(w, ldv(w, e + E_VALUE))
+        fds.push(fd_i.to_i32())
+        masks.push(m_i)
+        p = np
+    }
+    obj_unlock(w, mut t, d.bits, lk)
+
+    let events = sel_run_poll(w, mut t, fds.view_of(), masks.view_of(),
+        timeout_ns, false)?
+    let out = list_new(w, mut t)
+    for (efd, rev) in events {
+        let tup = tuple_alloc(w, mut t, 2)
+        tuple_put(w, tup, 0, int_from_i64(w, mut t, efd.to_i64()))
+        tuple_put(w, tup, 1, int_from_i64(w, mut t, rev))
+        list_push(w, mut t, out.bits, ptr(tup))
+    }
+    out
+}
+
+// ---- select.epoll() ----------------------------------------------------
+
+fn ep_check_open(w: World, mut t: Thread, a: u64) -> i64
+    needs { Sys } fails { PyErr } {
+    let fd = ld(w, a + EP_FD).to_i64()
+    if fd < 0 {
+        fail value_error(w, mut t, "I/O operation on closed epoll object")
+    }
+    fd
+}
+
+fn ep_close_raw(w: World, a: u64) needs { Sys } {
+    let fd = ld(w, a + EP_FD).to_i64()
+    if fd >= 0 {
+        st(w, a + EP_FD, (-1i64).to_u64())
+        let _ = try {
+            std.sys.Fs.close(move std.os.from_raw(fd.to_i32()))?
+        } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+// @slot T_SELECT_EPOLL.tp_new
+pub fn epoll_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    // epoll(sizehint=-1, flags=0)
+    if args.n > 2 {
+        fail type_error(w, mut t,
+            "epoll() takes at most 2 arguments (${args.n} given)")
+    }
+    let sh_v = if args.n >= 1 { arg(w, args, 0) } else { NULL }
+    let fl_v = if args.n >= 2 { arg(w, args, 1) } else { NULL }
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        if ks == "sizehint" { sh_v = kv }
+        else if ks == "flags" { fl_v = kv }
+        else {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for epoll()")
+        }
+    }
+    if sh_v.bits != 0 {
+        let sh = as_ssize(w, mut t, sh_v, T_OVERFLOW_ERROR)?
+        if sh == 0 || sh < -1 {
+            fail value_error(w, mut t, "negative sizehint")
+        }
+    }
+    if fl_v.bits != 0 {
+        let fl = as_ssize(w, mut t, fl_v, T_OVERFLOW_ERROR)?
+        if fl != 0 && fl != SEL_EPOLL_CLOEXEC {
+            fail io_os_error_errno(w, mut t, 22, "Invalid argument", NULL)
+        }
+    }
+    // Allocate a real OS descriptor (> 2) for fileno() lifecycle parity
+    let os_fd = try { std.sys.Fs.open("/dev/null", .Read)? } catch {
+        std.sys.IoError { kind, path } => {
+            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+        }
+    }
+    let raw = std.os.into_raw(move os_fd)
+    let a = type_alloc(w, mut t, tp.bits, 0)
+    st(w, a + EP_FD, raw.to_i64().to_u64())
+    stv(w, a + EP_FDS, dict_new(w, mut t))
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_SELECT_EPOLL.tp_traverse
+pub fn epoll_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    zlib_gc_push(w, ldv(w, a + EP_FDS), mut out)
+}
+
+// @slot T_SELECT_EPOLL.tp_clear
+pub fn epoll_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + EP_FDS)
+}
+
+// @slot T_SELECT_EPOLL.tp_dealloc
+pub fn epoll_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    ep_close_raw(w, a)
+    epoll_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @getter T_SELECT_EPOLL.closed
+pub fn epoll_closed_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(ld(w, slf.bits + EP_FD).to_i64() < 0)
+}
+
+// @meth0 T_SELECT_EPOLL.fileno
+pub fn epoll_fileno_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let fd = ep_check_open(w, mut t, slf.bits)?
+    int_from_i64(w, mut t, fd)
+}
+
+// @meth0 T_SELECT_EPOLL.close
+pub fn epoll_close_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ep_close_raw(w, slf.bits)
+    NONE
+}
+
+// @meth0 T_SELECT_EPOLL.__enter__
+pub fn epoll_enter_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = ep_check_open(w, mut t, slf.bits)?
+    newref(w, t, slf)
+}
+
+// @meth T_SELECT_EPOLL.__exit__
+pub fn epoll_exit_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    ep_close_raw(w, slf.bits)
+    NONE
+}
+
+// @meth T_SELECT_EPOLL.register
+pub fn epoll_register_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = ep_check_open(w, mut t, slf.bits)?
+    if args.n > 2 {
+        fail type_error(w, mut t,
+            "register() takes at most 2 arguments (${args.n} given)")
+    }
+    let fd_v = if args.n >= 1 { arg(w, args, 0) } else { NULL }
+    let mask_v = if args.n >= 2 { arg(w, args, 1) } else { NULL }
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        if ks == "fd" { fd_v = kv }
+        else if ks == "eventmask" { mask_v = kv }
+        else {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for register()")
+        }
+    }
+    if fd_v.bits == 0 {
+        fail type_error(w, mut t, "register() missing required argument 'fd'")
+    }
+    let fd = sel_obj_fd(w, mut t, fd_v)?
+    let mask: i64 = if mask_v.bits != 0 {
+        as_ssize(w, mut t, mask_v, T_OVERFLOW_ERROR)?
+    } else {
+        SEL_POLLIN | SEL_POLLPRI | SEL_POLLOUT
+    }
+    let d = ldv(w, slf.bits + EP_FDS)
+    let k = int_from_i64(w, mut t, fd.to_i64())
+    defer decref(w, mut t, k)
+    let existing = dict_get(w, mut t, d.bits, k)?
+    if existing.bits != 0 {
+        decref(w, mut t, existing)
+        fail io_os_error_errno(w, mut t, 17, "File exists", NULL)
+    }
+    let mv = int_from_i64(w, mut t, mask)
+    defer decref(w, mut t, mv)
+    dict_set(w, mut t, d.bits, k, mv)?
+    NONE
+}
+
+// @meth T_SELECT_EPOLL.modify
+pub fn epoll_modify_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = ep_check_open(w, mut t, slf.bits)?
+    if args.n > 2 {
+        fail type_error(w, mut t,
+            "modify() takes at most 2 arguments (${args.n} given)")
+    }
+    let fd_v = if args.n >= 1 { arg(w, args, 0) } else { NULL }
+    let mask_v = if args.n >= 2 { arg(w, args, 1) } else { NULL }
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        if ks == "fd" { fd_v = kv }
+        else if ks == "eventmask" { mask_v = kv }
+        else {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for modify()")
+        }
+    }
+    if fd_v.bits == 0 || mask_v.bits == 0 {
+        fail type_error(w, mut t, "modify() requires fd and eventmask")
+    }
+    let fd = sel_obj_fd(w, mut t, fd_v)?
+    let mask = as_ssize(w, mut t, mask_v, T_OVERFLOW_ERROR)?
+    let d = ldv(w, slf.bits + EP_FDS)
+    let k = int_from_i64(w, mut t, fd.to_i64())
+    defer decref(w, mut t, k)
+    let existing = dict_get(w, mut t, d.bits, k)?
+    if existing.bits == 0 {
+        fail io_os_error_errno(w, mut t, 2, "No such file or directory", NULL)
+    }
+    decref(w, mut t, existing)
+    let mv = int_from_i64(w, mut t, mask)
+    defer decref(w, mut t, mv)
+    dict_set(w, mut t, d.bits, k, mv)?
+    NONE
+}
+
+// @meth T_SELECT_EPOLL.unregister
+pub fn epoll_unregister_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = ep_check_open(w, mut t, slf.bits)?
+    let fd_v = if args.n >= 1 { arg(w, args, 0) } else { NULL }
+    if fd_v.bits == 0 && args_nkw(w, args) == 1 {
+        fd_v = ldv(w, args.base)
+    }
+    if fd_v.bits == 0 {
+        fail type_error(w, mut t, "unregister() missing required argument 'fd'")
+    }
+    let fd = sel_obj_fd(w, mut t, fd_v)?
+    let d = ldv(w, slf.bits + EP_FDS)
+    let k = int_from_i64(w, mut t, fd.to_i64())
+    defer decref(w, mut t, k)
+    let removed = dict_del(w, mut t, d.bits, k)?
+    if !removed {
+        fail io_os_error_errno(w, mut t, 2, "No such file or directory", NULL)
+    }
+    NONE
+}
+
+// @meth T_SELECT_EPOLL.poll
+pub fn epoll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = ep_check_open(w, mut t, slf.bits)?
+    if args.n > 2 {
+        fail type_error(w, mut t,
+            "poll() takes at most 2 arguments (${args.n} given)")
+    }
+    let to_v = if args.n >= 1 { arg(w, args, 0) } else { NULL }
+    let max_v = if args.n >= 2 { arg(w, args, 1) } else { NULL }
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        if ks == "timeout" { to_v = kv }
+        else if ks == "maxevents" { max_v = kv }
+        else {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for poll()")
+        }
+    }
+    let timeout_ns: Option<u64> = if to_v.bits == 0 || to_v.bits == NONE.bits {
+        .None
+    } else {
+        let sec = if is_int(w, to_v) { int_to_f64(w, mut t, to_v)? }
+            else if has_flag(w, to_v, TPF_FLOAT) { float_val(w, to_v) }
+            else { fail type_error(w, mut t, "timeout must be a float or None") }
+        if sec < 0.0 || sec.is_infinite() { .None }
+        else { .Some((sec * 1_000_000_000.0).to_u64()) }
+    }
+    let maxevents: i64 = if max_v.bits == 0 { -1 } else {
+        let m = as_ssize(w, mut t, max_v, T_OVERFLOW_ERROR)?
+        if m == 0 || m < -1 {
+            fail value_error(w, mut t, "maxevents must be greater than 0, got $m")
+        }
+        m
+    }
+    let d = ldv(w, slf.bits + EP_FDS)
+    let fds: Vec<i32> = []
+    let masks: Vec<i64> = []
+    let lk = obj_lock(w, mut t, d.bits)
+    let p: u64 = 0
+    loop {
+        let (e, np) = dict_next(w, d.bits, p)
+        if e == 0 { break }
+        let (fd_i, _) = int_as_i64(w, ldv(w, e + E_KEY))
+        let (m_i, _) = int_as_i64(w, ldv(w, e + E_VALUE))
+        fds.push(fd_i.to_i32())
+        masks.push(m_i)
+        p = np
+    }
+    obj_unlock(w, mut t, d.bits, lk)
+
+    let events = sel_run_poll(w, mut t, fds.view_of(), masks.view_of(),
+        timeout_ns, false)?
+    let out = list_new(w, mut t)
+    let count: i64 = 0
+    for (efd, rev) in events {
+        if maxevents > 0 && count >= maxevents { break }
+        // Disable EPOLLONESHOT entries once fired (matching Linux epoll)
+        for j in 0..fds.len() {
+            if fds[j] == efd && (masks[j] & SEL_EPOLLONESHOT) != 0 {
+                let k = int_from_i64(w, mut t, efd.to_i64())
+                defer decref(w, mut t, k)
+                let _ = dict_del(w, mut t, d.bits, k)?
+                break
+            }
+        }
+        let tup = tuple_alloc(w, mut t, 2)
+        tuple_put(w, tup, 0, int_from_i64(w, mut t, efd.to_i64()))
+        tuple_put(w, tup, 1, int_from_i64(w, mut t, rev))
+        list_push(w, mut t, out.bits, ptr(tup))
+        count += 1
+    }
+    out
+}
