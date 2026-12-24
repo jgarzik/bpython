@@ -1,0 +1,1548 @@
+/// Python 3.12 lexical scope analysis and symbol table builder.
+///
+/// Walks an `AstArena` in two passes:
+/// 1. Collection pass: builds the tree of `ScopeBlock`s, records symbol
+///    definitions/uses, mangles private names, validates syntax rules
+///    (nonlocal/global conflicts, break/continue/return/yield/await
+///    placement, duplicate parameters, walrus/starred rules, future
+///    imports), and collects comprehension/type-parameter scopes.
+/// 2. Analysis pass: resolves every name to LOCAL, GLOBAL_EXPLICIT,
+///    GLOBAL_IMPLICIT, FREE, or CELL; detects `__class__` and
+///    `__classdict__` closures; applies PEP 709 inlining for sync
+///    list/set/dict comprehensions; and builds `co_localsplusnames` /
+///    `co_localspluskinds` layouts.
+namespace bpython
+
+// ---- future / compiler flags -------------------------------------------
+
+pub const CO_FUTURE_DIVISION: u64 = 0x20000
+pub const CO_FUTURE_ABSOLUTE_IMPORT: u64 = 0x40000
+pub const CO_FUTURE_WITH_STATEMENT: u64 = 0x80000
+pub const CO_FUTURE_PRINT_FUNCTION: u64 = 0x100000
+pub const CO_FUTURE_UNICODE_LITERALS: u64 = 0x200000
+pub const CO_FUTURE_BARRY_AS_BDFL: u64 = 0x400000
+pub const CO_FUTURE_GENERATOR_STOP: u64 = 0x800000
+pub const CO_FUTURE_ANNOTATIONS: u64 = 0x1000000
+pub const CO_FUTURE_MASK: u64 = CO_FUTURE_DIVISION
+    | CO_FUTURE_ABSOLUTE_IMPORT | CO_FUTURE_WITH_STATEMENT
+    | CO_FUTURE_PRINT_FUNCTION | CO_FUTURE_UNICODE_LITERALS
+    | CO_FUTURE_BARRY_AS_BDFL | CO_FUTURE_GENERATOR_STOP
+    | CO_FUTURE_ANNOTATIONS
+
+// ---- scope kinds and AST node keys -------------------------------------
+
+pub const SC_MODULE: u8 = 0
+pub const SC_FUNCTION: u8 = 1
+pub const SC_CLASS: u8 = 2
+pub const SC_COMP: u8 = 3
+pub const SC_TYPEPARAM: u8 = 4
+
+pub const NK_MOD: u8 = 0
+pub const NK_STMT: u8 = 1
+pub const NK_EXPR: u8 = 2
+pub const NK_TPARAM: u8 = 3
+pub const NK_TPARAM_LIST: u8 = 4
+
+pub const COMP_NONE: u8 = 0
+pub const COMP_LIST: u8 = 1
+pub const COMP_SET: u8 = 2
+pub const COMP_DICT: u8 = 3
+pub const COMP_GENEXP: u8 = 4
+
+// ---- symbol flags & resolved scopes ------------------------------------
+
+pub const SYM_GLOBAL: u32 = 1
+pub const SYM_LOCAL: u32 = 2
+pub const SYM_PARAM: u32 = 4
+pub const SYM_NONLOCAL: u32 = 8
+pub const SYM_USE: u32 = 16
+pub const SYM_FREE: u32 = 32
+pub const SYM_IMPORT: u32 = 64
+pub const SYM_ANNOT: u32 = 128
+pub const SYM_COMP_ITER: u32 = 256
+pub const SYM_COMP_CELL: u32 = 512
+pub const SYM_FREE_CLASS: u32 = 1024
+
+pub const SYM_BOUND: u32 = SYM_LOCAL | SYM_PARAM | SYM_IMPORT
+
+pub const VAR_NONE: u8 = 0
+pub const VAR_LOCAL: u8 = 1
+pub const VAR_GLOBAL_EXPLICIT: u8 = 2
+pub const VAR_GLOBAL_IMPLICIT: u8 = 3
+pub const VAR_FREE: u8 = 4
+pub const VAR_CELL: u8 = 5
+
+pub const NO_PARENT: u32 = 0xFFFF_FFFF
+
+pub struct SymEntry {
+    pub name: str
+    pub flags: u32
+    pub scope: u8
+    pub span: Span
+}
+
+pub struct ScopeBlock {
+    pub id: u32
+    pub parent: u32
+    pub kind: u8
+    pub node_kind: u8
+    pub node_id: u32
+    pub name: str
+    pub class_name: str
+    pub lineno: u32
+    pub is_async: bool
+    pub is_generator: bool
+    pub is_coroutine: bool
+    pub is_nested: bool
+    pub varargs: bool
+    pub varkeywords: bool
+    pub returns_value: bool
+    pub return_span: Span
+    pub comp_kind: u8
+    pub comp_inlined: bool
+    pub comp_iter_target: bool
+    pub has_annotations: bool
+    pub needs_class_closure: bool
+    pub needs_classdict: bool
+    pub can_see_class_scope: bool
+    pub syms: Vec<SymEntry>
+    pub varnames: Vec<str>
+    pub children: Vec<u32>
+    pub lpnames: Vec<str>
+    pub lpkinds: Vec<u8>
+    pub nlocals: u64
+    pub ncells: u64
+    pub nfree: u64
+}
+
+pub struct SymTable {
+    pub blocks: Vec<ScopeBlock>
+    pub future_flags: u64
+    pub allow_top_await: bool
+    pub filename: str
+}
+
+pub fn is_function_like(kind: u8) -> bool {
+    kind == SC_FUNCTION || kind == SC_COMP || kind == SC_TYPEPARAM
+}
+
+/// Private name mangling inside class scopes (`__foo` -> `_Cls__foo`).
+pub fn mangle_name(cls_name: str, name: str) -> str {
+    let clen = cls_name.len()
+    let nlen = name.len()
+    if clen == 0 || nlen < 3 { return name.clone() }
+    if name.byte(0) != '_' || name.byte(1) != '_' { return name.clone() }
+    if name.byte(nlen - 1) == '_' && name.byte(nlen - 2) == '_' {
+        return name.clone()
+    }
+    for i in 0..nlen {
+        if name.byte(i) == '.' { return name.clone() }
+    }
+    let start: u64 = 0
+    while start < clen && cls_name.byte(start) == '_' { start += 1 }
+    if start >= clen { return name.clone() }
+    let stripped = "${cls_name[start..clen]}"
+    "_$stripped$name"
+}
+
+pub fn symtable_lookup(st: SymTable, node_kind: u8, node_id: u32) -> u32 {
+    for i in 0..st.blocks.len() {
+        if st.blocks[i].node_kind == node_kind
+            && st.blocks[i].node_id == node_id {
+            return i.to_u32()
+        }
+    }
+    0
+}
+
+pub fn scope_find_sym(blk: ScopeBlock, name: str) -> i64 {
+    for i in 0..blk.syms.len() {
+        if blk.syms[i].name == name { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn scope_var_scope(blk: ScopeBlock, name: str) -> u8 {
+    let idx = scope_find_sym(blk, name)
+    if idx < 0 { return VAR_NONE }
+    blk.syms[idx.to_u64()].scope
+}
+
+pub fn scope_slot_of(blk: ScopeBlock, name: str) -> i64 {
+    for i in 0..blk.lpnames.len() {
+        if blk.lpnames[i] == name { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn scope_co_flags(blk: ScopeBlock, future_flags: u64) -> u64 {
+    let f: u64 = future_flags & CO_FUTURE_MASK
+    if is_function_like(blk.kind) {
+        f |= CO_OPTIMIZED | CO_NEWLOCALS
+        if blk.is_nested { f |= CO_NESTED }
+        if blk.is_generator && !blk.is_coroutine { f |= CO_GENERATOR }
+        if !blk.is_generator && blk.is_coroutine { f |= CO_COROUTINE }
+        if blk.is_generator && blk.is_coroutine { f |= CO_ASYNC_GENERATOR }
+        if blk.varargs { f |= CO_VARARGS }
+        if blk.varkeywords { f |= CO_VARKEYWORDS }
+    } else if blk.kind == SC_MODULE && blk.is_coroutine && !blk.is_generator {
+        f |= CO_COROUTINE
+    }
+    f
+}
+
+// ---- builder state -----------------------------------------------------
+
+struct StBuilder {
+    st: SymTable
+    cur: u32
+    stack: Vec<u32>
+    in_loop: u32
+    in_except_star: u32
+    future_done: bool
+}
+
+fn st_err(w: World, mut t: Thread, arena: AstArena, msg: str,
+    span: Span) -> PyErr needs { Sys } {
+    let line = ast_source_line(arena.lines, span.lineno)
+    comp_syntax_error(w, mut t, T_SYNTAX_ERROR, msg, arena.filename,
+        span, line)
+}
+
+fn st_err2(w: World, mut t: Thread, arena: AstArena, a: str, b: str,
+    span: Span) -> PyErr needs { Sys } {
+    st_err(w, mut t, arena, "$a$b", span)
+}
+
+fn new_block(id: u32, parent: u32, kind: u8, node_kind: u8, node_id: u32,
+    name: str, class_name: str, lineno: u32, nested: bool) -> ScopeBlock {
+    ScopeBlock {
+        id,
+        parent,
+        kind,
+        node_kind,
+        node_id,
+        name: name.clone(),
+        class_name: class_name.clone(),
+        lineno,
+        is_async: false,
+        is_generator: false,
+        is_coroutine: false,
+        is_nested: nested,
+        varargs: false,
+        varkeywords: false,
+        returns_value: false,
+        return_span: span_empty(),
+        comp_kind: COMP_NONE,
+        comp_inlined: false,
+        comp_iter_target: false,
+        has_annotations: false,
+        needs_class_closure: false,
+        needs_classdict: false,
+        can_see_class_scope: false,
+        syms: [],
+        varnames: [],
+        children: [],
+        lpnames: [],
+        lpkinds: [],
+        nlocals: 0,
+        ncells: 0,
+        nfree: 0,
+    }
+}
+
+fn enter_scope(mut b: StBuilder, kind: u8, node_kind: u8, node_id: u32,
+    name: str, lineno: u32, cls_override: str, has_cls_override: bool) -> u32 {
+    let parent = b.cur
+    let id = b.st.blocks.len().to_u32()
+    let nested = false
+    let cls_name = ""
+    if parent != NO_PARENT {
+        let pb = b.st.blocks[parent.to_u64()]
+        nested = pb.is_nested || is_function_like(pb.kind)
+        cls_name = pb.class_name.clone()
+    }
+    if has_cls_override { cls_name = cls_override.clone() }
+    let blk = new_block(id, parent, kind, node_kind, node_id, name,
+        cls_name, lineno, nested)
+    b.st.blocks.push(move blk)
+    if parent != NO_PARENT {
+        b.st.blocks[parent.to_u64()].children.push(id)
+    }
+    b.stack.push(parent)
+    b.cur = id
+    id
+}
+
+fn exit_scope(mut b: StBuilder) {
+    let last = b.stack.len() - 1
+    let prev = b.stack[last]
+    b.stack.truncate(last)
+    b.cur = prev
+}
+
+fn add_sym_raw(mut blk: ScopeBlock, name: str, flags: u32, span: Span) {
+    for i in 0..blk.syms.len() {
+        if blk.syms[i].name == name {
+            blk.syms[i].flags |= flags
+            return
+        }
+    }
+    blk.syms.push(SymEntry {
+        name: name.clone(),
+        flags,
+        scope: VAR_NONE,
+        span,
+    })
+}
+
+fn add_def(mut b: StBuilder, raw_name: str, flags: u32, span: Span) {
+    let ci = b.cur.to_u64()
+    let cname = b.st.blocks[ci].class_name.clone()
+    let name = mangle_name(cname, raw_name)
+    let f = flags
+    if b.st.blocks[ci].comp_iter_target && (flags & SYM_LOCAL) != 0 {
+        f |= SYM_COMP_ITER
+    }
+    add_sym_raw(mut b.st.blocks[ci], name, f, span)
+}
+
+fn add_param(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
+    raw_name: str, span: Span) needs { Sys } fails { PyErr } {
+    let ci = b.cur.to_u64()
+    let cname = b.st.blocks[ci].class_name.clone()
+    let name = mangle_name(cname, raw_name)
+    let idx = scope_find_sym(b.st.blocks[ci], name)
+    if idx >= 0 && (b.st.blocks[ci].syms[idx.to_u64()].flags & SYM_PARAM) != 0 {
+        fail st_err(w, mut t, arena,
+            "duplicate argument '$raw_name' in function definition", span)
+    }
+    add_sym_raw(mut b.st.blocks[ci], name, SYM_PARAM, span)
+    b.st.blocks[ci].varnames.push(name.clone())
+}
+
+// ---- future imports ----------------------------------------------------
+
+fn is_docstring_stmt(arena: AstArena, sid: u32) -> bool {
+    let st = arena.stmts[(sid - 1).to_u64()]
+    match st.kind {
+        StmtKind.ExprStmt { value } => {
+            if value == AST_NONE { return false }
+            let e = arena.exprs[(value - 1).to_u64()]
+            match e.kind {
+                ExprKind.Constant { val, .. } => {
+                    match val {
+                        AstConst.StrVal { .. } => true,
+                        _ => false,
+                    }
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn parse_future_stmt(w: World, mut t: Thread, arena: AstArena,
+    names: [AstAlias], mut ff: u64) needs { Sys } fails { PyErr } {
+    for a in names {
+        let feat = a.name
+        if feat == "nested_scopes" || feat == "generators"
+            || feat == "division" || feat == "absolute_import"
+            || feat == "with_statement" || feat == "print_function"
+            || feat == "unicode_literals" || feat == "generator_stop" {
+            continue
+        } else if feat == "barry_as_FLUFL" {
+            ff |= CO_FUTURE_BARRY_AS_BDFL
+        } else if feat == "annotations" {
+            ff |= CO_FUTURE_ANNOTATIONS
+        } else if feat == "braces" {
+            fail st_err(w, mut t, arena, "not a chance", a.span)
+        } else {
+            fail st_err(w, mut t, arena,
+                "future feature $feat is not defined", a.span)
+        }
+    }
+}
+
+fn scan_futures(w: World, mut t: Thread, arena: AstArena, body: [u32],
+    allow_doc: bool, mut ff: u64) -> u64 needs { Sys } fails { PyErr } {
+    let n = body.len()
+    let i: u64 = 0
+    if allow_doc && n > 0 && is_docstring_stmt(arena, body[0]) {
+        i = 1
+    }
+    while i < n {
+        let st = arena.stmts[(body[i] - 1).to_u64()]
+        let is_fut = false
+        match st.kind {
+            StmtKind.ImportFrom { has_module, module, names, level } => {
+                if has_module && level == 0 && module == "__future__" {
+                    parse_future_stmt(w, mut t, arena, names, mut ff)?
+                    is_fut = true
+                }
+            },
+            _ => {},
+        }
+        if !is_fut { break }
+        i += 1
+    }
+    i
+}
+
+// ---- AST collection pass -----------------------------------------------
+
+fn visit_stmts(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
+    stmts: [u32]) needs { Sys } fails { PyErr } {
+    for sid in stmts { visit_stmt(w, mut t, arena, mut b, sid)? }
+}
+
+fn visit_opt_expr(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
+    eid: u32) needs { Sys } fails { PyErr } {
+    if eid != AST_NONE { visit_expr(w, mut t, arena, mut b, eid)? }
+}
+
+fn visit_exprs(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
+    exprs: [u32]) needs { Sys } fails { PyErr } {
+    for eid in exprs { visit_expr(w, mut t, arena, mut b, eid)? }
+}
+
+fn visit_keywords(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
+    kws: [AstKeyword]) needs { Sys } fails { PyErr } {
+    for kw in kws { visit_expr(w, mut t, arena, mut b, kw.value)? }
+}
+
+fn visit_args_defaults(w: World, mut t: Thread, arena: AstArena,
+    mut b: StBuilder, args: AstArguments) needs { Sys } fails { PyErr } {
+    visit_exprs(w, mut t, arena, mut b, args.defaults)?
+    for kd in args.kw_defaults { visit_opt_expr(w, mut t, arena, mut b, kd)? }
+}
+
+fn visit_args_annots(w: World, mut t: Thread, arena: AstArena,
+    mut b: StBuilder, args: AstArguments) needs { Sys } fails { PyErr } {
+    for aid in args.posonlyargs {
+        visit_opt_expr(w, mut t, arena, mut b,
+            arena.args[(aid - 1).to_u64()].annotation)?
+    }
+    for aid in args.args {
+        visit_opt_expr(w, mut t, arena, mut b,
+            arena.args[(aid - 1).to_u64()].annotation)?
+    }
+    if args.vararg != AST_NONE {
+        visit_opt_expr(w, mut t, arena, mut b,
+            arena.args[(args.vararg - 1).to_u64()].annotation)?
+    }
+    for aid in args.kwonlyargs {
+        visit_opt_expr(w, mut t, arena, mut b,
+            arena.args[(aid - 1).to_u64()].annotation)?
+    }
+    if args.kwarg != AST_NONE {
+        visit_opt_expr(w, mut t, arena, mut b,
+            arena.args[(args.kwarg - 1).to_u64()].annotation)?
+    }
+}
+
+fn visit_args_params(w: World, mut t: Thread, arena: AstArena,
+    mut b: StBuilder, args: AstArguments) needs { Sys } fails { PyErr } {
+    for aid in args.posonlyargs {
+        let a = arena.args[(aid - 1).to_u64()]
+        add_param(w, mut t, arena, mut b, a.name, a.span)?
+    }
+    for aid in args.args {
+        let a = arena.args[(aid - 1).to_u64()]
+        add_param(w, mut t, arena, mut b, a.name, a.span)?
+    }
+    for aid in args.kwonlyargs {
+        let a = arena.args[(aid - 1).to_u64()]
+        add_param(w, mut t, arena, mut b, a.name, a.span)?
+    }
+    if args.vararg != AST_NONE {
+        let a = arena.args[(args.vararg - 1).to_u64()]
+        add_param(w, mut t, arena, mut b, a.name, a.span)?
+        b.st.blocks[b.cur.to_u64()].varargs = true
+    }
+    if args.kwarg != AST_NONE {
+        let a = arena.args[(args.kwarg - 1).to_u64()]
+        add_param(w, mut t, arena, mut b, a.name, a.span)?
+        b.st.blocks[b.cur.to_u64()].varkeywords = true
+    }
+}
+
+fn visit_type_params(w: World, mut t: Thread, arena: AstArena,
+    mut b: StBuilder, tparams: [u32]) needs { Sys } fails { PyErr } {
+    for tid in tparams {
+        let tp = arena.type_params[(tid - 1).to_u64()]
+        match tp.kind {
+            TypeParamKind.TypeVar { name, bound } => {
+                let idx = scope_find_sym(b.st.blocks[b.cur.to_u64()], name)
+                if idx >= 0
+                    && (b.st.blocks[b.cur.to_u64()].syms[idx.to_u64()].flags
+                        & SYM_LOCAL) != 0 {
+                    fail st_err(w, mut t, arena,
+                        "duplicate type parameter '$name'", tp.span)
+                }
+                add_def(mut b, name, SYM_LOCAL, tp.span)
+                if bound != AST_NONE {
+                    let bid = enter_scope(mut b, SC_TYPEPARAM, NK_TPARAM, tid,
+                        name, tp.span.lineno, "", false)
+                    b.st.blocks[bid.to_u64()].can_see_class_scope = true
+                    visit_expr(w, mut t, arena, mut b, bound)?
+                    exit_scope(mut b)
+                }
+            },
+            TypeParamKind.ParamSpec { name } => {
+                add_def(mut b, name, SYM_LOCAL, tp.span)
+            },
+            TypeParamKind.TypeVarTuple { name } => {
+                add_def(mut b, name, SYM_LOCAL, tp.span)
+            },
+        }
+    }
+}
+
+fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
+    sid: u32) needs { Sys } fails { PyErr } {
+    let st = arena.stmts[(sid - 1).to_u64()]
+    let sp = st.span
+    match st.kind {
+        StmtKind.FunctionDef { is_async, name, args, body, decorators,
+            returns, type_params, .. } => {
+            add_def(mut b, name, SYM_LOCAL, sp)
+            visit_exprs(w, mut t, arena, mut b, decorators)?
+            visit_args_defaults(w, mut t, arena, mut b, args)?
+            let has_tp = type_params.len() > 0
+            if has_tp {
+                let tname = "<generic parameters of $name>"
+                let _ = enter_scope(mut b, SC_TYPEPARAM, NK_TPARAM_LIST, sid,
+                    tname, sp.lineno, "", false)
+                visit_type_params(w, mut t, arena, mut b, type_params)?
+            }
+            visit_args_annots(w, mut t, arena, mut b, args)?
+            visit_opt_expr(w, mut t, arena, mut b, returns)?
+            let saved_loop = b.in_loop
+            let saved_es = b.in_except_star
+            b.in_loop = 0
+            b.in_except_star = 0
+            let fid = enter_scope(mut b, SC_FUNCTION, NK_STMT, sid, name,
+                sp.lineno, "", false)
+            if is_async {
+                b.st.blocks[fid.to_u64()].is_async = true
+                b.st.blocks[fid.to_u64()].is_coroutine = true
+            }
+            visit_args_params(w, mut t, arena, mut b, args)?
+            visit_stmts(w, mut t, arena, mut b, body)?
+            let blk = b.st.blocks[fid.to_u64()]
+            if blk.is_coroutine && blk.is_generator && blk.returns_value {
+                fail st_err(w, mut t, arena,
+                    "'return' with value in async generator", blk.return_span)
+            }
+            exit_scope(mut b)
+            b.in_loop = saved_loop
+            b.in_except_star = saved_es
+            if has_tp { exit_scope(mut b) }
+        },
+        StmtKind.ClassDef { name, bases, keywords, body, decorators,
+            type_params } => {
+            add_def(mut b, name, SYM_LOCAL, sp)
+            visit_exprs(w, mut t, arena, mut b, decorators)?
+            let has_tp = type_params.len() > 0
+            if has_tp {
+                let tname = "<generic parameters of $name>"
+                let _ = enter_scope(mut b, SC_TYPEPARAM, NK_TPARAM_LIST, sid,
+                    tname, sp.lineno, name, true)
+                visit_type_params(w, mut t, arena, mut b, type_params)?
+                add_def(mut b, ".type_params", SYM_LOCAL, sp)
+                add_def(mut b, ".generic_base", SYM_LOCAL, sp)
+            }
+            visit_exprs(w, mut t, arena, mut b, bases)?
+            visit_keywords(w, mut t, arena, mut b, keywords)?
+            let saved_loop = b.in_loop
+            let saved_es = b.in_except_star
+            b.in_loop = 0
+            b.in_except_star = 0
+            let cid = enter_scope(mut b, SC_CLASS, NK_STMT, sid, name,
+                sp.lineno, name, true)
+            if has_tp {
+                add_def(mut b, ".type_params", SYM_USE, sp)
+            }
+            visit_stmts(w, mut t, arena, mut b, body)?
+            exit_scope(mut b)
+            b.in_loop = saved_loop
+            b.in_except_star = saved_es
+            if has_tp { exit_scope(mut b) }
+        },
+        StmtKind.Return { value } => {
+            if b.in_except_star > 0 {
+                fail st_err2(w, mut t, arena,
+                    "'break', 'continue' and 'return' cannot appear in an ",
+                    "except* block", sp)
+            }
+            let ci = b.cur.to_u64()
+            if b.st.blocks[ci].kind != SC_FUNCTION {
+                fail st_err(w, mut t, arena, "'return' outside function", sp)
+            }
+            if value != AST_NONE {
+                b.st.blocks[ci].returns_value = true
+                b.st.blocks[ci].return_span = sp
+                visit_expr(w, mut t, arena, mut b, value)?
+            }
+        },
+        StmtKind.Delete { targets } => {
+            visit_exprs(w, mut t, arena, mut b, targets)?
+        },
+        StmtKind.Assign { targets, value, .. } => {
+            visit_exprs(w, mut t, arena, mut b, targets)?
+            visit_expr(w, mut t, arena, mut b, value)?
+        },
+        StmtKind.TypeAlias { name, type_params, value } => {
+            visit_expr(w, mut t, arena, mut b, name)?
+            let aname = match arena.exprs[(name - 1).to_u64()].kind {
+                ExprKind.Name { id, .. } => id.clone(),
+                _ => "<typealias>",
+            }
+            let has_tp = type_params.len() > 0
+            if has_tp {
+                let tname = "<generic parameters of $aname>"
+                let _ = enter_scope(mut b, SC_TYPEPARAM, NK_TPARAM_LIST, sid,
+                    tname, sp.lineno, "", false)
+                visit_type_params(w, mut t, arena, mut b, type_params)?
+            }
+            let vid = enter_scope(mut b, SC_TYPEPARAM, NK_STMT, sid, aname,
+                sp.lineno, "", false)
+            b.st.blocks[vid.to_u64()].can_see_class_scope = true
+            visit_expr(w, mut t, arena, mut b, value)?
+            exit_scope(mut b)
+            if has_tp { exit_scope(mut b) }
+        },
+        StmtKind.AugAssign { target, value, .. } => {
+            visit_expr(w, mut t, arena, mut b, target)?
+            visit_expr(w, mut t, arena, mut b, value)?
+        },
+        StmtKind.AnnAssign { target, annotation, value, simple } => {
+            let ci = b.cur.to_u64()
+            let texpr = arena.exprs[(target - 1).to_u64()]
+            match texpr.kind {
+                ExprKind.Name { id, .. } => {
+                    let fl = SYM_LOCAL | SYM_ANNOT
+                    add_def(mut b, id, fl, texpr.span)
+                    if simple && (b.st.blocks[ci].kind == SC_MODULE
+                        || b.st.blocks[ci].kind == SC_CLASS) {
+                        b.st.blocks[ci].has_annotations = true
+                    }
+                },
+                _ => {
+                    visit_expr(w, mut t, arena, mut b, target)?
+                },
+            }
+            visit_expr(w, mut t, arena, mut b, annotation)?
+            visit_opt_expr(w, mut t, arena, mut b, value)?
+        },
+        StmtKind.For { is_async, target, iter, body, orelse, .. } => {
+            if is_async { check_async_ctx(w, mut t, arena, mut b,
+                "'async for' outside async function", sp)? }
+            visit_expr(w, mut t, arena, mut b, iter)?
+            visit_expr(w, mut t, arena, mut b, target)?
+            b.in_loop += 1
+            visit_stmts(w, mut t, arena, mut b, body)?
+            b.in_loop -= 1
+            visit_stmts(w, mut t, arena, mut b, orelse)?
+        },
+        StmtKind.While { cond, body, orelse } => {
+            visit_expr(w, mut t, arena, mut b, cond)?
+            b.in_loop += 1
+            visit_stmts(w, mut t, arena, mut b, body)?
+            b.in_loop -= 1
+            visit_stmts(w, mut t, arena, mut b, orelse)?
+        },
+        StmtKind.If { cond, body, orelse } => {
+            visit_expr(w, mut t, arena, mut b, cond)?
+            visit_stmts(w, mut t, arena, mut b, body)?
+            visit_stmts(w, mut t, arena, mut b, orelse)?
+        },
+        StmtKind.With { is_async, items, body, .. } => {
+            if is_async { check_async_ctx(w, mut t, arena, mut b,
+                "'async with' outside async function", sp)? }
+            for it in items {
+                visit_expr(w, mut t, arena, mut b, it.context_expr)?
+                visit_opt_expr(w, mut t, arena, mut b, it.optional_vars)?
+            }
+            visit_stmts(w, mut t, arena, mut b, body)?
+        },
+        StmtKind.Match { subject, cases } => {
+            visit_expr(w, mut t, arena, mut b, subject)?
+            for mc in cases {
+                visit_pat(w, mut t, arena, mut b, mc.pattern)?
+                visit_opt_expr(w, mut t, arena, mut b, mc.guard)?
+                visit_stmts(w, mut t, arena, mut b, mc.body)?
+            }
+        },
+        StmtKind.Raise { exc, cause } => {
+            visit_opt_expr(w, mut t, arena, mut b, exc)?
+            visit_opt_expr(w, mut t, arena, mut b, cause)?
+        },
+        StmtKind.Try { is_star, body, handlers, orelse, finalbody } => {
+            visit_stmts(w, mut t, arena, mut b, body)?
+            let nh = handlers.len()
+            for hi in 0..nh {
+                let h = handlers[hi]
+                if h.typ == AST_NONE && hi + 1 < nh {
+                    fail st_err(w, mut t, arena,
+                        "default 'except:' must be last", h.span)
+                }
+                if is_star && h.typ == AST_NONE {
+                    fail st_err(w, mut t, arena,
+                        "expected one or more exception types", h.span)
+                }
+                visit_opt_expr(w, mut t, arena, mut b, h.typ)?
+                if h.has_name { add_def(mut b, h.name, SYM_LOCAL, h.span) }
+                if is_star { b.in_except_star += 1 }
+                visit_stmts(w, mut t, arena, mut b, h.body)?
+                if is_star { b.in_except_star -= 1 }
+            }
+            visit_stmts(w, mut t, arena, mut b, orelse)?
+            visit_stmts(w, mut t, arena, mut b, finalbody)?
+        },
+        StmtKind.Assert { cond, msg } => {
+            visit_expr(w, mut t, arena, mut b, cond)?
+            visit_opt_expr(w, mut t, arena, mut b, msg)?
+        },
+        StmtKind.Import { names } => {
+            for a in names {
+                let bound = if a.has_asname {
+                    a.asname.clone()
+                } else {
+                    import_top_name(a.name)
+                }
+                add_def(mut b, bound, SYM_IMPORT, a.span)
+            }
+        },
+        StmtKind.ImportFrom { has_module, module, names, level } => {
+            if b.future_done && has_module && level == 0
+                && module == "__future__" {
+                fail st_err2(w, mut t, arena,
+                    "from __future__ imports must occur at the beginning ",
+                    "of the file", sp)
+            }
+            for a in names {
+                if a.name == "*" {
+                    if b.st.blocks[b.cur.to_u64()].kind != SC_MODULE {
+                        fail st_err(w, mut t, arena,
+                            "import * only allowed at module level", sp)
+                    }
+                } else {
+                    let bound = if a.has_asname {
+                        a.asname.clone()
+                    } else {
+                        a.name.clone()
+                    }
+                    add_def(mut b, bound, SYM_IMPORT, a.span)
+                }
+            }
+        },
+        StmtKind.Global { names } => {
+            for nm_s in names {
+                let ci = b.cur.to_u64()
+                let cname = b.st.blocks[ci].class_name.clone()
+                let m = mangle_name(cname, nm_s)
+                let idx = scope_find_sym(b.st.blocks[ci], m)
+                if idx >= 0 {
+                    let fl = b.st.blocks[ci].syms[idx.to_u64()].flags
+                    if (fl & SYM_PARAM) != 0 {
+                        fail st_err(w, mut t, arena,
+                            "name '$nm_s' is parameter and global", sp)
+                    }
+                    if (fl & SYM_NONLOCAL) != 0 {
+                        fail st_err(w, mut t, arena,
+                            "name '$nm_s' is nonlocal and global", sp)
+                    }
+                    if (fl & SYM_ANNOT) != 0 {
+                        fail st_err(w, mut t, arena,
+                            "annotated name '$nm_s' can't be global", sp)
+                    }
+                }
+                add_def(mut b, nm_s, SYM_GLOBAL, sp)
+            }
+        },
+        StmtKind.Nonlocal { names } => {
+            let ci = b.cur.to_u64()
+            if b.st.blocks[ci].kind == SC_MODULE {
+                fail st_err(w, mut t, arena,
+                    "nonlocal declaration not allowed at module level", sp)
+            }
+            for nm_s in names {
+                let cname = b.st.blocks[ci].class_name.clone()
+                let m = mangle_name(cname, nm_s)
+                let idx = scope_find_sym(b.st.blocks[ci], m)
+                if idx >= 0 {
+                    let fl = b.st.blocks[ci].syms[idx.to_u64()].flags
+                    if (fl & SYM_PARAM) != 0 {
+                        fail st_err(w, mut t, arena,
+                            "name '$nm_s' is parameter and nonlocal", sp)
+                    }
+                    if (fl & SYM_GLOBAL) != 0 {
+                        fail st_err(w, mut t, arena,
+                            "name '$nm_s' is nonlocal and global", sp)
+                    }
+                    if (fl & SYM_ANNOT) != 0 {
+                        fail st_err(w, mut t, arena,
+                            "annotated name '$nm_s' can't be nonlocal", sp)
+                    }
+                }
+                add_def(mut b, nm_s, SYM_NONLOCAL, sp)
+            }
+        },
+        StmtKind.ExprStmt { value } => {
+            visit_expr(w, mut t, arena, mut b, value)?
+        },
+        StmtKind.Pass => {},
+        StmtKind.Break => {
+            if b.in_except_star > 0 {
+                fail st_err2(w, mut t, arena,
+                    "'break', 'continue' and 'return' cannot appear in an ",
+                    "except* block", sp)
+            }
+            if b.in_loop == 0 {
+                fail st_err(w, mut t, arena, "'break' outside loop", sp)
+            }
+        },
+        StmtKind.Continue => {
+            if b.in_except_star > 0 {
+                fail st_err2(w, mut t, arena,
+                    "'break', 'continue' and 'return' cannot appear in an ",
+                    "except* block", sp)
+            }
+            if b.in_loop == 0 {
+                fail st_err(w, mut t, arena,
+                    "'continue' not properly in loop", sp)
+            }
+        },
+    }
+}
+
+fn import_top_name(name: str) -> str {
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { return "${name[0..i]}" }
+    }
+    name.clone()
+}
+
+fn check_async_ctx(w: World, mut t: Thread, arena: AstArena,
+    mut b: StBuilder, msg: str, sp: Span) needs { Sys } fails { PyErr } {
+    let ci = b.cur.to_u64()
+    let k = b.st.blocks[ci].kind
+    if k == SC_FUNCTION && b.st.blocks[ci].is_async { return }
+    if k == SC_COMP {
+        b.st.blocks[ci].is_coroutine = true
+        return
+    }
+    if k == SC_MODULE && b.st.allow_top_await {
+        b.st.blocks[ci].is_coroutine = true
+        return
+    }
+    fail st_err(w, mut t, arena, msg, sp)
+}
+
+fn visit_pat(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
+    pid: u32) needs { Sys } fails { PyErr } {
+    let p = arena.pats[(pid - 1).to_u64()]
+    match p.kind {
+        PatKind.MatchValue { value } => {
+            visit_expr(w, mut t, arena, mut b, value)?
+        },
+        PatKind.MatchSingleton { .. } => {},
+        PatKind.MatchSequence { patterns } => {
+            for sub in patterns { visit_pat(w, mut t, arena, mut b, sub)? }
+        },
+        PatKind.MatchMapping { keys, patterns, has_rest, rest } => {
+            visit_exprs(w, mut t, arena, mut b, keys)?
+            for sub in patterns { visit_pat(w, mut t, arena, mut b, sub)? }
+            if has_rest && rest != "_" {
+                add_def(mut b, rest, SYM_LOCAL, p.span)
+            }
+        },
+        PatKind.MatchClass { cls, patterns, kwd_patterns, .. } => {
+            visit_expr(w, mut t, arena, mut b, cls)?
+            for sub in patterns { visit_pat(w, mut t, arena, mut b, sub)? }
+            for sub in kwd_patterns {
+                visit_pat(w, mut t, arena, mut b, sub)?
+            }
+        },
+        PatKind.MatchStar { has_name, name } => {
+            if has_name && name != "_" {
+                add_def(mut b, name, SYM_LOCAL, p.span)
+            }
+        },
+        PatKind.MatchAs { pattern, has_name, name } => {
+            if pattern != AST_NONE {
+                visit_pat(w, mut t, arena, mut b, pattern)?
+            }
+            if has_name && name != "_" {
+                add_def(mut b, name, SYM_LOCAL, p.span)
+            }
+        },
+        PatKind.MatchOr { patterns } => {
+            for sub in patterns { visit_pat(w, mut t, arena, mut b, sub)? }
+        },
+    }
+}
+
+/// Handles PEP 572 named expression (`target := value`), including binding
+/// in the enclosing non-comprehension scope when inside a comprehension.
+fn visit_named_expr(w: World, mut t: Thread, arena: AstArena,
+    mut b: StBuilder, target: u32, value: u32, sp: Span)
+    needs { Sys } fails { PyErr } {
+    let te = arena.exprs[(target - 1).to_u64()]
+    let raw = match te.kind {
+        ExprKind.Name { id, .. } => id.clone(),
+        _ => {
+            fail st_err(w, mut t, arena,
+                "cannot use assignment expressions with this target", sp)
+        },
+    }
+    let ci = b.cur.to_u64()
+    if b.st.blocks[ci].kind == SC_COMP {
+        // Walk up through any nested comprehension blocks.
+        let anc = b.cur
+        while anc != NO_PARENT && b.st.blocks[anc.to_u64()].kind == SC_COMP {
+            let cname = b.st.blocks[anc.to_u64()].class_name.clone()
+            let m = mangle_name(cname, raw)
+            let idx = scope_find_sym(b.st.blocks[anc.to_u64()], m)
+            if idx >= 0
+                && (b.st.blocks[anc.to_u64()].syms[idx.to_u64()].flags
+                    & SYM_COMP_ITER) != 0 {
+                fail st_err2(w, mut t, arena,
+                    "assignment expression cannot rebind comprehension ",
+                    "iteration variable '$raw'", sp)
+            }
+            // Mark as nonlocal/local in comprehension so it writes through.
+            add_sym_raw(mut b.st.blocks[anc.to_u64()], m,
+                SYM_NONLOCAL | SYM_LOCAL, sp)
+            anc = b.st.blocks[anc.to_u64()].parent
+        }
+        if anc != NO_PARENT {
+            if b.st.blocks[anc.to_u64()].kind == SC_CLASS {
+                fail st_err2(w, mut t, arena,
+                    "assignment expression within a comprehension cannot ",
+                    "be used in a class body", sp)
+            }
+            let cname = b.st.blocks[anc.to_u64()].class_name.clone()
+            let m = mangle_name(cname, raw)
+            if b.st.blocks[anc.to_u64()].kind == SC_MODULE {
+                // Module-level comp walrus binds a global.
+                add_sym_raw(mut b.st.blocks[anc.to_u64()], m, SYM_LOCAL, sp)
+                let cur_comp = b.cur
+                while cur_comp != anc {
+                    let cc = b.st.blocks[cur_comp.to_u64()].class_name.clone()
+                    let cm = mangle_name(cc, raw)
+                    let idx = scope_find_sym(b.st.blocks[cur_comp.to_u64()],
+                        cm)
+                    if idx >= 0 {
+                        b.st.blocks[cur_comp.to_u64()].syms[idx.to_u64()].flags
+                            = (b.st.blocks[cur_comp.to_u64()]
+                                .syms[idx.to_u64()].flags & ~SYM_NONLOCAL)
+                            | SYM_GLOBAL
+                    }
+                    cur_comp = b.st.blocks[cur_comp.to_u64()].parent
+                }
+            } else {
+                add_sym_raw(mut b.st.blocks[anc.to_u64()], m, SYM_LOCAL, sp)
+            }
+        }
+    } else {
+        add_def(mut b, raw, SYM_LOCAL, sp)
+    }
+    visit_expr(w, mut t, arena, mut b, value)?
+}
+
+fn visit_comp(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
+    eid: u32, comp_kind: u8, elt: u32, val: u32, gens: [AstComp],
+    sp: Span) needs { Sys } fails { PyErr } {
+    if gens.len() == 0 {
+        fail st_err(w, mut t, arena, "empty comprehension", sp)
+    }
+    // Outermost iterable is evaluated in the enclosing scope!
+    visit_expr(w, mut t, arena, mut b, gens[0].iter)?
+
+    let cname = match comp_kind {
+        COMP_LIST => "<listcomp>",
+        COMP_SET => "<setcomp>",
+        COMP_DICT => "<dictcomp>",
+        _ => "<genexpr>",
+    }
+    let cid = enter_scope(mut b, SC_COMP, NK_EXPR, eid, cname, sp.lineno,
+        "", false)
+    b.st.blocks[cid.to_u64()].comp_kind = comp_kind
+    if comp_kind == COMP_GENEXP {
+        b.st.blocks[cid.to_u64()].is_generator = true
+    }
+    add_param(w, mut t, arena, mut b, ".0", sp)?
+
+    for gi in 0..gens.len() {
+        let g = gens[gi]
+        if g.is_async {
+            b.st.blocks[cid.to_u64()].is_coroutine = true
+        }
+        if gi > 0 {
+            visit_expr(w, mut t, arena, mut b, g.iter)?
+        }
+        b.st.blocks[cid.to_u64()].comp_iter_target = true
+        visit_expr(w, mut t, arena, mut b, g.target)?
+        b.st.blocks[cid.to_u64()].comp_iter_target = false
+        visit_exprs(w, mut t, arena, mut b, g.ifs)?
+    }
+    visit_expr(w, mut t, arena, mut b, elt)?
+    visit_opt_expr(w, mut t, arena, mut b, val)?
+
+    if b.st.blocks[cid.to_u64()].is_coroutine && comp_kind != COMP_GENEXP {
+        let par = b.st.blocks[cid.to_u64()].parent
+        if par != NO_PARENT {
+            let pk = b.st.blocks[par.to_u64()].kind
+            let ok = (pk == SC_FUNCTION && b.st.blocks[par.to_u64()].is_async)
+                || pk == SC_COMP
+                || (pk == SC_MODULE && b.st.allow_top_await)
+            if !ok {
+                fail st_err2(w, mut t, arena,
+                    "asynchronous comprehension outside of an asynchronous ",
+                    "function", sp)
+            }
+        }
+    }
+    exit_scope(mut b)
+}
+
+fn visit_expr(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
+    eid: u32) needs { Sys } fails { PyErr } {
+    let e = arena.exprs[(eid - 1).to_u64()]
+    let sp = e.span
+    match e.kind {
+        ExprKind.BoolOp { values, .. } => {
+            visit_exprs(w, mut t, arena, mut b, values)?
+        },
+        ExprKind.NamedExpr { target, value } => {
+            visit_named_expr(w, mut t, arena, mut b, target, value, sp)?
+        },
+        ExprKind.BinOp { left, right, .. } => {
+            visit_expr(w, mut t, arena, mut b, left)?
+            visit_expr(w, mut t, arena, mut b, right)?
+        },
+        ExprKind.UnaryOp { operand, .. } => {
+            visit_expr(w, mut t, arena, mut b, operand)?
+        },
+        ExprKind.Lambda { args, body } => {
+            visit_args_defaults(w, mut t, arena, mut b, args)?
+            let saved_loop = b.in_loop
+            let saved_es = b.in_except_star
+            b.in_loop = 0
+            b.in_except_star = 0
+            let _ = enter_scope(mut b, SC_FUNCTION, NK_EXPR, eid, "<lambda>",
+                sp.lineno, "", false)
+            visit_args_params(w, mut t, arena, mut b, args)?
+            visit_expr(w, mut t, arena, mut b, body)?
+            exit_scope(mut b)
+            b.in_loop = saved_loop
+            b.in_except_star = saved_es
+        },
+        ExprKind.IfExp { cond, body, orelse } => {
+            visit_expr(w, mut t, arena, mut b, cond)?
+            visit_expr(w, mut t, arena, mut b, body)?
+            visit_expr(w, mut t, arena, mut b, orelse)?
+        },
+        ExprKind.Dict { keys, values } => {
+            for k in keys { visit_opt_expr(w, mut t, arena, mut b, k)? }
+            visit_exprs(w, mut t, arena, mut b, values)?
+        },
+        ExprKind.Set { elts } => {
+            visit_exprs(w, mut t, arena, mut b, elts)?
+        },
+        ExprKind.ListComp { elt, generators } => {
+            visit_comp(w, mut t, arena, mut b, eid, COMP_LIST, elt, AST_NONE,
+                generators, sp)?
+        },
+        ExprKind.SetComp { elt, generators } => {
+            visit_comp(w, mut t, arena, mut b, eid, COMP_SET, elt, AST_NONE,
+                generators, sp)?
+        },
+        ExprKind.DictComp { key, value, generators } => {
+            visit_comp(w, mut t, arena, mut b, eid, COMP_DICT, key, value,
+                generators, sp)?
+        },
+        ExprKind.GeneratorExp { elt, generators } => {
+            visit_comp(w, mut t, arena, mut b, eid, COMP_GENEXP, elt, AST_NONE,
+                generators, sp)?
+        },
+        ExprKind.Await { value } => {
+            check_async_ctx(w, mut t, arena, mut b,
+                "'await' outside async function", sp)?
+            visit_expr(w, mut t, arena, mut b, value)?
+        },
+        ExprKind.Yield { value } => {
+            let ci = b.cur.to_u64()
+            if !is_function_like(b.st.blocks[ci].kind) {
+                fail st_err(w, mut t, arena, "'yield' outside function", sp)
+            }
+            b.st.blocks[ci].is_generator = true
+            visit_opt_expr(w, mut t, arena, mut b, value)?
+        },
+        ExprKind.YieldFrom { value } => {
+            let ci = b.cur.to_u64()
+            if !is_function_like(b.st.blocks[ci].kind) {
+                fail st_err(w, mut t, arena, "'yield' outside function", sp)
+            }
+            if b.st.blocks[ci].is_async {
+                fail st_err(w, mut t, arena,
+                    "'yield from' inside async function", sp)
+            }
+            b.st.blocks[ci].is_generator = true
+            visit_expr(w, mut t, arena, mut b, value)?
+        },
+        ExprKind.Compare { left, comparators, .. } => {
+            visit_expr(w, mut t, arena, mut b, left)?
+            visit_exprs(w, mut t, arena, mut b, comparators)?
+        },
+        ExprKind.Call { func, args, keywords } => {
+            visit_expr(w, mut t, arena, mut b, func)?
+            visit_exprs(w, mut t, arena, mut b, args)?
+            visit_keywords(w, mut t, arena, mut b, keywords)?
+        },
+        ExprKind.FormattedValue { value, format_spec, .. } => {
+            visit_expr(w, mut t, arena, mut b, value)?
+            visit_opt_expr(w, mut t, arena, mut b, format_spec)?
+        },
+        ExprKind.JoinedStr { values } => {
+            visit_exprs(w, mut t, arena, mut b, values)?
+        },
+        ExprKind.Constant { .. } => {},
+        ExprKind.Attribute { value, .. } => {
+            visit_expr(w, mut t, arena, mut b, value)?
+        },
+        ExprKind.Subscript { value, slice, .. } => {
+            visit_expr(w, mut t, arena, mut b, value)?
+            visit_expr(w, mut t, arena, mut b, slice)?
+        },
+        ExprKind.Starred { value, .. } => {
+            visit_expr(w, mut t, arena, mut b, value)?
+        },
+        ExprKind.Name { id, ctx } => {
+            let fl = match ctx {
+                ExprCtx.Load => SYM_USE,
+                ExprCtx.Store => SYM_LOCAL,
+                ExprCtx.Del => SYM_LOCAL,
+            }
+            add_def(mut b, id, fl, sp)
+            if ctx == ExprCtx.Load && id == "super" {
+                let ci = b.cur.to_u64()
+                if is_function_like(b.st.blocks[ci].kind) {
+                    add_sym_raw(mut b.st.blocks[ci], "__class__", SYM_USE, sp)
+                }
+            }
+        },
+        ExprKind.List { elts, .. } => {
+            visit_exprs(w, mut t, arena, mut b, elts)?
+        },
+        ExprKind.Tuple { elts, .. } => {
+            visit_exprs(w, mut t, arena, mut b, elts)?
+        },
+        ExprKind.Slice { lower, upper, step } => {
+            visit_opt_expr(w, mut t, arena, mut b, lower)?
+            visit_opt_expr(w, mut t, arena, mut b, upper)?
+            visit_opt_expr(w, mut t, arena, mut b, step)?
+        },
+    }
+}
+
+// ---- string set helpers ------------------------------------------------
+
+fn sset_has(s: [str], name: str) -> bool {
+    for x in s { if x == name { return true } }
+    false
+}
+
+fn sset_add(mut s: Vec<str>, name: str) {
+    if !sset_has(s, name) { s.push(name.clone()) }
+}
+
+fn sset_remove(mut s: Vec<str>, name: str) -> bool {
+    for i in 0..s.len() {
+        if s[i] == name {
+            let last = s.len() - 1
+            if i != last { s[i] = s[last].clone() }
+            s.truncate(last)
+            return true
+        }
+    }
+    false
+}
+
+fn sset_union(mut dst: Vec<str>, src: [str]) {
+    for x in src { sset_add(mut dst, x) }
+}
+
+fn sset_clone(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for x in src { out.push(x.clone()) }
+    out
+}
+
+// ---- scope analysis pass -----------------------------------------------
+
+fn analyze_block(w: World, mut t: Thread, arena: AstArena, mut st: SymTable,
+    bid: u32, bound: [str], has_bound: bool, globals_in: [str],
+    mut free_out: Vec<str>) needs { Sys } fails { PyErr } {
+    let bi = bid.to_u64()
+    let kind = st.blocks[bi].kind
+    let local: Vec<str> = []
+    let global_set: Vec<str> = []
+    let newbound: Vec<str> = []
+    let newglobal: Vec<str> = []
+    let newfree: Vec<str> = []
+    let inlined_cells: Vec<str> = []
+
+    if kind == SC_CLASS {
+        sset_union(mut newglobal, globals_in)
+        if has_bound { sset_union(mut newbound, bound) }
+    }
+
+    // 1. Classify every symbol referenced directly in this block.
+    let nsyms = st.blocks[bi].syms.len()
+    for i in 0..nsyms {
+        let name = st.blocks[bi].syms[i].name.clone()
+        let fl = st.blocks[bi].syms[i].flags
+        let sp = st.blocks[bi].syms[i].span
+
+        if (fl & SYM_GLOBAL) != 0 {
+            if (fl & SYM_PARAM) != 0 {
+                fail st_err(w, mut t, arena,
+                    "name '$name' is parameter and global", sp)
+            }
+            if (fl & SYM_NONLOCAL) != 0 {
+                fail st_err(w, mut t, arena,
+                    "name '$name' is nonlocal and global", sp)
+            }
+            st.blocks[bi].syms[i].scope = VAR_GLOBAL_EXPLICIT
+            sset_add(mut global_set, name)
+        } else if (fl & SYM_NONLOCAL) != 0 {
+            if (fl & SYM_PARAM) != 0 {
+                fail st_err(w, mut t, arena,
+                    "name '$name' is parameter and nonlocal", sp)
+            }
+            if !has_bound || !sset_has(bound, name) {
+                fail st_err(w, mut t, arena,
+                    "no binding for nonlocal '$name' found", sp)
+            }
+            st.blocks[bi].syms[i].scope = VAR_FREE
+            sset_add(mut newfree, name)
+        } else if (fl & SYM_BOUND) != 0 {
+            st.blocks[bi].syms[i].scope = VAR_LOCAL
+            sset_add(mut local, name)
+        } else if has_bound && sset_has(bound, name) {
+            st.blocks[bi].syms[i].scope = VAR_FREE
+            sset_add(mut newfree, name)
+        } else if sset_has(globals_in, name) {
+            st.blocks[bi].syms[i].scope = VAR_GLOBAL_IMPLICIT
+        } else {
+            st.blocks[bi].syms[i].scope = VAR_GLOBAL_IMPLICIT
+        }
+    }
+
+    // 2. Build bound/global sets passed to children.
+    if kind != SC_CLASS {
+        if is_function_like(kind) {
+            sset_union(mut newbound, local)
+        }
+        if has_bound { sset_union(mut newbound, bound) }
+        sset_union(mut newglobal, globals_in)
+        sset_union(mut newglobal, global_set)
+    } else {
+        sset_add(mut newbound, "__class__")
+        sset_add(mut newbound, "__classdict__")
+    }
+    let child_has_bound = has_bound || is_function_like(kind)
+        || kind == SC_CLASS
+
+    // 3. Recursively analyze each child block.
+    let children = st.blocks[bi].children.len()
+    let child_ids: Vec<u32> = Vec.with_capacity(children)
+    for ci in 0..children { child_ids.push(st.blocks[bi].children[ci]) }
+
+    for cid in child_ids {
+        let cidx = cid.to_u64()
+        let ck = st.blocks[cidx].kind
+        // PEP 709: inline non-async ListComp/SetComp/DictComp that do not
+        // contain yield or await.
+        let inline_comp = ck == SC_COMP
+            && st.blocks[cidx].comp_kind != COMP_GENEXP
+            && !st.blocks[cidx].is_generator
+            && !st.blocks[cidx].is_coroutine
+        let child_free: Vec<str> = []
+        analyze_block(w, mut t, arena, mut st, cid, newbound,
+            child_has_bound, newglobal, mut child_free)?
+
+        if inline_comp {
+            st.blocks[cidx].comp_inlined = true
+            inline_comp_symbols(mut st, bid, cid, mut child_free,
+                mut inlined_cells)
+        }
+        sset_union(mut newfree, child_free)
+    }
+
+    // 4. Promote locals referenced as free by children to CELL.
+    if is_function_like(kind) {
+        for i in 0..st.blocks[bi].syms.len() {
+            let nm_s = st.blocks[bi].syms[i].name.clone()
+            let sc = st.blocks[bi].syms[i].scope
+            if sc == VAR_LOCAL && sset_has(newfree, nm_s) {
+                st.blocks[bi].syms[i].scope = VAR_CELL
+                let _ = sset_remove(mut newfree, nm_s)
+            } else if sc == VAR_LOCAL && sset_has(inlined_cells, nm_s) {
+                st.blocks[bi].syms[i].scope = VAR_CELL
+            }
+        }
+    } else if kind == SC_CLASS {
+        if sset_remove(mut newfree, "__class__") {
+            st.blocks[bi].needs_class_closure = true
+            add_sym_raw(mut st.blocks[bi], "__class__", SYM_LOCAL,
+                span_empty())
+            let idx = scope_find_sym(st.blocks[bi], "__class__")
+            st.blocks[bi].syms[idx.to_u64()].scope = VAR_CELL
+        }
+        if sset_remove(mut newfree, "__classdict__") {
+            st.blocks[bi].needs_classdict = true
+            add_sym_raw(mut st.blocks[bi], "__classdict__", SYM_LOCAL,
+                span_empty())
+            let idx = scope_find_sym(st.blocks[bi], "__classdict__")
+            st.blocks[bi].syms[idx.to_u64()].scope = VAR_CELL
+        }
+    }
+
+    // 5. Propagate remaining free vars from children into this block.
+    for fvar in newfree {
+        let idx = scope_find_sym(st.blocks[bi], fvar)
+        if idx >= 0 {
+            if kind == SC_CLASS {
+                st.blocks[bi].syms[idx.to_u64()].flags |= SYM_FREE_CLASS
+            }
+            continue
+        }
+        if has_bound && !sset_has(bound, fvar) { continue }
+        if !has_bound { continue }
+        st.blocks[bi].syms.push(SymEntry {
+            name: fvar.clone(),
+            flags: SYM_FREE,
+            scope: VAR_FREE,
+            span: span_empty(),
+        })
+    }
+
+    // 6. Export unresolved free vars to parent (only if bound above us).
+    for fvar in newfree {
+        if has_bound && sset_has(bound, fvar) {
+            sset_add(mut free_out, fvar)
+        }
+    }
+    // Also export any direct free vars of this block.
+    for i in 0..st.blocks[bi].syms.len() {
+        if st.blocks[bi].syms[i].scope == VAR_FREE {
+            sset_add(mut free_out, st.blocks[bi].syms[i].name)
+        }
+    }
+
+    // 7. Compute final `co_localsplusnames` and `co_localspluskinds`.
+    build_localsplus(mut st.blocks[bi])
+}
+
+fn inline_comp_symbols(mut st: SymTable, parent_id: u32, comp_id: u32,
+    mut comp_free: Vec<str>, mut inlined_cells: Vec<str>) {
+    let pi = parent_id.to_u64()
+    let ci = comp_id.to_u64()
+    let pkind = st.blocks[pi].kind
+    let n = st.blocks[ci].syms.len()
+    for i in 0..n {
+        let sym_name = st.blocks[ci].syms[i].name.clone()
+        let sym_fl = st.blocks[ci].syms[i].flags
+        let sym_sc = st.blocks[ci].syms[i].scope
+        if (sym_fl & SYM_PARAM) != 0 { continue }
+
+        if sym_sc == VAR_CELL || (sym_fl & SYM_COMP_CELL) != 0 {
+            sset_add(mut inlined_cells, sym_name)
+        }
+        if sym_sc == VAR_FREE && pkind == SC_CLASS && sym_name == "__class__" {
+            st.blocks[ci].syms[i].scope = VAR_GLOBAL_IMPLICIT
+            let _ = sset_remove(mut comp_free, "__class__")
+            continue
+        }
+        let pidx = scope_find_sym(st.blocks[pi], sym_name)
+        if pidx < 0 {
+            // Pull comprehension local/cell into parent's fast locals if
+            // needed so inlined LOAD_FAST_AND_CLEAR / STORE_FAST has a slot.
+            if sym_sc == VAR_LOCAL || sym_sc == VAR_CELL {
+                let extra_fl = if sym_sc == VAR_CELL {
+                    SYM_COMP_CELL
+                } else {
+                    0u32
+                }
+                st.blocks[pi].syms.push(SymEntry {
+                    name: sym_name.clone(),
+                    flags: SYM_COMP_ITER | extra_fl,
+                    scope: if sym_sc == VAR_CELL {
+                        VAR_CELL
+                    } else {
+                        VAR_LOCAL
+                    },
+                    span: st.blocks[ci].syms[i].span,
+                })
+            }
+        } else {
+            let psc = st.blocks[pi].syms[pidx.to_u64()].scope
+            if sym_sc == VAR_LOCAL && !is_function_like(pkind) {
+                st.blocks[pi].syms[pidx.to_u64()].flags |= SYM_COMP_ITER
+            } else if sym_sc == VAR_CELL && !is_function_like(pkind) {
+                st.blocks[pi].syms[pidx.to_u64()].flags |= SYM_COMP_CELL
+            }
+            if (psc == VAR_LOCAL || psc == VAR_CELL)
+                && sym_sc == VAR_FREE && pkind != SC_CLASS {
+                let _ = sset_remove(mut comp_free, sym_name)
+            }
+        }
+    }
+}
+
+/// Builds `co_localsplusnames` and `co_localspluskinds` in exact CPython
+/// 3.12 order:
+/// 1. Parameters (`varnames`, in signature order: posonly, args, kwonly,
+///    vararg, kwarg), with `CO_FAST_LOCAL` or `CO_FAST_LOCAL | CO_FAST_CELL`.
+/// 2. Other local variables (with `CO_FAST_LOCAL`, or `CO_FAST_LOCAL |
+///    CO_FAST_HIDDEN` for non-function inlined comprehension variables).
+/// 3. Non-parameter cell variables (`CO_FAST_CELL`).
+/// 4. Free variables (`CO_FAST_FREE`).
+fn build_localsplus(mut blk: ScopeBlock) {
+    let fn_like = is_function_like(blk.kind)
+    let lpnames: Vec<str> = []
+    let lpkinds: Vec<u8> = []
+
+    // 1. Parameters first (only in function-like blocks).
+    if fn_like {
+        for pname in blk.varnames {
+            let idx = scope_find_sym(blk, pname)
+            let is_cell = idx >= 0
+                && blk.syms[idx.to_u64()].scope == VAR_CELL
+            lpnames.push(pname.clone())
+            lpkinds.push(if is_cell {
+                CO_FAST_LOCAL | CO_FAST_CELL
+            } else {
+                CO_FAST_LOCAL
+            })
+        }
+    }
+
+    // 2. Remaining locals (non-param).
+    for i in 0..blk.syms.len() {
+        let s = blk.syms[i]
+        if s.scope != VAR_LOCAL { continue }
+        if !fn_like && (s.flags & SYM_COMP_ITER) == 0 { continue }
+        if sset_has(lpnames, s.name) { continue }
+        lpnames.push(s.name.clone())
+        if !fn_like {
+            lpkinds.push(CO_FAST_LOCAL | CO_FAST_HIDDEN)
+        } else if (s.flags & SYM_COMP_ITER) != 0
+            && (s.flags & SYM_BOUND) == 0 {
+            lpkinds.push(CO_FAST_LOCAL | CO_FAST_HIDDEN)
+        } else {
+            lpkinds.push(CO_FAST_LOCAL)
+        }
+    }
+
+    // 3. Non-parameter cells (including __class__ / __classdict__ in classes,
+    //    and inlined comp cells).
+    for i in 0..blk.syms.len() {
+        let s = blk.syms[i]
+        let is_c = s.scope == VAR_CELL
+            || (!fn_like && (s.flags & SYM_COMP_CELL) != 0)
+        if !is_c { continue }
+        if sset_has(lpnames, s.name) { continue }
+        lpnames.push(s.name.clone())
+        lpkinds.push(CO_FAST_CELL)
+    }
+
+    // 4. Free variables (must be last for COPY_FREE_VARS and super()).
+    for i in 0..blk.syms.len() {
+        let s = blk.syms[i]
+        let is_free = s.scope == VAR_FREE || (s.flags & SYM_FREE_CLASS) != 0
+        if !is_free { continue }
+        if sset_has(lpnames, s.name) { continue }
+        lpnames.push(s.name.clone())
+        lpkinds.push(CO_FAST_FREE)
+    }
+
+    let nl: u64 = 0
+    let nc: u64 = 0
+    let nf: u64 = 0
+    for k in lpkinds {
+        if (k & CO_FAST_LOCAL) != 0 { nl += 1 }
+        if (k & CO_FAST_CELL) != 0 { nc += 1 }
+        if (k & CO_FAST_FREE) != 0 { nf += 1 }
+    }
+    blk.lpnames = move lpnames
+    blk.lpkinds = move lpkinds
+    blk.nlocals = nl
+    blk.ncells = nc
+    blk.nfree = nf
+}
+
+// ---- entry point -------------------------------------------------------
+
+pub fn symtable_build(w: World, mut t: Thread, arena: AstArena, flags: u64)
+    -> SymTable needs { Sys } fails { PyErr } {
+    let ff = flags & CO_FUTURE_MASK
+    let allow_await = (flags & PYCF_ALLOW_TOP_LEVEL_AWAIT.to_u64()) != 0
+
+    let st = SymTable {
+        blocks: [],
+        future_flags: ff,
+        allow_top_await: allow_await,
+        filename: arena.filename.clone(),
+    }
+    let b = StBuilder {
+        st: move st,
+        cur: NO_PARENT,
+        stack: [],
+        in_loop: 0,
+        in_except_star: 0,
+        future_done: false,
+    }
+    let _ = enter_scope(mut b, SC_MODULE, NK_MOD, 0, "<module>", 1, "", false)
+
+    match arena.root {
+        AstMod.Module { body, .. } => {
+            let fut_end = scan_futures(w, mut t, arena, body, true, mut ff)?
+            b.st.future_flags = ff
+            for i in 0..body.len() {
+                if i >= fut_end { b.future_done = true }
+                visit_stmt(w, mut t, arena, mut b, body[i])?
+            }
+        },
+        AstMod.Interactive { body } => {
+            let fut_end = scan_futures(w, mut t, arena, body, false, mut ff)?
+            b.st.future_flags = ff
+            for i in 0..body.len() {
+                if i >= fut_end { b.future_done = true }
+                visit_stmt(w, mut t, arena, mut b, body[i])?
+            }
+        },
+        AstMod.Expression { body } => {
+            b.future_done = true
+            visit_expr(w, mut t, arena, mut b, body)?
+        },
+        AstMod.FunctionType { argtypes, returns } => {
+            b.future_done = true
+            visit_exprs(w, mut t, arena, mut b, argtypes)?
+            visit_expr(w, mut t, arena, mut b, returns)?
+        },
+    }
+
+    let empty_bound: Vec<str> = []
+    let empty_glob: Vec<str> = []
+    let root_free: Vec<str> = []
+    analyze_block(w, mut t, arena, mut b.st, 0, empty_bound, false,
+        empty_glob, mut root_free)?
+    b.st
+}

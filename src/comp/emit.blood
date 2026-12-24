@@ -1,0 +1,723 @@
+/// Low-level CPython 3.12 bytecode assembler (`Emitter`).
+///
+/// Supports symbolic labels, automatic inline-cache (`OP_CACHE`) padding,
+/// multi-pass `EXTENDED_ARG` & jump offset convergence, type- and float-sign-
+/// exact constant deduplication, abstract stack-depth calculation, PEP 626
+/// `co_linetable` encoding, CPython 3.12 `co_exceptiontable` encoding, and
+/// final `T_CODE` construction via `code_new`.
+namespace bpython
+
+pub const NO_EXC: i32 = -1
+pub const NO_LABEL: u32 = 0xFFFF_FFFF
+
+pub fn span_none() -> Span {
+    Span { lineno: 0, col: 0, end_lineno: 0, end_col: 0 }
+}
+
+pub struct Ins {
+    pub op: u64
+    pub arg: u64
+    pub has_target: bool
+    pub target: u32
+    pub span: Span
+    pub exc_id: i32
+}
+
+pub struct ExcRegion {
+    pub target: u32
+    pub start_ins: u64
+    pub depth_delta: i64
+    pub lasti: bool
+}
+
+pub struct Emitter {
+    pub insns: Vec<Ins>
+    pub labels: Vec<i64>
+    pub exc_regions: Vec<ExcRegion>
+    pub exc_stack: Vec<i32>
+    pub consts: Vec<Val>
+    pub names: Vec<Val>
+    pub firstlineno: u64
+    pub argcount: u64
+    pub posonly: u64
+    pub kwonly: u64
+    pub flags: u64
+    pub lpnames: Vec<str>
+    pub lpkinds: Vec<u8>
+    pub filename: str
+    pub name: str
+    pub qualname: str
+}
+
+pub fn emitter_new(filename: str, name: str, qualname: str,
+    firstlineno: u64, argcount: u64, posonly: u64, kwonly: u64,
+    flags: u64, lpnames: [str], lpkinds: [u8]) -> Emitter {
+    let lpn: Vec<str> = Vec.with_capacity(lpnames.len())
+    for s in lpnames { lpn.push(s.clone()) }
+    let lpk: Vec<u8> = Vec.with_capacity(lpkinds.len())
+    for k in lpkinds { lpk.push(k) }
+    Emitter {
+        insns: [],
+        labels: [],
+        exc_regions: [],
+        exc_stack: [],
+        consts: [],
+        names: [],
+        firstlineno: if firstlineno == 0 { 1 } else { firstlineno },
+        argcount,
+        posonly,
+        kwonly,
+        flags,
+        lpnames: move lpn,
+        lpkinds: move lpk,
+        filename: filename.clone(),
+        name: name.clone(),
+        qualname: qualname.clone(),
+    }
+}
+
+/// Releases owned Python values held in `consts` and `names`.
+pub fn emitter_free(w: World, mut t: Thread, mut em: Emitter)
+    needs { Sys } {
+    for v in em.consts { decref(w, mut t, v) }
+    for v in em.names { decref(w, mut t, v) }
+    em.consts.truncate(0)
+    em.names.truncate(0)
+}
+
+// ---- labels & exception regions ----------------------------------------
+
+pub fn emit_new_label(mut em: Emitter) -> u32 {
+    let id = em.labels.len().to_u32()
+    em.labels.push(-1)
+    id
+}
+
+pub fn emit_label(mut em: Emitter, lbl: u32) {
+    em.labels[lbl.to_u64()] = em.insns.len().to_i64()
+}
+
+pub fn emit_exc_push(mut em: Emitter, target: u32, depth_delta: i64,
+    lasti: bool) -> i32 {
+    let id = em.exc_regions.len().to_i32()
+    em.exc_regions.push(ExcRegion {
+        target,
+        start_ins: em.insns.len(),
+        depth_delta,
+        lasti,
+    })
+    em.exc_stack.push(id)
+    id
+}
+
+pub fn emit_exc_pop(mut em: Emitter) -> i32 {
+    let n = em.exc_stack.len()
+    if n == 0 { return NO_EXC }
+    let top = em.exc_stack[n - 1]
+    em.exc_stack.truncate(n - 1)
+    top
+}
+
+pub fn emit_exc_restore(mut em: Emitter, id: i32) {
+    em.exc_stack.push(id)
+}
+
+fn cur_exc(em: Emitter) -> i32 {
+    let n = em.exc_stack.len()
+    if n == 0 { NO_EXC } else { em.exc_stack[n - 1] }
+}
+
+// ---- emitting instructions ---------------------------------------------
+
+pub fn emit_op(mut em: Emitter, op: u64, arg: u64, sp: Span) {
+    let exc_id = cur_exc(em)
+    em.insns.push(Ins {
+        op,
+        arg,
+        has_target: false,
+        target: NO_LABEL,
+        span: sp,
+        exc_id,
+    })
+}
+
+pub fn emit_jump(mut em: Emitter, op: u64, target: u32, sp: Span) {
+    let exc_id = cur_exc(em)
+    em.insns.push(Ins {
+        op,
+        arg: 0,
+        has_target: true,
+        target,
+        span: sp,
+        exc_id,
+    })
+}
+
+// ---- constant & name pools ---------------------------------------------
+
+/// Exact constant-pool equality preserving type and float sign:
+/// `1` != `True` != `1.0`, `-0.0` != `+0.0`, NaNs never merge, tuples
+/// compare recursively element-by-element.
+pub fn const_key_eq(w: World, a: Val, b: Val) -> bool {
+    let ta = type_of(w, a)
+    let tb = type_of(w, b)
+    if ta != tb { return false }
+    if ta == T_NONE || ta == T_ELLIPSIS || ta == T_BOOL {
+        return a.bits == b.bits
+    }
+    if ta == T_INT {
+        if a.is_int() && b.is_int() { return a.bits == b.bits }
+        return big_cmp(int_big(w, a), int_big(w, b)) == 0
+    }
+    if ta == T_FLOAT {
+        let fa = float_val(w, a)
+        let fb = float_val(w, b)
+        if fa.is_nan() || fb.is_nan() { return a.bits == b.bits }
+        return fa.to_bits() == fb.to_bits()
+    }
+    if ta == T_COMPLEX {
+        let (ar, ai) = complex_parts(w, a)
+        let (br, bi) = complex_parts(w, b)
+        if ar.is_nan() || ai.is_nan() || br.is_nan() || bi.is_nan() {
+            return a.bits == b.bits
+        }
+        return ar.to_bits() == br.to_bits() && ai.to_bits() == bi.to_bits()
+    }
+    if ta == T_STR {
+        return str_eq(w, a.bits, b.bits)
+    }
+    if ta == T_BYTES {
+        return bytes_eq(w, a.bits, b.bits)
+    }
+    if ta == T_TUPLE {
+        let la = tuple_len(w, a.bits)
+        if la != tuple_len(w, b.bits) { return false }
+        for i in 0..la {
+            if !const_key_eq(w, tuple_get(w, a.bits, i),
+                tuple_get(w, b.bits, i)) {
+                return false
+            }
+        }
+        return true
+    }
+    a.bits == b.bits
+}
+
+/// Adds `val` (consuming an owned reference) to the constant pool,
+/// deduplicating when `dedup` is true. Returns its index.
+pub fn emit_add_const(w: World, mut t: Thread, mut em: Emitter, val: Val,
+    dedup: bool) -> u64 needs { Sys } {
+    if dedup {
+        for i in 0..em.consts.len() {
+            if const_key_eq(w, em.consts[i], val) {
+                decref(w, mut t, val)
+                return i
+            }
+        }
+    }
+    let idx = em.consts.len()
+    em.consts.push(val)
+    idx
+}
+
+/// Adds an interned identifier to `co_names` (deduplicated) and returns
+/// its index.
+pub fn emit_add_name(w: World, mut t: Thread, mut em: Emitter,
+    name: str) -> u64 needs { Sys } {
+    let s = intern_new(w, mut t, name)
+    for i in 0..em.names.len() {
+        if em.names[i].bits == s.bits || str_eq(w, em.names[i].bits, s.bits) {
+            decref(w, mut t, s)
+            return i
+        }
+    }
+    let idx = em.names.len()
+    em.names.push(s)
+    idx
+}
+
+// ---- stack effect & depth analysis -------------------------------------
+
+fn popcount4(x: u64) -> i64 {
+    let n: i64 = 0
+    if (x & 1) != 0 { n += 1 }
+    if (x & 2) != 0 { n += 1 }
+    if (x & 4) != 0 { n += 1 }
+    if (x & 8) != 0 { n += 1 }
+    n
+}
+
+fn op_stack_effect(op: u64, arg: u64, jump: bool) -> i64 {
+    match op {
+        OP_NOP | OP_CACHE | OP_RESUME | OP_EXTENDED_ARG | OP_KW_NAMES
+            | OP_SETUP_ANNOTATIONS | OP_MAKE_CELL | OP_COPY_FREE_VARS
+            | OP_JUMP_FORWARD | OP_JUMP_BACKWARD
+            | OP_JUMP_BACKWARD_NO_INTERRUPT => 0,
+        OP_LOAD_CONST | OP_LOAD_FAST | OP_LOAD_FAST_CHECK
+            | OP_LOAD_FAST_AND_CLEAR | OP_LOAD_NAME | OP_LOAD_DEREF
+            | OP_LOAD_CLOSURE | OP_LOAD_LOCALS | OP_LOAD_BUILD_CLASS
+            | OP_LOAD_ASSERTION_ERROR | OP_PUSH_NULL | OP_COPY
+            | OP_GET_LEN | OP_MATCH_MAPPING | OP_MATCH_SEQUENCE
+            | OP_MATCH_KEYS | OP_PUSH_EXC_INFO | OP_WITH_EXCEPT_START
+            | OP_GET_ANEXT | OP_IMPORT_FROM | OP_RETURN_GENERATOR => 1,
+        OP_LOAD_GLOBAL => if (arg & 1) != 0 { 2 } else { 1 },
+        OP_LOAD_ATTR => if (arg & 1) != 0 { 1 } else { 0 },
+        OP_LOAD_SUPER_ATTR => if (arg & 1) != 0 { -1 } else { -2 },
+        OP_POP_TOP | OP_STORE_FAST | OP_STORE_NAME | OP_STORE_GLOBAL
+            | OP_STORE_DEREF | OP_POP_EXCEPT | OP_POP_JUMP_IF_FALSE
+            | OP_POP_JUMP_IF_TRUE | OP_POP_JUMP_IF_NONE
+            | OP_POP_JUMP_IF_NOT_NONE | OP_RETURN_VALUE | OP_BINARY_OP
+            | OP_COMPARE_OP | OP_IS_OP | OP_CONTAINS_OP | OP_BINARY_SUBSCR
+            | OP_DELETE_ATTR | OP_LIST_APPEND | OP_SET_ADD
+            | OP_LIST_EXTEND | OP_SET_UPDATE | OP_DICT_UPDATE
+            | OP_DICT_MERGE | OP_END_SEND | OP_IMPORT_NAME
+            | OP_CALL_INTRINSIC_2 | OP_CLEANUP_THROW | OP_RERAISE => -1,
+        OP_RETURN_CONST | OP_DELETE_FAST | OP_DELETE_NAME
+            | OP_DELETE_GLOBAL | OP_DELETE_DEREF | OP_UNARY_NEGATIVE
+            | OP_UNARY_NOT | OP_UNARY_INVERT | OP_GET_ITER
+            | OP_GET_YIELD_FROM_ITER | OP_GET_AWAITABLE | OP_GET_AITER
+            | OP_LOAD_FROM_DICT_OR_GLOBALS | OP_LOAD_FROM_DICT_OR_DEREF
+            | OP_SWAP | OP_YIELD_VALUE | OP_CHECK_EXC_MATCH
+            | OP_CHECK_EG_MATCH | OP_CALL_INTRINSIC_1 | OP_SEND => 0,
+        OP_STORE_ATTR | OP_DELETE_SUBSCR | OP_BINARY_SLICE | OP_MAP_ADD
+            | OP_END_FOR | OP_END_ASYNC_FOR | OP_MATCH_CLASS => -2,
+        OP_STORE_SUBSCR => -3,
+        OP_STORE_SLICE => -4,
+        OP_BEFORE_WITH | OP_BEFORE_ASYNC_WITH => 1,
+        OP_FOR_ITER => if jump { -1 } else { 1 },
+        OP_RAISE_VARARGS => 0 - arg.to_i64(),
+        OP_BUILD_TUPLE | OP_BUILD_LIST | OP_BUILD_SET
+            | OP_BUILD_STRING => 1 - arg.to_i64(),
+        OP_BUILD_MAP => 1 - 2 * arg.to_i64(),
+        OP_BUILD_CONST_KEY_MAP => 0 - arg.to_i64(),
+        OP_BUILD_SLICE => if arg == 3 { -2 } else { -1 },
+        OP_UNPACK_SEQUENCE => arg.to_i64() - 1,
+        OP_UNPACK_EX => ((arg & 0xFF) + (arg >> 8)).to_i64(),
+        OP_FORMAT_VALUE => if (arg & 4) != 0 { -1 } else { 0 },
+        OP_CALL => 0 - (arg.to_i64() + 1),
+        OP_CALL_FUNCTION_EX => if (arg & 1) != 0 { -3 } else { -2 },
+        OP_MAKE_FUNCTION => 0 - popcount4(arg & 0xF),
+        _ => 0,
+    }
+}
+
+fn op_terminates(op: u64) -> bool {
+    op == OP_RETURN_VALUE || op == OP_RETURN_CONST
+        || op == OP_JUMP_FORWARD || op == OP_JUMP_BACKWARD
+        || op == OP_JUMP_BACKWARD_NO_INTERRUPT
+        || op == OP_RAISE_VARARGS || op == OP_RERAISE
+}
+
+/// Computes `co_stacksize` and the resolved restore depth for each
+/// `ExcRegion` using a worklist pass over the instruction sequence.
+fn compute_stack_and_exc(em: Emitter) -> (u64, Vec<i64>) {
+    let n = em.insns.len()
+    let nr = em.exc_regions.len()
+    let exc_depths: Vec<i64> = Vec.with_capacity(nr)
+    for _ in 0..nr { exc_depths.push(-1) }
+    if n == 0 { return (2, exc_depths) }
+
+    let depth_in: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0..n { depth_in.push(-1) }
+
+    let wl: Vec<u64> = [0]
+    depth_in[0] = 0
+    let max_depth: i64 = 1
+
+    while wl.len() > 0 {
+        let last = wl.len() - 1
+        let idx = wl[last]
+        wl.truncate(last)
+        let d = depth_in[idx]
+        if d > max_depth { max_depth = d }
+        let ins = em.insns[idx]
+
+        // Record restore depth for any exception region starting at `idx`.
+        for r in 0..nr {
+            if em.exc_regions[r].start_ins == idx && exc_depths[r] < 0 {
+                let rd = d + em.exc_regions[r].depth_delta
+                exc_depths[r] = if rd < 0 { 0 } else { rd }
+            }
+        }
+
+        // Propagate into active exception handler if covering `idx`.
+        if ins.exc_id >= 0 {
+            let rid = ins.exc_id.to_u64()
+            let rd = exc_depths[rid]
+            if rd < 0 {
+                let s = em.exc_regions[rid].start_ins
+                let base = if s < n && depth_in[s] >= 0 {
+                    depth_in[s]
+                } else {
+                    d
+                }
+                let calc = base + em.exc_regions[rid].depth_delta
+                rd = if calc < 0 { 0 } else { calc }
+                exc_depths[rid] = rd
+            }
+            let hdepth = rd + (if em.exc_regions[rid].lasti { 2 } else { 1 })
+            if hdepth > max_depth { max_depth = hdepth }
+            let hpos = em.labels[em.exc_regions[rid].target.to_u64()]
+            if hpos >= 0 && hpos.to_u64() < n {
+                let hi = hpos.to_u64()
+                if depth_in[hi] < 0 {
+                    depth_in[hi] = hdepth
+                    wl.push(hi)
+                }
+            }
+        }
+
+        // Jump target edge.
+        if ins.has_target && ins.target != NO_LABEL {
+            let tpos = em.labels[ins.target.to_u64()]
+            if tpos >= 0 && tpos.to_u64() < n {
+                let ti = tpos.to_u64()
+                let eff_j = op_stack_effect(ins.op, ins.arg, true)
+                let jd = d + eff_j
+                if jd > max_depth { max_depth = jd }
+                let nd = if jd < 0 { 0 } else { jd }
+                if depth_in[ti] < 0 {
+                    depth_in[ti] = nd
+                    wl.push(ti)
+                }
+            }
+        }
+
+        // Fall-through edge.
+        if !op_terminates(ins.op) && idx + 1 < n {
+            let eff = op_stack_effect(ins.op, ins.arg, false)
+            let nd_raw = d + eff
+            if nd_raw > max_depth { max_depth = nd_raw }
+            let nd = if nd_raw < 0 { 0 } else { nd_raw }
+            if depth_in[idx + 1] < 0 {
+                depth_in[idx + 1] = nd
+                wl.push(idx + 1)
+            }
+        }
+    }
+
+    // Small safety margin for transient pushes in VM helpers.
+    ((max_depth + 4).to_u64(), exc_depths)
+}
+
+// ---- multi-pass EXTENDED_ARG and jump resolution -----------------------
+
+fn ext_bytes_for(arg: u64) -> u64 {
+    if arg <= 0xFF { return 0 }
+    if arg <= 0xFFFF { return 1 }
+    if arg <= 0xFF_FFFF { return 2 }
+    3
+}
+
+fn resolve_layout(mut em: Emitter) -> (Vec<u64>, Vec<u64>, u64) {
+    let n = em.insns.len()
+    let exts: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        if em.insns[i].has_target {
+            exts.push(0)
+        } else {
+            exts.push(ext_bytes_for(em.insns[i].arg))
+        }
+    }
+    let ins_cu: Vec<u64> = Vec.with_capacity(n + 1)
+    for _ in 0..n + 1 { ins_cu.push(0) }
+
+    // First convert any forward jump pointing backwards into JUMP_BACKWARD.
+    for i in 0..n {
+        if em.insns[i].has_target && em.insns[i].op == OP_JUMP_FORWARD {
+            let tpos = em.labels[em.insns[i].target.to_u64()]
+            if tpos >= 0 && tpos.to_u64() <= i {
+                em.insns[i].op = OP_JUMP_BACKWARD
+            }
+        }
+    }
+
+    let total_cu: u64 = 0
+    loop {
+        let cu: u64 = 0
+        for i in 0..n {
+            ins_cu[i] = cu
+            cu += exts[i] + 1 + op_caches(em.insns[i].op)
+        }
+        ins_cu[n] = cu
+        total_cu = cu
+
+        let grew = false
+        for i in 0..n {
+            if !em.insns[i].has_target { continue }
+            let tpos = em.labels[em.insns[i].target.to_u64()]
+            let tcu = if tpos < 0 || tpos.to_u64() >= n {
+                total_cu
+            } else {
+                ins_cu[tpos.to_u64()]
+            }
+            let op = em.insns[i].op
+            let after_op = ins_cu[i] + exts[i] + 1
+            let after_cache = after_op + op_caches(op)
+            let new_arg: u64 = if op == OP_JUMP_BACKWARD
+                || op == OP_JUMP_BACKWARD_NO_INTERRUPT {
+                if after_op >= tcu { after_op - tcu } else { 0 }
+            } else if op == OP_FOR_ITER || op == OP_SEND {
+                if tcu >= after_cache { tcu - after_cache } else { 0 }
+            } else {
+                if tcu >= after_op { tcu - after_op } else { 0 }
+            }
+            em.insns[i].arg = new_arg
+            let need = ext_bytes_for(new_arg)
+            if need > exts[i] {
+                exts[i] = need
+                grew = true
+            }
+        }
+        if !grew { break }
+    }
+    (ins_cu, exts, total_cu)
+}
+
+fn encode_bytecode(em: Emitter, exts: [u64], total_cu: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(total_cu * 2)
+    for i in 0..em.insns.len() {
+        let ins = em.insns[i]
+        let e = exts[i]
+        let arg = ins.arg
+        if e >= 3 {
+            out.push(OP_EXTENDED_ARG.to_u8())
+            out.push(((arg >> 24) & 0xFF).to_u8())
+        }
+        if e >= 2 {
+            out.push(OP_EXTENDED_ARG.to_u8())
+            out.push(((arg >> 16) & 0xFF).to_u8())
+        }
+        if e >= 1 {
+            out.push(OP_EXTENDED_ARG.to_u8())
+            out.push(((arg >> 8) & 0xFF).to_u8())
+        }
+        out.push(ins.op.to_u8())
+        out.push((arg & 0xFF).to_u8())
+        for _ in 0..op_caches(ins.op) {
+            out.push(OP_CACHE.to_u8())
+            out.push(0u8)
+        }
+    }
+    out
+}
+
+// ---- PEP 626 co_linetable encoder --------------------------------------
+
+fn write_loc_varint(mut out: Vec<u8>, val: u64) {
+    let v = val
+    while v >= 64 {
+        out.push(((v & 63) | 64).to_u8())
+        v >>= 6
+    }
+    out.push((v & 63).to_u8())
+}
+
+fn write_loc_svarint(mut out: Vec<u8>, val: i64) {
+    let u: u64 = if val < 0 {
+        ((0 - val).to_u64() << 1) | 1
+    } else {
+        val.to_u64() << 1
+    }
+    write_loc_varint(mut out, u)
+}
+
+fn write_loc_chunk(mut out: Vec<u8>, sp: Span, units: u64,
+    mut cur_line: i64) {
+    let u = units - 1
+    if sp.lineno == 0 {
+        out.push((0x80 | (15 << 3) | u).to_u8())
+        return
+    }
+    let line = sp.lineno.to_i64()
+    let end_line = if sp.end_lineno >= sp.lineno {
+        sp.end_lineno.to_i64()
+    } else {
+        line
+    }
+    let dl = line - cur_line
+    let col = sp.col.to_i64()
+    let ecol = sp.end_col.to_i64()
+    if end_line == line && dl == 0 && col < 80 && ecol >= col
+        && ecol - col < 16 {
+        let group = (col >> 3).to_u64()
+        let low = (col & 7).to_u64()
+        out.push((0x80 | (group << 3) | u).to_u8())
+        out.push(((low << 4) | (ecol - col).to_u64()).to_u8())
+        return
+    }
+    if end_line == line && dl >= 0 && dl < 3 && col < 128 && ecol < 128 {
+        let kind = (10 + dl).to_u64()
+        out.push((0x80 | (kind << 3) | u).to_u8())
+        out.push(col.to_u8())
+        out.push(ecol.to_u8())
+        cur_line = line
+        return
+    }
+    out.push((0x80 | (14 << 3) | u).to_u8())
+    write_loc_svarint(mut out, dl)
+    write_loc_varint(mut out, (end_line - line).to_u64())
+    write_loc_varint(mut out, (col + 1).to_u64())
+    write_loc_varint(mut out, (ecol + 1).to_u64())
+    cur_line = line
+}
+
+fn same_span(a: Span, b: Span) -> bool {
+    a.lineno == b.lineno && a.end_lineno == b.end_lineno
+        && a.col == b.col && a.end_col == b.end_col
+}
+
+fn encode_linetable(em: Emitter, ins_cu: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = em.insns.len()
+    if n == 0 { return out }
+    let cur_line = em.firstlineno.to_i64()
+    let i: u64 = 0
+    while i < n {
+        let sp = em.insns[i].span
+        let start_cu = ins_cu[i]
+        let j = i + 1
+        while j < n && same_span(sp, em.insns[j].span) { j += 1 }
+        let rem = ins_cu[j] - start_cu
+        while rem > 0 {
+            let chunk = if rem > 8 { 8u64 } else { rem }
+            write_loc_chunk(mut out, sp, chunk, mut cur_line)
+            rem -= chunk
+        }
+        i = j
+    }
+    out
+}
+
+// ---- CPython 3.12 co_exceptiontable encoder ----------------------------
+
+fn write_exc_varint(mut out: Vec<u8>, val: u64, msb_in: u64) {
+    let msb = msb_in
+    if val >= (1 << 24) {
+        out.push((((val >> 24) & 63) | 64 | msb).to_u8())
+        msb = 0
+    }
+    if val >= (1 << 18) {
+        out.push((((val >> 18) & 63) | 64 | msb).to_u8())
+        msb = 0
+    }
+    if val >= (1 << 12) {
+        out.push((((val >> 12) & 63) | 64 | msb).to_u8())
+        msb = 0
+    }
+    if val >= (1 << 6) {
+        out.push((((val >> 6) & 63) | 64 | msb).to_u8())
+        msb = 0
+    }
+    out.push(((val & 63) | msb).to_u8())
+}
+
+fn encode_exctable(em: Emitter, ins_cu: [u64], exc_depths: [i64],
+    total_cu: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = em.insns.len()
+    let i: u64 = 0
+    while i < n {
+        let eid = em.insns[i].exc_id
+        if eid < 0 {
+            i += 1
+            continue
+        }
+        let j = i + 1
+        while j < n && em.insns[j].exc_id == eid { j += 1 }
+        let start = ins_cu[i]
+        let end = ins_cu[j]
+        if end > start {
+            let reg = em.exc_regions[eid.to_u64()]
+            let tpos = em.labels[reg.target.to_u64()]
+            let target = if tpos < 0 || tpos.to_u64() >= n {
+                total_cu
+            } else {
+                ins_cu[tpos.to_u64()]
+            }
+            let d = exc_depths[eid.to_u64()]
+            let depth: u64 = if d < 0 { 0 } else { d.to_u64() }
+            let dl = (depth << 1) | (if reg.lasti { 1u64 } else { 0u64 })
+            write_exc_varint(mut out, start, 128)
+            write_exc_varint(mut out, end - start, 0)
+            write_exc_varint(mut out, target, 0)
+            write_exc_varint(mut out, dl, 0)
+        }
+        i = j
+    }
+    out
+}
+
+// ---- final assembly into T_CODE ----------------------------------------
+
+/// Resolves labels, extended args, stacksize, linetable, and exception table,
+/// and builds the final `T_CODE` object. Releases all temporary owned refs
+/// held by `em`.
+pub fn emitter_assemble(w: World, mut t: Thread, mut em: Emitter) -> Val
+    needs { Sys } {
+    let (stacksize, exc_depths) = compute_stack_and_exc(em)
+    let (ins_cu, exts, total_cu) = resolve_layout(mut em)
+    let bc_vec = encode_bytecode(em, exts, total_cu)
+    let lt_vec = encode_linetable(em, ins_cu)
+    let et_vec = encode_exctable(em, ins_cu, exc_depths, total_cu)
+
+    let code_v = bytes_new(w, mut t, bc_vec)
+    defer decref(w, mut t, code_v)
+    let lt_v = bytes_new(w, mut t, lt_vec)
+    defer decref(w, mut t, lt_v)
+    let et_v = bytes_new(w, mut t, et_vec)
+    defer decref(w, mut t, et_v)
+
+    let consts_a = tuple_alloc(w, mut t, em.consts.len())
+    for i in 0..em.consts.len() {
+        tuple_put(w, consts_a, i, newref(w, t, em.consts[i]))
+    }
+    let consts_v = ptr(consts_a)
+    defer decref(w, mut t, consts_v)
+
+    let names_a = tuple_alloc(w, mut t, em.names.len())
+    for i in 0..em.names.len() {
+        tuple_put(w, names_a, i, newref(w, t, em.names[i]))
+    }
+    let names_v = ptr(names_a)
+    defer decref(w, mut t, names_v)
+
+    let lpn_a = tuple_alloc(w, mut t, em.lpnames.len())
+    for i in 0..em.lpnames.len() {
+        let s = intern_new(w, mut t, em.lpnames[i])
+        tuple_put(w, lpn_a, i, s)
+    }
+    let lpn_v = ptr(lpn_a)
+    defer decref(w, mut t, lpn_v)
+
+    let lpk_v = bytes_new(w, mut t, em.lpkinds)
+    defer decref(w, mut t, lpk_v)
+
+    let file_v = str_new(w, mut t, em.filename)
+    defer decref(w, mut t, file_v)
+    let name_v = intern_new(w, mut t, em.name)
+    defer decref(w, mut t, name_v)
+    let qual_v = intern_new(w, mut t, em.qualname)
+    defer decref(w, mut t, qual_v)
+
+    emitter_free(w, mut t, mut em)
+
+    code_new(w, mut t, CodeInit {
+        argcount: em.argcount,
+        posonly: em.posonly,
+        kwonly: em.kwonly,
+        stacksize,
+        flags: em.flags,
+        firstlineno: em.firstlineno,
+        code: code_v,
+        consts: consts_v,
+        names: names_v,
+        lpnames: lpn_v,
+        lpkinds: lpk_v,
+        filename: file_v,
+        name: name_v,
+        qualname: qual_v,
+        linetable: lt_v,
+        exctable: et_v,
+    })
+}
