@@ -1,0 +1,1172 @@
+/// Stateful and combinatoric tools of `itertools`: groupby/_grouper,
+/// tee/_tee/_tee_dataobject, product, permutations, combinations, and
+/// combinations_with_replacement.
+namespace bpython
+
+// ---- layouts -----------------------------------------------------------
+
+pub const GB_IT: u64 = 3
+pub const GB_KEYFUNC: u64 = 4
+pub const GB_TGTKEY: u64 = 5
+pub const GB_CURRKEY: u64 = 6
+pub const GB_CURRVAL: u64 = 7
+pub const GB_CURRGRP: u64 = 8      // borrowed address of active _grouper
+pub const GB_WORDS: u64 = 9
+
+pub const GRP_PARENT: u64 = 3
+pub const GRP_TGTKEY: u64 = 4
+pub const GRP_WORDS: u64 = 5
+
+pub const LINKCELLS: u64 = 57
+
+pub const TDO_IT: u64 = 3
+pub const TDO_NUMREAD: u64 = 4
+pub const TDO_RUNNING: u64 = 5
+pub const TDO_NEXT: u64 = 6
+pub const TDO_VALS: u64 = 7
+pub const TDO_WORDS: u64 = 64       // 7 + LINKCELLS
+
+pub const TEE_DATA: u64 = 3
+pub const TEE_INDEX: u64 = 4
+pub const TEE_WORDS: u64 = 5
+
+pub const PROD_POOLS: u64 = 3
+pub const PROD_INDICES: u64 = 4
+pub const PROD_STARTED: u64 = 5
+pub const PROD_STOPPED: u64 = 6
+pub const PROD_WORDS: u64 = 7
+
+pub const COMB_POOL: u64 = 3
+pub const COMB_INDICES: u64 = 4
+pub const COMB_R: u64 = 5
+pub const COMB_STARTED: u64 = 6
+pub const COMB_STOPPED: u64 = 7
+pub const COMB_WORDS: u64 = 8
+
+pub const PERM_POOL: u64 = 3
+pub const PERM_INDICES: u64 = 4
+pub const PERM_CYCLES: u64 = 5
+pub const PERM_R: u64 = 6
+pub const PERM_STARTED: u64 = 7
+pub const PERM_STOPPED: u64 = 8
+pub const PERM_WORDS: u64 = 9
+
+// ---- groupby and _grouper ----------------------------------------------
+
+// @slot T_GROUPBY.tp_new
+pub fn groupby_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_ITERABLE, S_KEY]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "groupby", names, 0, 2, 1, mut out)?
+    let keyfunc = if out[1].bits == 0 { NONE } else { out[1] }
+    let it = obj_iter(w, mut t, out[0])?
+    let a = type_alloc(w, mut t, tv.bits, 0)
+    stv(w, a + GB_IT, it)
+    stv(w, a + GB_KEYFUNC, newref(w, t, keyfunc))
+    ptr(a)
+}
+
+// @slot T_GROUPBY.tp_dealloc
+pub fn groupby_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    decref(w, mut t, ldv(w, a + GB_IT))
+    decref(w, mut t, ldv(w, a + GB_KEYFUNC))
+    decref(w, mut t, ldv(w, a + GB_TGTKEY))
+    decref(w, mut t, ldv(w, a + GB_CURRKEY))
+    decref(w, mut t, ldv(w, a + GB_CURRVAL))
+    obj_free(w, mut t, a)
+}
+
+// @slot T_GROUPBY.tp_traverse
+pub fn groupby_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + GB_IT))
+    out.push(ld(w, a + GB_KEYFUNC))
+    out.push(ld(w, a + GB_TGTKEY))
+    out.push(ld(w, a + GB_CURRKEY))
+    out.push(ld(w, a + GB_CURRVAL))
+}
+
+// @slot T_GROUPBY.tp_clear
+pub fn groupby_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    st(w, a + GB_CURRGRP, 0)
+    clear_slot(w, mut t, a + GB_IT)
+    clear_slot(w, mut t, a + GB_KEYFUNC)
+    clear_slot(w, mut t, a + GB_TGTKEY)
+    clear_slot(w, mut t, a + GB_CURRKEY)
+    clear_slot(w, mut t, a + GB_CURRVAL)
+}
+
+/// Advances the underlying iterator by one element and computes its key.
+/// Returns false on exhaustion.
+fn groupby_step(w: World, mut t: Thread, a: u64) -> bool
+    needs { Sys } fails { PyErr } {
+    let it = ldv(w, a + GB_IT)
+    if it.bits == 0 { return false }
+    incref(w, t, it)
+    let newval = try { iter_next(w, mut t, it)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, it)
+            fail PyErr {}
+        }
+    }
+    decref(w, mut t, it)
+    if newval.bits == 0 { return false }
+    let kf = ldv(w, a + GB_KEYFUNC)
+    let newkey = if kf.bits == NONE.bits {
+        newref(w, t, newval)
+    } else {
+        incref(w, t, kf)
+        let k = try { call1(w, mut t, kf, newval)? } catch {
+            PyErr { .. } => {
+                decref(w, mut t, kf)
+                decref(w, mut t, newval)
+                fail PyErr {}
+            }
+        }
+        decref(w, mut t, kf)
+        k
+    }
+    let oldval = ldv(w, a + GB_CURRVAL)
+    stv(w, a + GB_CURRVAL, newval)
+    set_slot(w, mut t, a + GB_CURRKEY, newkey)
+    decref(w, mut t, oldval)
+    true
+}
+
+fn grouper_create(w: World, mut t: Thread, parent: u64, tgtkey: Val) -> Val
+    needs { Sys } {
+    let a = type_alloc(w, mut t, T_GROUPER, 0)
+    stv(w, a + GRP_PARENT, newref(w, t, ptr(parent)))
+    stv(w, a + GRP_TGTKEY, newref(w, t, tgtkey))
+    st(w, parent + GB_CURRGRP, a)
+    ptr(a)
+}
+
+// @slot T_GROUPBY.tp_iternext
+pub fn groupby_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = it.bits
+    st(w, a + GB_CURRGRP, 0)
+    loop {
+        let ck = ldv(w, a + GB_CURRKEY)
+        let tk = ldv(w, a + GB_TGTKEY)
+        if ck.bits != 0 {
+            if tk.bits == 0 { break }
+            incref(w, t, tk)
+            incref(w, t, ck)
+            let eq = try { obj_eq(w, mut t, tk, ck)? } catch {
+                PyErr { .. } => {
+                    decref(w, mut t, ck)
+                    decref(w, mut t, tk)
+                    fail PyErr {}
+                }
+            }
+            decref(w, mut t, ck)
+            decref(w, mut t, tk)
+            if !eq { break }
+        }
+        if !groupby_step(w, mut t, a)? { return NULL }
+    }
+    let ck = ldv(w, a + GB_CURRKEY)
+    set_slot(w, mut t, a + GB_TGTKEY, newref(w, t, ck))
+    let grp = grouper_create(w, mut t, a, ck)
+    defer decref(w, mut t, grp)
+    tuple2(w, mut t, ck, grp)
+}
+
+// @meth0 T_GROUPBY.__reduce__
+pub fn groupby_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    it_warn_pickle(w, mut t)?
+    let a = slf.bits
+    let tp = ptr(obj_type(w, a))
+    let args = tuple2(w, mut t, ldv(w, a + GB_IT), ldv(w, a + GB_KEYFUNC))
+    defer decref(w, mut t, args)
+    let tk = ldv(w, a + GB_TGTKEY)
+    let ck = ldv(w, a + GB_CURRKEY)
+    let cv = ldv(w, a + GB_CURRVAL)
+    if tk.bits != 0 && ck.bits != 0 && cv.bits != 0 {
+        let st_t = tuple3(w, mut t, ck, cv, tk)
+        defer decref(w, mut t, st_t)
+        return tuple3(w, mut t, tp, args, st_t)
+    }
+    tuple2(w, mut t, tp, args)
+}
+
+// @meth1 T_GROUPBY.__setstate__
+pub fn groupby_setstate(w: World, mut t: Thread, slf: Val, state: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    it_warn_pickle(w, mut t)?
+    let _ = it_tuple_arity(w, mut t, state, 3, 3)?
+    let a = slf.bits
+    set_slot(w, mut t, a + GB_CURRKEY,
+        newref(w, t, tuple_get(w, state.bits, 0)))
+    set_slot(w, mut t, a + GB_CURRVAL,
+        newref(w, t, tuple_get(w, state.bits, 1)))
+    set_slot(w, mut t, a + GB_TGTKEY,
+        newref(w, t, tuple_get(w, state.bits, 2)))
+    NONE
+}
+
+// @slot T_GROUPER.tp_new
+pub fn grouper_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let tp = tv.bits
+    it_no_kw(w, mut t, tp, T_GROUPER, args, "_grouper")?
+    seq_positional(w, mut t, args, "_grouper", 2, 2)?
+    let parent = arg(w, args, 0)
+    if !is_instance_plain(w, parent, T_GROUPBY) {
+        fail bad_arg(w, mut t, "_grouper", "argument 1",
+            "itertools.groupby", parent)
+    }
+    grouper_create(w, mut t, parent.bits, arg(w, args, 1))
+}
+
+// @slot T_GROUPER.tp_dealloc
+pub fn grouper_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    let parent = ldv(w, a + GRP_PARENT)
+    if parent.bits != 0 && ld(w, parent.bits + GB_CURRGRP) == a {
+        st(w, parent.bits + GB_CURRGRP, 0)
+    }
+    decref(w, mut t, parent)
+    decref(w, mut t, ldv(w, a + GRP_TGTKEY))
+    obj_free(w, mut t, a)
+}
+
+// @slot T_GROUPER.tp_traverse
+pub fn grouper_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + GRP_PARENT))
+    out.push(ld(w, a + GRP_TGTKEY))
+}
+
+// @slot T_GROUPER.tp_clear
+pub fn grouper_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let parent = ldv(w, a + GRP_PARENT)
+    if parent.bits != 0 && ld(w, parent.bits + GB_CURRGRP) == a {
+        st(w, parent.bits + GB_CURRGRP, 0)
+    }
+    clear_slot(w, mut t, a + GRP_PARENT)
+    clear_slot(w, mut t, a + GRP_TGTKEY)
+}
+
+// @slot T_GROUPER.tp_iternext
+pub fn grouper_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = it.bits
+    let parent = ldv(w, a + GRP_PARENT)
+    if parent.bits == 0 { return NULL }
+    let gbo = parent.bits
+    if ld(w, gbo + GB_CURRGRP) != a { return NULL }
+    if ld(w, gbo + GB_CURRVAL) == 0 {
+        if !groupby_step(w, mut t, gbo)? { return NULL }
+    }
+    let ck = ldv(w, gbo + GB_CURRKEY)
+    let tk = ldv(w, a + GRP_TGTKEY)
+    if ck.bits == 0 { return NULL }
+    incref(w, t, tk)
+    incref(w, t, ck)
+    let eq = try { obj_eq(w, mut t, tk, ck)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, ck)
+            decref(w, mut t, tk)
+            fail PyErr {}
+        }
+    }
+    decref(w, mut t, ck)
+    decref(w, mut t, tk)
+    if !eq { return NULL }
+    let r = ldv(w, gbo + GB_CURRVAL)
+    stv(w, gbo + GB_CURRVAL, NULL)
+    clear_slot(w, mut t, gbo + GB_CURRKEY)
+    r
+}
+
+// @meth0 T_GROUPER.__reduce__
+pub fn grouper_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    it_warn_pickle(w, mut t)?
+    let a = slf.bits
+    let parent = ldv(w, a + GRP_PARENT)
+    if parent.bits == 0 || ld(w, parent.bits + GB_CURRGRP) != a {
+        let bi_iter = dict_get_str(w, t, ld(w, G_BUILTINS), nm(w, S_ITER))
+        defer decref(w, mut t, bi_iter)
+        let empty = tuple1(w, mut t, tuple_empty(w))
+        defer decref(w, mut t, empty)
+        return tuple2(w, mut t, bi_iter, empty)
+    }
+    let tp = ptr(obj_type(w, a))
+    let args = tuple2(w, mut t, parent, ldv(w, a + GRP_TGTKEY))
+    defer decref(w, mut t, args)
+    tuple2(w, mut t, tp, args)
+}
+
+// ---- tee, _tee, _tee_dataobject ----------------------------------------
+
+fn tdo_new_internal(w: World, mut t: Thread, it: Val) -> Val needs { Sys } {
+    let a = type_alloc(w, mut t, T_TEE_DATA, 0)
+    stv(w, a + TDO_IT, newref(w, t, it))
+    ptr(a)
+}
+
+fn tdo_jumplink(w: World, mut t: Thread, tdo: u64) -> Val needs { Sys } {
+    let next = ldv(w, tdo + TDO_NEXT)
+    if next.bits == 0 {
+        next = tdo_new_internal(w, mut t, ldv(w, tdo + TDO_IT))
+        stv(w, tdo + TDO_NEXT, next)
+    }
+    newref(w, t, next)
+}
+
+fn tdo_getitem(w: World, mut t: Thread, tdo: u64, i: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if i < ld(w, tdo + TDO_NUMREAD) {
+        return newref(w, t, ldv(w, tdo + TDO_VALS + i))
+    }
+    if ld(w, tdo + TDO_RUNNING) != 0 {
+        fail runtime_error(w, mut t, "cannot re-enter the tee iterator")
+    }
+    let it = ldv(w, tdo + TDO_IT)
+    if it.bits == 0 { return NULL }
+    incref(w, t, it)
+    st(w, tdo + TDO_RUNNING, 1)
+    let val = try { iter_next(w, mut t, it)? } catch {
+        PyErr { .. } => {
+            st(w, tdo + TDO_RUNNING, 0)
+            decref(w, mut t, it)
+            fail PyErr {}
+        }
+    }
+    st(w, tdo + TDO_RUNNING, 0)
+    decref(w, mut t, it)
+    if val.bits == 0 { return NULL }
+    stv(w, tdo + TDO_VALS + i, val)
+    st(w, tdo + TDO_NUMREAD, i + 1)
+    newref(w, t, val)
+}
+
+/// Releases a chain of uniquely-referenced `_tee_dataobject` nodes
+/// iteratively to avoid deep recursion.
+fn tdo_safe_decref(w: World, mut t: Thread, obj: Val) needs { Sys } {
+    let cur = obj
+    while cur.bits != 0 && refcount(w, cur.bits) == 1 {
+        let next = ldv(w, cur.bits + TDO_NEXT)
+        stv(w, cur.bits + TDO_NEXT, NULL)
+        decref(w, mut t, cur)
+        cur = next
+    }
+    decref(w, mut t, cur)
+}
+
+// @slot T_TEE_DATA.tp_clear
+pub fn tdo_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + TDO_IT)
+    let n = ld(w, a + TDO_NUMREAD)
+    st(w, a + TDO_NUMREAD, 0)
+    for i in 0..n { clear_slot(w, mut t, a + TDO_VALS + i) }
+    let next = ldv(w, a + TDO_NEXT)
+    stv(w, a + TDO_NEXT, NULL)
+    tdo_safe_decref(w, mut t, next)
+}
+
+// @slot T_TEE_DATA.tp_dealloc
+pub fn tdo_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    tdo_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_TEE_DATA.tp_traverse
+pub fn tdo_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + TDO_IT))
+    for i in 0..ld(w, a + TDO_NUMREAD) { out.push(ld(w, a + TDO_VALS + i)) }
+    out.push(ld(w, a + TDO_NEXT))
+}
+
+// @slot T_TEE_DATA.tp_new
+pub fn tdo_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let tp = tv.bits
+    it_no_kw(w, mut t, tp, T_TEE_DATA, args, "teedataobject")?
+    seq_positional(w, mut t, args, "teedataobject", 3, 3)?
+    let it = arg(w, args, 0)
+    let values = arg(w, args, 1)
+    let next = arg(w, args, 2)
+    if !has_flag(w, values, TPF_LIST) {
+        fail bad_arg(w, mut t, "teedataobject", "argument 2", "list", values)
+    }
+    let len = list_len(w, values.bits)
+    if len > LINKCELLS {
+        fail value_error(w, mut t, "Invalid arguments")
+    }
+    if len == LINKCELLS {
+        if next.bits != NONE.bits && !is_exact(w, next, T_TEE_DATA) {
+            fail value_error(w, mut t, "Invalid arguments")
+        }
+    } else if next.bits != NONE.bits {
+        fail value_error(w, mut t, "Invalid arguments")
+    }
+    let tdo = tdo_new_internal(w, mut t, it)
+    for i in 0..len {
+        stv(w, tdo.bits + TDO_VALS + i,
+            newref(w, t, list_get(w, values.bits, i)))
+    }
+    st(w, tdo.bits + TDO_NUMREAD, len)
+    if next.bits != NONE.bits {
+        stv(w, tdo.bits + TDO_NEXT, newref(w, t, next))
+    }
+    tdo
+}
+
+// @meth0 T_TEE_DATA.__reduce__
+pub fn tdo_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    it_warn_pickle(w, mut t)?
+    let a = slf.bits
+    let tp = ptr(obj_type(w, a))
+    let n = ld(w, a + TDO_NUMREAD)
+    let vals = list_with_capacity(w, mut t, n)
+    defer decref(w, mut t, vals)
+    for i in 0..n { list_append(w, mut t, vals.bits, ldv(w, a + TDO_VALS + i)) }
+    let next = ldv(w, a + TDO_NEXT)
+    let nv = if next.bits == 0 { NONE } else { next }
+    let args = tuple3(w, mut t, ldv(w, a + TDO_IT), vals, nv)
+    defer decref(w, mut t, args)
+    tuple2(w, mut t, tp, args)
+}
+
+// @meth0 T_TEE.__copy__
+pub fn tee_copy(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let n = type_alloc(w, mut t, obj_type(w, a), 0)
+    stv(w, n + TEE_DATA, newref(w, t, ldv(w, a + TEE_DATA)))
+    st(w, n + TEE_INDEX, ld(w, a + TEE_INDEX))
+    ptr(n)
+}
+
+fn tee_from_iterable(w: World, mut t: Thread, iterable: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let it = obj_iter(w, mut t, iterable)?
+    defer decref(w, mut t, it)
+    if is_exact(w, it, T_TEE) { return tee_copy(w, mut t, it)? }
+    let data = tdo_new_internal(w, mut t, it)
+    let a = type_alloc(w, mut t, T_TEE, 0)
+    stv(w, a + TEE_DATA, data)
+    st(w, a + TEE_INDEX, 0)
+    ptr(a)
+}
+
+// @slot T_TEE.tp_new
+pub fn tee_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let tp = tv.bits
+    it_no_kw(w, mut t, tp, T_TEE, args, "_tee")?
+    seq_positional(w, mut t, args, "_tee", 1, 1)?
+    tee_from_iterable(w, mut t, arg(w, args, 0))?
+}
+
+// @slot T_TEE.tp_clear
+pub fn tee_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    weakrefs_clear(w, mut t, a)
+    clear_slot(w, mut t, a + TEE_DATA)
+}
+
+// @slot T_TEE.tp_dealloc
+pub fn tee_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    tee_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_TEE.tp_traverse
+pub fn tee_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + TEE_DATA))
+}
+
+// @slot T_TEE.tp_iternext
+pub fn tee_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = it.bits
+    let data = ldv(w, a + TEE_DATA)
+    if data.bits == 0 { return NULL }
+    let idx = ld(w, a + TEE_INDEX)
+    if idx >= LINKCELLS {
+        let link = tdo_jumplink(w, mut t, data.bits)
+        set_slot(w, mut t, a + TEE_DATA, link)
+        st(w, a + TEE_INDEX, 0)
+        data = link
+        idx = 0
+    }
+    incref(w, t, data)
+    let val = try { tdo_getitem(w, mut t, data.bits, idx)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, data)
+            fail PyErr {}
+        }
+    }
+    decref(w, mut t, data)
+    if val.bits == 0 { return NULL }
+    st(w, a + TEE_INDEX, idx + 1)
+    val
+}
+
+// @meth0 T_TEE.__reduce__
+pub fn tee_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    it_warn_pickle(w, mut t)?
+    let a = slf.bits
+    let tp = ptr(obj_type(w, a))
+    let args = tuple1(w, mut t, tuple_empty(w))
+    defer decref(w, mut t, args)
+    let st_t = tuple2(w, mut t, ldv(w, a + TEE_DATA),
+        imm(ld(w, a + TEE_INDEX).to_i64()))
+    defer decref(w, mut t, st_t)
+    tuple3(w, mut t, tp, args, st_t)
+}
+
+// @meth1 T_TEE.__setstate__
+pub fn tee_setstate(w: World, mut t: Thread, slf: Val, state: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    it_warn_pickle(w, mut t)?
+    let _ = it_tuple_arity(w, mut t, state, 2, 2)?
+    let tdo = tuple_get(w, state.bits, 0)
+    if !is_exact(w, tdo, T_TEE_DATA) {
+        fail type_error2(w, mut t,
+            "argument 1 must be itertools._tee_dataobject, ",
+            "not ${tname(w, tdo)}")
+    }
+    let idx = it_arg_cint(w, mut t, tuple_get(w, state.bits, 1))?
+    if idx < 0 || idx > LINKCELLS.to_i64() {
+        fail value_error(w, mut t, "Index out of range")
+    }
+    let a = slf.bits
+    set_slot(w, mut t, a + TEE_DATA, newref(w, t, tdo))
+    st(w, a + TEE_INDEX, idx.to_u64())
+    NONE
+}
+
+// @func itertools.tee
+pub fn itertools_tee(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "itertools.tee")?
+    seq_positional(w, mut t, args, "tee", 1, 2)?
+    let n: i64 = if args.n == 2 {
+        seq_arg_ssize(w, mut t, arg(w, args, 1))?
+    } else {
+        2
+    }
+    if n < 0 { fail value_error(w, mut t, "n must be >= 0") }
+    if n == 0 { return tuple_empty(w) }
+    let nu = n.to_u64()
+    seq_need_words(w, mut t, nu)?
+    let it = obj_iter(w, mut t, arg(w, args, 0))?
+    defer decref(w, mut t, it)
+    let first = tee_from_iterable(w, mut t, it)?
+    let res = tuple_alloc(w, mut t, nu)
+    tuple_put(w, res, 0, first)
+    for i in 1..nu {
+        let cp = tee_copy(w, mut t, first)?
+        tuple_put(w, res, i, cp)
+    }
+    ptr(res)
+}
+
+// ---- product -----------------------------------------------------------
+
+fn product_parse_repeat(w: World, mut t: Thread, args: Args) -> i64
+    needs { Sys } fails { PyErr } {
+    let nkw = args_nkw(w, args)
+    if nkw == 0 { return 1 }
+    if nkw > 1 {
+        fail type_error2(w, mut t,
+            "product() takes at most 1 keyword argument ", "($nkw given)")
+    }
+    let k = tuple_get(w, args.kw.bits, 0)
+    if !str_is(w, k.bits, "repeat") {
+        fail type_error2(w, mut t,
+            "'${str_text(w, k.bits)}' is an invalid ",
+            "keyword argument for product()")
+    }
+    let rep = seq_arg_ssize(w, mut t, ldv(w, args.base + args.n))?
+    if rep < 0 {
+        fail value_error(w, mut t, "repeat argument cannot be negative")
+    }
+    rep
+}
+
+// @slot T_PRODUCT.tp_new
+pub fn product_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let rep = product_parse_repeat(w, mut t, args)?
+    let nargs: u64 = if rep == 0 { 0 } else { args.n }
+    if rep > 0 && nargs > (std.i64.MAX.to_u64() / 8) / rep.to_u64() {
+        fail overflow_error(w, mut t, "repeat argument too large")
+    }
+    let npools = nargs * rep.to_u64()
+    seq_need_words(w, mut t, npools * 2)?
+    let pools = tuple_alloc(w, mut t, npools)
+    errdefer decref(w, mut t, ptr(pools))
+    for i in 0..nargs {
+        let p = seq_to_tuple(w, mut t, arg(w, args, i))?
+        tuple_put(w, pools, i, p)
+    }
+    for i in nargs..npools {
+        let p = tuple_get(w, pools, i - nargs)
+        tuple_put(w, pools, i, newref(w, t, p))
+    }
+    let indices: u64 = if npools > 0 {
+        alloc_words(w, mut t, PRE_PLAIN, npools)
+    } else {
+        0
+    }
+    let a = type_alloc(w, mut t, tv.bits, 0)
+    stv(w, a + PROD_POOLS, ptr(pools))
+    st(w, a + PROD_INDICES, indices)
+    st(w, a + PROD_STARTED, 0)
+    st(w, a + PROD_STOPPED, 0)
+    ptr(a)
+}
+
+// @slot T_PRODUCT.tp_dealloc
+pub fn product_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    decref(w, mut t, ldv(w, a + PROD_POOLS))
+    let ind = ld(w, a + PROD_INDICES)
+    if ind != 0 { free_words(w, mut t, ind) }
+    obj_free(w, mut t, a)
+}
+
+// @slot T_PRODUCT.tp_traverse
+pub fn product_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + PROD_POOLS))
+}
+
+// @slot T_PRODUCT.tp_clear
+pub fn product_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + PROD_POOLS)
+    st(w, a + PROD_STOPPED, 1)
+}
+
+fn product_build(w: World, mut t: Thread, pools: u64, ind: u64, npools: u64)
+    -> Val needs { Sys } {
+    let r = tuple_alloc(w, mut t, npools)
+    for i in 0..npools {
+        let p = tuple_get(w, pools, i).bits
+        let k = ldi(w, ind + i).to_u64()
+        tuple_put(w, r, i, newref(w, t, tuple_get(w, p, k)))
+    }
+    ptr(r)
+}
+
+// @slot T_PRODUCT.tp_iternext
+pub fn product_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = it.bits
+    if ld(w, a + PROD_STOPPED) != 0 { return NULL }
+    let pools = ld(w, a + PROD_POOLS)
+    if pools == 0 { return NULL }
+    let npools = tuple_len(w, pools)
+    let ind = ld(w, a + PROD_INDICES)
+    if ld(w, a + PROD_STARTED) == 0 {
+        for i in 0..npools {
+            if tuple_len(w, tuple_get(w, pools, i).bits) == 0 {
+                st(w, a + PROD_STOPPED, 1)
+                return NULL
+            }
+        }
+        st(w, a + PROD_STARTED, 1)
+        return product_build(w, mut t, pools, ind, npools)
+    }
+    let i = npools
+    while i > 0 {
+        i -= 1
+        let p = tuple_get(w, pools, i).bits
+        let cur = ldi(w, ind + i) + 1
+        if cur == tuple_len(w, p).to_i64() {
+            sti(w, ind + i, 0)
+        } else {
+            sti(w, ind + i, cur)
+            return product_build(w, mut t, pools, ind, npools)
+        }
+    }
+    st(w, a + PROD_STOPPED, 1)
+    NULL
+}
+
+fn indices_tuple(w: World, mut t: Thread, ind: u64, n: u64) -> Val
+    needs { Sys } {
+    let r = tuple_alloc(w, mut t, n)
+    for i in 0..n {
+        tuple_put(w, r, i, int_from_i64(w, mut t, ldi(w, ind + i)))
+    }
+    ptr(r)
+}
+
+// @meth0 T_PRODUCT.__reduce__
+pub fn product_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    it_warn_pickle(w, mut t)?
+    let a = slf.bits
+    let tp = ptr(obj_type(w, a))
+    if ld(w, a + PROD_STOPPED) != 0 {
+        let empty = tuple1(w, mut t, tuple_empty(w))
+        defer decref(w, mut t, empty)
+        return tuple2(w, mut t, tp, empty)
+    }
+    let pools = ldv(w, a + PROD_POOLS)
+    if ld(w, a + PROD_STARTED) == 0 {
+        return tuple2(w, mut t, tp, pools)
+    }
+    let ind = indices_tuple(w, mut t, ld(w, a + PROD_INDICES),
+        tuple_len(w, pools.bits))
+    defer decref(w, mut t, ind)
+    tuple3(w, mut t, tp, pools, ind)
+}
+
+// @meth1 T_PRODUCT.__setstate__
+pub fn product_setstate(w: World, mut t: Thread, slf: Val, state: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    it_warn_pickle(w, mut t)?
+    let a = slf.bits
+    let pools = ld(w, a + PROD_POOLS)
+    let n = tuple_len(w, pools)
+    if !has_flag(w, state, TPF_TUPLE) || tuple_len(w, state.bits) != n {
+        fail value_error(w, mut t, "invalid arguments")
+    }
+    let ind = ld(w, a + PROD_INDICES)
+    for i in 0..n {
+        let idx = seq_int_ssize(w, mut t, tuple_get(w, state.bits, i))?
+        let plen = tuple_len(w, tuple_get(w, pools, i).bits).to_i64()
+        if plen == 0 {
+            st(w, a + PROD_STOPPED, 1)
+            return NONE
+        }
+        if idx < 0 { idx = 0 } else if idx > plen - 1 { idx = plen - 1 }
+        sti(w, ind + i, idx)
+    }
+    st(w, a + PROD_STARTED, 1)
+    NONE
+}
+
+// @meth0 T_PRODUCT.__sizeof__
+pub fn product_sizeof(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let npools = tuple_len(w, ld(w, a + PROD_POOLS))
+    int_from_u64(w, mut t, (ld(w, obj_type(w, a) + TP_BASICSIZE) + npools) * 8)
+}
+
+// ---- combinations ------------------------------------------------------
+
+fn comb_alloc(w: World, mut t: Thread, tp: u64, pool: Val, r: u64,
+    indices: u64, stopped: bool) -> Val needs { Sys } {
+    let a = type_alloc(w, mut t, tp, 0)
+    stv(w, a + COMB_POOL, pool)
+    st(w, a + COMB_INDICES, indices)
+    st(w, a + COMB_R, r)
+    st(w, a + COMB_STARTED, 0)
+    st(w, a + COMB_STOPPED, if stopped { 1 } else { 0 })
+    ptr(a)
+}
+
+// @slot T_COMBINATIONS.tp_new
+pub fn combinations_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_ITERABLE, S_R]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "combinations", names, 0, 2, 2, mut out)?
+    let r = seq_arg_ssize(w, mut t, out[1])?
+    let pool = seq_to_tuple(w, mut t, out[0])?
+    errdefer decref(w, mut t, pool)
+    if r < 0 { fail value_error(w, mut t, "r must be non-negative") }
+    let ru = r.to_u64()
+    seq_need_words(w, mut t, ru)?
+    let indices: u64 = if ru > 0 {
+        alloc_words(w, mut t, PRE_PLAIN, ru)
+    } else {
+        0
+    }
+    for i in 0..ru { sti(w, indices + i, i.to_i64()) }
+    let n = tuple_len(w, pool.bits)
+    comb_alloc(w, mut t, tv.bits, pool, ru, indices, ru > n)
+}
+
+// @slot T_COMBINATIONS.tp_dealloc
+// @slot T_CWR.tp_dealloc
+pub fn comb_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    decref(w, mut t, ldv(w, a + COMB_POOL))
+    let ind = ld(w, a + COMB_INDICES)
+    if ind != 0 { free_words(w, mut t, ind) }
+    obj_free(w, mut t, a)
+}
+
+// @slot T_COMBINATIONS.tp_traverse
+// @slot T_CWR.tp_traverse
+pub fn comb_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + COMB_POOL))
+}
+
+// @slot T_COMBINATIONS.tp_clear
+// @slot T_CWR.tp_clear
+pub fn comb_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + COMB_POOL)
+    st(w, a + COMB_STOPPED, 1)
+}
+
+fn comb_build(w: World, mut t: Thread, pool: u64, ind: u64, r: u64) -> Val
+    needs { Sys } {
+    let out = tuple_alloc(w, mut t, r)
+    for i in 0..r {
+        let idx = ldi(w, ind + i).to_u64()
+        tuple_put(w, out, i, newref(w, t, tuple_get(w, pool, idx)))
+    }
+    ptr(out)
+}
+
+// @slot T_COMBINATIONS.tp_iternext
+pub fn combinations_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = it.bits
+    if ld(w, a + COMB_STOPPED) != 0 { return NULL }
+    let pool = ld(w, a + COMB_POOL)
+    if pool == 0 { return NULL }
+    let n = tuple_len(w, pool).to_i64()
+    let r = ld(w, a + COMB_R)
+    let ind = ld(w, a + COMB_INDICES)
+    if ld(w, a + COMB_STARTED) == 0 {
+        st(w, a + COMB_STARTED, 1)
+        return comb_build(w, mut t, pool, ind, r)
+    }
+    let ri = r.to_i64()
+    let i = ri - 1
+    while i >= 0 && ldi(w, ind + i.to_u64()) == i + n - ri { i -= 1 }
+    if i < 0 {
+        st(w, a + COMB_STOPPED, 1)
+        return NULL
+    }
+    let iu = i.to_u64()
+    sti(w, ind + iu, ldi(w, ind + iu) + 1)
+    for j in (iu + 1)..r { sti(w, ind + j, ldi(w, ind + j - 1) + 1) }
+    comb_build(w, mut t, pool, ind, r)
+}
+
+// @meth0 T_COMBINATIONS.__reduce__
+// @meth0 T_CWR.__reduce__
+pub fn comb_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    it_warn_pickle(w, mut t)?
+    let a = slf.bits
+    let tp = ptr(obj_type(w, a))
+    let r = ld(w, a + COMB_R)
+    let rv = int_from_u64(w, mut t, r)
+    defer decref(w, mut t, rv)
+    let pool = ldv(w, a + COMB_POOL)
+    if ld(w, a + COMB_STARTED) == 0 {
+        let args = tuple2(w, mut t, pool, rv)
+        defer decref(w, mut t, args)
+        return tuple2(w, mut t, tp, args)
+    }
+    if ld(w, a + COMB_STOPPED) != 0 {
+        let args = tuple2(w, mut t, tuple_empty(w), rv)
+        defer decref(w, mut t, args)
+        return tuple2(w, mut t, tp, args)
+    }
+    let args = tuple2(w, mut t, pool, rv)
+    defer decref(w, mut t, args)
+    let ind = indices_tuple(w, mut t, ld(w, a + COMB_INDICES), r)
+    defer decref(w, mut t, ind)
+    tuple3(w, mut t, tp, args, ind)
+}
+
+// @meth1 T_COMBINATIONS.__setstate__
+pub fn combinations_setstate(w: World, mut t: Thread, slf: Val, state: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    it_warn_pickle(w, mut t)?
+    let a = slf.bits
+    let r = ld(w, a + COMB_R)
+    if !has_flag(w, state, TPF_TUPLE) || tuple_len(w, state.bits) != r {
+        fail value_error(w, mut t, "invalid arguments")
+    }
+    let n = tuple_len(w, ld(w, a + COMB_POOL)).to_i64()
+    let ind = ld(w, a + COMB_INDICES)
+    for i in 0..r {
+        let idx = seq_int_ssize(w, mut t, tuple_get(w, state.bits, i))?
+        let mx = i.to_i64() + n - r.to_i64()
+        if idx > mx { idx = mx }
+        if idx < 0 { idx = 0 }
+        sti(w, ind + i, idx)
+    }
+    st(w, a + COMB_STARTED, 1)
+    NONE
+}
+
+// @meth0 T_COMBINATIONS.__sizeof__
+// @meth0 T_CWR.__sizeof__
+pub fn comb_sizeof(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let r = ld(w, a + COMB_R)
+    int_from_u64(w, mut t, (ld(w, obj_type(w, a) + TP_BASICSIZE) + r) * 8)
+}
+
+// ---- combinations_with_replacement -------------------------------------
+
+// @slot T_CWR.tp_new
+pub fn cwr_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_ITERABLE, S_R]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "combinations_with_replacement",
+        names, 0, 2, 2, mut out)?
+    let r = seq_arg_ssize(w, mut t, out[1])?
+    let pool = seq_to_tuple(w, mut t, out[0])?
+    errdefer decref(w, mut t, pool)
+    if r < 0 { fail value_error(w, mut t, "r must be non-negative") }
+    let ru = r.to_u64()
+    seq_need_words(w, mut t, ru)?
+    let indices: u64 = if ru > 0 {
+        alloc_words(w, mut t, PRE_PLAIN, ru)
+    } else {
+        0
+    }
+    let n = tuple_len(w, pool.bits)
+    comb_alloc(w, mut t, tv.bits, pool, ru, indices, n == 0 && ru > 0)
+}
+
+// @slot T_CWR.tp_iternext
+pub fn cwr_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = it.bits
+    if ld(w, a + COMB_STOPPED) != 0 { return NULL }
+    let pool = ld(w, a + COMB_POOL)
+    if pool == 0 { return NULL }
+    let n = tuple_len(w, pool).to_i64()
+    let r = ld(w, a + COMB_R)
+    let ind = ld(w, a + COMB_INDICES)
+    if ld(w, a + COMB_STARTED) == 0 {
+        st(w, a + COMB_STARTED, 1)
+        return comb_build(w, mut t, pool, ind, r)
+    }
+    let i = r.to_i64() - 1
+    while i >= 0 && ldi(w, ind + i.to_u64()) == n - 1 { i -= 1 }
+    if i < 0 {
+        st(w, a + COMB_STOPPED, 1)
+        return NULL
+    }
+    let iu = i.to_u64()
+    let next_idx = ldi(w, ind + iu) + 1
+    for j in iu..r { sti(w, ind + j, next_idx) }
+    comb_build(w, mut t, pool, ind, r)
+}
+
+// @meth1 T_CWR.__setstate__
+pub fn cwr_setstate(w: World, mut t: Thread, slf: Val, state: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    it_warn_pickle(w, mut t)?
+    let a = slf.bits
+    let r = ld(w, a + COMB_R)
+    if !has_flag(w, state, TPF_TUPLE) || tuple_len(w, state.bits) != r {
+        fail value_error(w, mut t, "invalid arguments")
+    }
+    let n = tuple_len(w, ld(w, a + COMB_POOL)).to_i64()
+    let ind = ld(w, a + COMB_INDICES)
+    for i in 0..r {
+        let idx = seq_int_ssize(w, mut t, tuple_get(w, state.bits, i))?
+        if n == 0 {
+            st(w, a + COMB_STOPPED, 1)
+            return NONE
+        }
+        if idx < 0 { idx = 0 } else if idx > n - 1 { idx = n - 1 }
+        sti(w, ind + i, idx)
+    }
+    st(w, a + COMB_STARTED, 1)
+    NONE
+}
+
+// ---- permutations ------------------------------------------------------
+
+// @slot T_PERMUTATIONS.tp_new
+pub fn permutations_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_ITERABLE, S_R]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "permutations", names, 0, 2, 1, mut out)?
+    let pool = seq_to_tuple(w, mut t, out[0])?
+    errdefer decref(w, mut t, pool)
+    let n = tuple_len(w, pool.bits)
+    let r: i64 = n.to_i64()
+    if out[1].bits != 0 && out[1].bits != NONE.bits {
+        if !is_int(w, out[1]) {
+            fail type_error(w, mut t, "Expected int as r")
+        }
+        r = seq_int_ssize(w, mut t, out[1])?
+    }
+    if r < 0 { fail value_error(w, mut t, "r must be non-negative") }
+    let ru = r.to_u64()
+    seq_need_words(w, mut t, n + ru)?
+    let indices: u64 = if n > 0 { alloc_words(w, mut t, PRE_PLAIN, n) } else {
+        0
+    }
+    let cycles: u64 = if ru > 0 { alloc_words(w, mut t, PRE_PLAIN, ru) } else {
+        0
+    }
+    for i in 0..n { sti(w, indices + i, i.to_i64()) }
+    for i in 0..ru { sti(w, cycles + i, n.to_i64() - i.to_i64()) }
+    let a = type_alloc(w, mut t, tv.bits, 0)
+    stv(w, a + PERM_POOL, pool)
+    st(w, a + PERM_INDICES, indices)
+    st(w, a + PERM_CYCLES, cycles)
+    st(w, a + PERM_R, ru)
+    st(w, a + PERM_STARTED, 0)
+    st(w, a + PERM_STOPPED, if ru > n { 1 } else { 0 })
+    ptr(a)
+}
+
+// @slot T_PERMUTATIONS.tp_dealloc
+pub fn permutations_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    decref(w, mut t, ldv(w, a + PERM_POOL))
+    let ind = ld(w, a + PERM_INDICES)
+    if ind != 0 { free_words(w, mut t, ind) }
+    let cyc = ld(w, a + PERM_CYCLES)
+    if cyc != 0 { free_words(w, mut t, cyc) }
+    obj_free(w, mut t, a)
+}
+
+// @slot T_PERMUTATIONS.tp_traverse
+pub fn permutations_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + PERM_POOL))
+}
+
+// @slot T_PERMUTATIONS.tp_clear
+pub fn permutations_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + PERM_POOL)
+    st(w, a + PERM_STOPPED, 1)
+}
+
+// @slot T_PERMUTATIONS.tp_iternext
+pub fn permutations_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = it.bits
+    if ld(w, a + PERM_STOPPED) != 0 { return NULL }
+    let pool = ld(w, a + PERM_POOL)
+    if pool == 0 { return NULL }
+    let n = tuple_len(w, pool)
+    let r = ld(w, a + PERM_R)
+    let ind = ld(w, a + PERM_INDICES)
+    let cyc = ld(w, a + PERM_CYCLES)
+    if ld(w, a + PERM_STARTED) == 0 {
+        st(w, a + PERM_STARTED, 1)
+        return comb_build(w, mut t, pool, ind, r)
+    }
+    if n == 0 {
+        st(w, a + PERM_STOPPED, 1)
+        return NULL
+    }
+    let i = r.to_i64() - 1
+    while i >= 0 {
+        let iu = i.to_u64()
+        let c = ldi(w, cyc + iu) - 1
+        sti(w, cyc + iu, c)
+        if c == 0 {
+            let saved = ldi(w, ind + iu)
+            for j in iu..(n - 1) { sti(w, ind + j, ldi(w, ind + j + 1)) }
+            sti(w, ind + n - 1, saved)
+            sti(w, cyc + iu, n.to_i64() - i)
+            i -= 1
+        } else {
+            let swap_at = n - c.to_u64()
+            let tmp = ldi(w, ind + iu)
+            sti(w, ind + iu, ldi(w, ind + swap_at))
+            sti(w, ind + swap_at, tmp)
+            return comb_build(w, mut t, pool, ind, r)
+        }
+    }
+    st(w, a + PERM_STOPPED, 1)
+    NULL
+}
+
+// @meth0 T_PERMUTATIONS.__reduce__
+pub fn permutations_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    it_warn_pickle(w, mut t)?
+    let a = slf.bits
+    let tp = ptr(obj_type(w, a))
+    let r = ld(w, a + PERM_R)
+    let rv = int_from_u64(w, mut t, r)
+    defer decref(w, mut t, rv)
+    let pool = ldv(w, a + PERM_POOL)
+    if ld(w, a + PERM_STARTED) == 0 {
+        let args = tuple2(w, mut t, pool, rv)
+        defer decref(w, mut t, args)
+        return tuple2(w, mut t, tp, args)
+    }
+    if ld(w, a + PERM_STOPPED) != 0 {
+        let args = tuple2(w, mut t, tuple_empty(w), rv)
+        defer decref(w, mut t, args)
+        return tuple2(w, mut t, tp, args)
+    }
+    let n = tuple_len(w, pool.bits)
+    let ind = indices_tuple(w, mut t, ld(w, a + PERM_INDICES), n)
+    defer decref(w, mut t, ind)
+    let cyc = indices_tuple(w, mut t, ld(w, a + PERM_CYCLES), r)
+    defer decref(w, mut t, cyc)
+    let args = tuple2(w, mut t, pool, rv)
+    defer decref(w, mut t, args)
+    let st_t = tuple2(w, mut t, ind, cyc)
+    defer decref(w, mut t, st_t)
+    tuple3(w, mut t, tp, args, st_t)
+}
+
+// @meth1 T_PERMUTATIONS.__setstate__
+pub fn permutations_setstate(w: World, mut t: Thread, slf: Val, state: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    it_warn_pickle(w, mut t)?
+    let _ = it_tuple_arity(w, mut t, state, 2, 2)?
+    let ind_t = tuple_get(w, state.bits, 0)
+    let cyc_t = tuple_get(w, state.bits, 1)
+    if !has_flag(w, ind_t, TPF_TUPLE) {
+        fail type_error2(w, mut t, "argument 1 must be tuple, ",
+            "not ${tname(w, ind_t)}")
+    }
+    if !has_flag(w, cyc_t, TPF_TUPLE) {
+        fail type_error2(w, mut t, "argument 2 must be tuple, ",
+            "not ${tname(w, cyc_t)}")
+    }
+    let a = slf.bits
+    let n = tuple_len(w, ld(w, a + PERM_POOL))
+    let r = ld(w, a + PERM_R)
+    if tuple_len(w, ind_t.bits) != n || tuple_len(w, cyc_t.bits) != r {
+        fail value_error(w, mut t, "invalid arguments")
+    }
+    let ind = ld(w, a + PERM_INDICES)
+    let cyc = ld(w, a + PERM_CYCLES)
+    for i in 0..n {
+        let idx = seq_int_ssize(w, mut t, tuple_get(w, ind_t.bits, i))?
+        if idx < 0 { idx = 0 } else if idx > n.to_i64() - 1 {
+            idx = n.to_i64() - 1
+        }
+        sti(w, ind + i, idx)
+    }
+    for i in 0..r {
+        let idx = seq_int_ssize(w, mut t, tuple_get(w, cyc_t.bits, i))?
+        let mx = n.to_i64() - i.to_i64()
+        if idx < 1 { idx = 1 } else if idx > mx { idx = mx }
+        sti(w, cyc + i, idx)
+    }
+    st(w, a + PERM_STARTED, 1)
+    NONE
+}
+
+// @meth0 T_PERMUTATIONS.__sizeof__
+pub fn permutations_sizeof(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let n = tuple_len(w, ld(w, a + PERM_POOL))
+    let r = ld(w, a + PERM_R)
+    let words = ld(w, obj_type(w, a) + TP_BASICSIZE) + n + r
+    int_from_u64(w, mut t, words * 8)
+}
