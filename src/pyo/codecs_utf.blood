@@ -1,0 +1,594 @@
+/// The UTF-8, UTF-16, UTF-32 and UTF-7 codecs, after CPython's
+/// `Objects/unicodeobject.c` and `Objects/stringlib/codecs.h`.
+///
+/// A decoder is a `*_decode_run` function that reads `data` from
+/// `d.pos`, appends to `d.out`, and reports each malformed span with
+/// `codec_decode_error`, using the spans and reasons CPython reports.
+namespace bpython
+
+// ---- UTF-8 --------------------------------------------------------------
+
+pub fn utf8_has_bom(data: [u8]) -> bool {
+    data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF
+}
+
+@inline
+fn utf8_is_cont(b: u8) -> bool { b >= 0x80 && b < 0xC0 }
+
+/// `utf8_scan`: the sequence is cut short by the end of the input.
+pub const UTF8_END: u64 = 0
+/// `utf8_scan`: the byte cannot start a sequence.
+pub const UTF8_BAD_START: u64 = 1
+/// `utf8_scan` answers above this are well-formed sequences.
+pub const UTF8_OK: u64 = 10
+
+/// Examines the UTF-8 sequence that starts at `i`: `UTF8_END`,
+/// `UTF8_BAD_START`, 2 to 4 when the byte at offset 1 to 3 is not the
+/// continuation the sequence needs, or `UTF8_OK` plus the length of a
+/// well-formed sequence. Overlong forms, surrogates and code points past
+/// U+10FFFF are refused at their second byte, as CPython refuses them.
+pub fn utf8_scan(s: [u8], i: u64) -> u64 {
+    let b0 = s[i]
+    if b0 < 0x80 { return UTF8_OK + 1 }
+    let left = s.len() - i
+    if b0 < 0xE0 {
+        if b0 < 0xC2 { return UTF8_BAD_START }
+        if left < 2 { return UTF8_END }
+        if !utf8_is_cont(s[i + 1]) { return 2 }
+        return UTF8_OK + 2
+    }
+    if b0 >= 0xF5 { return UTF8_BAD_START }
+    if left < 2 { return UTF8_END }
+    let b1 = s[i + 1]
+    if !utf8_is_cont(b1) { return 2 }
+    if b0 < 0xF0 {
+        if (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0) {
+            return 2
+        }
+        if left < 3 { return UTF8_END }
+        if !utf8_is_cont(s[i + 2]) { return 3 }
+        return UTF8_OK + 3
+    }
+    if (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 >= 0x90) { return 2 }
+    if left < 3 { return UTF8_END }
+    if !utf8_is_cont(s[i + 2]) { return 3 }
+    if left < 4 { return UTF8_END }
+    if !utf8_is_cont(s[i + 3]) { return 4 }
+    UTF8_OK + 4
+}
+
+/// True when `data` is UTF-8 the `utf-8` codec accepts.
+pub fn utf8_is_valid(data: [u8]) -> bool { data.is_valid_utf8() }
+
+/// Decodes UTF-8 that must be well-formed, as the `utf-8` codec with
+/// `strict` errors does, raising UnicodeDecodeError otherwise.
+pub fn utf8_decode_strict(w: World, mut t: Thread, data: [u8]) -> Val
+    needs { Sys } fails { PyErr } {
+    codec_decode_id(w, mut t, CODEC_UTF8, data, NULL)?
+}
+
+pub fn utf8_decode_run(w: World, mut t: Thread, data: [u8], mut d: Decoder)
+    needs { Sys } fails { PyErr } {
+    let n = data.len()
+    let i = d.pos
+    while i < n {
+        if data[i] < 0x80 {
+            d.out.push(data[i].to_u32())
+            i += 1
+            continue
+        }
+        let what = utf8_scan(data, i)
+        if what > UTF8_OK {
+            let (c, next) = utf8_next(data, i)
+            d.out.push(c)
+            i = next
+            continue
+        }
+        if what == UTF8_END {
+            codec_decode_error(w, mut t, mut d, "utf-8", data, i, n,
+                "unexpected end of data")?
+        } else if what == UTF8_BAD_START {
+            codec_decode_error(w, mut t, mut d, "utf-8", data, i, i + 1,
+                "invalid start byte")?
+        } else {
+            codec_decode_error(w, mut t, mut d, "utf-8", data, i,
+                i + what - 1, "invalid continuation byte")?
+        }
+        if d.swapped { return }
+        i = d.pos
+    }
+    d.pos = i
+}
+
+/// For `surrogateescape`: writes the bytes of the characters U+DC80 to
+/// U+DCFF that lead the span, and returns the first index it did not
+/// escape. The error handler is then asked about the rest only.
+pub fn codec_escape_prefix(w: World, s: u64, start: u64, end: u64,
+    mut out: std.bytes.Bytes) -> u64 {
+    let k = start
+    while k < end {
+        let c = str_char(w, s, k)
+        if c < 0xDC80 || c > 0xDCFF { break }
+        out.push_byte((c & 0xFF).to_u8())
+        k += 1
+    }
+    k
+}
+
+/// Writes what an error handler answered for an encoder whose
+/// replacement text must stay below `limit`; raises the encoder's own
+/// error for the span otherwise.
+pub fn codec_put_fix(w: World, mut t: Thread, fix: CodecFix, limit: u32,
+    encoding: str, s: u64, start: u64, end: u64, reason: str,
+    mut out: std.bytes.Bytes) needs { Sys } fails { PyErr } {
+    if fix.is_bytes {
+        out.push_bytes(fix.bytes)
+        return
+    }
+    for c in fix.chars {
+        if c >= limit {
+            fail raise_unicode_encode_error(w, mut t, encoding, s, start,
+                end, reason)
+        }
+    }
+    for c in fix.chars { out.push_byte(c.to_u8()) }
+}
+
+/// Handles the run of surrogates `[start, end)` and returns where to
+/// continue.
+fn utf8_encode_error(w: World, mut t: Thread, s: u64, errors: Val,
+    start: u64, end: u64, mut out: std.bytes.Bytes) -> u64
+    needs { Sys } fails { PyErr } {
+    let from = start
+    if codec_errors_kind(w, errors) == CERR_SURROGATEESCAPE {
+        from = codec_escape_prefix(w, s, start, end, mut out)
+        if from == end { return end }
+    }
+    let reason = "surrogates not allowed"
+    let fix = codec_encode_fix(w, mut t, errors, "utf-8", s, from, end,
+        reason)?
+    codec_put_fix(w, mut t, fix, 0x80, "utf-8", s, from, end, reason,
+        mut out)?
+    fix.pos
+}
+
+/// The `utf-8` encoder: a lone surrogate is an error, unlike in
+/// `str_utf8`.
+pub fn utf8_encode(w: World, mut t: Thread, s: u64, errors: Val,
+    mut out: std.bytes.Bytes) needs { Sys } fails { PyErr } {
+    let n = str_len(w, s)
+    if str_is_ascii(w, s) {
+        bytes_out(w, s + STR_DATA, 0, n, mut out)
+        return
+    }
+    let i: u64 = 0
+    while i < n {
+        let c = str_char(w, s, i)
+        if !codec_is_surrogate(c) {
+            utf8_push(mut out, c)
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < n && codec_is_surrogate(str_char(w, s, end)) { end += 1 }
+        i = utf8_encode_error(w, mut t, s, errors, i, end, mut out)?
+    }
+}
+
+// ---- UTF-16 and UTF-32 --------------------------------------------------
+
+/// Skips a UTF-16 byte order mark and takes the byte order from it.
+pub fn utf16_read_bom(data: [u8], mut d: Decoder) {
+    if data.len() < 2 { return }
+    if data[0] == 0xFF && data[1] == 0xFE {
+        d.pos = 2
+    } else if data[0] == 0xFE && data[1] == 0xFF {
+        d.pos = 2
+        d.big = true
+    }
+}
+
+@inline
+fn utf16_unit(data: [u8], at: u64, big: bool) -> u32 {
+    let a = data[at].to_u32()
+    let b = data[at + 1].to_u32()
+    if big { (a << 8) | b } else { (b << 8) | a }
+}
+
+pub fn utf16_decode_run(w: World, mut t: Thread, data: [u8], mut d: Decoder)
+    needs { Sys } fails { PyErr } {
+    let n = data.len()
+    let name = if d.big { "utf-16-be" } else { "utf-16-le" }
+    let q = d.pos
+    loop {
+        // 1: a high surrogate at the end, 2: a lone low surrogate,
+        // 3: a high surrogate not followed by a low one.
+        let bad: u64 = 0
+        while n - q >= 2 {
+            let c = utf16_unit(data, q, d.big)
+            q += 2
+            if !codec_is_surrogate(c) {
+                d.out.push(c)
+                continue
+            }
+            if c >= 0xDC00 {
+                bad = 2
+                break
+            }
+            if n - q < 2 {
+                bad = 1
+                break
+            }
+            let c2 = utf16_unit(data, q, d.big)
+            q += 2
+            if c2 < 0xDC00 || c2 > 0xDFFF {
+                bad = 3
+                break
+            }
+            d.out.push(0x1_0000 + ((c - 0xD800) << 10) + (c2 - 0xDC00))
+        }
+        if bad == 0 {
+            if q == n { break }
+            codec_decode_error(w, mut t, mut d, name, data, q, n,
+                "truncated data")?
+        } else if bad == 1 {
+            codec_decode_error(w, mut t, mut d, name, data, q - 2, n,
+                "unexpected end of data")?
+        } else if bad == 2 {
+            codec_decode_error(w, mut t, mut d, name, data, q - 2, q,
+                "illegal encoding")?
+        } else {
+            codec_decode_error(w, mut t, mut d, name, data, q - 4, q - 2,
+                "illegal UTF-16 surrogate")?
+        }
+        if d.swapped { return }
+        q = d.pos
+    }
+    d.pos = q
+}
+
+/// Skips a UTF-32 byte order mark and takes the byte order from it.
+pub fn utf32_read_bom(data: [u8], mut d: Decoder) {
+    if data.len() < 4 { return }
+    let a = utf16_unit(data, 0, false)
+    let b = utf16_unit(data, 2, false)
+    if a == 0xFEFF && b == 0 {
+        d.pos = 4
+    } else if a == 0 && b == 0xFFFE {
+        d.pos = 4
+        d.big = true
+    }
+}
+
+@inline
+fn utf32_unit(data: [u8], at: u64, big: bool) -> u32 {
+    let a = utf16_unit(data, at, big)
+    let b = utf16_unit(data, at + 2, big)
+    if big { (a << 16) | b } else { (b << 16) | a }
+}
+
+pub fn utf32_decode_run(w: World, mut t: Thread, data: [u8], mut d: Decoder)
+    needs { Sys } fails { PyErr } {
+    let n = data.len()
+    let name = if d.big { "utf-32-be" } else { "utf-32-le" }
+    let q = d.pos
+    loop {
+        let reason = ""
+        while n - q >= 4 {
+            let c = utf32_unit(data, q, d.big)
+            if codec_is_surrogate(c) {
+                reason =
+                    "code point in surrogate code point range(0xd800, 0xe000)"
+                break
+            }
+            if c >= 0x11_0000 {
+                reason = "code point not in range(0x110000)"
+                break
+            }
+            d.out.push(c)
+            q += 4
+        }
+        if reason == "" {
+            if q == n { break }
+            codec_decode_error(w, mut t, mut d, name, data, q, n,
+                "truncated data")?
+        } else {
+            codec_decode_error(w, mut t, mut d, name, data, q, q + 4,
+                reason)?
+        }
+        if d.swapped { return }
+        q = d.pos
+    }
+    d.pos = q
+}
+
+/// Writes a code unit of `width` bytes in the given byte order.
+fn utf_put_unit(mut out: std.bytes.Bytes, u: u32, width: u64, big: bool) {
+    if width == 2 {
+        if big { out.push_u16_be(u.to_u16()) } else {
+            out.push_u16_le(u.to_u16())
+        }
+    } else if big {
+        out.push_u32_be(u)
+    } else {
+        out.push_u32_le(u)
+    }
+}
+
+fn utf_wide_name(width: u64, order: i64) -> str {
+    if width == 2 {
+        if order < 0 { return "utf-16-le" }
+        return if order > 0 { "utf-16-be" } else { "utf-16" }
+    }
+    if order < 0 { return "utf-32-le" }
+    if order > 0 { "utf-32-be" } else { "utf-32" }
+}
+
+/// Handles the surrogate at `i` for the UTF-16 and UTF-32 encoders and
+/// returns where to continue. Replacement bytes are written as they are
+/// and must be whole code units; replacement text must be ASCII.
+fn utf_wide_error(w: World, mut t: Thread, s: u64, errors: Val, i: u64,
+    width: u64, order: i64, mut out: std.bytes.Bytes) -> u64
+    needs { Sys } fails { PyErr } {
+    let name = utf_wide_name(width, order)
+    let reason = "surrogates not allowed"
+    let fix = codec_encode_fix(w, mut t, errors, name, s, i, i + 1, reason)?
+    if fix.is_bytes {
+        if fix.bytes.len() % width != 0 {
+            fail raise_unicode_encode_error(w, mut t, name, s, i, i + 1,
+                reason)
+        }
+        out.push_bytes(fix.bytes)
+        return fix.pos
+    }
+    for c in fix.chars {
+        if c >= 0x80 {
+            fail raise_unicode_encode_error(w, mut t, name, s, i, i + 1,
+                reason)
+        }
+    }
+    for c in fix.chars { utf_put_unit(mut out, c, width, order > 0) }
+    fix.pos
+}
+
+/// The UTF-16 encoder. `order` is -1 for little-endian, 1 for
+/// big-endian, and 0 for the native order after a byte order mark.
+pub fn utf16_encode(w: World, mut t: Thread, s: u64, errors: Val, order: i64,
+    mut out: std.bytes.Bytes) needs { Sys } fails { PyErr } {
+    let big = order > 0
+    if order == 0 { utf_put_unit(mut out, 0xFEFF, 2, false) }
+    let n = str_len(w, s)
+    let i: u64 = 0
+    while i < n {
+        let c = str_char(w, s, i)
+        if c >= 0x1_0000 {
+            let v = c - 0x1_0000
+            utf_put_unit(mut out, 0xD800 + (v >> 10), 2, big)
+            utf_put_unit(mut out, 0xDC00 + (v & 0x3FF), 2, big)
+            i += 1
+        } else if !codec_is_surrogate(c) {
+            utf_put_unit(mut out, c, 2, big)
+            i += 1
+        } else {
+            i = utf_wide_error(w, mut t, s, errors, i, 2, order, mut out)?
+        }
+    }
+}
+
+/// The UTF-32 encoder; `order` is as for `utf16_encode`.
+pub fn utf32_encode(w: World, mut t: Thread, s: u64, errors: Val, order: i64,
+    mut out: std.bytes.Bytes) needs { Sys } fails { PyErr } {
+    let big = order > 0
+    if order == 0 { utf_put_unit(mut out, 0xFEFF, 4, false) }
+    let n = str_len(w, s)
+    let i: u64 = 0
+    while i < n {
+        let c = str_char(w, s, i)
+        if !codec_is_surrogate(c) {
+            utf_put_unit(mut out, c, 4, big)
+            i += 1
+        } else {
+            i = utf_wide_error(w, mut t, s, errors, i, 4, order, mut out)?
+        }
+    }
+}
+
+// ---- UTF-7 --------------------------------------------------------------
+
+@inline
+fn utf7_is_b64(c: u32) -> bool {
+    let low = c | 0x20
+    (low >= 'a' && low <= 'z') || (c >= '0' && c <= '9') || c == '+'
+        || c == '/'
+}
+
+/// The value of a base-64 character.
+fn utf7_b64_value(c: u32) -> u64 {
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_u64() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_u64() + 26 }
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() + 52 }
+    if c == '+' { 62 } else { 63 }
+}
+
+/// The base-64 character of the low six bits of `n`.
+fn utf7_b64_char(n: u64) -> u8 {
+    let tab: [u8] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    tab[n & 0x3F]
+}
+
+/// The decoder takes a UTF-16 unit out of the base-64 bits once it has
+/// sixteen, pairing surrogates as it goes.
+fn utf7_decode_bits(mut d: Decoder) {
+    if d.bits < 16 { return }
+    let one: u64 = 1
+    let unit = (d.acc >> (d.bits - 16)).to_u32()
+    d.bits -= 16
+    d.acc &= (one << d.bits) - 1
+    if d.high != 0 {
+        let high = d.high
+        d.high = 0
+        if unit >= 0xDC00 && unit <= 0xDFFF {
+            d.out.push(0x1_0000 + ((high - 0xD800) << 10) + (unit - 0xDC00))
+            return
+        }
+        d.out.push(high)
+    }
+    if unit >= 0xD800 && unit <= 0xDBFF {
+        d.high = unit
+    } else {
+        d.out.push(unit)
+    }
+}
+
+/// Reads the byte at `s` and returns the offset after what it consumed,
+/// with the reason when the bytes from `d.mark` to there are an error
+/// and "" when they are not.
+fn utf7_decode_step(data: [u8], s: u64, mut d: Decoder) -> (u64, str) {
+    let ch = data[s].to_u32()
+    if d.shift {
+        if utf7_is_b64(ch) {
+            d.acc = (d.acc << 6) | utf7_b64_value(ch)
+            d.bits += 6
+            utf7_decode_bits(mut d)
+            return (s + 1, "")
+        }
+        d.shift = false
+        if d.bits >= 6 {
+            return (s + 1, "partial character in shift sequence")
+        }
+        if d.bits > 0 && d.acc != 0 {
+            return (s + 1, "non-zero padding bits in shift sequence")
+        }
+        if d.high != 0 && ch <= 127 && ch != '+' { d.out.push(d.high) }
+        d.high = 0
+        // A '-' that ends the section is absorbed; any other byte is
+        // read again as a direct character.
+        return (if ch == '-' { s + 1 } else { s }, "")
+    }
+    if ch == '+' {
+        d.mark = s
+        let next: u32 = if s + 1 < data.len() { data[s + 1].to_u32() } else {
+            'A'
+        }
+        if s + 1 < data.len() && next == '-' {
+            d.out.push('+')
+            return (s + 2, "")
+        }
+        if !utf7_is_b64(next) { return (s + 2, "ill-formed sequence") }
+        d.shift = true
+        d.high = 0
+        d.bits = 0
+        d.acc = 0
+        return (s + 1, "")
+    }
+    if ch <= 127 {
+        d.out.push(ch)
+        return (s + 1, "")
+    }
+    d.mark = s
+    (s + 1, "unexpected special character")
+}
+
+pub fn utf7_decode_run(w: World, mut t: Thread, data: [u8], mut d: Decoder)
+    needs { Sys } fails { PyErr } {
+    let n = data.len()
+    let s = d.pos
+    loop {
+        while s < n {
+            let (next, reason) = utf7_decode_step(data, s, mut d)
+            s = next
+            if reason == "" { continue }
+            codec_decode_error(w, mut t, mut d, "utf7", data, d.mark, s,
+                reason)?
+            if d.swapped { return }
+            s = d.pos
+        }
+        if !d.shift { break }
+        d.shift = false
+        if d.high == 0 && d.bits < 6 && (d.bits == 0 || d.acc == 0) { break }
+        codec_decode_error(w, mut t, mut d, "utf7", data, d.mark, d.size,
+            "unterminated shift sequence")?
+        if d.swapped { return }
+        s = d.pos
+        if s >= n { break }
+    }
+    d.pos = s
+}
+
+// 0: Set D (letters, digits and '(),-./:?), 1: Set O, 2: whitespace,
+// 3: must be base-64 encoded.
+const UTF7_CATEGORY: [u8; 128] = [
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 3, 3, 2, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    2, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 3, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 1, 1, 1,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 3, 3,
+]
+
+/// True for a character the encoder writes as itself: Set D, Set O and
+/// whitespace, which is what `codecs.utf_7_encode` chooses.
+fn utf7_is_direct(c: u32) -> bool {
+    c > 0 && c < 128 && UTF7_CATEGORY[c.to_u64()] != 3
+}
+
+/// Appends a UTF-16 unit to the pending bits and writes every whole
+/// base-64 character; returns the bits left over and their count.
+fn utf7_encode_unit(mut out: std.bytes.Bytes, acc: u64, bits: u64, unit: u32)
+    -> (u64, u64) {
+    let one: u64 = 1
+    let a = (acc << 16) | unit.to_u64()
+    let b = bits + 16
+    while b >= 6 {
+        out.push_byte(utf7_b64_char(a >> (b - 6)))
+        b -= 6
+    }
+    (a & ((one << b) - 1), b)
+}
+
+/// The UTF-7 encoder. It has no errors: every str can be encoded.
+pub fn utf7_encode(w: World, s: u64, mut out: std.bytes.Bytes) {
+    let shift = false
+    let bits: u64 = 0
+    let acc: u64 = 0
+    for i in 0..str_len(w, s) {
+        let ch = str_char(w, s, i)
+        if !shift && ch == '+' {
+            out.push_byte('+')
+            out.push_byte('-')
+            continue
+        }
+        if utf7_is_direct(ch) {
+            if shift {
+                if bits > 0 { out.push_byte(utf7_b64_char(acc << (6 - bits))) }
+                acc = 0
+                bits = 0
+                shift = false
+                // A base-64 character or '-' would continue the section.
+                if utf7_is_b64(ch) || ch == '-' { out.push_byte('-') }
+            }
+            out.push_byte(ch.to_u8())
+            continue
+        }
+        if !shift {
+            out.push_byte('+')
+            shift = true
+        }
+        if ch >= 0x1_0000 {
+            let v = ch - 0x1_0000
+            let (a, b) = utf7_encode_unit(mut out, acc, bits,
+                0xD800 + (v >> 10))
+            acc = a
+            bits = b
+            ch = 0xDC00 + (v & 0x3FF)
+        }
+        let (a, b) = utf7_encode_unit(mut out, acc, bits, ch)
+        acc = a
+        bits = b
+    }
+    if bits > 0 { out.push_byte(utf7_b64_char(acc << (6 - bits))) }
+    if shift { out.push_byte('-') }
+}

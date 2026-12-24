@@ -1,0 +1,765 @@
+/// Tests of codec names, dispatch and the error handlers, and the runner
+/// of the vector tables that tools/gen_codec_vectors.py writes.
+namespace bpython
+
+// ---- the vector runner --------------------------------------------------
+
+/// The bytes a string of hexadecimal digits spells; other characters,
+/// such as the line breaks of a table, are skipped.
+pub fn tcodec_unhex(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let high: u8 = 0
+    let half = false
+    for c in text {
+        let v: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a'
+            && c <= 'f' { c - 'a' + 10 } else { 255 }
+        if v == 255 { continue }
+        if half { out.push((high << 4) | v) } else { high = v }
+        half = !half
+    }
+    out
+}
+
+fn tcodec_hex(data: [u8]) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out: Vec<u8> = []
+    for b in data {
+        out.push(digits[(b >> 4).to_u64()])
+        out.push(digits[(b & 15).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+fn tcodec_text(data: [u8]) -> str { data.to_str() ?? "<${tcodec_hex(data)}>" }
+
+/// One vector; tools/gen_codec_vectors.py documents the packing.
+struct TcodecCase {
+    pub op: u8
+    pub has_name: bool
+    pub name: Vec<u8>
+    pub has_errors: bool
+    pub errors: Vec<u8>
+    pub input: Vec<u8>
+    /// Where the mapping of a charmap vector is in the table.
+    pub mapping: u64
+    pub outcome: u8
+    pub noted: bool
+    pub skip: u64
+    /// The result, or the "TypeName: message" of outcome 3.
+    pub want: Vec<u8>
+    pub encoding: Vec<u8>
+    pub start: u64
+    pub end: u64
+    pub reason: Vec<u8>
+}
+
+struct TcodecReader {
+    pub pos: u64
+}
+
+fn tcodec_byte(blob: [u8], mut r: TcodecReader) -> u64 {
+    r.pos += 1
+    blob[r.pos - 1].to_u64()
+}
+
+fn tcodec_u16(blob: [u8], mut r: TcodecReader) -> u64 {
+    let low = tcodec_byte(blob, mut r)
+    low | (tcodec_byte(blob, mut r) << 8)
+}
+
+fn tcodec_take(blob: [u8], mut r: TcodecReader, n: u64) -> Vec<u8> {
+    r.pos += n
+    blob[r.pos - n..r.pos].to_vec()
+}
+
+fn tcodec_u32(blob: [u8], mut r: TcodecReader) -> u64 {
+    let low = tcodec_u16(blob, mut r)
+    low | (tcodec_u16(blob, mut r) << 16)
+}
+
+fn tcodec_short(blob: [u8], mut r: TcodecReader) -> Vec<u8> {
+    let n = tcodec_byte(blob, mut r)
+    tcodec_take(blob, mut r, n)
+}
+
+fn tcodec_long(blob: [u8], mut r: TcodecReader) -> Vec<u8> {
+    let n = tcodec_u16(blob, mut r)
+    tcodec_take(blob, mut r, n)
+}
+
+/// A name field: whether the argument is given, and its text.
+fn tcodec_name(blob: [u8], mut r: TcodecReader) -> (bool, Vec<u8>) {
+    if blob[r.pos] == 255 {
+        r.pos += 1
+        return (false, [])
+    }
+    (true, tcodec_short(blob, mut r))
+}
+
+/// A value of a mapping: None, an int, a str, a bytes object, an empty
+/// tuple or True, by the kind byte.
+fn tcodec_map_value(w: World, mut t: Thread, blob: [u8], mut r: TcodecReader)
+    -> Val needs { Sys } {
+    match tcodec_byte(blob, mut r) {
+        0 => NONE,
+        1 => {
+            let raw = tcodec_u32(blob, mut r).to_i64()
+            imm(if raw >= 0x8000_0000 { raw - 0x1_0000_0000 } else { raw })
+        }
+        2 => str_from_utf8(w, mut t, tcodec_long(blob, mut r)),
+        3 => bytes_new(w, mut t, tcodec_long(blob, mut r)),
+        4 => ptr(tuple_alloc(w, mut t, 0)),
+        _ => TRUE,
+    }
+}
+
+/// The mapping of a charmap vector, which starts at `at`: None, a str
+/// or a dict with int keys.
+fn tcodec_mapping(w: World, mut t: Thread, blob: [u8], at: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let r = TcodecReader { pos: at }
+    let kind = tcodec_byte(blob, mut r)
+    if kind == 0 { return NONE }
+    if kind == 1 { return str_from_utf8(w, mut t, tcodec_long(blob, mut r)) }
+    let d = dict_new(w, mut t)
+    let count = tcodec_u16(blob, mut r)
+    for _ in 0..count {
+        let key = imm(tcodec_u32(blob, mut r).to_i64())
+        let value = tcodec_map_value(w, mut t, blob, mut r)
+        dict_set(w, mut t, d.bits, key, value)?
+        decref(w, mut t, value)
+    }
+    d
+}
+
+fn tcodec_skip_long(blob: [u8], mut r: TcodecReader) {
+    let n = tcodec_u16(blob, mut r)
+    r.pos += n
+}
+
+fn tcodec_skip_mapping(blob: [u8], mut r: TcodecReader) {
+    let kind = tcodec_byte(blob, mut r)
+    if kind == 0 { return }
+    if kind == 1 {
+        tcodec_skip_long(blob, mut r)
+        return
+    }
+    let count = tcodec_u16(blob, mut r)
+    for _ in 0..count {
+        r.pos += 4
+        let value = tcodec_byte(blob, mut r)
+        if value == 1 { r.pos += 4 }
+        if value == 2 || value == 3 { tcodec_skip_long(blob, mut r) }
+    }
+}
+
+fn tcodec_read(blob: [u8], mut r: TcodecReader) -> TcodecCase {
+    let op = blob[r.pos]
+    r.pos += 1
+    let (has_name, name) = tcodec_name(blob, mut r)
+    let (has_errors, errors) = tcodec_name(blob, mut r)
+    let input = tcodec_long(blob, mut r)
+    let mapping = r.pos
+    if op >= 2 { tcodec_skip_mapping(blob, mut r) }
+    let outcome = blob[r.pos]
+    r.pos += 1
+    let c = TcodecCase { op, has_name, name, has_errors, errors, input,
+        mapping, outcome, noted: false, skip: 0, want: [], encoding: [],
+        start: 0, end: 0, reason: [] }
+    if outcome == 0 {
+        c.want = tcodec_long(blob, mut r)
+        return c
+    }
+    c.noted = tcodec_byte(blob, mut r) == 1
+    if outcome == 3 {
+        c.want = tcodec_short(blob, mut r)
+        return c
+    }
+    if outcome == 1 { c.skip = tcodec_byte(blob, mut r) }
+    c.encoding = tcodec_short(blob, mut r)
+    c.start = tcodec_u16(blob, mut r)
+    c.end = tcodec_u16(blob, mut r)
+    c.reason = tcodec_short(blob, mut r)
+    c
+}
+
+/// A str as UTF-8 in which a lone surrogate is three bytes, in hex.
+fn tcodec_str_hex(w: World, a: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    str_utf8(w, a, mut out)
+    tcodec_hex(out.view_of())
+}
+
+/// "TypeName: message" for an exception, with the fields of a
+/// UnicodeDecodeError or UnicodeEncodeError as the message.
+fn tcodec_describe(w: World, e: Val) -> str {
+    let args = ld(w, e.bits + EXC_ARGS)
+    let tp = tname(w, e)
+    if tuple_len(w, args) == 0 { return "$tp: " }
+    let first = tuple_get(w, args, 0)
+    if !is_str(w, first) { return "$tp: ?" }
+    let text = str_text(w, first.bits)
+    if tuple_len(w, args) != 5 { return "$tp: $text" }
+    let start = tuple_get(w, args, 2)
+    let end = tuple_get(w, args, 3)
+    let reason = tuple_get(w, args, 4)
+    if !start.is_int() || !end.is_int() || !is_str(w, reason) {
+        return "$tp: $text ..."
+    }
+    let why = str_text(w, reason.bits)
+    "$tp('$text', ${start.int()}, ${end.int()}, '$why')"
+}
+
+/// Checks the `__notes__` of an exception: one note about the failing
+/// codec when CPython leaves one, and no attribute otherwise.
+fn tcodec_check_note(w: World, mut t: Thread, c: TcodecCase, e: Val) -> str
+    needs { Sys } {
+    let notes = lookup_attr_id(w, mut t, e, SD_NOTES) ?? NULL
+    defer decref(w, mut t, notes)
+    err_clear(w, mut t)
+    if !c.noted {
+        return if notes.bits == 0 { "" } else { "has a note" }
+    }
+    if notes.bits == 0 { return "has no note" }
+    if !is_exact(w, notes, T_LIST) || list_len(w, notes.bits) != 1 {
+        return "__notes__ is not a list of one"
+    }
+    let note = list_get(w, notes.bits, 0)
+    if !is_str(w, note) { return "the note is not a str" }
+    let doing = if c.op == 0 { "decoding" } else { "encoding" }
+    let want = "$doing with '${tcodec_text(c.name)}' codec failed"
+    let got = str_text(w, note.bits)
+    if got == want { "" } else { "the note is '$got'" }
+}
+
+/// Checks the five fields of a UnicodeDecodeError or UnicodeEncodeError
+/// and its `args`. `object` is the str an encoder was given, or NULL.
+fn tcodec_check_fields(w: World, c: TcodecCase, e: Val, object: Val) -> str {
+    let a = e.bits
+    let encoding = ldv(w, a + EXC_X0)
+    let subject = ldv(w, a + EXC_X1)
+    let start = ldv(w, a + EXC_X2)
+    let end = ldv(w, a + EXC_X3)
+    let reason = ldv(w, a + EXC_X4)
+    if !is_str(w, encoding) || !is_str(w, reason) || !start.is_int()
+        || !end.is_int() {
+        return "an exception field has the wrong type"
+    }
+    if !str_is(w, encoding.bits, tcodec_text(c.encoding))
+        || !str_is(w, reason.bits, tcodec_text(c.reason))
+        || start.int() != c.start.to_i64() || end.int() != c.end.to_i64() {
+        return "raised ${tcodec_describe(w, e)}"
+    }
+    if object.bits != 0 {
+        if subject.bits != object.bits { return "object is not the str" }
+    } else {
+        if !is_exact(w, subject, T_BYTES) { return "object is not bytes" }
+        let held = std.bytes.Bytes.new()
+        bytes_out_all(w, subject.bits, mut held)
+        if !held.view_of().eq(c.input[c.skip..]) {
+            return "object is ${tcodec_hex(held.view_of())}"
+        }
+    }
+    let args = ld(w, a + EXC_ARGS)
+    if tuple_len(w, args) != 5 { return "args is not a 5-tuple" }
+    for i in 0..5u64 {
+        if tuple_get(w, args, i).bits != ld(w, a + EXC_X0 + i) {
+            return "args[$i] is not the field"
+        }
+    }
+    ""
+}
+
+/// Takes the exception in flight and compares it with the vector's.
+fn tcodec_check_error(w: World, mut t: Thread, c: TcodecCase, object: Val)
+    -> str needs { Sys } {
+    let e = err_take(mut t)
+    if e.bits == 0 { return "failed with no exception" }
+    defer decref(w, mut t, e)
+    let got = tcodec_describe(w, e)
+    if c.outcome == 0 { return "raised $got" }
+    if c.outcome == 3 {
+        if got != tcodec_text(c.want) { return "raised $got" }
+        return tcodec_check_note(w, mut t, c, e)
+    }
+    let tp = if c.outcome == 1 { T_UNICODE_DECODE_ERROR } else {
+        T_UNICODE_ENCODE_ERROR
+    }
+    if obj_type(w, e.bits) != tp { return "raised $got" }
+    let diff = tcodec_check_fields(w, c, e, object)
+    if diff != "" { return diff }
+    tcodec_check_note(w, mut t, c, e)
+}
+
+fn tcodec_decode_case(w: World, mut t: Thread, c: TcodecCase, encoding: Val,
+    errors: Val, mapping: Val) -> str needs { Sys } {
+    let got = if c.op == 0 {
+        codec_decode(w, mut t, c.input, encoding, errors) ?? NULL
+    } else {
+        codec_charmap_decode(w, mut t, c.input, errors, mapping) ?? NULL
+    }
+    if got.bits == 0 { return tcodec_check_error(w, mut t, c, NULL) }
+    defer decref(w, mut t, got)
+    if !is_exact(w, got, T_STR) { return "the result is not a str" }
+    if c.outcome != 0 { return "gave ${tcodec_str_hex(w, got.bits)}" }
+    let want = str_from_utf8(w, mut t, c.want)
+    defer decref(w, mut t, want)
+    let a = got.bits
+    if !str_eq(w, a, want.bits) { return "gave ${tcodec_str_hex(w, a)}" }
+    if str_kind(w, a) != str_kind(w, want.bits)
+        || str_is_ascii(w, a) != str_is_ascii(w, want.bits) {
+        return "the result is not in its narrowest form"
+    }
+    ""
+}
+
+fn tcodec_encode_case(w: World, mut t: Thread, c: TcodecCase, encoding: Val,
+    errors: Val, mapping: Val) -> str needs { Sys } {
+    let s = str_from_utf8(w, mut t, c.input)
+    defer decref(w, mut t, s)
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        if c.op == 1 {
+            codec_encode(w, mut t, s.bits, encoding, errors, mut out)?
+        } else {
+            codec_charmap_encode(w, mut t, s.bits, errors, mapping, mut out)?
+        }
+        true
+    } catch {
+        PyErr { .. } => false
+    }
+    if !ok { return tcodec_check_error(w, mut t, c, s) }
+    if c.outcome != 0 || !out.view_of().eq(c.want) {
+        return "gave ${tcodec_hex(out.view_of())}"
+    }
+    ""
+}
+
+fn tcodec_arg(w: World, mut t: Thread, given: bool, text: [u8]) -> Val
+    needs { Sys } {
+    if given { str_from_utf8(w, mut t, text) } else { NULL }
+}
+
+/// Runs one vector of the table `blob`; "" when bpython agrees with
+/// CPython.
+fn tcodec_one(w: World, mut t: Thread, blob: [u8], c: TcodecCase) -> str
+    needs { Sys } {
+    let encoding = tcodec_arg(w, mut t, c.has_name, c.name)
+    defer decref(w, mut t, encoding)
+    let errors = tcodec_arg(w, mut t, c.has_errors, c.errors)
+    defer decref(w, mut t, errors)
+    let mapping = if c.op < 2 { NULL } else {
+        tcodec_mapping(w, mut t, blob, c.mapping) ?? NULL
+    }
+    defer decref(w, mut t, mapping)
+    if c.op >= 2 && mapping.bits == 0 { return "the mapping is malformed" }
+    if c.op == 0 || c.op == 2 {
+        tcodec_decode_case(w, mut t, c, encoding, errors, mapping)
+    } else {
+        tcodec_encode_case(w, mut t, c, encoding, errors, mapping)
+    }
+}
+
+fn tcodec_title(c: TcodecCase) -> str {
+    let verb = match c.op {
+        0 => "decode",
+        1 => "encode",
+        2 => "charmap_decode (mapping at ${c.mapping})",
+        _ => "charmap_encode (mapping at ${c.mapping})",
+    }
+    let name = if c.has_name { tcodec_text(c.name) } else { "(none)" }
+    let errors = if c.has_errors { tcodec_text(c.errors) } else { "(none)" }
+    "$verb ${tcodec_hex(c.input)} encoding=$name errors=$errors"
+}
+
+/// Runs every vector of a table. Returns how many ran, how many differ
+/// from CPython, and a description of the first few of those.
+fn tcodec_run_all(w: World, mut t: Thread, blob: [u8]) -> (u64, u64, str)
+    needs { Sys } {
+    let r = TcodecReader { pos: 0 }
+    let ran: u64 = 0
+    let failed: u64 = 0
+    let report = ""
+    while blob[r.pos] != 255 {
+        let c = tcodec_read(blob, mut r)
+        let diff = tcodec_one(w, mut t, blob, c)
+        ran += 1
+        if diff == "" { continue }
+        failed += 1
+        if failed <= 12 { report = "$report\n${tcodec_title(c)}\n    $diff" }
+    }
+    (ran, failed, report)
+}
+
+/// Runs a table that must hold `count` vectors; "" when all of them
+/// agree with CPython.
+pub fn tcodec_run(w: World, mut t: Thread, blob: [u8], count: u64) -> str
+    needs { Sys } {
+    let (ran, failed, report) = tcodec_run_all(w, mut t, blob)
+    if ran != count { report = "$report\nran $ran vectors, not $count" }
+    if report != "" {
+        std.sys.Stdio.eprintln("codec vectors: $failed differ:$report")
+    }
+    report
+}
+
+// ---- rows ---------------------------------------------------------------
+
+/// Describes the exception in flight as `tcodec_describe` does, and
+/// clears it.
+fn tcodec_take_error(w: World, mut t: Thread) -> str needs { Sys } {
+    let e = err_take(mut t)
+    if e.bits == 0 { return "failed with no exception" }
+    let text = tcodec_describe(w, e)
+    decref(w, mut t, e)
+    text
+}
+
+/// A str from text in which `\xNN`, `\uNNNN` and `\UNNNNNNNN` spell
+/// characters, lone surrogates included.
+pub fn tcodec_str(w: World, mut t: Thread, escaped: str) -> Val
+    needs { Sys } {
+    codec_decode_id(w, mut t, CODEC_UNICODE_ESCAPE, escaped, NULL) ?? NULL
+}
+
+fn tcodec_row_decode(w: World, mut t: Thread, encoding: Val, errors: Val,
+    hex: str) -> str needs { Sys } {
+    let data = tcodec_unhex(hex)
+    let got = codec_decode(w, mut t, data, encoding, errors) ?? NULL
+    if got.bits == 0 { return tcodec_take_error(w, mut t) }
+    defer decref(w, mut t, got)
+    test_repr(w, mut t, got) ?? "the repr failed"
+}
+
+fn tcodec_row_encode(w: World, mut t: Thread, encoding: Val, errors: Val,
+    escaped: str) -> str needs { Sys } {
+    let s = tcodec_str(w, mut t, escaped)
+    if s.bits == 0 { return "bad row: ${tcodec_take_error(w, mut t)}" }
+    defer decref(w, mut t, s)
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        codec_encode(w, mut t, s.bits, encoding, errors, mut out)?
+        true
+    } catch {
+        PyErr { .. } => false
+    }
+    if ok { tcodec_hex(out.view_of()) } else { tcodec_take_error(w, mut t) }
+}
+
+/// One row: `what` is "D " or "E " and the encoding name, `errors` is
+/// "" for no argument, and `input` is the bytes to decode in hex or the
+/// text to encode as `tcodec_str` reads it. The answer is the repr of
+/// the str, the bytes in hex, or the exception as `tcodec_describe`
+/// shows it.
+fn tcodec_row(w: World, mut t: Thread, what: str, errors: str, input: str)
+    -> str needs { Sys } {
+    let kind: [u8] = what
+    let encoding = str_new(w, mut t, "${what[2..]}")
+    defer decref(w, mut t, encoding)
+    let handler = if errors == "" { NULL } else { str_new(w, mut t, errors) }
+    defer decref(w, mut t, handler)
+    if kind[0] == 'D' {
+        tcodec_row_decode(w, mut t, encoding, handler, input)
+    } else {
+        tcodec_row_encode(w, mut t, encoding, handler, input)
+    }
+}
+
+/// The strings with each one that ends in " +" joined to the next, which
+/// is how a string too long for one line is written.
+fn tcodec_whole_strings(rows: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let open = ""
+    for row in rows {
+        let whole = "$open$row"
+        if std.text.ends_with(whole, " +") {
+            open = "${whole[..whole.len() - 2]}"
+        } else {
+            out.push(whole)
+            open = ""
+        }
+    }
+    out
+}
+
+/// Runs rows of four strings, the arguments of `tcodec_row` and the
+/// expected answer, and returns a line for each row that differs: ""
+/// when all agree.
+pub fn tcodec_rows(w: World, mut t: Thread, rows: [str]) -> str
+    needs { Sys } {
+    let all = tcodec_whole_strings(rows)
+    if all.len() % 4 != 0 { return "the rows are not four strings each" }
+    let bad = ""
+    let i: u64 = 0
+    while i < all.len() {
+        let got = tcodec_row(w, mut t, all[i], all[i + 1], all[i + 2])
+        if got != all[i + 3] {
+            let title = "${all[i]} ${all[i + 1]} ${all[i + 2]}"
+            bad = "$bad\n$title\n    got  $got\n    want ${all[i + 3]}"
+        }
+        i += 4
+    }
+    if bad != "" { std.sys.Stdio.eprintln("rows that differ:$bad") }
+    bad
+}
+
+test "codec vectors from the file BPYTHON_CODEC_VECTORS names" {
+    provide { Sys } {
+        let path = std.sys.Env.var("BPYTHON_CODEC_VECTORS") ?? ""
+        if path != "" {
+            let w = test_world()
+            let t = test_thread(w)
+            let blob = std.sys.Fs.read(path)?
+            let (ran, failed, report) = tcodec_run_all(w, mut t, blob)
+            std.sys.Stdio.eprintln(
+                "codec vectors: $ran from $path, $failed differ$report")
+            assert failed == 0
+            assert ran > 0
+        }
+    }
+}
+
+// ---- names --------------------------------------------------------------
+
+test "an encoding name is normalized as the codec registry does it" {
+    assert codec_normalize("UTF-8") == "utf_8"
+    assert codec_normalize("  utf__8  ") == "utf_8"
+    assert codec_normalize("ISO_8859-1:1987") == "iso_8859_1_1987"
+    assert codec_normalize("ansi_x3.4-1968") == "ansi_x3.4_1968"
+    assert codec_normalize("utf-8\u{e9}") == "utf_8"
+    assert codec_normalize("--") == ""
+    assert codec_normalize("") == ""
+}
+
+test "encoding names and aliases select the built-in codecs" {
+    assert codec_find("utf-8") == CODEC_UTF8
+    assert codec_find("UTF 8") == CODEC_UTF8
+    assert codec_find("u8") == CODEC_UTF8
+    assert codec_find("utf") == CODEC_UTF8
+    assert codec_find("cp65001") == CODEC_UTF8
+    assert codec_find("utf_8_sig") == CODEC_UTF8_SIG
+    assert codec_find("UTF-8-SIG") == CODEC_UTF8_SIG
+    assert codec_find("utf8-sig") == CODEC_NONE
+    assert codec_find("ascii") == CODEC_ASCII
+    assert codec_find("US-ASCII") == CODEC_ASCII
+    assert codec_find("ansi_x3.4-1968") == CODEC_ASCII
+    assert codec_find("iso_646.irv:1991") == CODEC_ASCII
+    assert codec_find("iso.646.irv.1991") == CODEC_NONE
+    assert codec_find("646") == CODEC_ASCII
+    assert codec_find("latin-1") == CODEC_LATIN1
+    assert codec_find("ISO-8859-1") == CODEC_LATIN1
+    assert codec_find("ISO_8859-1:1987") == CODEC_LATIN1
+    assert codec_find("L1") == CODEC_LATIN1
+    assert codec_find("latin") == CODEC_LATIN1
+    assert codec_find("utf-16") == CODEC_UTF16
+    assert codec_find("UTF_16LE") == CODEC_UTF16_LE
+    assert codec_find("utf-16 le") == CODEC_UTF16_LE
+    assert codec_find("UnicodeBigUnmarked") == CODEC_UTF16_BE
+    assert codec_find("U32") == CODEC_UTF32
+    assert codec_find("utf-32-be") == CODEC_UTF32_BE
+    assert codec_find("utf_32le") == CODEC_UTF32_LE
+    assert codec_find("UTF7") == CODEC_UTF7
+    assert codec_find("unicode-1-1-utf-7") == CODEC_UTF7
+    assert codec_find("unicode-escape") == CODEC_UNICODE_ESCAPE
+    assert codec_find("Raw_Unicode_Escape") == CODEC_RAW_UNICODE_ESCAPE
+    assert codec_find("charmap") == CODEC_CHARMAP
+    assert codec_find("undefined") == CODEC_UNDEFINED
+    assert codec_find("hex") == CODEC_NOT_TEXT
+    assert codec_find("rot13") == CODEC_NOT_TEXT
+    assert codec_find("utf.8") == CODEC_NONE
+    assert codec_find("cp1252") == CODEC_NONE
+    assert codec_find("") == CODEC_NONE
+    assert codec_lookup_known("Latin_1")
+    assert !codec_lookup_known("base64")
+    assert !codec_lookup_known("nope")
+    assert codec_info_name(codec_find("L1")) == "iso8859-1"
+    assert codec_info_name(codec_find("U16")) == "utf-16"
+}
+
+test "an unknown encoding or a codec that is not text is a LookupError" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        let rows: Vec<str> = [
+            "D nope", "", "78", "LookupError: unknown encoding: nope",
+            "D utf8-sig", "", "78", "LookupError: unknown encoding: utf8-sig",
+            "D ", "", "78", "LookupError: unknown encoding: ",
+            "E UTF.8", "", "x", "LookupError: unknown encoding: UTF.8",
+            "E cp1252", "", "", "LookupError: unknown encoding: cp1252",
+            "D hex", "", "78", "LookupError: 'hex' is not a text encoding; +",
+            " use codecs.decode() to handle arbitrary codecs",
+            "E rot13", "", "x", "LookupError: 'rot13' is not a text +",
+            " encoding; use codecs.encode() to handle arbitrary codecs",
+            "D undefined", "", "78", "UnicodeError: undefined encoding",
+            "E undefined", "", "", "UnicodeError: undefined encoding",
+        ]
+        assert tcodec_rows(w, mut t, rows) == ""
+    }
+}
+
+test "empty input decodes to the empty str whatever the encoding" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        let rows: Vec<str> = [
+            "D nope", "", "", "''",
+            "D hex", "zz", "", "''",
+            "D undefined", "", "", "''",
+        ]
+        assert tcodec_rows(w, mut t, rows) == ""
+        let none: [u8] = ""
+        let got = codec_decode(w, mut t, none, NULL, NULL)?
+        assert got.bits == str_empty(w).bits
+        decref(w, mut t, got)
+    }
+}
+
+test "a handler name is only looked at when an error occurs" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        let rows: Vec<str> = [
+            "D ascii", "nope", "616263", "'abc'",
+            "D ascii", "nope", "61ff63",
+            "LookupError: unknown error handler name 'nope'",
+            "E ascii", "nope", "abc", "616263",
+            "E ascii", "nope", r"a\xe9",
+            "LookupError: unknown error handler name 'nope'",
+            "E utf-16", "nope", r"a\xe9", "fffe6100e900",
+            "E utf-16", "nope", r"\ud800",
+            "LookupError: unknown error handler name 'nope'",
+            "D utf-8", "xmlcharrefreplace", "61ff", "TypeError: don't know +",
+            " how to handle UnicodeDecodeError in error callback",
+            "D utf-8", "namereplace", "61ff", "TypeError: don't know +",
+            " how to handle UnicodeDecodeError in error callback",
+            "E ascii", "namereplace", "abc", "616263",
+            "E ascii", "namereplace", r"a\xe9", "NotImplementedError: the +",
+            " namereplace error handler needs the Unicode character +",
+            " names, which are not implemented",
+        ]
+        assert tcodec_rows(w, mut t, rows) == ""
+    }
+}
+
+test "a surrogate in the encoding or errors argument is an encode error" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        let lone: Vec<u32> = ['b', 'o', 0xD800]
+        let name = str_from_chars(w, mut t, lone)
+        let none: [u8] = ""
+        let got = codec_decode(w, mut t, none, name, NULL) ?? NULL
+        assert got.bits == 0
+        let e = err_take(mut t)
+        assert obj_type(w, e.bits) == T_UNICODE_ENCODE_ERROR
+        assert str_is(w, ld(w, e.bits + EXC_X0), "utf-8")
+        assert ld(w, e.bits + EXC_X1) == name.bits
+        assert ldv(w, e.bits + EXC_X2).int() == 2
+        assert ldv(w, e.bits + EXC_X3).int() == 3
+        assert str_is(w, ld(w, e.bits + EXC_X4), "surrogates not allowed")
+        decref(w, mut t, e)
+        let a = str_new(w, mut t, "a")
+        let out = std.bytes.Bytes.new()
+        let ok = try {
+            codec_encode(w, mut t, a.bits, NULL, name, mut out)?
+            true
+        } catch {
+            PyErr { .. } => false
+        }
+        assert !ok
+        assert err_is(w, t, T_UNICODE_ENCODE_ERROR)
+        err_clear(w, mut t)
+        decref(w, mut t, a)
+        decref(w, mut t, name)
+    }
+}
+
+test "the raise helpers fill in the five fields and args" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        let data: Vec<u8> = ['a', 'b', 0xFF]
+        let _ = raise_unicode_decode_error(w, mut t, "utf-8", data, 2, 3,
+            "invalid start byte")
+        let e = err_take(mut t)
+        assert obj_type(w, e.bits) == T_UNICODE_DECODE_ERROR
+        assert str_is(w, ld(w, e.bits + EXC_X0), "utf-8")
+        let object = ld(w, e.bits + EXC_X1)
+        assert obj_type(w, object) == T_BYTES
+        assert bytes_len(w, object) == 3 && bytes_get(w, object, 2) == 0xFF
+        assert ldv(w, e.bits + EXC_X2).int() == 2
+        assert ldv(w, e.bits + EXC_X3).int() == 3
+        assert str_is(w, ld(w, e.bits + EXC_X4), "invalid start byte")
+        let args = ld(w, e.bits + EXC_ARGS)
+        assert tuple_len(w, args) == 5
+        for i in 0..5u64 {
+            assert tuple_get(w, args, i).bits == ld(w, e.bits + EXC_X0 + i)
+        }
+        decref(w, mut t, e)
+
+        let s = str_new(w, mut t, "h\u{e9}llo")
+        let _ = raise_unicode_encode_error(w, mut t, "ascii", s.bits, 1, 2,
+            "ordinal not in range(128)")
+        let f = err_take(mut t)
+        assert obj_type(w, f.bits) == T_UNICODE_ENCODE_ERROR
+        assert type_is_subtype(w, obj_type(w, f.bits), T_VALUE_ERROR)
+        assert str_is(w, ld(w, f.bits + EXC_X0), "ascii")
+        assert ld(w, f.bits + EXC_X1) == s.bits
+        assert ldv(w, f.bits + EXC_X2).int() == 1
+        assert ldv(w, f.bits + EXC_X3).int() == 2
+        assert tuple_len(w, ld(w, f.bits + EXC_ARGS)) == 5
+        decref(w, mut t, f)
+        decref(w, mut t, s)
+    }
+}
+
+test "the handler functions answer with a replacement and a position" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        let data: Vec<u8> = ['a', 0xE9, 0xFF, 'z']
+        let name = str_new(w, mut t, "backslashreplace")
+        let fix = codec_decode_fix(w, mut t, name, "ascii", data, 1, 3, "r")?
+        let want: Vec<u32> = ['\\', 'x', 'e', '9', '\\', 'x', 'f', 'f']
+        assert fix.chars.eq(want)
+        assert fix.pos == 3 && !fix.is_bytes && !fix.swapped
+        decref(w, mut t, name)
+
+        let escape = str_new(w, mut t, "surrogateescape")
+        let fix2 = codec_decode_fix(w, mut t, escape, "ascii", data, 1, 3,
+            "r")?
+        let want2: Vec<u32> = [0xDCE9, 0xDCFF]
+        assert fix2.chars.eq(want2) && fix2.pos == 3
+
+        let s = str_from_chars(w, mut t, want2)
+        let fix3 = codec_encode_fix(w, mut t, escape, "ascii", s.bits, 0, 2,
+            "r")?
+        let want3: Vec<u8> = [0xE9, 0xFF]
+        assert fix3.is_bytes && fix3.bytes.eq(want3) && fix3.pos == 2
+        decref(w, mut t, escape)
+
+        let xml = str_new(w, mut t, "xmlcharrefreplace")
+        let fix4 = codec_encode_fix(w, mut t, xml, "ascii", s.bits, 1, 2,
+            "r")?
+        let want4: Vec<u32> = ['&', '#', '5', '6', '5', '7', '5', ';']
+        assert fix4.chars.eq(want4) && fix4.pos == 2 && !fix4.is_bytes
+        decref(w, mut t, xml)
+        decref(w, mut t, s)
+    }
+}
+
+test "surrogatepass reads the byte width from the encoding name" {
+    assert codec_standard_encoding("utf-8") == (CENC_UTF8, 3)
+    assert codec_standard_encoding("UTF_8") == (CENC_UTF8, 3)
+    assert codec_standard_encoding("utf8") == (CENC_UTF8, 3)
+    assert codec_standard_encoding("CP_UTF8") == (CENC_UTF8, 3)
+    assert codec_standard_encoding("utf-16") == (CENC_UTF16_LE, 2)
+    assert codec_standard_encoding("utf-16-be") == (CENC_UTF16_BE, 2)
+    assert codec_standard_encoding("UTF16LE") == (CENC_UTF16_LE, 2)
+    assert codec_standard_encoding("utf-32-be") == (CENC_UTF32_BE, 4)
+    assert codec_standard_encoding("utf_32") == (CENC_UTF32_LE, 4)
+    let (code, _) = codec_standard_encoding("utf-16-xe")
+    assert code == CENC_UNKNOWN
+    let (other, _) = codec_standard_encoding("ascii")
+    assert other == CENC_UNKNOWN
+}

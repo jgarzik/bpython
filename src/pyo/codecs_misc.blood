@@ -1,0 +1,509 @@
+/// The ASCII, Latin-1, `unicode_escape`, `raw_unicode_escape` and
+/// charmap codecs, after CPython's `Objects/unicodeobject.c`.
+namespace bpython
+
+// ---- ASCII and Latin-1 --------------------------------------------------
+
+/// True when every byte is below 0x80.
+pub fn bytes_all_ascii(data: [u8]) -> bool {
+    let n = data.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let word = std.bytes.load_u64_le(data, i)
+        if (word & 0x8080_8080_8080_8080) != 0 { return false }
+        i += 8
+    }
+    while i < n {
+        if data[i] >= 0x80 { return false }
+        i += 1
+    }
+    true
+}
+
+/// The str whose code points are the bytes of `data`.
+pub fn latin1_decode(w: World, mut t: Thread, data: [u8]) -> Val
+    needs { Sys } {
+    let n = data.len()
+    if n == 0 { return str_empty(w) }
+    if n == 1 { return str_from_char(w, mut t, data[0].to_u32()) }
+    let max: u32 = if bytes_all_ascii(data) { 0x7F } else { 0xFF }
+    let a = str_alloc(w, mut t, n, max)
+    bytes_in(w, a + STR_DATA, 0, data)
+    ptr(a)
+}
+
+pub fn ascii_decode_run(w: World, mut t: Thread, data: [u8], mut d: Decoder)
+    needs { Sys } fails { PyErr } {
+    let n = data.len()
+    let i = d.pos
+    while i < n {
+        if data[i] < 0x80 {
+            d.out.push(data[i].to_u32())
+            i += 1
+            continue
+        }
+        codec_decode_error(w, mut t, mut d, "ascii", data, i, i + 1,
+            "ordinal not in range(128)")?
+        if d.swapped { return }
+        i = d.pos
+    }
+    d.pos = i
+}
+
+/// The ASCII (`limit` 128) and Latin-1 (`limit` 256) encoder. A run of
+/// characters at or above the limit is one error.
+pub fn ucs1_encode(w: World, mut t: Thread, s: u64, errors: Val, limit: u32,
+    mut out: std.bytes.Bytes) needs { Sys } fails { PyErr } {
+    let n = str_len(w, s)
+    if str_is_ascii(w, s) || (limit == 256 && str_kind(w, s) == 1) {
+        bytes_out(w, s + STR_DATA, 0, n, mut out)
+        return
+    }
+    let name = if limit == 256 { "latin-1" } else { "ascii" }
+    let reason = if limit == 256 { "ordinal not in range(256)" } else {
+        "ordinal not in range(128)"
+    }
+    let escape = codec_errors_kind(w, errors) == CERR_SURROGATEESCAPE
+    let i: u64 = 0
+    while i < n {
+        let c = str_char(w, s, i)
+        if c < limit {
+            out.push_byte(c.to_u8())
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < n && str_char(w, s, end) >= limit { end += 1 }
+        if escape {
+            i = codec_escape_prefix(w, s, i, end, mut out)
+            if i == end { continue }
+        }
+        let fix = codec_encode_fix(w, mut t, errors, name, s, i, end,
+            reason)?
+        codec_put_fix(w, mut t, fix, limit, name, s, i, end, reason,
+            mut out)?
+        i = fix.pos
+    }
+}
+
+// ---- escapes ------------------------------------------------------------
+
+fn codec_out_hex(mut out: std.bytes.Bytes, c: u32, digits: u32) {
+    let tab: [u8] = "0123456789abcdef"
+    let i = digits
+    while i > 0 {
+        i -= 1
+        out.push_byte(tab[((c >> (i * 4)) & 0xF).to_u64()])
+    }
+}
+
+/// `\uXXXX` for the BMP and `\UXXXXXXXX` above it.
+fn codec_out_u_escape(mut out: std.bytes.Bytes, c: u32) {
+    out.push_byte('\\')
+    if c < 0x1_0000 {
+        out.push_byte('u')
+        codec_out_hex(mut out, c, 4)
+    } else {
+        out.push_byte('U')
+        codec_out_hex(mut out, c, 8)
+    }
+}
+
+/// The `unicode_escape` encoder, which cannot fail.
+pub fn uniesc_encode(w: World, s: u64, mut out: std.bytes.Bytes) {
+    for i in 0..str_len(w, s) {
+        let c = str_char(w, s, i)
+        if c >= 0x100 {
+            codec_out_u_escape(mut out, c)
+        } else if c >= ' ' && c < 127 {
+            if c == '\\' { out.push_byte('\\') }
+            out.push_byte(c.to_u8())
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else {
+            out.push_str("\\x")
+            codec_out_hex(mut out, c, 2)
+        }
+    }
+}
+
+/// The `raw_unicode_escape` encoder, which cannot fail.
+pub fn rawesc_encode(w: World, s: u64, mut out: std.bytes.Bytes) {
+    let n = str_len(w, s)
+    if str_kind(w, s) == 1 {
+        bytes_out(w, s + STR_DATA, 0, n, mut out)
+        return
+    }
+    for i in 0..n {
+        let c = str_char(w, s, i)
+        if c < 0x100 { out.push_byte(c.to_u8()) } else {
+            codec_out_u_escape(mut out, c)
+        }
+    }
+}
+
+/// The value of a hexadecimal digit, or 16 for any other byte.
+fn codec_hex_value(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    let low = c | 0x20
+    if low >= 'a' && low <= 'f' { return (low - 'a').to_u32() + 10 }
+    16
+}
+
+/// Reads `count` hexadecimal digits at `s`. Returns the value, the
+/// offset after the last digit read, and whether all were there.
+fn codec_read_hex(data: [u8], s: u64, count: u64) -> (u32, u64, bool) {
+    let v: u32 = 0
+    let at = s
+    for _ in 0..count {
+        if at >= data.len() { return (v, at, false) }
+        let digit = codec_hex_value(data[at])
+        if digit > 15 { return (v, at, false) }
+        v = (v << 4) | digit
+        at += 1
+    }
+    (v, at, true)
+}
+
+/// The character a `\N{name}` escape names, or a value past U+10FFFF
+/// for an unknown name. There is no table of character names yet, so
+/// this raises.
+fn codec_name_lookup(w: World, mut t: Thread, name: [u8]) -> u32
+    needs { Sys } fails { PyErr } {
+    fail raise_msg2(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+        "\\N{...} escapes need the Unicode character names, ",
+        "which are not implemented")
+}
+
+/// The character of a one-letter escape, or `ESC_NONE`.
+const ESC_NONE: u32 = 0xFFFF_FFFF
+
+fn uniesc_simple(c: u8) -> u32 {
+    match c {
+        '\\' => '\\',
+        '\'' => '\'',
+        '"' => '"',
+        'b' => 8,
+        'f' => 12,
+        't' => 9,
+        'n' => 10,
+        'r' => 13,
+        'v' => 11,
+        'a' => 7,
+        _ => ESC_NONE,
+    }
+}
+
+/// Up to three octal digits, the first of which is `first`.
+fn uniesc_octal(data: [u8], s: u64, first: u8, mut d: Decoder) -> u64 {
+    let v = (first - '0').to_u32()
+    let at = s
+    for _ in 0..2u64 {
+        if at >= data.len() || data[at] < '0' || data[at] > '7' { break }
+        v = (v << 3) + (data[at] - '0').to_u32()
+        at += 1
+    }
+    d.out.push(v)
+    at
+}
+
+/// Reads the `\N{name}` escape whose `N` is before `s`. Returns the
+/// offset after what it read and the reason it is an error, or "".
+fn uniesc_named(w: World, mut t: Thread, data: [u8], s: u64, mut d: Decoder)
+    -> (u64, str) needs { Sys } fails { PyErr } {
+    let n = data.len()
+    let malformed = "malformed \\N character escape"
+    if s >= n || data[s] != '{' { return (s, malformed) }
+    let start = s + 1
+    let close = start
+    while close < n && data[close] != '}' { close += 1 }
+    if close >= n || close == start { return (close, malformed) }
+    let c = codec_name_lookup(w, mut t, data[start..close])?
+    if c > 0x10_FFFF { return (close + 1, "unknown Unicode character name") }
+    d.out.push(c)
+    (close + 1, "")
+}
+
+/// Reads the escape whose backslash is before `s`. Returns the offset
+/// after what it read and the reason it is an error, or "".
+fn uniesc_step(w: World, mut t: Thread, data: [u8], s: u64, mut d: Decoder)
+    -> (u64, str) needs { Sys } fails { PyErr } {
+    if s >= data.len() { return (s, "\\ at end of string") }
+    let c = data[s]
+    let at = s + 1
+    if c == '\n' { return (at, "") }
+    let simple = uniesc_simple(c)
+    if simple != ESC_NONE {
+        d.out.push(simple)
+        return (at, "")
+    }
+    if c >= '0' && c <= '7' { return (uniesc_octal(data, at, c, mut d), "") }
+    if c == 'N' { return uniesc_named(w, mut t, data, at, mut d)? }
+    let count: u64 = if c == 'x' { 2 } else if c == 'u' { 4 } else { 8 }
+    if c != 'x' && c != 'u' && c != 'U' {
+        // An unknown escape stays as it is, backslash included.
+        d.out.push('\\')
+        d.out.push(c.to_u32())
+        return (at, "")
+    }
+    let (v, after, whole) = codec_read_hex(data, at, count)
+    if !whole {
+        let reason = if c == 'x' { "truncated \\xXX escape" } else if c == 'u' {
+            "truncated \\uXXXX escape"
+        } else {
+            "truncated \\UXXXXXXXX escape"
+        }
+        return (after, reason)
+    }
+    if v > 0x10_FFFF { return (after, "illegal Unicode character") }
+    d.out.push(v)
+    (after, "")
+}
+
+pub fn uniesc_decode_run(w: World, mut t: Thread, data: [u8], mut d: Decoder)
+    needs { Sys } fails { PyErr } {
+    let n = data.len()
+    let s = d.pos
+    while s < n {
+        if data[s] != '\\' {
+            d.out.push(data[s].to_u32())
+            s += 1
+            continue
+        }
+        let (after, reason) = uniesc_step(w, mut t, data, s + 1, mut d)?
+        if reason == "" {
+            s = after
+            continue
+        }
+        codec_decode_error(w, mut t, mut d, "unicodeescape", data, s, after,
+            reason)?
+        if d.swapped { return }
+        s = d.pos
+    }
+    d.pos = s
+}
+
+pub fn rawesc_decode_run(w: World, mut t: Thread, data: [u8], mut d: Decoder)
+    needs { Sys } fails { PyErr } {
+    let n = data.len()
+    let s = d.pos
+    while s < n {
+        let c = data[s]
+        // A backslash that ends the input is an ordinary character.
+        if c != '\\' || s + 1 >= n {
+            d.out.push(c.to_u32())
+            s += 1
+            continue
+        }
+        let kind = data[s + 1]
+        if kind != 'u' && kind != 'U' {
+            d.out.push('\\')
+            d.out.push(kind.to_u32())
+            s += 2
+            continue
+        }
+        let count: u64 = if kind == 'u' { 4 } else { 8 }
+        let (v, after, whole) = codec_read_hex(data, s + 2, count)
+        if whole && v <= 0x10_FFFF {
+            d.out.push(v)
+            s = after
+            continue
+        }
+        let reason = if whole {
+            "\\Uxxxxxxxx out of range"
+        } else if kind == 'u' {
+            "truncated \\uXXXX escape"
+        } else {
+            "truncated \\UXXXXXXXX escape"
+        }
+        codec_decode_error(w, mut t, mut d, "rawunicodeescape", data, s,
+            after, reason)?
+        if d.swapped { return }
+        s = d.pos
+    }
+    d.pos = s
+}
+
+// ---- charmap ------------------------------------------------------------
+
+/// The code point that marks a byte with no character in a decoding map.
+const CHARMAP_UNDEFINED: u32 = 0xFFFE
+const CHARMAP_REASON: str = "character maps to <undefined>"
+
+/// `mapping[key]` as a new reference, or None when the mapping has no
+/// entry for the key.
+fn charmap_entry(w: World, mut t: Thread, mapping: Val, key: u32) -> Val
+    needs { Sys } fails { PyErr } {
+    let k = imm(key.to_i64())
+    if is_exact(w, mapping, T_DICT) {
+        let x = dict_get(w, mut t, mapping.bits, k)?
+        return if x.bits == 0 { NONE } else { x }
+    }
+    try { obj_getitem(w, mut t, mapping, k)? } catch {
+        PyErr { .. } => {
+            if !err_is(w, t, T_LOOKUP_ERROR) { fail PyErr {} }
+            err_clear(w, mut t)
+            NONE
+        }
+    }
+}
+
+/// Appends what a mapping gives for the byte `b`: a code point or a
+/// str. False when the byte maps to nothing.
+fn charmap_decode_entry(w: World, mut t: Thread, mapping: Val, b: u8,
+    mut out: Vec<u32>) -> bool needs { Sys } fails { PyErr } {
+    let x = charmap_entry(w, mut t, mapping, b.to_u32())?
+    defer decref(w, mut t, x)
+    if x.bits == NONE.bits { return false }
+    if is_int(w, x) {
+        let (value, fits) = int_as_i64(w, x)
+        if fits && value == CHARMAP_UNDEFINED.to_i64() { return false }
+        if !fits || value < 0 || value > 0x10_FFFF {
+            fail type_error(w, mut t,
+                "character mapping must be in range(0x110000)")
+        }
+        out.push(value.to_u32())
+        return true
+    }
+    if !is_str(w, x) {
+        fail type_error(w, mut t,
+            "character mapping must return integer, None or str")
+    }
+    let one = str_len(w, x.bits) == 1
+    if one && str_char(w, x.bits, 0) == CHARMAP_UNDEFINED { return false }
+    str_chars(w, x.bits, mut out)
+    true
+}
+
+/// Appends the character of the byte `b`; false when it has none. A str
+/// as the mapping is a table indexed by the byte.
+fn charmap_decode_byte(w: World, mut t: Thread, mapping: Val, table: bool,
+    b: u8, mut out: Vec<u32>) -> bool needs { Sys } fails { PyErr } {
+    if !table { return charmap_decode_entry(w, mut t, mapping, b, mut out)? }
+    let at = b.to_u64()
+    if at >= str_len(w, mapping.bits) { return false }
+    let c = str_char(w, mapping.bits, at)
+    if c == CHARMAP_UNDEFINED { return false }
+    out.push(c)
+    true
+}
+
+fn charmap_decode_run(w: World, mut t: Thread, data: [u8], mapping: Val,
+    mut d: Decoder) needs { Sys } fails { PyErr } {
+    let table = is_exact(w, mapping, T_STR)
+    let n = data.len()
+    let i = d.pos
+    while i < n {
+        let b = data[i]
+        if charmap_decode_byte(w, mut t, mapping, table, b, mut d.out)? {
+            i += 1
+            continue
+        }
+        codec_decode_error(w, mut t, mut d, "charmap", data, i, i + 1,
+            CHARMAP_REASON)?
+        if d.swapped { return }
+        i = d.pos
+    }
+    d.pos = i
+}
+
+/// `codecs.charmap_decode(data, errors, mapping)[0]`. The mapping is a
+/// str indexed by byte value, or any object whose `mapping[byte]` is a
+/// code point, a str or None; NULL or None decodes as Latin-1.
+pub fn codec_charmap_decode(w: World, mut t: Thread, data: [u8],
+    errors: Val, mapping: Val) -> Val needs { Sys } fails { PyErr } {
+    if mapping.bits == 0 || mapping.bits == NONE.bits {
+        return latin1_decode(w, mut t, data)
+    }
+    if data.len() == 0 { return str_empty(w) }
+    let d = decoder_new(errors)
+    d.size = data.len()
+    charmap_decode_run(w, mut t, data, mapping, mut d)?
+    while d.swapped {
+        d.swapped = false
+        let input = d.input.clone()
+        charmap_decode_run(w, mut t, input, mapping, mut d)?
+    }
+    codec_str_result(w, mut t, d.out)
+}
+
+/// Appends the bytes a mapping gives for the character `c`: one byte
+/// value or a bytes object. False when the character maps to nothing.
+fn charmap_encode_char(w: World, mut t: Thread, mapping: Val, c: u32,
+    mut out: std.bytes.Bytes) -> bool needs { Sys } fails { PyErr } {
+    let x = charmap_entry(w, mut t, mapping, c)?
+    defer decref(w, mut t, x)
+    if x.bits == NONE.bits { return false }
+    if is_int(w, x) {
+        let (value, fits) = int_as_i64(w, x)
+        if !fits || value < 0 || value > 255 {
+            fail type_error(w, mut t,
+                "character mapping must be in range(256)")
+        }
+        out.push_byte(value.to_u8())
+        return true
+    }
+    if !has_flag(w, x, TPF_BYTES) {
+        fail type_error2(w, mut t, "character mapping must return ",
+            "integer, bytes or None, not ${tname(w, x)}")
+    }
+    bytes_out_all(w, x.bits, mut out)
+    true
+}
+
+/// Handles the run of characters from `start` that map to nothing and
+/// returns where to continue. Replacement text goes through the mapping
+/// like any other text, and must be there.
+fn charmap_encode_error(w: World, mut t: Thread, s: u64, mapping: Val,
+    errors: Val, start: u64, mut out: std.bytes.Bytes) -> u64
+    needs { Sys } fails { PyErr } {
+    let n = str_len(w, s)
+    let end = start + 1
+    let unused = std.bytes.Bytes.new()
+    while end < n {
+        let c = str_char(w, s, end)
+        if charmap_encode_char(w, mut t, mapping, c, mut unused)? { break }
+        end += 1
+    }
+    let fix = codec_encode_fix(w, mut t, errors, "charmap", s, start, end,
+        CHARMAP_REASON)?
+    if fix.is_bytes {
+        out.push_bytes(fix.bytes)
+        return fix.pos
+    }
+    for c in fix.chars {
+        if !charmap_encode_char(w, mut t, mapping, c, mut out)? {
+            fail raise_unicode_encode_error(w, mut t, "charmap", s, start,
+                end, CHARMAP_REASON)
+        }
+    }
+    fix.pos
+}
+
+/// `codecs.charmap_encode(s, errors, mapping)[0]` for the str at address
+/// `s`, appended to `out`. `mapping[code point]` is a byte value, a
+/// bytes object or None; NULL or None as the mapping encodes as
+/// Latin-1. The `EncodingMap` of `codecs.charmap_build` is not a type
+/// here yet.
+pub fn codec_charmap_encode(w: World, mut t: Thread, s: u64, errors: Val,
+    mapping: Val, mut out: std.bytes.Bytes) needs { Sys } fails { PyErr } {
+    if mapping.bits == 0 || mapping.bits == NONE.bits {
+        ucs1_encode(w, mut t, s, errors, 256, mut out)?
+        return
+    }
+    let n = str_len(w, s)
+    let i: u64 = 0
+    while i < n {
+        let c = str_char(w, s, i)
+        if charmap_encode_char(w, mut t, mapping, c, mut out)? {
+            i += 1
+        } else {
+            i = charmap_encode_error(w, mut t, s, mapping, errors, i,
+                mut out)?
+        }
+    }
+}
