@@ -1,5 +1,8 @@
 # bpython
 
+[![CI](https://github.com/jgarzik/bpython/actions/workflows/ci.yml/badge.svg)](https://github.com/jgarzik/bpython/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A free-threaded Python 3.12 interpreter written in pure safe
 [Blood](https://blood-lang.org), ported from
 [apython](https://github.com/jgarzik/apython).
@@ -49,5 +52,8 @@ python3 tools/gen.py --check   # fail if src/gen/ is stale
 | Document | Contents |
 |----------|----------|
 | [DESIGN.md](DESIGN.md) | Architecture, invariants, and trade-offs |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Build, test, code style, and PR guide |
+| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Community standards |
+| [.github/SECURITY.md](.github/SECURITY.md) | Security reporting policy |
 | [doc/roadmap.md](doc/roadmap.md) | Milestones and remaining work |
 | [doc/experiments.md](doc/experiments.md) | Measurements behind design choices |
