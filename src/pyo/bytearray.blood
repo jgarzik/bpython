@@ -1,0 +1,731 @@
+/// The bytearray type: a run of bytes in a block of its own that grows
+/// and shrinks by CPython's rules, so that `__alloc__` agrees with it.
+namespace bpython
+
+pub const BA_LEN: u64 = 3
+/// Bytes reserved, as CPython's `ob_alloc` counts them: 0, or room for
+/// the content, whatever was deleted in front of it, and one byte more.
+pub const BA_ALLOC: u64 = 4
+/// The block holding the bytes; 0 while nothing is reserved.
+pub const BA_BUF: u64 = 5
+/// The byte of the block where the content starts. Deleting at the
+/// front advances it instead of moving the rest down.
+pub const BA_START: u64 = 6
+/// How many holders have the content pinned. It cannot be resized
+/// while any do.
+pub const BA_EXPORTS: u64 = 7
+pub const BA_WORDS: u64 = 8
+
+// @setup
+pub fn bytearray_setup(w: World) {
+    type_spec(w, T_BYTEARRAY, BA_WORDS, PRE_PLAIN, TPF_BASETYPE)
+    coll_unhashable(w, T_BYTEARRAY)
+}
+
+@inline(always)
+pub fn bytearray_len(w: World, a: u64) -> u64 { ld(w, a + BA_LEN) }
+
+/// True for a bytearray and for an instance of a bytearray subclass.
+pub fn is_bytearray(w: World, v: Val) -> bool {
+    bytes_like_kind(w, v) == BL_BYTEARRAY
+}
+
+/// The content of the bytearray at `a`. See `BView` for how long the
+/// view is good.
+pub fn bytearray_view(w: World, a: u64) -> BView {
+    BView {
+        base: ld(w, a + BA_BUF),
+        off: ld(w, a + BA_START),
+        len: ld(w, a + BA_LEN),
+    }
+}
+
+/// Pins the content: until `bytearray_release`, an attempt to resize
+/// raises BufferError. This is the count a buffer export holds.
+pub fn bytearray_export(w: World, a: u64) {
+    st(w, a + BA_EXPORTS, ld(w, a + BA_EXPORTS) + 1)
+}
+
+pub fn bytearray_release(w: World, a: u64) {
+    st(w, a + BA_EXPORTS, ld(w, a + BA_EXPORTS) - 1)
+}
+
+// ---- storage -----------------------------------------------------------
+
+fn bytearray_check_resizable(w: World, mut t: Thread, a: u64)
+    needs { Sys } fails { PyErr } {
+    if ld(w, a + BA_EXPORTS) != 0 {
+        fail raise_msg2(w, mut t, T_BUFFER_ERROR,
+            "Existing exports of data: object ", "cannot be re-sized")
+    }
+}
+
+/// True when a block can hold `words` without being a larger size
+/// class than it needs.
+fn bytearray_block_suits(w: World, block: u64, words: u64) -> bool {
+    let fit = class_words(size_class(PRE_PLAIN + words)) - PRE_PLAIN
+    block_capacity(w, block) == fit
+}
+
+/// Moves the content into a block reserving `alloc` bytes, keeping its
+/// first `keep` bytes.
+fn bytearray_reserve(w: World, mut t: Thread, a: u64, alloc: u64, keep: u64)
+    needs { Sys } {
+    let words = words_for_bytes(alloc)
+    let old = ld(w, a + BA_BUF)
+    let offset = ld(w, a + BA_START)
+    if old == 0 || offset != 0 || !bytearray_block_suits(w, old, words) {
+        let fresh = alloc_words(w, mut t, PRE_PLAIN, words)
+        if keep != 0 { bytes_data_copy(w, fresh, 0, old, offset, keep) }
+        if old != 0 { free_words(w, mut t, old) }
+        st(w, a + BA_BUF, fresh)
+        st(w, a + BA_START, 0)
+    }
+    st(w, a + BA_ALLOC, alloc)
+}
+
+/// Sets the length, reserving as CPython's `PyByteArray_Resize` does:
+/// in place while the block has room and is not more than twice too
+/// large, else exactly, or with headroom when growing by a little.
+/// Bytes gained hold no particular value.
+pub fn bytearray_resize(w: World, mut t: Thread, a: u64, size: u64)
+    needs { Sys } fails { PyErr } {
+    let len = ld(w, a + BA_LEN)
+    if size == len { return }
+    bytearray_check_resizable(w, mut t, a)?
+    let alloc = ld(w, a + BA_ALLOC)
+    let fits = size + ld(w, a + BA_START) + 1 <= alloc
+    if fits && size >= alloc / 2 {
+        st(w, a + BA_LEN, size)
+        return
+    }
+    let want = if fits || size > alloc + alloc / 8 {
+        size + 1
+    } else {
+        size + (size >> 3) + (if size < 9 { 3 } else { 6 })
+    }
+    bytes_check_room(w, mut t, want)?
+    bytearray_reserve(w, mut t, a, want, if size < len { size } else { len })
+    st(w, a + BA_LEN, size)
+}
+
+/// A new bytearray of `n` zero bytes.
+pub fn bytearray_alloc(w: World, mut t: Thread, n: u64) -> u64
+    needs { Sys } {
+    let a = type_alloc(w, mut t, T_BYTEARRAY, 0)
+    if n != 0 {
+        let block = alloc_words(w, mut t, PRE_PLAIN, words_for_bytes(n + 1))
+        st(w, a + BA_BUF, block)
+        st(w, a + BA_ALLOC, n + 1)
+        st(w, a + BA_LEN, n)
+    }
+    a
+}
+
+/// A new bytearray holding `data`.
+pub fn bytearray_new(w: World, mut t: Thread, data: [u8]) -> Val
+    needs { Sys } {
+    let a = bytearray_alloc(w, mut t, data.len())
+    if data.len() != 0 { bytes_in(w, ld(w, a + BA_BUF), 0, data) }
+    ptr(a)
+}
+
+/// A new bytearray with the bytes of a view.
+pub fn bytearray_from_view(w: World, mut t: Thread, v: BView) -> Val
+    needs { Sys } {
+    let a = bytearray_alloc(w, mut t, v.len)
+    if v.len != 0 {
+        bytes_data_copy(w, ld(w, a + BA_BUF), 0, v.base, v.off, v.len)
+    }
+    ptr(a)
+}
+
+/// Replaces the bytes `lo..hi` with `data`, moving what follows:
+/// CPython's `bytearray_setslice_linear`.
+fn bytearray_splice(w: World, mut t: Thread, a: u64, lo: u64, hi: u64,
+    data: [u8]) needs { Sys } fails { PyErr } {
+    let len = ld(w, a + BA_LEN)
+    let n = data.len()
+    let avail = hi - lo
+    if n < avail {
+        bytearray_check_resizable(w, mut t, a)?
+        let shrink = avail - n
+        let start = ld(w, a + BA_START)
+        if lo == 0 {
+            st(w, a + BA_START, start + shrink)
+        } else {
+            bytes_data_move(w, ld(w, a + BA_BUF), start + lo + n, start + hi,
+                len - hi)
+        }
+        bytearray_resize(w, mut t, a, len - shrink)?
+    } else if n > avail {
+        bytearray_resize(w, mut t, a, len + (n - avail))?
+        let start = ld(w, a + BA_START)
+        bytes_data_move(w, ld(w, a + BA_BUF), start + lo + n, start + hi,
+            len - hi)
+    }
+    if n != 0 {
+        bytes_in(w, ld(w, a + BA_BUF), ld(w, a + BA_START) + lo, data)
+    }
+}
+
+/// Appends `data`, as `+=` does.
+fn bytearray_append_all(w: World, mut t: Thread, a: u64, data: [u8])
+    needs { Sys } fails { PyErr } {
+    let len = ld(w, a + BA_LEN)
+    bytearray_splice(w, mut t, a, len, len, data)?
+}
+
+// @slot T_BYTEARRAY.tp_dealloc
+pub fn bytearray_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let block = ld(w, a + BA_BUF)
+    if block != 0 { free_words(w, mut t, block) }
+    obj_free(w, mut t, a)
+}
+
+// ---- construction ------------------------------------------------------
+
+/// One item of an iterable of byte values, for bytearray: CPython's
+/// `_getbytevalue`.
+pub fn bytearray_byte_value(w: World, mut t: Thread, item: Val) -> u8
+    needs { Sys } fails { PyErr } {
+    let i = as_ssize(w, mut t, item, 0)?
+    if i < 0 || i > 255 {
+        fail value_error(w, mut t, "byte must be in range(0, 256)")
+    }
+    i.to_u8()
+}
+
+/// `bytearray(n)`. False when `n.__index__()` raised TypeError and the
+/// argument should be read as something else.
+fn bytearray_init_count(w: World, mut t: Thread, a: u64, x: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let (count, ok) = bytes_try_index(w, mut t, x, T_OVERFLOW_ERROR, false)?
+    if !ok { return false }
+    if count < 0 { fail value_error(w, mut t, "negative count") }
+    let n = count.to_u64()
+    bytearray_resize(w, mut t, a, n)?
+    if n != 0 {
+        bytes_data_fill(w, ld(w, a + BA_BUF), ld(w, a + BA_START), n, 0)
+    }
+    true
+}
+
+fn bytearray_item_is_plain_int(w: World, v: Val) -> bool {
+    v.is_int() || is_exact(w, v, T_INT)
+}
+
+/// `bytearray(seq)` for an exact list or tuple of plain ints. False
+/// when some item is anything else: the bytearray is then empty again
+/// and the caller iterates instead. Reading plain ints runs no Python
+/// code, so the sequence cannot change underneath.
+fn bytearray_init_seq(w: World, mut t: Thread, a: u64, seq: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let n = bytes_plain_seq_len(w, seq)
+    bytearray_resize(w, mut t, a, n)?
+    for i in 0..n {
+        let item = bytes_plain_seq_item(w, seq, i)
+        if !bytearray_item_is_plain_int(w, item) {
+            bytearray_resize(w, mut t, a, 0)?
+            return false
+        }
+        let b = bytearray_byte_value(w, mut t, item)?
+        stb(w, ld(w, a + BA_BUF), ld(w, a + BA_START) + i, b)
+    }
+    true
+}
+
+/// Appends one byte while the constructor reads an iterator. It grows
+/// through `bytearray_resize` only when the block is full, which is
+/// what gives a bytearray built this way its `__alloc__`.
+fn bytearray_init_push(w: World, mut t: Thread, a: u64, b: u8)
+    needs { Sys } fails { PyErr } {
+    let len = ld(w, a + BA_LEN)
+    if len + ld(w, a + BA_START) + 1 < ld(w, a + BA_ALLOC) {
+        st(w, a + BA_LEN, len + 1)
+    } else {
+        bytearray_resize(w, mut t, a, len + 1)?
+    }
+    stb(w, ld(w, a + BA_BUF), ld(w, a + BA_START) + len, b)
+}
+
+fn bytearray_init_iter(w: World, mut t: Thread, a: u64, x: Val)
+    needs { Sys } fails { PyErr } {
+    let it = bytes_source_iter(w, mut t, x, "bytearray")?
+    defer decref(w, mut t, it)
+    loop {
+        let item = iter_next(w, mut t, it)?
+        if item.bits == 0 { return }
+        defer decref(w, mut t, item)
+        let b = bytearray_byte_value(w, mut t, item)?
+        bytearray_init_push(w, mut t, a, b)?
+    }
+}
+
+/// Fills the empty bytearray at `a` as `bytearray(x, encoding, errors)`
+/// does. An omitted argument is NULL.
+fn bytearray_init_from(w: World, mut t: Thread, a: u64, x: Val,
+    encoding: Val, errors: Val) needs { Sys } fails { PyErr } {
+    let coded = encoding.bits != 0 || errors.bits != 0
+    if x.bits == 0 {
+        if coded { fail bytes_no_string(w, mut t, encoding) }
+        return
+    }
+    if is_str(w, x) {
+        if encoding.bits == 0 {
+            fail type_error(w, mut t, "string argument without an encoding")
+        }
+        let out = std.bytes.Bytes.new()
+        codec_encode(w, mut t, x.bits, encoding, errors, mut out)?
+        return bytearray_append_all(w, mut t, a, out.view_of())?
+    }
+    if coded { fail bytes_no_string(w, mut t, encoding) }
+    if has_index(w, x) && bytearray_init_count(w, mut t, a, x)? { return }
+    if is_bytes_like(w, x) {
+        let data = bytes_like_vec(w, mut t, x)?
+        return bytearray_append_all(w, mut t, a, data)?
+    }
+    let plain = is_exact(w, x, T_LIST) || is_exact(w, x, T_TUPLE)
+    if plain && bytearray_init_seq(w, mut t, a, x)? { return }
+    bytearray_init_iter(w, mut t, a, x)?
+}
+
+// @slot T_BYTEARRAY.tp_new
+pub fn bytearray_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    ptr(type_alloc(w, mut t, tv.bits, 0))
+}
+
+// @slot T_BYTEARRAY.tp_init
+pub fn bytearray_tp_init(w: World, mut t: Thread, v: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_SOURCE, S_ENCODING, S_ERRORS]
+    let got: Vec<Val> = [NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "bytearray", names, 0, 3, 0, mut got)?
+    str_codec_arg(w, mut t, "bytearray", "argument 'encoding'", got[1])?
+    str_codec_arg(w, mut t, "bytearray", "argument 'errors'", got[2])?
+    bytearray_resize(w, mut t, v.bits, 0)?
+    bytearray_init_from(w, mut t, v.bits, got[0], got[1], got[2])?
+}
+
+/// The bytes `bytearray(x)` would hold, for an `x` that is not a str.
+fn bytearray_bytes_of(w: World, mut t: Thread, x: Val) -> Vec<u8>
+    needs { Sys } fails { PyErr } {
+    let tmp = bytearray_alloc(w, mut t, 0)
+    defer decref(w, mut t, ptr(tmp))
+    bytearray_init_from(w, mut t, tmp, x, NULL, NULL)?
+    bv_vec(w, bytearray_view(w, tmp))
+}
+
+// ---- slots -------------------------------------------------------------
+
+// @slot T_BYTEARRAY.tp_repr
+// @slot T_BYTEARRAY.tp_str
+pub fn bytearray_tp_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let view = bytearray_view(w, v.bits)
+    let out = std.bytes.Bytes.with_capacity(view.len + 16)
+    out.push_str(tname(w, v))
+    out.push_byte('(')
+    let text = std.bytes.Bytes.into_vec(move out)
+    bytes_repr_literal(w, view, true, mut text)
+    text.push(')')
+    str_from_utf8(w, mut t, text)
+}
+
+// @slot T_BYTEARRAY.tp_richcompare
+pub fn bytearray_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64)
+    -> Val needs { Sys } fails { PyErr } {
+    if !is_bytes_like(w, a) || !is_bytes_like(w, b) { return NOTIMPL }
+    let va = bytes_like_view(w, a)
+    let vb = bytes_like_view(w, b)
+    if va.len != vb.len && (op == CMP_EQ || op == CMP_NE) {
+        return bool_val(op == CMP_NE)
+    }
+    bytes_cmp_result(bv_compare(w, va, vb), op)
+}
+
+// @slot T_BYTEARRAY.sq_length
+// @slot T_BYTEARRAY.mp_length
+pub fn bytearray_length(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    bytearray_len(w, v.bits).to_i64()
+}
+
+/// A new bytearray of `total` bytes with no particular content, or
+/// MemoryError when the heap cannot hold it.
+fn bytearray_sized(w: World, mut t: Thread, total: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    bytes_check_room(w, mut t, total)?
+    bytearray_alloc(w, mut t, total)
+}
+
+// @slot T_BYTEARRAY.sq_concat
+pub fn bytearray_sq_concat(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let (va, vb) = bytes_concat_views(w, mut t, a, b)?
+    let r = bytearray_sized(w, mut t, va.len + vb.len)?
+    let block = ld(w, r + BA_BUF)
+    if va.len != 0 { bytes_data_copy(w, block, 0, va.base, va.off, va.len) }
+    if vb.len != 0 {
+        bytes_data_copy(w, block, va.len, vb.base, vb.off, vb.len)
+    }
+    ptr(r)
+}
+
+// @slot T_BYTEARRAY.sq_inplace_concat
+pub fn bytearray_sq_iconcat(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_bytes_like(w, b) {
+        fail type_error(w, mut t,
+            "can't concat ${tname(w, b)} to ${tname(w, a)}")
+    }
+    // The operand's buffer is held while the receiver grows, so adding
+    // a non-empty bytearray to itself fails as it does in CPython.
+    bytes_like_pin(w, b)
+    defer bytes_like_unpin(w, b)
+    let data = bytes_like_vec(w, mut t, b)?
+    bytearray_append_all(w, mut t, a.bits, data)?
+    newref(w, t, a)
+}
+
+/// The size of `n` bytes repeated `count` times, or MemoryError when
+/// that passes the largest size there is.
+fn bytearray_repeat_size(w: World, mut t: Thread, n: u64, count: i64) -> u64
+    needs { Sys } fails { PyErr } {
+    if count <= 0 { return 0 }
+    if n.to_i64() > std.i64.MAX / count {
+        fail raise_bare(w, mut t, T_MEMORY_ERROR)
+    }
+    n * count.to_u64()
+}
+
+// @slot T_BYTEARRAY.sq_repeat
+pub fn bytearray_sq_repeat(w: World, mut t: Thread, v: Val, count: i64)
+    -> Val needs { Sys } fails { PyErr } {
+    let n = bytearray_len(w, v.bits)
+    let total = bytearray_repeat_size(w, mut t, n, count)?
+    let r = bytearray_sized(w, mut t, total)?
+    if total != 0 {
+        let view = bytearray_view(w, v.bits)
+        let block = ld(w, r + BA_BUF)
+        bytes_data_copy(w, block, 0, view.base, view.off, n)
+        bytes_data_repeat(w, block, 0, n, total)
+    }
+    ptr(r)
+}
+
+// @slot T_BYTEARRAY.sq_inplace_repeat
+pub fn bytearray_sq_irepeat(w: World, mut t: Thread, v: Val, count: i64)
+    -> Val needs { Sys } fails { PyErr } {
+    if count == 1 { return newref(w, t, v) }
+    let a = v.bits
+    let n = bytearray_len(w, a)
+    let total = bytearray_repeat_size(w, mut t, n, count)?
+    bytearray_resize(w, mut t, a, total)?
+    if total != 0 {
+        bytes_data_repeat(w, ld(w, a + BA_BUF), ld(w, a + BA_START), n, total)
+    }
+    newref(w, t, v)
+}
+
+// @slot T_BYTEARRAY.sq_item
+pub fn bytearray_sq_item(w: World, mut t: Thread, v: Val, i: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let view = bytearray_view(w, v.bits)
+    if i < 0 || i.to_u64() >= view.len {
+        fail index_error(w, mut t, "bytearray index out of range")
+    }
+    imm(bv_get(w, view, i.to_u64()).to_i64())
+}
+
+/// What `slice.indices` gives for the current length. A slice's
+/// `__index__` methods can resize the bytearray, so the length is read
+/// again afterwards and the work redone if it moved.
+fn bytearray_slice_bounds(w: World, mut t: Thread, a: u64, key: Val)
+    -> (i64, i64, i64, i64) needs { Sys } fails { PyErr } {
+    for _ in 0..4 {
+        let n = bytearray_len(w, a).to_i64()
+        let bounds = slice_unpack(w, mut t, key, n)?
+        if bytearray_len(w, a).to_i64() == n { return bounds }
+    }
+    fail runtime_error(w, mut t, "bytearray changed size during slicing")
+}
+
+// @slot T_BYTEARRAY.mp_subscript
+pub fn bytearray_subscript(w: World, mut t: Thread, v: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if has_index(w, key) {
+        let i = as_ssize(w, mut t, key, T_INDEX_ERROR)?
+        let n = bytearray_len(w, v.bits).to_i64()
+        return bytearray_sq_item(w, mut t, v, if i < 0 { i + n } else { i })?
+    }
+    if !is_exact(w, key, T_SLICE) {
+        fail type_error2(w, mut t, "bytearray indices must be integers or ",
+            "slices, not ${tname(w, key)}")
+    }
+    let (start, _, step, count) = bytearray_slice_bounds(w, mut t, v.bits,
+        key)?
+    bytes_slice(w, mut t, v, start, step, count)
+}
+
+/// Removes the bytes at `start`, `start + step`, ..., `count` of them,
+/// for a step other than 1.
+fn bytearray_delete_stepped(w: World, mut t: Thread, a: u64, start: i64,
+    step: i64, count: i64) needs { Sys } fails { PyErr } {
+    bytearray_check_resizable(w, mut t, a)?
+    if count <= 0 { return }
+    let n = count.to_u64()
+    let up = if step < 0 { (-step).to_u64() } else { step.to_u64() }
+    let first = if step < 0 {
+        (start + step * (count - 1)).to_u64()
+    } else {
+        start.to_u64()
+    }
+    let len = bytearray_len(w, a)
+    let block = ld(w, a + BA_BUF)
+    let off = ld(w, a + BA_START)
+    let cur = first
+    for i in 0..n {
+        let run = if cur + up >= len { len - cur - 1 } else { up - 1 }
+        bytes_data_move(w, block, off + cur - i, off + cur + 1, run)
+        cur += up
+    }
+    if cur < len {
+        bytes_data_move(w, block, off + cur - n, off + cur, len - cur)
+    }
+    bytearray_resize(w, mut t, a, len - n)?
+}
+
+/// Assigns `data` to the slice that `slice.indices` describes by
+/// `start`, `stop`, `step` and `count`; these must be for the current
+/// length. A contiguous slice takes any amount, changing the length; an
+/// extended one takes exactly `count` bytes, or none at all, which
+/// deletes it as CPython does.
+pub fn bytearray_set_slice(w: World, mut t: Thread, a: u64, start: i64,
+    stop: i64, step: i64, count: i64, data: [u8])
+    needs { Sys } fails { PyErr } {
+    if step == 1 {
+        let hi = if stop < start { start } else { stop }
+        return bytearray_splice(w, mut t, a, start.to_u64(), hi.to_u64(),
+            data)?
+    }
+    if data.len() == 0 {
+        return bytearray_delete_stepped(w, mut t, a, start, step, count)?
+    }
+    let n = if count < 0 { 0 } else { count.to_u64() }
+    if data.len() != n {
+        fail value_error2(w, mut t,
+            "attempt to assign bytes of size ${data.len()} ",
+            "to extended slice of size $n")
+    }
+    let block = ld(w, a + BA_BUF)
+    let off = ld(w, a + BA_START)
+    let at = start
+    for i in 0..n {
+        stb(w, block, off + at.to_u64(), data[i])
+        at += step
+    }
+}
+
+/// True for what CPython's `PyNumber_Check` accepts.
+fn bytearray_is_number(w: World, v: Val) -> bool {
+    if !v.is_ptr() { return true }
+    let tp = obj_type(w, v.bits)
+    if ld(w, tp + NB_INDEX) != 0 || ld(w, tp + NB_INT) != 0 { return true }
+    if ld(w, tp + NB_FLOAT) != 0 { return true }
+    type_is_subtype(w, tp, T_FLOAT) || type_is_subtype(w, tp, T_COMPLEX)
+}
+
+/// The bytes to assign to a slice from `value`, which is not a
+/// bytearray other than the receiver.
+fn bytearray_slice_source(w: World, mut t: Thread, value: Val) -> Vec<u8>
+    needs { Sys } fails { PyErr } {
+    if bytearray_is_number(w, value) || is_str(w, value) {
+        fail type_error2(w, mut t, "can assign only bytes, buffers, or ",
+            "iterables of ints in range(0, 256)")
+    }
+    bytearray_bytes_of(w, mut t, value)?
+}
+
+fn bytearray_assign_slice(w: World, mut t: Thread, v: Val, key: Val,
+    value: Val) needs { Sys } fails { PyErr } {
+    let a = v.bits
+    let bounds = bytearray_slice_bounds(w, mut t, a, key)?
+    let data: Vec<u8> = []
+    if value.bits != 0 && value.bits != a && is_bytearray(w, value) {
+        data = bv_vec(w, bytearray_view(w, value.bits))
+    } else if value.bits != 0 {
+        // Reading the value can run Python code, so the slice is
+        // resolved again afterwards, as CPython resolves it twice.
+        data = bytearray_slice_source(w, mut t, value)?
+        bounds = bytearray_slice_bounds(w, mut t, a, key)?
+    }
+    let (start, stop, step, count) = bounds
+    bytearray_set_slice(w, mut t, a, start, stop, step, count, data)?
+}
+
+// @slot T_BYTEARRAY.mp_ass_subscript
+pub fn bytearray_ass_subscript(w: World, mut t: Thread, v: Val, key: Val,
+    value: Val) needs { Sys } fails { PyErr } {
+    let a = v.bits
+    if !has_index(w, key) {
+        if is_exact(w, key, T_SLICE) {
+            return bytearray_assign_slice(w, mut t, v, key, value)?
+        }
+        fail type_error2(w, mut t, "bytearray indices must be integers or ",
+            "slices, not ${tname(w, key)}")
+    }
+    let i = as_ssize(w, mut t, key, T_INDEX_ERROR)?
+    // The value is read before the bounds check: its `__index__` may
+    // change the length.
+    let b: u8 = if value.bits == 0 { 0 } else {
+        bytearray_byte_value(w, mut t, value)?
+    }
+    let n = bytearray_len(w, a).to_i64()
+    let at = if i < 0 { i + n } else { i }
+    if at < 0 || at >= n {
+        fail index_error(w, mut t, "bytearray index out of range")
+    }
+    if value.bits == 0 {
+        let none: Vec<u8> = []
+        return bytearray_splice(w, mut t, a, at.to_u64(), at.to_u64() + 1,
+            none)?
+    }
+    stb(w, ld(w, a + BA_BUF), ld(w, a + BA_START) + at.to_u64(), b)
+}
+
+// ---- methods -----------------------------------------------------------
+
+// @meth1 T_BYTEARRAY.append
+pub fn bytearraym_append(w: World, mut t: Thread, slf: Val, item: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let b = bytearray_byte_value(w, mut t, item)?
+    let one: Vec<u8> = [b]
+    bytearray_append_all(w, mut t, slf.bits, one)?
+    NONE
+}
+
+/// The byte values an iterable yields.
+fn bytearray_extend_items(w: World, mut t: Thread, iterable: Val) -> Vec<u8>
+    needs { Sys } fails { PyErr } {
+    let it = try { obj_iter(w, mut t, iterable)? } catch {
+        PyErr { .. } => {
+            if !err_is(w, t, T_TYPE_ERROR) { fail PyErr {} }
+            fail type_error(w, mut t,
+                "can't extend bytearray with ${tname(w, iterable)}")
+        }
+    }
+    defer decref(w, mut t, it)
+    let out: Vec<u8> = []
+    loop {
+        let item = iter_next(w, mut t, it)?
+        if item.bits == 0 { return out }
+        defer decref(w, mut t, item)
+        out.push(bytearray_byte_value(w, mut t, item)?)
+    }
+}
+
+// @meth1 T_BYTEARRAY.extend
+pub fn bytearraym_extend(w: World, mut t: Thread, slf: Val, iterable: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let data = if is_bytes_like(w, iterable) {
+        bytes_like_vec(w, mut t, iterable)?
+    } else {
+        bytearray_extend_items(w, mut t, iterable)?
+    }
+    bytearray_append_all(w, mut t, slf.bits, data)?
+    NONE
+}
+
+// @meth T_BYTEARRAY.insert
+pub fn bytearraym_insert(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "bytearray.insert")?
+    check_args(w, mut t, args, "insert", 2, 2)?
+    let index = str_ssize_arg(w, mut t, arg(w, args, 0))?
+    let b = bytearray_byte_value(w, mut t, arg(w, args, 1))?
+    let a = slf.bits
+    let n = bytearray_len(w, a).to_i64()
+    let at = if index < 0 { index + n } else { index }
+    let lo = if at < 0 { 0 } else if at > n { n } else { at }
+    let one: Vec<u8> = [b]
+    bytearray_splice(w, mut t, a, lo.to_u64(), lo.to_u64(), one)?
+    NONE
+}
+
+// @meth T_BYTEARRAY.pop
+pub fn bytearraym_pop(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "bytearray.pop")?
+    check_args(w, mut t, args, "pop", 0, 1)?
+    let index = if args.n == 0 { -1 } else {
+        str_ssize_arg(w, mut t, arg(w, args, 0))?
+    }
+    let a = slf.bits
+    let n = bytearray_len(w, a).to_i64()
+    if n == 0 { fail index_error(w, mut t, "pop from empty bytearray") }
+    let at = if index < 0 { index + n } else { index }
+    if at < 0 || at >= n {
+        fail index_error(w, mut t, "pop index out of range")
+    }
+    let b = bv_get(w, bytearray_view(w, a), at.to_u64())
+    let none: Vec<u8> = []
+    bytearray_splice(w, mut t, a, at.to_u64(), at.to_u64() + 1, none)?
+    imm(b.to_i64())
+}
+
+// @meth1 T_BYTEARRAY.remove
+pub fn bytearraym_remove(w: World, mut t: Thread, slf: Val, item: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let b = bytearray_byte_value(w, mut t, item)?
+    let a = slf.bits
+    let view = bytearray_view(w, a)
+    let at = bv_find_byte(w, view, b, 0, view.len)
+    if at < 0 { fail value_error(w, mut t, "value not found in bytearray") }
+    let none: Vec<u8> = []
+    bytearray_splice(w, mut t, a, at.to_u64(), at.to_u64() + 1, none)?
+    NONE
+}
+
+// @meth0 T_BYTEARRAY.reverse
+pub fn bytearraym_reverse(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let view = bytearray_view(w, slf.bits)
+    let i: u64 = 0
+    let j = view.len
+    while i + 1 < j {
+        j -= 1
+        let low = bv_get(w, view, i)
+        stb(w, view.base, view.off + i, bv_get(w, view, j))
+        stb(w, view.base, view.off + j, low)
+        i += 1
+    }
+    NONE
+}
+
+// @meth0 T_BYTEARRAY.clear
+pub fn bytearraym_clear(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bytearray_resize(w, mut t, slf.bits, 0)?
+    NONE
+}
+
+// @meth0 T_BYTEARRAY.copy
+pub fn bytearraym_copy(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bytearray_from_view(w, mut t, bytearray_view(w, slf.bits))
+}
+
+// @meth0 T_BYTEARRAY.__alloc__
+pub fn bytearraym_alloc(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_u64(w, mut t, ld(w, slf.bits + BA_ALLOC))
+}
+
+/// The size CPython reports: its 56-byte object and the bytes reserved.
+// @meth0 T_BYTEARRAY.__sizeof__
+pub fn bytearraym_sizeof(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_u64(w, mut t, 56 + ld(w, slf.bits + BA_ALLOC))
+}

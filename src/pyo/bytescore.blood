@@ -1,5 +1,10 @@
-/// The bytes object's storage: a length, a cached hash, and the bytes
-/// packed eight to a word.
+/// The bytes object's storage, and what every bytes-like object shares:
+/// a view of its content where it lies, and the copying, comparing and
+/// searching that work on views.
+///
+/// A bytes object holds a length, a cached hash, and the bytes packed
+/// eight to a word. The bits of the last word past the length are zero,
+/// which lets equality and hashing work on whole words.
 namespace bpython
 
 pub const BYTES_LEN: u64 = 3
@@ -19,17 +24,75 @@ pub fn bytes_len(w: World, a: u64) -> u64 { ld(w, a + BYTES_LEN) }
 @inline(always)
 pub fn bytes_get(w: World, a: u64, i: u64) -> u8 { ldb(w, a + BYTES_DATA, i) }
 
-/// A new bytes object of `n` zero bytes, for the caller to fill.
+/// True for bytes and for an instance of a bytes subclass.
+@inline(always)
+pub fn is_bytes(w: World, v: Val) -> bool {
+    v.is_ptr() && has_flag(w, v, TPF_BYTES)
+}
+
+// ---- the shared objects ------------------------------------------------
+
+/// Creates the empty bytes object and the 256 one-byte ones. They are
+/// immortal, so `bytes() is bytes()` holds as it does in CPython.
+pub fn bytes_init(w: World, mut t: Thread) needs { Sys } {
+    let e = bytes_alloc(w, mut t, 0)
+    obj_immortalize(w, e)
+    st(w, G_EMPTY_BYTES, e)
+    let block = alloc_words(w, mut t, PRE_PLAIN, 256)
+    st(w, G_BYTE_CHARS, block)
+    for b in 0..256 {
+        let a = bytes_alloc(w, mut t, 1)
+        st(w, a + BYTES_DATA, b)
+        obj_immortalize(w, a)
+        st(w, block + b, a)
+    }
+}
+
+/// The empty bytes object, borrowed; it is immortal.
+@inline(always)
+pub fn bytes_empty(w: World) -> Val { ldv(w, G_EMPTY_BYTES) }
+
+/// The shared bytes object of the one byte `b`; it is immortal.
+@inline(always)
+pub fn bytes_from_byte(w: World, b: u8) -> Val {
+    ldv(w, ld(w, G_BYTE_CHARS) + b.to_u64())
+}
+
+// ---- construction ------------------------------------------------------
+
+/// A new bytes object of `n` zero bytes, for the caller to fill. It is
+/// never one of the shared objects.
 pub fn bytes_alloc(w: World, mut t: Thread, n: u64) -> u64 needs { Sys } {
     let a = type_alloc(w, mut t, T_BYTES, words_for_bytes(n))
     st(w, a + BYTES_LEN, n)
     a
 }
 
+/// A bytes object holding `data`. An empty or one-byte result is the
+/// shared object.
 pub fn bytes_new(w: World, mut t: Thread, data: [u8]) -> Val needs { Sys } {
-    let a = bytes_alloc(w, mut t, data.len())
+    let n = data.len()
+    if n == 0 { return bytes_empty(w) }
+    if n == 1 { return bytes_from_byte(w, data[0]) }
+    let a = bytes_alloc(w, mut t, n)
     bytes_in(w, a + BYTES_DATA, 0, data)
     ptr(a)
+}
+
+/// Fails with MemoryError when a block of `n` bytes cannot fit in what
+/// is left of the heap. Sizes a program chooses pass through here so
+/// that an absurd one raises instead of stopping the process.
+pub fn bytes_check_room(w: World, mut t: Thread, n: u64)
+    needs { Sys } fails { PyErr } {
+    let room = heap_room(w)
+    if n / 8 > room { fail raise_bare(w, mut t, T_MEMORY_ERROR) }
+    let total = PRE_PLAIN + BYTES_DATA + words_for_bytes(n)
+    if total <= BUMP_MAX_BLOCK { return }
+    let c = size_class(total)
+    let recycled = c < t.free.len() && t.free[c].len() != 0
+    if !recycled && class_words(c) > room {
+        fail raise_bare(w, mut t, T_MEMORY_ERROR)
+    }
 }
 
 /// Appends the content of a bytes object.
@@ -63,4 +126,410 @@ pub fn bytes_eq(w: World, a: u64, b: u64) -> bool {
 // @slot T_BYTES.tp_dealloc
 pub fn bytes_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
     obj_free(w, mut t, a)
+}
+
+// ---- views -------------------------------------------------------------
+
+/// The content of a bytes-like object where it lies: `len` bytes that
+/// start at byte `off` of the packed block at word `base`.
+///
+/// A view holds no reference and pins nothing. It is good only while
+/// the caller keeps the object alive and nothing can resize it: take the
+/// view again after any call that can run Python code, or hold the
+/// object with `bytes_like_pin` across such a call.
+@derive(Copy)
+pub struct BView {
+    pub base: u64
+    pub off: u64
+    pub len: u64
+}
+
+pub const BL_NONE: u64 = 0
+pub const BL_BYTES: u64 = 1
+pub const BL_BYTEARRAY: u64 = 2
+
+/// Which kind of bytes-like object `v` is, or `BL_NONE`. This is the one
+/// place that decides what exports a buffer; a new exporter adds a kind
+/// here and an arm to `bytes_like_view`.
+pub fn bytes_like_kind(w: World, v: Val) -> u64 {
+    if !v.is_ptr() { return BL_NONE }
+    let tp = obj_type(w, v.bits)
+    if (type_flags(w, tp) & TPF_BYTES) != 0 { return BL_BYTES }
+    if tp == T_BYTEARRAY { return BL_BYTEARRAY }
+    if type_is_heap(w, tp) && type_is_subtype(w, tp, T_BYTEARRAY) {
+        return BL_BYTEARRAY
+    }
+    BL_NONE
+}
+
+/// True for bytes, bytearray, their subclasses, and anything else that
+/// exports a buffer.
+pub fn is_bytes_like(w: World, v: Val) -> bool {
+    bytes_like_kind(w, v) != BL_NONE
+}
+
+/// The content of a bytes-like object, without copying. The caller has
+/// checked `is_bytes_like`. See `BView` for how long the view is good.
+pub fn bytes_like_view(w: World, v: Val) -> BView {
+    match bytes_like_kind(w, v) {
+        BL_BYTES => BView {
+            base: v.bits + BYTES_DATA,
+            off: 0,
+            len: bytes_len(w, v.bits),
+        },
+        BL_BYTEARRAY => bytearray_view(w, v.bits),
+        _ => BView { base: 0, off: 0, len: 0 },
+    }
+}
+
+/// The content of any bytes-like object, or fails with "a bytes-like
+/// object is required, not 'X'": CPython's `PyObject_GetBuffer`.
+pub fn bytes_like_get(w: World, mut t: Thread, v: Val) -> BView
+    needs { Sys } fails { PyErr } {
+    if !is_bytes_like(w, v) {
+        fail type_error(w, mut t,
+            "a bytes-like object is required, not '${tname(w, v)}'")
+    }
+    bytes_like_view(w, v)
+}
+
+/// Keeps a bytes-like object from being resized until `bytes_like_unpin`,
+/// as holding its buffer does in CPython. Only a bytearray can be
+/// resized at all.
+pub fn bytes_like_pin(w: World, v: Val) {
+    if bytes_like_kind(w, v) == BL_BYTEARRAY { bytearray_export(w, v.bits) }
+}
+
+pub fn bytes_like_unpin(w: World, v: Val) {
+    if bytes_like_kind(w, v) == BL_BYTEARRAY { bytearray_release(w, v.bits) }
+}
+
+/// Appends the content of any bytes-like object, or fails with
+/// "a bytes-like object is required, not 'X'".
+pub fn bytes_like_out(w: World, mut t: Thread, v: Val,
+    mut out: std.bytes.Bytes) needs { Sys } fails { PyErr } {
+    let view = bytes_like_get(w, mut t, v)?
+    bv_out(w, view, mut out)
+}
+
+/// A copy of the content of any bytes-like object, or fails as
+/// `bytes_like_get` does.
+pub fn bytes_like_vec(w: World, mut t: Thread, v: Val) -> Vec<u8>
+    needs { Sys } fails { PyErr } {
+    let view = bytes_like_get(w, mut t, v)?
+    bv_vec(w, view)
+}
+
+@inline(always)
+pub fn bv_get(w: World, v: BView, i: u64) -> u8 {
+    ldb(w, v.base, v.off + i)
+}
+
+/// The bytes `from..to` of a view, as a view.
+@inline
+pub fn bv_sub(v: BView, from: u64, to: u64) -> BView {
+    BView { base: v.base, off: v.off + from, len: to - from }
+}
+
+/// Appends the bytes of a view.
+pub fn bv_out(w: World, v: BView, mut out: std.bytes.Bytes) {
+    if v.len != 0 { bytes_out(w, v.base, v.off, v.len, mut out) }
+}
+
+/// A copy of the bytes of a view.
+pub fn bv_vec(w: World, v: BView) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(v.len)
+    bv_out(w, v, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Eight bytes from byte `off` of a packed block that has them.
+@inline
+pub fn bytes_ld8(w: World, base: u64, off: u64) -> u64 {
+    let at = base + (off >> 3)
+    let sh = (off & 7) << 3
+    if sh == 0 { return ld(w, at) }
+    (ld(w, at) >> sh) | (ld(w, at + 1) << (64 - sh))
+}
+
+/// The index of the first byte at which two views differ, looking at
+/// their first `n` bytes; `n` when those are equal.
+pub fn bv_mismatch(w: World, a: BView, b: BView, n: u64) -> u64 {
+    let i: u64 = 0
+    while i + 8 <= n {
+        let x = bytes_ld8(w, a.base, a.off + i)
+            ^ bytes_ld8(w, b.base, b.off + i)
+        if x != 0 { return i + x.trailing_zeros() / 8 }
+        i += 8
+    }
+    while i < n {
+        if bv_get(w, a, i) != bv_get(w, b, i) { return i }
+        i += 1
+    }
+    n
+}
+
+pub fn bv_eq(w: World, a: BView, b: BView) -> bool {
+    a.len == b.len && bv_mismatch(w, a, b, a.len) == a.len
+}
+
+/// Negative, zero or positive, comparing byte by byte and then by
+/// length, as `memcmp` and CPython do.
+pub fn bv_compare(w: World, a: BView, b: BView) -> i64 {
+    let n = if a.len < b.len { a.len } else { b.len }
+    let i = bv_mismatch(w, a, b, n)
+    if i < n {
+        return if bv_get(w, a, i) < bv_get(w, b, i) { -1 } else { 1 }
+    }
+    if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// True when the view holds exactly the bytes of `s`.
+pub fn bv_is(w: World, v: BView, s: [u8]) -> bool {
+    if v.len != s.len() { return false }
+    for i in 0..s.len() {
+        if bv_get(w, v, i) != s[i] { return false }
+    }
+    true
+}
+
+// ---- copying into blocks -----------------------------------------------
+
+/// Copies `n` bytes between packed ranges that do not overlap, or that
+/// overlap with the destination in front.
+pub fn bytes_data_copy(w: World, dst: u64, doff: u64, src: u64, soff: u64,
+    n: u64) {
+    let i: u64 = 0
+    while i < n && ((doff + i) & 7) != 0 {
+        stb(w, dst, doff + i, ldb(w, src, soff + i))
+        i += 1
+    }
+    while i + 8 <= n {
+        st(w, dst + ((doff + i) >> 3), bytes_ld8(w, src, soff + i))
+        i += 8
+    }
+    while i < n {
+        stb(w, dst, doff + i, ldb(w, src, soff + i))
+        i += 1
+    }
+}
+
+/// Moves `n` bytes inside one packed block from byte `soff` to byte
+/// `doff`; the ranges may overlap either way, as with `memmove`.
+pub fn bytes_data_move(w: World, base: u64, doff: u64, soff: u64, n: u64) {
+    if doff <= soff {
+        bytes_data_copy(w, base, doff, base, soff, n)
+        return
+    }
+    let i = n
+    while i > 0 && ((doff + i) & 7) != 0 {
+        i -= 1
+        stb(w, base, doff + i, ldb(w, base, soff + i))
+    }
+    while i >= 8 {
+        i -= 8
+        st(w, base + ((doff + i) >> 3), bytes_ld8(w, base, soff + i))
+    }
+    while i > 0 {
+        i -= 1
+        stb(w, base, doff + i, ldb(w, base, soff + i))
+    }
+}
+
+/// Stores the byte `b` at `n` positions from byte `off` of a block.
+pub fn bytes_data_fill(w: World, base: u64, off: u64, n: u64, b: u8) {
+    let word = b.to_u64() * 0x0101_0101_0101_0101
+    let i = off
+    let end = off + n
+    while i < end && (i & 7) != 0 {
+        stb(w, base, i, b)
+        i += 1
+    }
+    while i + 8 <= end {
+        st(w, base + (i >> 3), word)
+        i += 8
+    }
+    while i < end {
+        stb(w, base, i, b)
+        i += 1
+    }
+}
+
+/// A bytes object with the bytes of a view. An empty or one-byte result
+/// is the shared object.
+pub fn bytes_from_view(w: World, mut t: Thread, v: BView) -> Val
+    needs { Sys } {
+    if v.len == 0 { return bytes_empty(w) }
+    if v.len == 1 { return bytes_from_byte(w, bv_get(w, v, 0)) }
+    let a = bytes_alloc(w, mut t, v.len)
+    bytes_data_copy(w, a + BYTES_DATA, 0, v.base, v.off, v.len)
+    ptr(a)
+}
+
+/// `v` itself when it is exactly a bytes object, else a bytes object
+/// with its content. This is how a method returns "the same bytes" for
+/// a subclass instance.
+pub fn bytes_exact(w: World, mut t: Thread, v: Val) -> Val needs { Sys } {
+    if obj_type(w, v.bits) == T_BYTES { return newref(w, t, v) }
+    bytes_from_view(w, mut t, bytes_like_view(w, v))
+}
+
+// ---- searching ---------------------------------------------------------
+
+/// The first index in `from..to` of a view holding the byte `c`, or -1.
+@overflow(wrap)
+pub fn bv_find_byte(w: World, v: BView, c: u8, from: u64, to: u64) -> i64 {
+    let i = v.off + from
+    let end = v.off + to
+    while i < end && (i & 7) != 0 {
+        if ldb(w, v.base, i) == c { return (i - v.off).to_i64() }
+        i += 1
+    }
+    let ones: u64 = 0x0101_0101_0101_0101
+    let pattern = c.to_u64() * ones
+    while i + 8 <= end {
+        // A byte equal to `c` becomes zero, and the lowest zero byte is
+        // the lowest one whose high bit survives the subtraction.
+        let x = ld(w, v.base + (i >> 3)) ^ pattern
+        let zero = (x - ones) & ~x & (ones << 7)
+        if zero != 0 {
+            return (i + zero.trailing_zeros() / 8 - v.off).to_i64()
+        }
+        i += 8
+    }
+    while i < end {
+        if ldb(w, v.base, i) == c { return (i - v.off).to_i64() }
+        i += 1
+    }
+    -1
+}
+
+/// The last index in `from..to` of a view holding the byte `c`, or -1.
+pub fn bv_rfind_byte(w: World, v: BView, c: u8, from: u64, to: u64) -> i64 {
+    let i = to
+    while i > from {
+        i -= 1
+        if bv_get(w, v, i) == c { return i.to_i64() }
+    }
+    -1
+}
+
+@inline(always)
+fn bv_bloom_bit(c: u8) -> u64 { 1 << (c & 63).to_u64() }
+
+/// True when the view has all of `p` at index `at`. The caller has
+/// checked that it fits.
+pub fn bv_match_at(w: World, v: BView, at: u64, p: [u8]) -> bool {
+    for j in 0..p.len() {
+        if bv_get(w, v, at + j) != p[j] { return false }
+    }
+    true
+}
+
+/// The first match of `p`, two or more bytes long, wholly inside
+/// `from..to`, or -1. The caller has checked that it can fit. This is
+/// the search of CPython's stringlib: compare the last byte first, and
+/// on a miss skip the whole pattern when the next byte is not in it.
+fn bv_find_seq(w: World, v: BView, p: [u8], from: u64, to: u64) -> i64 {
+    let m = p.len()
+    let mlast = m - 1
+    let last = p[mlast]
+    let gap = mlast
+    let bloom = bv_bloom_bit(last)
+    for i in 0..mlast {
+        bloom |= bv_bloom_bit(p[i])
+        if p[i] == last { gap = mlast - i - 1 }
+    }
+
+    let stop = to - m
+    let i = from
+    while i <= stop {
+        let next_absent = i < stop
+            && (bloom & bv_bloom_bit(bv_get(w, v, i + m))) == 0
+        if bv_get(w, v, i + mlast) == last {
+            let j: u64 = 0
+            while j < mlast && bv_get(w, v, i + j) == p[j] { j += 1 }
+            if j == mlast { return i.to_i64() }
+            i += if next_absent { m } else { gap }
+        } else if next_absent {
+            i += m
+        }
+        i += 1
+    }
+    -1
+}
+
+/// The last match of `p`, two or more bytes long, wholly inside
+/// `from..to`, or -1. The caller has checked that it can fit.
+fn bv_rfind_seq(w: World, v: BView, p: [u8], from: u64, to: u64) -> i64 {
+    let m = p.len()
+    let mlast = m - 1
+    let first = p[0]
+    let skip = mlast
+    let bloom = bv_bloom_bit(first)
+    let k = mlast
+    while k > 0 {
+        bloom |= bv_bloom_bit(p[k])
+        if p[k] == first { skip = k - 1 }
+        k -= 1
+    }
+
+    let low = from.to_i64()
+    let i = (to - m).to_i64()
+    while i >= low {
+        let at = i.to_u64()
+        let prev_absent = i > low
+            && (bloom & bv_bloom_bit(bv_get(w, v, at - 1))) == 0
+        if bv_get(w, v, at) == first {
+            let j = mlast
+            while j > 0 && bv_get(w, v, at + j) == p[j] { j -= 1 }
+            if j == 0 { return i }
+            i -= if prev_absent { m.to_i64() } else { skip.to_i64() }
+        } else if prev_absent {
+            i -= m.to_i64()
+        }
+        i -= 1
+    }
+    -1
+}
+
+/// The index of the first occurrence of `p` wholly inside the bytes
+/// `from..to` of a view, or -1. An empty `p` is found at `from`.
+pub fn bv_find(w: World, v: BView, p: [u8], from: u64, to: u64) -> i64 {
+    let m = p.len()
+    if from > to || to - from < m { return -1 }
+    if m == 0 { return from.to_i64() }
+    if m == 1 { return bv_find_byte(w, v, p[0], from, to) }
+    bv_find_seq(w, v, p, from, to)
+}
+
+/// The index of the last occurrence of `p` wholly inside the bytes
+/// `from..to` of a view, or -1. An empty `p` is found at `to`.
+pub fn bv_rfind(w: World, v: BView, p: [u8], from: u64, to: u64) -> i64 {
+    let m = p.len()
+    if from > to || to - from < m { return -1 }
+    if m == 0 { return to.to_i64() }
+    if m == 1 { return bv_rfind_byte(w, v, p[0], from, to) }
+    bv_rfind_seq(w, v, p, from, to)
+}
+
+/// The number of non-overlapping occurrences inside `from..to`, counting
+/// no further than `limit`.
+pub fn bv_count(w: World, v: BView, p: [u8], from: u64, to: u64, limit: u64)
+    -> u64 {
+    let m = p.len()
+    if from > to || to - from < m { return 0 }
+    if m == 0 {
+        let gaps = to - from + 1
+        return if gaps < limit { gaps } else { limit }
+    }
+    let count: u64 = 0
+    let i = from
+    while count < limit {
+        let at = bv_find(w, v, p, i, to)
+        if at < 0 { break }
+        count += 1
+        i = at.to_u64() + m
+    }
+    count
 }
