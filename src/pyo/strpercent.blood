@@ -29,6 +29,8 @@ pub struct PctCtx {
     pub argidx: i64
     /// The right operand when it is a mapping, else NULL.
     pub dict: Val
+    /// True when formatting `bytes` / `bytearray` (PEP 461), false for `str`.
+    pub is_bytes: bool
 }
 
 /// One conversion specifier, CPython's `unicode_format_arg_t`. `width`
@@ -74,6 +76,11 @@ fn pct_next_arg(w: World, mut t: Thread, mut c: PctCtx) -> Val
 /// The key object for the units `from..to` of a `%(key)` specifier.
 fn pct_key(w: World, mut t: Thread, c: PctCtx, from: u64, to: u64) -> Val
     needs { Sys } {
+    if c.is_bytes {
+        let out: Vec<u8> = Vec.with_capacity(to - from)
+        for i in from..to { out.push(c.fmt[i].to_u8()) }
+        return bytes_new(w, mut t, out)
+    }
     str_from_span(w, mut t, c.fmt, from, to)
 }
 
@@ -362,12 +369,98 @@ fn pct_unsupported(w: World, mut t: Thread, c: PctCtx, ch: u32) -> PyErr
         "(0x$hex) at index ${c.pos - 1}")
 }
 
+fn pct_bytes_char(w: World, mut t: Thread, v: Val) -> u32
+    needs { Sys } fails { PyErr } {
+    if is_bytes(w, v) {
+        if bytes_len(w, v.bits) == 1 {
+            return bytes_get(w, v.bits, 0).to_u32()
+        }
+        fail type_error(w, mut t,
+            "%c requires an integer in range(256) or a single byte")
+    }
+    if is_bytearray(w, v) {
+        let bv = bytearray_view(w, v.bits)
+        if bv.len == 1 { return bv_get(w, bv, 0).to_u32() }
+        fail type_error(w, mut t,
+            "%c requires an integer in range(256) or a single byte")
+    }
+    let i = try { number_index(w, mut t, v)? } catch {
+        PyErr { .. } => {
+            if !err_is(w, t, T_TYPE_ERROR) { fail PyErr {} }
+            err_clear(w, mut t)
+            fail type_error(w, mut t,
+                "%c requires an integer in range(256) or a single byte")
+        }
+    }
+    defer decref(w, mut t, i)
+    let (x, fits) = int_as_i64(w, i)
+    if !fits || x < 0 || x > 255 {
+        fail overflow_error(w, mut t, "%c arg not in range(256)")
+    }
+    x.to_u32()
+}
+
+fn pct_bytes_arg(w: World, mut t: Thread, v: Val, mut piece: Vec<u32>)
+    needs { Sys } fails { PyErr } {
+    if is_bytes(w, v) {
+        let n = bytes_len(w, v.bits)
+        for i in 0..n { piece.push(bytes_get(w, v.bits, i).to_u32()) }
+        return
+    }
+    let meth = lookup_special(w, mut t, v, SD_BYTES)?
+    if meth.bits != 0 {
+        defer decref(w, mut t, meth)
+        let r = call0(w, mut t, meth)?
+        defer decref(w, mut t, r)
+        if !is_bytes(w, r) {
+            fail type_error(w, mut t,
+                "__bytes__ returned non-bytes (type ${tname(w, r)})")
+        }
+        let n = bytes_len(w, r.bits)
+        for i in 0..n { piece.push(bytes_get(w, r.bits, i).to_u32()) }
+        return
+    }
+    if buffer_check(w, v) {
+        let buf = buffer_get(w, mut t, v, PYBUF_SIMPLE)?
+        let tmp = std.bytes.Bytes.with_capacity(buf.len)
+        buffer_copy_bytes(w, buf, 'C', mut tmp)
+        buffer_release(w, mut t, mut buf)
+        let view = tmp.view_of()
+        for b in view { piece.push(b.to_u32()) }
+        return
+    }
+    fail type_error(w, mut t,
+        "%b requires a bytes-like object, or an object that implements __bytes__, not '${tname(w, v)}'")
+}
+
 /// Appends to `piece` the text of the next argument under the
 /// conversion `arg.ch`, as `unicode_format_arg_format` produces it.
 fn pct_convert(w: World, mut t: Thread, mut c: PctCtx, mut arg: PctArg,
     mut piece: Vec<u32>) needs { Sys } fails { PyErr } {
     let v = pct_next_arg(w, mut t, mut c)?
     let ch = arg.ch
+    if c.is_bytes {
+        if ch == 'b' || ch == 's' {
+            pct_bytes_arg(w, mut t, v, mut piece)?
+        } else if ch == 'r' || ch == 'a' {
+            let s = obj_ascii(w, mut t, v)?
+            str_chars(w, s.bits, mut piece)
+            decref(w, mut t, s)
+        } else if ch == 'i' || ch == 'd' || ch == 'u' || ch == 'o' || ch == 'x'
+            || ch == 'X' {
+            pct_push_text(mut piece, pct_int_text(w, mut t, v, arg)?)
+            arg.sign = true
+        } else if ch == 'e' || ch == 'E' || ch == 'f' || ch == 'F' || ch == 'g'
+            || ch == 'G' {
+            pct_push_text(mut piece, pct_float_text(w, mut t, v, arg)?)
+            arg.sign = true
+        } else if ch == 'c' {
+            piece.push(pct_bytes_char(w, mut t, v)?)
+        } else {
+            fail pct_unsupported(w, mut t, c, ch)
+        }
+        return
+    }
     if ch == 's' || ch == 'r' || ch == 'a' {
         let s = if ch == 's' {
             obj_str(w, mut t, v)?
@@ -419,8 +512,8 @@ pub fn pct_output(w: World, mut t: Thread, mut arg: PctArg, piece: [u32],
     let fill: u32 = if arg.sign && (arg.flags & PCT_ZERO) != 0 { '0' } else {
         ' '
     }
-    if (arg.ch == 's' || arg.ch == 'r' || arg.ch == 'a') && arg.prec >= 0
-        && len > arg.prec {
+    if (arg.ch == 's' || arg.ch == 'b' || arg.ch == 'r' || arg.ch == 'a')
+        && arg.prec >= 0 && len > arg.prec {
         len = arg.prec
     }
     let at: u64 = 0
@@ -491,8 +584,9 @@ fn pct_arg(w: World, mut t: Thread, mut c: PctCtx, mut out: Vec<u32>)
     pct_convert(w, mut t, mut c, mut arg, mut piece)?
     pct_output(w, mut t, mut arg, piece, mut out)?
     if c.dict.bits != 0 && c.argidx < c.arglen {
+        let what = if c.is_bytes { "bytes" } else { "string" }
         fail type_error(w, mut t,
-            "not all arguments converted during string formatting")
+            "not all arguments converted during $what formatting")
     }
 }
 
@@ -518,16 +612,23 @@ fn pct_run(w: World, mut t: Thread, mut c: PctCtx, mut out: Vec<u32>)
         for i in from..c.pos { out.push(c.fmt[i]) }
     }
     if c.argidx < c.arglen && c.dict.bits == 0 {
+        let what = if c.is_bytes { "bytes" } else { "string" }
         fail type_error(w, mut t,
-            "not all arguments converted during string formatting")
+            "not all arguments converted during $what formatting")
     }
 }
 
 /// A right operand that is a mapping: anything subscriptable by key
 /// except a tuple or a str.
-fn pct_is_mapping(w: World, args: Val) -> bool {
-    ld(w, type_of(w, args) + MP_SUBSCRIPT) != 0
-        && !has_flag(w, args, TPF_TUPLE) && !has_flag(w, args, TPF_STR)
+fn pct_is_mapping(w: World, args: Val, is_bytes: bool) -> bool {
+    if ld(w, type_of(w, args) + MP_SUBSCRIPT) == 0 { return false }
+    if has_flag(w, args, TPF_TUPLE) || has_flag(w, args, TPF_STR) {
+        return false
+    }
+    if is_bytes && (has_flag(w, args, TPF_BYTES) || is_bytearray(w, args)) {
+        return false
+    }
+    true
 }
 
 /// `format % args` for a str `format`, CPython's `PyUnicode_Format`. A
@@ -543,7 +644,8 @@ pub fn str_percent(w: World, mut t: Thread, format: Val, args: Val) -> Val
         fmt: move fmt, pos: 0, cnt: n.to_i64(), args, owned: false,
         arglen: if tuple { tuple_len(w, args.bits).to_i64() } else { -1 },
         argidx: if tuple { 0 } else { -2 },
-        dict: if pct_is_mapping(w, args) { args } else { NULL }
+        dict: if pct_is_mapping(w, args, false) { args } else { NULL },
+        is_bytes: false,
     }
     let out: Vec<u32> = Vec.with_capacity(n)
     let ok = try { pct_run(w, mut t, mut c, mut out)?; true } catch {
@@ -554,9 +656,54 @@ pub fn str_percent(w: World, mut t: Thread, format: Val, args: Val) -> Val
     str_from_span(w, mut t, out, 0, out.len())
 }
 
+fn bytes_percent_raw(w: World, mut t: Thread, raw: [u8], args: Val)
+    -> Vec<u8> needs { Sys } fails { PyErr } {
+    let n = raw.len()
+    let fmt: Vec<u32> = Vec.with_capacity(n)
+    for b in raw { fmt.push(b.to_u32()) }
+    let tuple = has_flag(w, args, TPF_TUPLE)
+    let c = PctCtx {
+        fmt: move fmt, pos: 0, cnt: n.to_i64(), args, owned: false,
+        arglen: if tuple { tuple_len(w, args.bits).to_i64() } else { -1 },
+        argidx: if tuple { 0 } else { -2 },
+        dict: if pct_is_mapping(w, args, true) { args } else { NULL },
+        is_bytes: true,
+    }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let ok = try { pct_run(w, mut t, mut c, mut out)?; true } catch {
+        PyErr { .. } => false
+    }
+    if c.owned { decref(w, mut t, c.args) }
+    if !ok { fail PyErr {} }
+    let res: Vec<u8> = Vec.with_capacity(out.len())
+    for u in out { res.push(u.to_u8()) }
+    res
+}
+
 // @slot T_STR.nb_remainder
 pub fn str_mod(w: World, mut t: Thread, a: Val, b: Val) -> Val
     needs { Sys } fails { PyErr } {
     if !is_str(w, a) { return NOTIMPL }
     str_percent(w, mut t, a, b)?
+}
+
+// @slot T_BYTES.nb_remainder
+pub fn bytes_mod(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_bytes(w, a) { return NOTIMPL }
+    let raw = std.bytes.Bytes.with_capacity(bytes_len(w, a.bits))
+    bytes_out_all(w, a.bits, mut raw)
+    let out = bytes_percent_raw(w, mut t, raw.view_of(), b)?
+    bytes_new(w, mut t, out)
+}
+
+// @slot T_BYTEARRAY.nb_remainder
+pub fn bytearray_mod(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_bytearray(w, a) { return NOTIMPL }
+    let bv = bytearray_view(w, a.bits)
+    let raw: Vec<u8> = Vec.with_capacity(bv.len)
+    for i in 0..bv.len { raw.push(bv_get(w, bv, i)) }
+    let out = bytes_percent_raw(w, mut t, raw, b)?
+    bytearray_new(w, mut t, out)
 }
