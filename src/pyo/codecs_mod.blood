@@ -1,0 +1,1381 @@
+/// The `_codecs` native module: codec registry, error handler registry,
+/// and the built-in stateless/stateful codec functions.
+///
+/// The specification is CPython 3.12's `Modules/_codecsmodule.c` and
+/// `Python/codecs.c`.
+namespace bpython
+
+// Layout of the 3-tuple stored in `G_CODEC_REGISTRY`:
+//   0: search_path    (list of search functions)
+//   1: search_cache   (dict: normalized str -> 4-tuple / CodecInfo)
+//   2: error_handlers (dict: str -> callable)
+const CREG_PATH: u64 = 0
+const CREG_CACHE: u64 = 1
+const CREG_ERRORS: u64 = 2
+
+// @modinit _codecs
+pub fn codecs_modinit(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    let _ = d
+}
+
+// ---- small tuple & argument helpers -------------------------------------
+
+/// A 2-tuple taking ownership of both elements.
+fn codec_pair(w: World, mut t: Thread, a: Val, b: Val) -> Val needs { Sys } {
+    let tup = tuple_alloc(w, mut t, 2)
+    tuple_put(w, tup, 0, a)
+    tuple_put(w, tup, 1, b)
+    ptr(tup)
+}
+
+/// A 3-tuple taking ownership of all three elements.
+fn codec_triple(w: World, mut t: Thread, a: Val, b: Val, c: Val) -> Val
+    needs { Sys } {
+    let tup = tuple_alloc(w, mut t, 3)
+    tuple_put(w, tup, 0, a)
+    tuple_put(w, tup, 1, b)
+    tuple_put(w, tup, 2, c)
+    ptr(tup)
+}
+
+/// Validates a required str argument (no embedded NUL, no lone surrogates).
+fn codec_req_str(w: World, mut t: Thread, fname: str, which: str, v: Val)
+    needs { Sys } fails { PyErr } {
+    str_codec_arg(w, mut t, fname, which, v)?
+    if v.bits == 0 {
+        fail bad_arg(w, mut t, fname, which, "str", NONE)
+    }
+    codec_check_text(w, mut t, v.bits)?
+}
+
+/// Validates an optional `errors` argument accepting str or None (default
+/// None -> NULL meaning "strict").
+fn codec_opt_errors(w: World, mut t: Thread, fname: str, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 || v.bits == NONE.bits { return NULL }
+    if !is_str(w, v) {
+        fail bad_arg(w, mut t, fname, "argument 2", "str or None", v)
+    }
+    str_codec_arg(w, mut t, fname, "argument 2", v)?
+    codec_check_text(w, mut t, v.bits)?
+    v
+}
+
+/// Extracts a required str for an encoder (`argument 1`).
+fn codec_enc_str(w: World, mut t: Thread, fname: str, v: Val)
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, v) {
+        fail bad_arg(w, mut t, fname, "argument 1", "str", v)
+    }
+}
+
+/// Extracts input bytes for a decoder or buffer encoder. When `accept_str`
+/// is true, a str is converted via strict UTF-8 (matching `Py_buffer` with
+/// `accept={str, buffer}`).
+fn codec_input_bytes(w: World, mut t: Thread, v: Val, accept_str: bool)
+    -> Vec<u8> needs { Sys } fails { PyErr } {
+    if accept_str && is_str(w, v) {
+        let out = std.bytes.Bytes.new()
+        utf8_encode(w, mut t, v.bits, NULL, mut out)?
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    bytes_like_vec(w, mut t, v)?
+}
+
+fn codec_opt_bool(w: World, mut t: Thread, v: Val, default: bool) -> bool
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 { return default }
+    obj_truth(w, mut t, v)?
+}
+
+fn codec_opt_int(w: World, mut t: Thread, v: Val, default: i64) -> i64
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 { return default }
+    as_ssize(w, mut t, v, T_OVERFLOW_ERROR)?
+}
+
+// ---- built-in error handler callables -----------------------------------
+
+fn codec_err_is_encode(w: World, exc: Val) -> bool {
+    type_is_subtype(w, type_of(w, exc), T_UNICODE_ENCODE_ERROR)
+}
+
+fn codec_err_is_decode(w: World, exc: Val) -> bool {
+    type_is_subtype(w, type_of(w, exc), T_UNICODE_DECODE_ERROR)
+}
+
+fn codec_err_is_translate(w: World, exc: Val) -> bool {
+    type_is_subtype(w, type_of(w, exc), T_UNICODE_TRANSLATE_ERROR)
+}
+
+/// Clipped `[start, end)` bounds for a UnicodeError instance.
+fn codec_err_bounds(w: World, mut t: Thread, exc: Val) -> (u64, u64)
+    needs { Sys } fails { PyErr } {
+    let (s, e) = unicode_error_range(w, mut t, exc)?
+    let lo = if s < 0 { 0u64 } else { s.to_u64() }
+    let hi = if e < 0 { 0u64 } else { e.to_u64() }
+    (lo, hi)
+}
+
+/// Returns a new reference to `exc.encoding` as a str.
+fn codec_err_encoding(w: World, mut t: Thread, exc: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let enc = ldv(w, exc.bits + EXC_X0)
+    if enc.bits == 0 || !is_str(w, enc) {
+        fail type_error(w, mut t, "encoding attribute must be unicode")
+    }
+    newref(w, t, enc)
+}
+
+// @native meth1
+pub fn codec_err_strict(w: World, mut t: Thread, _s: Val, exc: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if has_flag(w, exc, TPF_BASE_EXC) && !has_flag(w, exc, TPF_TYPE) {
+        fail raise_obj(w, mut t, newref(w, t, exc))
+    }
+    fail type_error(w, mut t, "codec must pass exception instance")
+}
+
+// @native meth1
+pub fn codec_err_ignore(w: World, mut t: Thread, _s: Val, exc: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !codec_err_is_encode(w, exc) && !codec_err_is_decode(w, exc)
+        && !codec_err_is_translate(w, exc) {
+        fail codec_wrong_exception(w, mut t, tname(w, exc))
+    }
+    let (_, hi) = codec_err_bounds(w, mut t, exc)?
+    codec_pair(w, mut t, str_empty(w), imm(hi.to_i64()))
+}
+
+// @native meth1
+pub fn codec_err_replace(w: World, mut t: Thread, _s: Val, exc: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if codec_err_is_encode(w, exc) {
+        let (lo, hi) = codec_err_bounds(w, mut t, exc)?
+        let chars: Vec<u32> = []
+        if hi > lo {
+            for _ in lo..hi { chars.push('?') }
+        }
+        let s = codec_str_result(w, mut t, chars)
+        return codec_pair(w, mut t, s, imm(hi.to_i64()))
+    }
+    if codec_err_is_decode(w, exc) {
+        let (_, hi) = codec_err_bounds(w, mut t, exc)?
+        let s = str_from_char(w, mut t, 0xFFFD)
+        return codec_pair(w, mut t, s, imm(hi.to_i64()))
+    }
+    if codec_err_is_translate(w, exc) {
+        let (lo, hi) = codec_err_bounds(w, mut t, exc)?
+        let chars: Vec<u32> = []
+        if hi > lo {
+            for _ in lo..hi { chars.push(0xFFFD) }
+        }
+        let s = codec_str_result(w, mut t, chars)
+        return codec_pair(w, mut t, s, imm(hi.to_i64()))
+    }
+    fail codec_wrong_exception(w, mut t, tname(w, exc))
+}
+
+// @native meth1
+pub fn codec_err_xmlcharref(w: World, mut t: Thread, _s: Val, exc: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    if !codec_err_is_encode(w, exc) {
+        fail codec_wrong_exception(w, mut t, tname(w, exc))
+    }
+    let (lo, hi) = codec_err_bounds(w, mut t, exc)?
+    let obj = ldv(w, exc.bits + EXC_X1)
+    let out: Vec<u32> = []
+    if hi > lo {
+        for i in lo..hi {
+            out.push('&')
+            out.push('#')
+            codec_push_decimal(mut out, str_char(w, obj.bits, i))
+            out.push(';')
+        }
+    }
+    let s = codec_str_result(w, mut t, out)
+    codec_pair(w, mut t, s, imm(hi.to_i64()))
+}
+
+// @native meth1
+pub fn codec_err_backslash(w: World, mut t: Thread, _s: Val, exc: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    if codec_err_is_decode(w, exc) {
+        let (lo, hi) = codec_err_bounds(w, mut t, exc)?
+        let obj = ldv(w, exc.bits + EXC_X1)
+        let out: Vec<u32> = []
+        if hi > lo {
+            for i in lo..hi {
+                out.push('\\')
+                out.push('x')
+                codec_push_hex(mut out, bytes_get(w, obj.bits, i).to_u32(), 2)
+            }
+        }
+        let s = codec_str_result(w, mut t, out)
+        return codec_pair(w, mut t, s, imm(hi.to_i64()))
+    }
+    if codec_err_is_encode(w, exc) || codec_err_is_translate(w, exc) {
+        let (lo, hi) = codec_err_bounds(w, mut t, exc)?
+        let obj = ldv(w, exc.bits + EXC_X1)
+        let out: Vec<u32> = []
+        if hi > lo {
+            for i in lo..hi {
+                codec_push_backslash(mut out, str_char(w, obj.bits, i))
+            }
+        }
+        let s = codec_str_result(w, mut t, out)
+        return codec_pair(w, mut t, s, imm(hi.to_i64()))
+    }
+    fail codec_wrong_exception(w, mut t, tname(w, exc))
+}
+
+// @native meth1
+pub fn codec_err_namereplace(w: World, mut t: Thread, _s: Val, exc: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    if !codec_err_is_encode(w, exc) {
+        fail codec_wrong_exception(w, mut t, tname(w, exc))
+    }
+    let (lo, hi) = codec_err_bounds(w, mut t, exc)?
+    let obj = ldv(w, exc.bits + EXC_X1)
+    let out: Vec<u32> = []
+    if hi > lo {
+        for i in lo..hi {
+            let c = str_char(w, obj.bits, i)
+            let name: Vec<u32> = []
+            if !codec_char_name(w, mut t, c, mut name)? {
+                codec_push_backslash(mut out, c)
+                continue
+            }
+            out.push('\\')
+            out.push('N')
+            out.push('{')
+            for x in name { out.push(x) }
+            out.push('}')
+        }
+    }
+    let s = codec_str_result(w, mut t, out)
+    codec_pair(w, mut t, s, imm(hi.to_i64()))
+}
+
+// @native meth1
+pub fn codec_err_surrogatepass(w: World, mut t: Thread, _s: Val, exc: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    if codec_err_is_encode(w, exc) {
+        let (lo, hi) = codec_err_bounds(w, mut t, exc)?
+        let obj = ldv(w, exc.bits + EXC_X1)
+        let enc = codec_err_encoding(w, mut t, exc)?
+        defer decref(w, mut t, enc)
+        let (code, _) = codec_standard_encoding(str_text(w, enc.bits))
+        if code == CENC_UNKNOWN {
+            fail raise_obj(w, mut t, newref(w, t, exc))
+        }
+        let out = std.bytes.Bytes.new()
+        if hi > lo {
+            for i in lo..hi {
+                let c = str_char(w, obj.bits, i)
+                if !codec_is_surrogate(c) {
+                    fail raise_obj(w, mut t, newref(w, t, exc))
+                }
+                let b0 = c.to_u8()
+                let b1 = (c >> 8).to_u8()
+                match code {
+                    CENC_UTF8 => {
+                        out.push_byte((0xE0 | (c >> 12)).to_u8())
+                        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+                        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+                    }
+                    CENC_UTF16_LE => {
+                        out.push_byte(b0)
+                        out.push_byte(b1)
+                    }
+                    CENC_UTF16_BE => {
+                        out.push_byte(b1)
+                        out.push_byte(b0)
+                    }
+                    CENC_UTF32_LE => {
+                        out.push_byte(b0)
+                        out.push_byte(b1)
+                        out.push_byte(0)
+                        out.push_byte(0)
+                    }
+                    _ => {
+                        out.push_byte(0)
+                        out.push_byte(0)
+                        out.push_byte(b1)
+                        out.push_byte(b0)
+                    }
+                }
+            }
+        }
+        let b = bytes_new(w, mut t, out.view_of())
+        return codec_pair(w, mut t, b, imm(hi.to_i64()))
+    }
+    if codec_err_is_decode(w, exc) {
+        let (lo, _) = codec_err_bounds(w, mut t, exc)?
+        let obj = ldv(w, exc.bits + EXC_X1)
+        let enc = codec_err_encoding(w, mut t, exc)?
+        defer decref(w, mut t, enc)
+        let (code, width) = codec_standard_encoding(str_text(w, enc.bits))
+        if code == CENC_UNKNOWN {
+            fail raise_obj(w, mut t, newref(w, t, exc))
+        }
+        let data = bytes_like_vec(w, mut t, obj)?
+        let c = codec_surrogate_at(data, lo, code, width)
+        if !codec_is_surrogate(c) {
+            fail raise_obj(w, mut t, newref(w, t, exc))
+        }
+        let s = str_from_char(w, mut t, c)
+        return codec_pair(w, mut t, s, imm((lo + width).to_i64()))
+    }
+    fail codec_wrong_exception(w, mut t, tname(w, exc))
+}
+
+// @native meth1
+pub fn codec_err_surrogateescape(w: World, mut t: Thread, _s: Val, exc: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    if codec_err_is_encode(w, exc) {
+        let (lo, hi) = codec_err_bounds(w, mut t, exc)?
+        let obj = ldv(w, exc.bits + EXC_X1)
+        let out = std.bytes.Bytes.new()
+        if hi > lo {
+            for i in lo..hi {
+                let c = str_char(w, obj.bits, i)
+                if c < 0xDC80 || c > 0xDCFF {
+                    fail raise_obj(w, mut t, newref(w, t, exc))
+                }
+                out.push_byte((c - 0xDC00).to_u8())
+            }
+        }
+        let b = bytes_new(w, mut t, out.view_of())
+        return codec_pair(w, mut t, b, imm(hi.to_i64()))
+    }
+    if codec_err_is_decode(w, exc) {
+        let (lo, hi) = codec_err_bounds(w, mut t, exc)?
+        let obj = ldv(w, exc.bits + EXC_X1)
+        let out: Vec<u32> = []
+        let n: u64 = 0
+        while n < 4 && lo + n < hi {
+            let b = bytes_get(w, obj.bits, lo + n)
+            if b < 0x80 { break }
+            out.push(0xDC00 + b.to_u32())
+            n += 1
+        }
+        if n == 0 {
+            fail raise_obj(w, mut t, newref(w, t, exc))
+        }
+        let s = codec_str_result(w, mut t, out)
+        return codec_pair(w, mut t, s, imm((lo + n).to_i64()))
+    }
+    fail codec_wrong_exception(w, mut t, tname(w, exc))
+}
+
+// ---- codec registry -----------------------------------------------------
+
+fn codec_reg_put_err(w: World, mut t: Thread, errs: u64, key: str,
+    fn_name: str, id: u64) needs { Sys } {
+    let k = intern_new(w, mut t, key)
+    let nm_v = intern_new(w, mut t, fn_name)
+    let f = builtin_new(w, mut t, id, MK_ONE, NULL, nm_v, NULL)
+    dict_set_str(w, mut t, errs, k, f)
+    decref(w, mut t, f)
+    decref(w, mut t, nm_v)
+    decref(w, mut t, k)
+}
+
+/// Initializes `G_CODEC_REGISTRY` on first use and imports `encodings`
+/// (which registers `encodings.search_function`).
+fn codec_registry_ensure(w: World, mut t: Thread) -> u64
+    needs { Sys } fails { PyErr } {
+    let existing = ld(w, G_CODEC_REGISTRY)
+    if existing != 0 { return existing }
+    let path = list_new(w, mut t)
+    let cache = dict_new(w, mut t)
+    let errs = dict_new(w, mut t)
+    codec_reg_put_err(w, mut t, errs.bits, "strict", "strict_errors",
+        N_CODEC_ERR_STRICT)
+    codec_reg_put_err(w, mut t, errs.bits, "ignore", "ignore_errors",
+        N_CODEC_ERR_IGNORE)
+    codec_reg_put_err(w, mut t, errs.bits, "replace", "replace_errors",
+        N_CODEC_ERR_REPLACE)
+    codec_reg_put_err(w, mut t, errs.bits, "xmlcharrefreplace",
+        "xmlcharrefreplace_errors", N_CODEC_ERR_XMLCHARREF)
+    codec_reg_put_err(w, mut t, errs.bits, "backslashreplace",
+        "backslashreplace_errors", N_CODEC_ERR_BACKSLASH)
+    codec_reg_put_err(w, mut t, errs.bits, "namereplace",
+        "namereplace_errors", N_CODEC_ERR_NAMEREPLACE)
+    codec_reg_put_err(w, mut t, errs.bits, "surrogatepass",
+        "surrogatepass", N_CODEC_ERR_SURROGATEPASS)
+    codec_reg_put_err(w, mut t, errs.bits, "surrogateescape",
+        "surrogateescape", N_CODEC_ERR_SURROGATEESCAPE)
+    let reg = tuple_alloc(w, mut t, 3)
+    tuple_put(w, reg, CREG_PATH, path)
+    tuple_put(w, reg, CREG_CACHE, cache)
+    tuple_put(w, reg, CREG_ERRORS, errs)
+    st(w, G_CODEC_REGISTRY, reg)
+    let m = import_module(w, mut t, "encodings")?
+    decref(w, mut t, m)
+    reg
+}
+
+/// Looks up `encoding_name` in the codec registry and returns its
+/// 4-tuple / CodecInfo (new reference).
+pub fn codec_registry_lookup(w: World, mut t: Thread, encoding_name: str)
+    -> Val needs { Sys } fails { PyErr } {
+    let reg = codec_registry_ensure(w, mut t)?
+    let path = tuple_get(w, reg, CREG_PATH).bits
+    let cache = tuple_get(w, reg, CREG_CACHE).bits
+    let norm = codec_normalize(encoding_name)
+    let key = intern_new(w, mut t, norm)
+    defer decref(w, mut t, key)
+    let cached = dict_get_str(w, t, cache, key)
+    if cached.bits != 0 { return cached }
+
+    // Snapshot search path under obj_lock so callbacks run unlocked.
+    let funcs: Vec<Val> = []
+    let lk = obj_lock(w, mut t, path)
+    let n = list_len(w, path)
+    for i in 0..n {
+        funcs.push(newref(w, t, list_get(w, path, i)))
+    }
+    obj_unlock(w, mut t, path, lk)
+    if funcs.len() == 0 {
+        fail raise_msg2(w, mut t, T_LOOKUP_ERROR,
+            "no codec search functions registered: ",
+            "can't find encoding")
+    }
+    let found = NULL
+    for i in 0..funcs.len() {
+        let res = try { call1(w, mut t, funcs[i], key)? } catch {
+            PyErr { .. } => {
+                for j in 0..funcs.len() { decref(w, mut t, funcs[j]) }
+                fail PyErr {}
+            }
+        }
+        if res.bits == NONE.bits {
+            decref(w, mut t, res)
+            continue
+        }
+        if !has_flag(w, res, TPF_TUPLE) || tuple_len(w, res.bits) != 4 {
+            decref(w, mut t, res)
+            for j in 0..funcs.len() { decref(w, mut t, funcs[j]) }
+            fail type_error(w, mut t,
+                "codec search functions must return 4-tuples")
+        }
+        found = res
+        break
+    }
+    for j in 0..funcs.len() { decref(w, mut t, funcs[j]) }
+    if found.bits == 0 {
+        fail raise_msg(w, mut t, T_LOOKUP_ERROR,
+            "unknown encoding: $encoding_name")
+    }
+    dict_set_str(w, mut t, cache, key, found)
+    found
+}
+
+/// Calls a codec encoder or decoder (`index` 0 for encode, 1 for decode)
+/// on `obj` with optional `errors` (NULL to omit), adding CPython's note
+/// on failure.
+fn codec_call_entry(w: World, mut t: Thread, entry: Val, obj: Val,
+    encoding: Val, errors: Val, is_decode: bool) -> Val
+    needs { Sys } fails { PyErr } {
+    let idx: u64 = if is_decode { 1 } else { 0 }
+    let func = newref(w, t, tuple_get(w, entry.bits, idx))
+    defer decref(w, mut t, func)
+    let doing = if is_decode { "decoding" } else { "encoding" }
+    let res = try {
+        if errors.bits != 0 {
+            call2(w, mut t, func, obj, errors)?
+        } else {
+            call1(w, mut t, func, obj)?
+        }
+    } catch {
+        PyErr { .. } => {
+            codec_add_note(w, mut t, doing, encoding)
+            fail PyErr {}
+        }
+    }
+    defer decref(w, mut t, res)
+    if !has_flag(w, res, TPF_TUPLE) || tuple_len(w, res.bits) != 2 {
+        let msg = if is_decode {
+            "decoder must return a tuple (object,integer)"
+        } else {
+            "encoder must return a tuple (object, integer)"
+        }
+        fail type_error(w, mut t, msg)
+    }
+    newref(w, t, tuple_get(w, res.bits, 0))
+}
+
+/// Verifies that `entry` represents a text encoding (checking
+/// `_is_text_encoding` on non-exact tuples such as `CodecInfo`).
+fn codec_check_text_entry(w: World, mut t: Thread, entry: Val, name: str,
+    verb: str) needs { Sys } fails { PyErr } {
+    if is_exact(w, entry, T_TUPLE) { return }
+    let k = intern_new(w, mut t, "_is_text_encoding")
+    defer decref(w, mut t, k)
+    let attr = obj_lookup_attr(w, mut t, entry, k)?
+    if attr.bits == 0 { return }
+    defer decref(w, mut t, attr)
+    if !obj_truth(w, mut t, attr)? {
+        fail raise_msg2(w, mut t, T_LOOKUP_ERROR,
+            "'$name' is not a text encoding; ",
+            "use codecs.$verb() to handle arbitrary codecs")
+    }
+}
+
+/// Text decode fallback via `G_CODEC_REGISTRY` (used by `bytes.decode`
+/// when the registry is active and `codec_find` did not match).
+pub fn codec_registry_decode_text(w: World, mut t: Thread, data: [u8],
+    encoding: Val, errors: Val) -> Val needs { Sys } fails { PyErr } {
+    let name = str_text(w, encoding.bits)
+    let entry = codec_registry_lookup(w, mut t, name)?
+    defer decref(w, mut t, entry)
+    codec_check_text_entry(w, mut t, entry, name, "decode")?
+    let obj = bytes_new(w, mut t, data)
+    defer decref(w, mut t, obj)
+    let res = codec_call_entry(w, mut t, entry, obj, encoding, errors, true)?
+    if !is_str(w, res) {
+        let got = tname(w, res)
+        decref(w, mut t, res)
+        let tail = "use codecs.decode() to decode to arbitrary types"
+        fail type_error2(w, mut t,
+            "'$name' decoder returned '$got' instead of 'str'; ", tail)
+    }
+    res
+}
+
+/// Text encode fallback via `G_CODEC_REGISTRY` (used by `str.encode`
+/// when the registry is active and `codec_find` did not match).
+pub fn codec_registry_encode_text(w: World, mut t: Thread, s: u64,
+    encoding: Val, errors: Val, mut out: std.bytes.Bytes)
+    needs { Sys } fails { PyErr } {
+    let name = str_text(w, encoding.bits)
+    let entry = codec_registry_lookup(w, mut t, name)?
+    defer decref(w, mut t, entry)
+    codec_check_text_entry(w, mut t, entry, name, "encode")?
+    let obj = newref(w, t, ptr(s))
+    defer decref(w, mut t, obj)
+    let res = codec_call_entry(w, mut t, entry, obj, encoding, errors,
+        false)?
+    defer decref(w, mut t, res)
+    if !is_bytes(w, res) {
+        let got = tname(w, res)
+        let tail = "use codecs.encode() to encode to arbitrary types"
+        fail type_error2(w, mut t,
+            "'$name' encoder returned '$got' instead of 'bytes'; ", tail)
+    }
+    bytes_out_all(w, res.bits, mut out)
+}
+
+// ---- custom error handler dispatch for codecs.blood ---------------------
+
+fn codec_lookup_err_opt(w: World, mut t: Thread, errors: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let reg = ld(w, G_CODEC_REGISTRY)
+    if reg == 0 { return NULL }
+    let errs = tuple_get(w, reg, CREG_ERRORS).bits
+    dict_get(w, mut t, errs, errors)?
+}
+
+fn codec_handler_pos(w: World, mut t: Thread, v: Val, size: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    let pos = as_ssize(w, mut t, v, T_INDEX_ERROR)?
+    let sz = size.to_i64()
+    if pos < 0 { pos += sz }
+    if pos < 0 || pos > sz {
+        fail index_error(w, mut t,
+            "position $pos from error handler out of bounds")
+    }
+    pos.to_u64()
+}
+
+/// Invokes a user-registered error handler for a decode error.
+pub fn codec_custom_decode_fix(w: World, mut t: Thread, errors: Val,
+    encoding: str, data: [u8], start: u64, end: u64, reason: str)
+    -> CodecFix needs { Sys } fails { PyErr } {
+    let handler = codec_lookup_err_opt(w, mut t, errors)?
+    if handler.bits == 0 { fail codec_unknown_handler(w, mut t, errors) }
+    defer decref(w, mut t, handler)
+    let enc_v = str_new(w, mut t, encoding)
+    let obj_v = bytes_new(w, mut t, data)
+    let why_v = str_new(w, mut t, reason)
+    let orig_bits = obj_v.bits
+    let exc = codec_make_exc(w, mut t, T_UNICODE_DECODE_ERROR, enc_v, obj_v,
+        start, end, why_v)
+    defer decref(w, mut t, exc)
+    let res = call1(w, mut t, handler, exc)?
+    defer decref(w, mut t, res)
+    if !has_flag(w, res, TPF_TUPLE) || tuple_len(w, res.bits) != 2 {
+        fail type_error(w, mut t,
+            "decoding error handler must return (str, int) tuple")
+    }
+    let repl = tuple_get(w, res.bits, 0)
+    let pos_v = tuple_get(w, res.bits, 1)
+    if !is_str(w, repl) || !is_int(w, pos_v) {
+        fail type_error(w, mut t,
+            "decoding error handler must return (str, int) tuple")
+    }
+    let cur_obj = ldv(w, exc.bits + EXC_X1)
+    let size = data.len()
+    let swapped = false
+    let new_input: Vec<u8> = []
+    if cur_obj.bits != orig_bits {
+        if !is_bytes(w, cur_obj) {
+            fail type_error(w, mut t, "object attribute must be bytes")
+        }
+        swapped = true
+        new_input = bytes_like_vec(w, mut t, cur_obj)?
+        size = new_input.len()
+    }
+    let pos = codec_handler_pos(w, mut t, pos_v, size)?
+    let fix = codec_fix_new(pos)
+    str_chars(w, repl.bits, mut fix.chars)
+    if swapped {
+        fix.swapped = true
+        fix.input = new_input
+    }
+    fix
+}
+
+/// Invokes a user-registered error handler for an encode error.
+pub fn codec_custom_encode_fix(w: World, mut t: Thread, errors: Val,
+    encoding: str, s: u64, start: u64, end: u64, reason: str) -> CodecFix
+    needs { Sys } fails { PyErr } {
+    let handler = codec_lookup_err_opt(w, mut t, errors)?
+    if handler.bits == 0 { fail codec_unknown_handler(w, mut t, errors) }
+    defer decref(w, mut t, handler)
+    let enc_v = str_new(w, mut t, encoding)
+    let obj_v = newref(w, t, ptr(s))
+    let why_v = str_new(w, mut t, reason)
+    let exc = codec_make_exc(w, mut t, T_UNICODE_ENCODE_ERROR, enc_v, obj_v,
+        start, end, why_v)
+    defer decref(w, mut t, exc)
+    let res = call1(w, mut t, handler, exc)?
+    defer decref(w, mut t, res)
+    if !has_flag(w, res, TPF_TUPLE) || tuple_len(w, res.bits) != 2 {
+        fail type_error(w, mut t,
+            "encoding error handler must return (str/bytes, int) tuple")
+    }
+    let repl = tuple_get(w, res.bits, 0)
+    let pos_v = tuple_get(w, res.bits, 1)
+    if (!is_str(w, repl) && !is_bytes(w, repl)) || !is_int(w, pos_v) {
+        fail type_error(w, mut t,
+            "encoding error handler must return (str/bytes, int) tuple")
+    }
+    let pos = codec_handler_pos(w, mut t, pos_v, str_len(w, s))?
+    let fix = codec_fix_new(pos)
+    if is_bytes(w, repl) {
+        fix.is_bytes = true
+        fix.bytes = bytes_like_vec(w, mut t, repl)?
+    } else {
+        str_chars(w, repl.bits, mut fix.chars)
+    }
+    fix
+}
+
+// ---- _codecs registry API -----------------------------------------------
+
+// @func1 _codecs.register
+pub fn codecs_register(w: World, mut t: Thread, _m: Val, search_fn: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let reg = codec_registry_ensure(w, mut t)?
+    if !is_callable(w, search_fn) {
+        fail type_error(w, mut t, "argument must be callable")
+    }
+    let path = tuple_get(w, reg, CREG_PATH).bits
+    list_append(w, mut t, path, search_fn)
+    NONE
+}
+
+// @func1 _codecs.unregister
+pub fn codecs_unregister(w: World, mut t: Thread, _m: Val, search_fn: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let reg = ld(w, G_CODEC_REGISTRY)
+    if reg == 0 { return NONE }
+    let path = tuple_get(w, reg, CREG_PATH).bits
+    let cache = tuple_get(w, reg, CREG_CACHE).bits
+    let lk = obj_lock(w, mut t, path)
+    let n = list_len(w, path)
+    let buf = list_buf(w, path)
+    let removed = NULL
+    for i in 0..n {
+        let item = ldv(w, buf + i)
+        if item.bits == search_fn.bits {
+            removed = item
+            for j in (i + 1)..n {
+                stv(w, buf + j - 1, ldv(w, buf + j))
+            }
+            st(w, path + LIST_LEN, n - 1)
+            break
+        }
+    }
+    obj_unlock(w, mut t, path, lk)
+    if removed.bits != 0 {
+        dict_clear(w, mut t, cache)
+        decref(w, mut t, removed)
+    }
+    NONE
+}
+
+// @func1 _codecs.lookup
+pub fn codecs_lookup(w: World, mut t: Thread, _m: Val, encoding: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    codec_req_str(w, mut t, "lookup", "argument", encoding)?
+    codec_registry_lookup(w, mut t, str_text(w, encoding.bits))?
+}
+
+fn codecs_run_reg(w: World, mut t: Thread, args: Args, fname: str,
+    is_decode: bool) -> Val needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_OBJ, S_ENCODING, S_ERRORS]
+    let got: Vec<Val> = [NULL, NULL, NULL]
+    unpack_args(w, mut t, args, fname, names, 0, 3, 1, mut got)?
+    let obj = got[0]
+    let enc_arg = got[1]
+    let err_arg = got[2]
+    if enc_arg.bits != 0 {
+        codec_req_str(w, mut t, fname, "argument 'encoding'", enc_arg)?
+    }
+    if err_arg.bits != 0 {
+        codec_req_str(w, mut t, fname, "argument 'errors'", err_arg)?
+    }
+    let enc_owned = if enc_arg.bits != 0 {
+        newref(w, t, enc_arg)
+    } else {
+        str_new(w, mut t, "utf-8")
+    }
+    defer decref(w, mut t, enc_owned)
+    let entry = codec_registry_lookup(w, mut t, str_text(w, enc_owned.bits))?
+    defer decref(w, mut t, entry)
+    codec_call_entry(w, mut t, entry, obj, enc_owned, err_arg, is_decode)?
+}
+
+// @func _codecs.encode
+pub fn codecs_encode(w: World, mut t: Thread, _m: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    codecs_run_reg(w, mut t, args, "encode", false)?
+}
+
+// @func _codecs.decode
+pub fn codecs_decode(w: World, mut t: Thread, _m: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    codecs_run_reg(w, mut t, args, "decode", true)?
+}
+
+// @func _codecs.register_error
+pub fn codecs_register_error(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "register_error", 2, 2)?
+    let name = arg(w, args, 0)
+    let handler = arg(w, args, 1)
+    codec_req_str(w, mut t, "register_error", "argument 1", name)?
+    let reg = codec_registry_ensure(w, mut t)?
+    if !is_callable(w, handler) {
+        fail type_error(w, mut t, "handler must be callable")
+    }
+    let errs = tuple_get(w, reg, CREG_ERRORS).bits
+    let key = str_dup(w, mut t, name.bits)
+    defer decref(w, mut t, key)
+    dict_set_str(w, mut t, errs, key, handler)
+    NONE
+}
+
+// @func1 _codecs.lookup_error
+pub fn codecs_lookup_error(w: World, mut t: Thread, _m: Val, name: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    codec_req_str(w, mut t, "lookup_error", "argument", name)?
+    let reg = codec_registry_ensure(w, mut t)?
+    let errs = tuple_get(w, reg, CREG_ERRORS).bits
+    let handler = dict_get(w, mut t, errs, name)?
+    if handler.bits != 0 { return handler }
+    fail codec_unknown_handler(w, mut t, name)
+}
+
+// ---- built-in encoder functions -----------------------------------------
+
+fn codecs_enc_simple(w: World, mut t: Thread, args: Args, fname: str,
+    id: u64) -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, fname, 1, 2)?
+    let s = arg(w, args, 0)
+    codec_enc_str(w, mut t, fname, s)?
+    let errors = codec_opt_errors(w, mut t, fname, arg_or_null(w, args, 1))?
+    let out = std.bytes.Bytes.new()
+    codec_encode_id(w, mut t, id, s.bits, errors, mut out)?
+    let res = bytes_new(w, mut t, out.view_of())
+    codec_pair(w, mut t, res, imm(str_len(w, s.bits).to_i64()))
+}
+
+// @func _codecs.utf_8_encode
+pub fn codecs_utf_8_encode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    codecs_enc_simple(w, mut t, args, "utf_8_encode", CODEC_UTF8)?
+}
+
+// @func _codecs.latin_1_encode
+pub fn codecs_latin_1_encode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    codecs_enc_simple(w, mut t, args, "latin_1_encode", CODEC_LATIN1)?
+}
+
+// @func _codecs.ascii_encode
+pub fn codecs_ascii_encode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    codecs_enc_simple(w, mut t, args, "ascii_encode", CODEC_ASCII)?
+}
+
+// @func _codecs.utf_16_encode
+pub fn codecs_utf_16_encode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "utf_16_encode", 1, 3)?
+    let s = arg(w, args, 0)
+    codec_enc_str(w, mut t, "utf_16_encode", s)?
+    let errors = codec_opt_errors(w, mut t, "utf_16_encode",
+        arg_or_null(w, args, 1))?
+    let bo = codec_opt_int(w, mut t, arg_or_null(w, args, 2), 0)?
+    let out = std.bytes.Bytes.new()
+    utf16_encode(w, mut t, s.bits, errors, bo, mut out)?
+    let res = bytes_new(w, mut t, out.view_of())
+    codec_pair(w, mut t, res, imm(str_len(w, s.bits).to_i64()))
+}
+
+// @func _codecs.utf_16_le_encode
+pub fn codecs_utf_16_le_encode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    codecs_enc_simple(w, mut t, args, "utf_16_le_encode", CODEC_UTF16_LE)?
+}
+
+// @func _codecs.utf_16_be_encode
+pub fn codecs_utf_16_be_encode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    codecs_enc_simple(w, mut t, args, "utf_16_be_encode", CODEC_UTF16_BE)?
+}
+
+// @func _codecs.utf_32_encode
+pub fn codecs_utf_32_encode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "utf_32_encode", 1, 3)?
+    let s = arg(w, args, 0)
+    codec_enc_str(w, mut t, "utf_32_encode", s)?
+    let errors = codec_opt_errors(w, mut t, "utf_32_encode",
+        arg_or_null(w, args, 1))?
+    let bo = codec_opt_int(w, mut t, arg_or_null(w, args, 2), 0)?
+    let out = std.bytes.Bytes.new()
+    utf32_encode(w, mut t, s.bits, errors, bo, mut out)?
+    let res = bytes_new(w, mut t, out.view_of())
+    codec_pair(w, mut t, res, imm(str_len(w, s.bits).to_i64()))
+}
+
+// @func _codecs.utf_32_le_encode
+pub fn codecs_utf_32_le_encode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    codecs_enc_simple(w, mut t, args, "utf_32_le_encode", CODEC_UTF32_LE)?
+}
+
+// @func _codecs.utf_32_be_encode
+pub fn codecs_utf_32_be_encode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    codecs_enc_simple(w, mut t, args, "utf_32_be_encode", CODEC_UTF32_BE)?
+}
+
+// @func _codecs.utf_7_encode
+pub fn codecs_utf_7_encode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    codecs_enc_simple(w, mut t, args, "utf_7_encode", CODEC_UTF7)?
+}
+
+// @func _codecs.unicode_escape_encode
+pub fn codecs_unicode_escape_encode(w: World, mut t: Thread, _m: Val,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    codecs_enc_simple(w, mut t, args, "unicode_escape_encode",
+        CODEC_UNICODE_ESCAPE)?
+}
+
+// @func _codecs.raw_unicode_escape_encode
+pub fn codecs_raw_unicode_escape_encode(w: World, mut t: Thread, _m: Val,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    codecs_enc_simple(w, mut t, args, "raw_unicode_escape_encode",
+        CODEC_RAW_UNICODE_ESCAPE)?
+}
+
+// @func _codecs.readbuffer_encode
+pub fn codecs_readbuffer_encode(w: World, mut t: Thread, _m: Val,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "readbuffer_encode", 1, 2)?
+    let _ = codec_opt_errors(w, mut t, "readbuffer_encode",
+        arg_or_null(w, args, 1))?
+    let data = codec_input_bytes(w, mut t, arg(w, args, 0), true)?
+    let n = data.len()
+    let res = bytes_new(w, mut t, data)
+    codec_pair(w, mut t, res, imm(n.to_i64()))
+}
+
+// @func _codecs.escape_encode
+pub fn codecs_escape_encode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "escape_encode", 1, 2)?
+    let data = arg(w, args, 0)
+    if !is_bytes(w, data) {
+        fail bad_arg(w, mut t, "escape_encode", "argument 1", "bytes", data)
+    }
+    let _ = codec_opt_errors(w, mut t, "escape_encode",
+        arg_or_null(w, args, 1))?
+    let n = bytes_len(w, data.bits)
+    let out = std.bytes.Bytes.new()
+    let hex: [u8] = "0123456789abcdef"
+    for i in 0..n {
+        let c = bytes_get(w, data.bits, i)
+        if c == '\'' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c < ' ' || c >= 0x7F {
+            out.push_str("\\x")
+            out.push_byte(hex[(c >> 4).to_u64()])
+            out.push_byte(hex[(c & 0xF).to_u64()])
+        } else {
+            out.push_byte(c)
+        }
+    }
+    let res = bytes_new(w, mut t, out.view_of())
+    codec_pair(w, mut t, res, imm(n.to_i64()))
+}
+
+// @func _codecs.charmap_encode
+pub fn codecs_charmap_encode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "charmap_encode", 1, 3)?
+    let s = arg(w, args, 0)
+    codec_enc_str(w, mut t, "charmap_encode", s)?
+    let errors = codec_opt_errors(w, mut t, "charmap_encode",
+        arg_or_null(w, args, 1))?
+    let mapping = arg_or_null(w, args, 2)
+    let out = std.bytes.Bytes.new()
+    codec_charmap_encode(w, mut t, s.bits, errors, mapping, mut out)?
+    let res = bytes_new(w, mut t, out.view_of())
+    codec_pair(w, mut t, res, imm(str_len(w, s.bits).to_i64()))
+}
+
+// @func1 _codecs.charmap_build
+pub fn codecs_charmap_build(w: World, mut t: Thread, _m: Val, map: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    if !is_str(w, map) {
+        fail bad_arg(w, mut t, "charmap_build", "argument", "str", map)
+    }
+    let s = map.bits
+    let n = str_len(w, s)
+    if n == 0 {
+        fail type_error(w, mut t, "bad argument type for built-in operation")
+    }
+    let length = if n > 256 { 256u64 } else { n }
+    // Match CPython's PyUnicode_BuildEncodingMap: when the trie format
+    // would be used (map[0] == '\x00', no other NUL, all BMP), 0xFFFE is
+    // treated as unmapped; otherwise the dict includes every index.
+    let need_dict = str_char(w, s, 0) != 0
+    if !need_dict {
+        for i in 1..length {
+            let c = str_char(w, s, i)
+            if c == 0 || c > 0xFFFF {
+                need_dict = true
+                break
+            }
+        }
+    }
+    let d = dict_new(w, mut t)
+    errdefer decref(w, mut t, d)
+    for i in 0..length {
+        let c = str_char(w, s, i)
+        if !need_dict && c == 0xFFFE { continue }
+        dict_set(w, mut t, d.bits, imm(c.to_i64()), imm(i.to_i64()))?
+    }
+    d
+}
+
+// ---- built-in decoder functions -----------------------------------------
+
+/// Runs a stateful-capable UTF-8 decoder and returns `(str, consumed)`.
+fn codecs_run_utf8_dec(w: World, mut t: Thread, data: [u8], errors: Val,
+    final: bool) -> Val needs { Sys } fails { PyErr } {
+    let n = data.len()
+    if n == 0 { return codec_pair(w, mut t, str_empty(w), imm(0)) }
+    if n == 1 && data[0] < 0x80 {
+        let s = str_from_char(w, mut t, data[0].to_u32())
+        return codec_pair(w, mut t, s, imm(1))
+    }
+    if data.is_valid_utf8() {
+        let s = str_from_utf8(w, mut t, data)
+        return codec_pair(w, mut t, s, imm(n.to_i64()))
+    }
+    let d = decoder_new(errors)
+    d.size = n
+    d.stateful = !final
+    utf8_decode_run(w, mut t, data, mut d)?
+    while d.swapped {
+        d.swapped = false
+        let input = d.input.clone()
+        utf8_decode_run(w, mut t, input, mut d)?
+    }
+    let s = codec_str_result(w, mut t, d.out)
+    codec_pair(w, mut t, s, imm(d.pos.to_i64()))
+}
+
+// @func _codecs.utf_8_decode
+pub fn codecs_utf_8_decode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "utf_8_decode", 1, 3)?
+    let data = codec_input_bytes(w, mut t, arg(w, args, 0), false)?
+    let errors = codec_opt_errors(w, mut t, "utf_8_decode",
+        arg_or_null(w, args, 1))?
+    let final = codec_opt_bool(w, mut t, arg_or_null(w, args, 2), false)?
+    codecs_run_utf8_dec(w, mut t, data, errors, final)?
+}
+
+// @func _codecs.latin_1_decode
+pub fn codecs_latin_1_decode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "latin_1_decode", 1, 2)?
+    let data = codec_input_bytes(w, mut t, arg(w, args, 0), false)?
+    let _ = codec_opt_errors(w, mut t, "latin_1_decode",
+        arg_or_null(w, args, 1))?
+    let n = data.len()
+    let s = latin1_decode(w, mut t, data)
+    codec_pair(w, mut t, s, imm(n.to_i64()))
+}
+
+// @func _codecs.ascii_decode
+pub fn codecs_ascii_decode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "ascii_decode", 1, 2)?
+    let data = codec_input_bytes(w, mut t, arg(w, args, 0), false)?
+    let errors = codec_opt_errors(w, mut t, "ascii_decode",
+        arg_or_null(w, args, 1))?
+    let n = data.len()
+    let s = codec_decode_id(w, mut t, CODEC_ASCII, data, errors)?
+    codec_pair(w, mut t, s, imm(n.to_i64()))
+}
+
+/// Core UTF-16 stateful decoder returning `(str_val, consumed, byteorder)`.
+fn codecs_utf16_core(w: World, mut t: Thread, data: [u8], errors: Val,
+    byteorder: i64, final: bool) -> (Val, u64, i64)
+    needs { Sys } fails { PyErr } {
+    let n = data.len()
+    let bo = byteorder
+    let d = decoder_new(errors)
+    d.size = n
+    d.stateful = !final
+    if bo == 0 {
+        if n >= 2 {
+            if data[0] == 0xFF && data[1] == 0xFE {
+                d.pos = 2
+                bo = -1
+            } else if data[0] == 0xFE && data[1] == 0xFF {
+                d.pos = 2
+                bo = 1
+                d.big = true
+            }
+        } else if !final {
+            return (str_empty(w), 0, 0)
+        }
+    } else if bo > 0 {
+        d.big = true
+    }
+    if d.pos == n { return (str_empty(w), d.pos, bo) }
+    utf16_decode_run(w, mut t, data, mut d)?
+    while d.swapped {
+        d.swapped = false
+        let input = d.input.clone()
+        utf16_decode_run(w, mut t, input, mut d)?
+    }
+    (codec_str_result(w, mut t, d.out), d.pos, bo)
+}
+
+fn codecs_utf16_dec_arg(w: World, mut t: Thread, args: Args, fname: str,
+    bo: i64) -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, fname, 1, 3)?
+    let data = codec_input_bytes(w, mut t, arg(w, args, 0), false)?
+    let errors = codec_opt_errors(w, mut t, fname, arg_or_null(w, args, 1))?
+    let final = codec_opt_bool(w, mut t, arg_or_null(w, args, 2), false)?
+    let (s, consumed, _) = codecs_utf16_core(w, mut t, data, errors, bo,
+        final)?
+    codec_pair(w, mut t, s, imm(consumed.to_i64()))
+}
+
+// @func _codecs.utf_16_decode
+pub fn codecs_utf_16_decode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    codecs_utf16_dec_arg(w, mut t, args, "utf_16_decode", 0)?
+}
+
+// @func _codecs.utf_16_le_decode
+pub fn codecs_utf_16_le_decode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    codecs_utf16_dec_arg(w, mut t, args, "utf_16_le_decode", -1)?
+}
+
+// @func _codecs.utf_16_be_decode
+pub fn codecs_utf_16_be_decode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    codecs_utf16_dec_arg(w, mut t, args, "utf_16_be_decode", 1)?
+}
+
+// @func _codecs.utf_16_ex_decode
+pub fn codecs_utf_16_ex_decode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "utf_16_ex_decode", 1, 4)?
+    let data = codec_input_bytes(w, mut t, arg(w, args, 0), false)?
+    let errors = codec_opt_errors(w, mut t, "utf_16_ex_decode",
+        arg_or_null(w, args, 1))?
+    let bo = codec_opt_int(w, mut t, arg_or_null(w, args, 2), 0)?
+    let final = codec_opt_bool(w, mut t, arg_or_null(w, args, 3), false)?
+    let (s, consumed, out_bo) = codecs_utf16_core(w, mut t, data, errors, bo,
+        final)?
+    codec_triple(w, mut t, s, imm(consumed.to_i64()), imm(out_bo))
+}
+
+/// Core UTF-32 stateful decoder returning `(str_val, consumed, byteorder)`.
+fn codecs_utf32_core(w: World, mut t: Thread, data: [u8], errors: Val,
+    byteorder: i64, final: bool) -> (Val, u64, i64)
+    needs { Sys } fails { PyErr } {
+    let n = data.len()
+    let bo = byteorder
+    let d = decoder_new(errors)
+    d.size = n
+    d.stateful = !final
+    if bo == 0 {
+        if n >= 4 {
+            if data[0] == 0xFF && data[1] == 0xFE && data[2] == 0
+                && data[3] == 0 {
+                d.pos = 4
+                bo = -1
+            } else if data[0] == 0 && data[1] == 0 && data[2] == 0xFE
+                && data[3] == 0xFF {
+                d.pos = 4
+                bo = 1
+                d.big = true
+            }
+        } else if !final {
+            return (str_empty(w), 0, 0)
+        }
+    } else if bo > 0 {
+        d.big = true
+    }
+    if d.pos == n { return (str_empty(w), d.pos, bo) }
+    utf32_decode_run(w, mut t, data, mut d)?
+    while d.swapped {
+        d.swapped = false
+        let input = d.input.clone()
+        utf32_decode_run(w, mut t, input, mut d)?
+    }
+    (codec_str_result(w, mut t, d.out), d.pos, bo)
+}
+
+fn codecs_utf32_dec_arg(w: World, mut t: Thread, args: Args, fname: str,
+    bo: i64) -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, fname, 1, 3)?
+    let data = codec_input_bytes(w, mut t, arg(w, args, 0), false)?
+    let errors = codec_opt_errors(w, mut t, fname, arg_or_null(w, args, 1))?
+    let final = codec_opt_bool(w, mut t, arg_or_null(w, args, 2), false)?
+    let (s, consumed, _) = codecs_utf32_core(w, mut t, data, errors, bo,
+        final)?
+    codec_pair(w, mut t, s, imm(consumed.to_i64()))
+}
+
+// @func _codecs.utf_32_decode
+pub fn codecs_utf_32_decode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    codecs_utf32_dec_arg(w, mut t, args, "utf_32_decode", 0)?
+}
+
+// @func _codecs.utf_32_le_decode
+pub fn codecs_utf_32_le_decode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    codecs_utf32_dec_arg(w, mut t, args, "utf_32_le_decode", -1)?
+}
+
+// @func _codecs.utf_32_be_decode
+pub fn codecs_utf_32_be_decode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    codecs_utf32_dec_arg(w, mut t, args, "utf_32_be_decode", 1)?
+}
+
+// @func _codecs.utf_32_ex_decode
+pub fn codecs_utf_32_ex_decode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "utf_32_ex_decode", 1, 4)?
+    let data = codec_input_bytes(w, mut t, arg(w, args, 0), false)?
+    let errors = codec_opt_errors(w, mut t, "utf_32_ex_decode",
+        arg_or_null(w, args, 1))?
+    let bo = codec_opt_int(w, mut t, arg_or_null(w, args, 2), 0)?
+    let final = codec_opt_bool(w, mut t, arg_or_null(w, args, 3), false)?
+    let (s, consumed, out_bo) = codecs_utf32_core(w, mut t, data, errors, bo,
+        final)?
+    codec_triple(w, mut t, s, imm(consumed.to_i64()), imm(out_bo))
+}
+
+// @func _codecs.utf_7_decode
+pub fn codecs_utf_7_decode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "utf_7_decode", 1, 3)?
+    let data = codec_input_bytes(w, mut t, arg(w, args, 0), false)?
+    let errors = codec_opt_errors(w, mut t, "utf_7_decode",
+        arg_or_null(w, args, 1))?
+    let final = codec_opt_bool(w, mut t, arg_or_null(w, args, 2), false)?
+    let n = data.len()
+    if n == 0 { return codec_pair(w, mut t, str_empty(w), imm(0)) }
+    let d = decoder_new(errors)
+    d.size = n
+    d.stateful = !final
+    utf7_decode_run(w, mut t, data, mut d)?
+    while d.swapped {
+        d.swapped = false
+        let input = d.input.clone()
+        utf7_decode_run(w, mut t, input, mut d)?
+    }
+    let s = codec_str_result(w, mut t, d.out)
+    codec_pair(w, mut t, s, imm(d.pos.to_i64()))
+}
+
+// @func _codecs.unicode_escape_decode
+pub fn codecs_unicode_escape_decode(w: World, mut t: Thread, _m: Val,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "unicode_escape_decode", 1, 3)?
+    let data = codec_input_bytes(w, mut t, arg(w, args, 0), true)?
+    let errors = codec_opt_errors(w, mut t, "unicode_escape_decode",
+        arg_or_null(w, args, 1))?
+    let final = codec_opt_bool(w, mut t, arg_or_null(w, args, 2), true)?
+    let n = data.len()
+    if n == 0 { return codec_pair(w, mut t, str_empty(w), imm(0)) }
+    let d = decoder_new(errors)
+    d.size = n
+    d.stateful = !final
+    uniesc_decode_run(w, mut t, data, mut d)?
+    while d.swapped {
+        d.swapped = false
+        let input = d.input.clone()
+        uniesc_decode_run(w, mut t, input, mut d)?
+    }
+    let s = codec_str_result(w, mut t, d.out)
+    codec_pair(w, mut t, s, imm(d.pos.to_i64()))
+}
+
+// @func _codecs.raw_unicode_escape_decode
+pub fn codecs_raw_unicode_escape_decode(w: World, mut t: Thread, _m: Val,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "raw_unicode_escape_decode", 1, 3)?
+    let data = codec_input_bytes(w, mut t, arg(w, args, 0), true)?
+    let errors = codec_opt_errors(w, mut t, "raw_unicode_escape_decode",
+        arg_or_null(w, args, 1))?
+    let final = codec_opt_bool(w, mut t, arg_or_null(w, args, 2), true)?
+    let n = data.len()
+    if n == 0 { return codec_pair(w, mut t, str_empty(w), imm(0)) }
+    let d = decoder_new(errors)
+    d.size = n
+    d.stateful = !final
+    rawesc_decode_run(w, mut t, data, mut d)?
+    while d.swapped {
+        d.swapped = false
+        let input = d.input.clone()
+        rawesc_decode_run(w, mut t, input, mut d)?
+    }
+    let s = codec_str_result(w, mut t, d.out)
+    codec_pair(w, mut t, s, imm(d.pos.to_i64()))
+}
+
+// @func _codecs.escape_decode
+pub fn codecs_escape_decode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "escape_decode", 1, 2)?
+    let data = codec_input_bytes(w, mut t, arg(w, args, 0), true)?
+    let errors = codec_opt_errors(w, mut t, "escape_decode",
+        arg_or_null(w, args, 1))?
+    let n = data.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        if data[i] != '\\' {
+            out.push_byte(data[i])
+            i += 1
+            continue
+        }
+        i += 1
+        if i == n {
+            fail value_error(w, mut t, "Trailing \\ in string")
+        }
+        let c = data[i]
+        i += 1
+        match c {
+            '\n' => {}
+            '\\' => out.push_byte('\\'),
+            '\'' => out.push_byte('\''),
+            '"' => out.push_byte('"'),
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            't' => out.push_byte(9),
+            'n' => out.push_byte(10),
+            'r' => out.push_byte(13),
+            'v' => out.push_byte(11),
+            'a' => out.push_byte(7),
+            '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                let v = (c - '0').to_u32()
+                if i < n && data[i] >= '0' && data[i] <= '7' {
+                    v = (v << 3) + (data[i] - '0').to_u32()
+                    i += 1
+                    if i < n && data[i] >= '0' && data[i] <= '7' {
+                        v = (v << 3) + (data[i] - '0').to_u32()
+                        i += 1
+                    }
+                }
+                out.push_byte((v & 0xFF).to_u8())
+            }
+            'x' => {
+                if i + 1 < n {
+                    let d1 = codec_hex_value(data[i])
+                    let d2 = codec_hex_value(data[i + 1])
+                    if d1 < 16 && d2 < 16 {
+                        out.push_byte(((d1 << 4) | d2).to_u8())
+                        i += 2
+                        continue
+                    }
+                }
+                if errors.bits == 0 || str_is(w, errors.bits, "strict") {
+                    let at = i - 2
+                    fail value_error(w, mut t,
+                        "invalid \\x escape at position $at")
+                }
+                if str_is(w, errors.bits, "replace") {
+                    out.push_byte('?')
+                } else if !str_is(w, errors.bits, "ignore") {
+                    let ename = str_text(w, errors.bits)
+                    fail value_error2(w, mut t,
+                        "decoding error; unknown error handling code: ",
+                        ename)
+                }
+                if i < n && codec_hex_value(data[i]) < 16 { i += 1 }
+            }
+            _ => {
+                out.push_byte('\\')
+                out.push_byte(c)
+            }
+        }
+    }
+    let res = bytes_new(w, mut t, out.view_of())
+    codec_pair(w, mut t, res, imm(n.to_i64()))
+}
+
+// @func _codecs.charmap_decode
+pub fn codecs_charmap_decode(w: World, mut t: Thread, _m: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "charmap_decode", 1, 3)?
+    let data = codec_input_bytes(w, mut t, arg(w, args, 0), false)?
+    let errors = codec_opt_errors(w, mut t, "charmap_decode",
+        arg_or_null(w, args, 1))?
+    let mapping = arg_or_null(w, args, 2)
+    let n = data.len()
+    let s = codec_charmap_decode(w, mut t, data, errors, mapping)?
+    codec_pair(w, mut t, s, imm(n.to_i64()))
+}
