@@ -1,0 +1,633 @@
+/// Arbitrary-precision integers on 64-bit limbs. This module knows nothing
+/// of the object heap: `pyo/int.blood` moves values in and out of it.
+namespace bpython
+
+/// A sign and a magnitude. The magnitude is little-endian with no high
+/// zero limb, so zero is the empty magnitude; zero is never negative.
+pub struct Big {
+    pub neg: bool
+    pub mag: Vec<u64>
+}
+
+// ---- magnitudes --------------------------------------------------------
+
+@inline(always)
+fn b2u(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+fn mag_trim(mut m: Vec<u64>) {
+    let n = m.len()
+    while n > 0 && m[n - 1] == 0 { n -= 1 }
+    m.truncate(n)
+}
+
+pub fn mag_cmp(a: [u64], b: [u64]) -> i64 {
+    if a.len() != b.len() {
+        return if a.len() < b.len() { -1 } else { 1 }
+    }
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } }
+    }
+    0
+}
+
+@overflow(wrap)
+fn mag_add(a: [u64], b: [u64]) -> Vec<u64> {
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) }
+    let out: Vec<u64> = Vec.with_capacity(long.len() + 1)
+    let carry = false
+    for i in 0..long.len() {
+        let y = if i < short.len() { short[i] } else { 0 }
+        let (s, c) = long[i].carrying_add(y, carry)
+        out.push(s)
+        carry = c
+    }
+    if carry { out.push(1) }
+    out
+}
+
+/// `a - b` for `a >= b`.
+@overflow(wrap)
+fn mag_sub(a: [u64], b: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(a.len())
+    let borrow = false
+    for i in 0..a.len() {
+        let y = if i < b.len() { b[i] } else { 0 }
+        let (d, br) = a[i].borrowing_sub(y, borrow)
+        out.push(d)
+        borrow = br
+    }
+    mag_trim(mut out)
+    out
+}
+
+@overflow(wrap)
+fn mag_mul(a: [u64], b: [u64]) -> Vec<u64> {
+    if a.len() == 0 || b.len() == 0 { return [] }
+    let out: Vec<u64> = Vec.filled(a.len() + b.len(), 0)
+    for i in 0..a.len() {
+        let x = a[i]
+        if x == 0 { continue }
+        let carry: u64 = 0
+        for j in 0..b.len() {
+            let p = x.mul_wide(b[j])
+            let (s1, c1) = p.lo.carrying_add(out[i + j], false)
+            let (s2, c2) = s1.carrying_add(carry, false)
+            out[i + j] = s2
+            carry = p.hi + b2u(c1) + b2u(c2)
+        }
+        out[i + b.len()] = carry
+    }
+    mag_trim(mut out)
+    out
+}
+
+/// Multiplies in place by a limb and adds a limb.
+@overflow(wrap)
+fn mag_mul_add_small(mut m: Vec<u64>, by: u64, add: u64) {
+    let carry = add
+    for i in 0..m.len() {
+        let p = m[i].mul_wide(by)
+        let (s, c) = p.lo.carrying_add(carry, false)
+        m[i] = s
+        carry = p.hi + b2u(c)
+    }
+    if carry != 0 { m.push(carry) }
+}
+
+/// Divides in place by a nonzero limb and returns the remainder.
+@overflow(wrap)
+fn mag_div_small(mut m: Vec<u64>, d: u64) -> u64 {
+    let rem: u64 = 0
+    let i = m.len()
+    while i > 0 {
+        i -= 1
+        let (q, r) = wide_div(rem, m[i], d)
+        m[i] = q
+        rem = r
+    }
+    mag_trim(mut m)
+    rem
+}
+
+/// `(hi:lo) / d` for `hi < d`.
+@inline
+fn wide_div(hi: u64, lo: u64, d: u64) -> (u64, u64) {
+    std.u64.div_rem_wide(std.u64.Wide { hi, lo }, d) ?? (0, 0)
+}
+
+fn mag_shl(a: [u64], n: u64) -> Vec<u64> {
+    if a.len() == 0 { return [] }
+    let limbs = n >> 6
+    let bits = n & 63
+    let out: Vec<u64> = Vec.filled(limbs, 0)
+    if bits == 0 {
+        for x in a { out.push(x) }
+        return out
+    }
+    let carry: u64 = 0
+    for x in a {
+        out.push((x << bits) | carry)
+        carry = x >> (64 - bits)
+    }
+    if carry != 0 { out.push(carry) }
+    out
+}
+
+/// Shifts right, and reports whether any one bit was shifted out.
+fn mag_shr(a: [u64], n: u64) -> (Vec<u64>, bool) {
+    let limbs = n >> 6
+    let bits = n & 63
+    if limbs >= a.len() { return ([], a.len() != 0) }
+    let lost = false
+    for i in 0..limbs { if a[i] != 0 { lost = true } }
+    let out: Vec<u64> = Vec.with_capacity(a.len() - limbs)
+    if bits == 0 {
+        for i in limbs..a.len() { out.push(a[i]) }
+        return (out, lost)
+    }
+    if (a[limbs] << (64 - bits)) != 0 { lost = true }
+    for i in limbs..a.len() {
+        let hi = if i + 1 < a.len() { a[i + 1] << (64 - bits) } else { 0 }
+        out.push((a[i] >> bits) | hi)
+    }
+    mag_trim(mut out)
+    (out, lost)
+}
+
+pub fn mag_bits(a: [u64]) -> u64 {
+    if a.len() == 0 { return 0 }
+    a.len() * 64 - a[a.len() - 1].leading_zeros()
+}
+
+/// Knuth's algorithm D: quotient and remainder of magnitudes, for a
+/// divisor of at least two limbs that is not larger than the dividend.
+@overflow(wrap)
+fn mag_divmod_long(a: [u64], b: [u64]) -> (Vec<u64>, Vec<u64>) {
+    let n = b.len()
+    let m = a.len() - n
+    let shift = b[n - 1].leading_zeros()
+    let v = mag_shl(b, shift)
+    let u = mag_shl(a, shift)
+    if u.len() == a.len() { u.push(0) }
+    let q: Vec<u64> = Vec.filled(m + 1, 0)
+    let top = v[n - 1]
+    let next = v[n - 2]
+    let j = m + 1
+    while j > 0 {
+        j -= 1
+        // Estimate the quotient digit from the top limbs.
+        let qhat: u64 = 0
+        let rhat: u64 = 0
+        let exact = true
+        if u[j + n] >= top {
+            qhat = 0xFFFF_FFFF_FFFF_FFFF
+            let (r, over) = u[j + n - 1].carrying_add(top, false)
+            rhat = r
+            exact = !over
+        } else {
+            let (qq, rr) = wide_div(u[j + n], u[j + n - 1], top)
+            qhat = qq
+            rhat = rr
+        }
+        while exact {
+            let p = qhat.mul_wide(next)
+            if p.hi < rhat || (p.hi == rhat && p.lo <= u[j + n - 2]) { break }
+            qhat -= 1
+            let (r, over) = rhat.carrying_add(top, false)
+            rhat = r
+            exact = !over
+        }
+        // Subtract qhat * v from the current window of u.
+        let carry: u64 = 0
+        let borrow = false
+        for i in 0..n {
+            let p = qhat.mul_wide(v[i])
+            let (lo, c) = p.lo.carrying_add(carry, false)
+            carry = p.hi + b2u(c)
+            let (d, br) = u[i + j].borrowing_sub(lo, borrow)
+            u[i + j] = d
+            borrow = br
+        }
+        let (d, br) = u[j + n].borrowing_sub(carry, borrow)
+        u[j + n] = d
+        if br {
+            // The estimate was one too large: add the divisor back.
+            qhat -= 1
+            let c = false
+            for i in 0..n {
+                let (s, c2) = u[i + j].carrying_add(v[i], c)
+                u[i + j] = s
+                c = c2
+            }
+            u[j + n] = u[j + n] + b2u(c)
+        }
+        q[j] = qhat
+    }
+    mag_trim(mut q)
+    u.truncate(n)
+    let (r, _) = mag_shr(u, shift)
+    (q, r)
+}
+
+/// Quotient and remainder of magnitudes; the divisor is not zero.
+fn mag_divmod(a: [u64], b: [u64]) -> (Vec<u64>, Vec<u64>) {
+    if mag_cmp(a, b) < 0 { return ([], a.to_vec()) }
+    if b.len() == 1 {
+        let q = a.to_vec()
+        let r = mag_div_small(mut q, b[0])
+        let rem: Vec<u64> = if r == 0 { [] } else { [r] }
+        return (q, rem)
+    }
+    mag_divmod_long(a, b)
+}
+
+// ---- construction and inspection ---------------------------------------
+
+pub fn big_zero() -> Big { Big { neg: false, mag: [] } }
+
+fn big_of(neg: bool, move mag: Vec<u64>) -> Big {
+    let is_neg = neg && mag.len() != 0
+    Big { neg: is_neg, mag: move mag }
+}
+
+pub fn big_from_u64(x: u64) -> Big {
+    if x == 0 { return big_zero() }
+    Big { neg: false, mag: [x] }
+}
+
+pub fn big_from_i64(x: i64) -> Big {
+    if x == 0 { return big_zero() }
+    Big { neg: x < 0, mag: [x.unsigned_abs()] }
+}
+
+pub fn big_is_zero(a: Big) -> bool { a.mag.len() == 0 }
+
+pub fn big_sign(a: Big) -> i64 {
+    if a.mag.len() == 0 { 0 } else if a.neg { -1 } else { 1 }
+}
+
+/// The value as an i64, when it fits.
+@overflow(wrap)
+pub fn big_to_i64(a: Big) -> Option<i64> {
+    if a.mag.len() == 0 { return .Some(0) }
+    if a.mag.len() > 1 { return .None }
+    let m = a.mag[0]
+    if a.neg {
+        if m > 0x8000_0000_0000_0000 { return .None }
+        return .Some((0 - m).to_i64())
+    }
+    if m > 0x7FFF_FFFF_FFFF_FFFF { return .None }
+    .Some(m.to_i64())
+}
+
+pub fn big_cmp(a: Big, b: Big) -> i64 {
+    if a.neg != b.neg { return if a.neg { -1 } else { 1 } }
+    let c = mag_cmp(a.mag, b.mag)
+    if a.neg { -c } else { c }
+}
+
+pub fn big_bit_length(a: Big) -> u64 { mag_bits(a.mag) }
+
+// ---- arithmetic --------------------------------------------------------
+
+pub fn big_neg(a: Big) -> Big { big_of(!a.neg, a.mag.clone()) }
+
+pub fn big_abs(a: Big) -> Big { Big { neg: false, mag: a.mag.clone() } }
+
+fn big_add_signed(a: Big, b_neg: bool, b_mag: [u64]) -> Big {
+    if a.neg == b_neg { return big_of(a.neg, mag_add(a.mag, b_mag)) }
+    let c = mag_cmp(a.mag, b_mag)
+    if c == 0 { return big_zero() }
+    if c > 0 { return big_of(a.neg, mag_sub(a.mag, b_mag)) }
+    big_of(b_neg, mag_sub(b_mag, a.mag))
+}
+
+pub fn big_add(a: Big, b: Big) -> Big { big_add_signed(a, b.neg, b.mag) }
+
+pub fn big_sub(a: Big, b: Big) -> Big { big_add_signed(a, !b.neg, b.mag) }
+
+pub fn big_mul(a: Big, b: Big) -> Big {
+    big_of(a.neg != b.neg, mag_mul(a.mag, b.mag))
+}
+
+/// Floor division and its remainder, which takes the divisor's sign as
+/// Python's does. The divisor is not zero.
+pub fn big_divmod(a: Big, b: Big) -> (Big, Big) {
+    let (q, r) = mag_divmod(a.mag, b.mag)
+    if a.neg == b.neg {
+        return (big_of(false, move q), big_of(a.neg, move r))
+    }
+    if r.len() == 0 { return (big_of(true, move q), big_zero()) }
+    // Signs differ and the division is inexact: round toward -infinity.
+    let one: Vec<u64> = [1]
+    (big_of(true, mag_add(q, one)), big_of(b.neg, mag_sub(b.mag, r)))
+}
+
+/// Division rounding toward zero, with the remainder taking the
+/// dividend's sign. The divisor is not zero.
+pub fn big_divmod_trunc(a: Big, b: Big) -> (Big, Big) {
+    let (q, r) = mag_divmod(a.mag, b.mag)
+    (big_of(a.neg != b.neg, move q), big_of(a.neg, move r))
+}
+
+pub fn big_shl(a: Big, n: u64) -> Big { big_of(a.neg, mag_shl(a.mag, n)) }
+
+/// Arithmetic shift right: floors, as `>>` does on a negative int.
+pub fn big_shr(a: Big, n: u64) -> Big {
+    let (m, lost) = mag_shr(a.mag, n)
+    if a.neg && lost {
+        let one: Vec<u64> = [1]
+        return big_of(true, mag_add(m, one))
+    }
+    big_of(a.neg, move m)
+}
+
+/// `a ** e` by repeated squaring.
+pub fn big_pow(a: Big, e: u64) -> Big {
+    let result = big_from_u64(1)
+    let base = Big { neg: a.neg, mag: a.mag.clone() }
+    let k = e
+    while k != 0 {
+        if (k & 1) != 0 { result = big_mul(result, base) }
+        k = k >> 1
+        if k != 0 { base = big_mul(base, base) }
+    }
+    result
+}
+
+// ---- bitwise operations ------------------------------------------------
+
+/// The two's complement limbs of a value, sign-extended to `n` limbs.
+@overflow(wrap)
+fn twos(a: Big, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    let carry = true
+    for i in 0..n {
+        let x = if i < a.mag.len() { a.mag[i] } else { 0 }
+        if !a.neg {
+            out.push(x)
+            continue
+        }
+        let (s, c) = (~x).carrying_add(0, carry)
+        out.push(s)
+        carry = c
+    }
+    out
+}
+
+/// The value of two's complement limbs whose top bit is the sign.
+@overflow(wrap)
+fn from_twos(move limbs: Vec<u64>) -> Big {
+    let n = limbs.len()
+    if n == 0 || (limbs[n - 1] >> 63) == 0 {
+        mag_trim(mut limbs)
+        return big_of(false, move limbs)
+    }
+    let carry = true
+    for i in 0..n {
+        let (s, c) = (~limbs[i]).carrying_add(0, carry)
+        limbs[i] = s
+        carry = c
+    }
+    mag_trim(mut limbs)
+    big_of(true, move limbs)
+}
+
+pub const BIT_AND: u64 = 0
+pub const BIT_OR: u64 = 1
+pub const BIT_XOR: u64 = 2
+
+pub fn big_bitop(a: Big, b: Big, op: u64) -> Big {
+    let n = (if a.mag.len() > b.mag.len() { a.mag.len() } else {
+        b.mag.len() }) + 1
+    let x = twos(a, n)
+    let y = twos(b, n)
+    for i in 0..n {
+        x[i] = match op {
+            BIT_AND => x[i] & y[i],
+            BIT_OR => x[i] | y[i],
+            _ => x[i] ^ y[i],
+        }
+    }
+    from_twos(move x)
+}
+
+/// `~a`, which is `-a - 1`.
+pub fn big_invert(a: Big) -> Big {
+    let one: Vec<u64> = [1]
+    if a.neg { return big_of(false, mag_sub(a.mag, one)) }
+    big_of(true, mag_add(a.mag, one))
+}
+
+pub fn mag_popcount(a: [u64]) -> u64 {
+    let n: u64 = 0
+    for x in a { n += x.popcount() }
+    n
+}
+
+// ---- floats ------------------------------------------------------------
+
+/// `x * 2**e`, exact while the result stays a normal number.
+pub fn f64_scale(x: f64, e: i64) -> f64 {
+    let r = x
+    let k = e
+    while k > 1000 {
+        r = r * std.f64.from_bits(0x7E70_0000_0000_0000)    // 2**1000
+        k -= 1000
+    }
+    while k < -1000 {
+        r = r * std.f64.from_bits(0x0170_0000_0000_0000)    // 2**-1000
+        k += 1000
+    }
+    r * std.f64.from_bits(((k + 1023).to_u64()) << 52)
+}
+
+/// The nearest float, ties to even. Returns false when the value is too
+/// large for any finite float.
+pub fn big_to_f64(a: Big) -> (f64, bool) {
+    let bits = mag_bits(a.mag)
+    if bits == 0 { return (0.0, true) }
+    if bits > 1024 { return (0.0, false) }
+    let x: f64 = 0.0
+    if bits <= 64 {
+        x = a.mag[0].to_f64()
+    } else {
+        // Keep 64 bits and fold the rest into a sticky low bit, which
+        // rounds the same as the full value.
+        let (top, lost) = mag_shr(a.mag, bits - 64)
+        let lead = if lost { top[0] | 1 } else { top[0] }
+        x = f64_scale(lead.to_f64(), (bits - 64).to_i64())
+    }
+    if x.is_infinite() { return (0.0, false) }
+    (if a.neg { -x } else { x }, true)
+}
+
+/// The integer part of a finite float.
+pub fn big_from_f64(x: f64) -> Big {
+    let bits = x.to_bits()
+    let exp = ((bits >> 52) & 0x7FF).to_i64()
+    if exp < 1023 { return big_zero() }
+    let frac: Vec<u64> = [(bits & 0x000F_FFFF_FFFF_FFFF) | (1 << 52)]
+    let shift = exp - 1075
+    let mag = if shift >= 0 { mag_shl(frac, shift.to_u64()) } else {
+        mag_shr(frac, (-shift).to_u64()).0
+    }
+    big_of((bits >> 63) != 0, move mag)
+}
+
+// ---- text --------------------------------------------------------------
+
+fn digit_char(d: u64) -> u8 {
+    if d < 10 { ('0' + d.to_u8()) } else { ('a' + (d - 10).to_u8()) }
+}
+
+/// The largest power of `radix` that fits in a limb, and its exponent.
+fn radix_chunk(radix: u64) -> (u64, u64) {
+    let p = radix
+    let k: u64 = 1
+    while p <= 0xFFFF_FFFF_FFFF_FFFF / radix {
+        p *= radix
+        k += 1
+    }
+    (p, k)
+}
+
+/// Appends the digits of a magnitude, most significant first.
+pub fn mag_digits(a: [u64], radix: u64, mut out: std.bytes.Bytes) {
+    if a.len() == 0 {
+        out.push_byte('0')
+        return
+    }
+    let (chunk, width) = radix_chunk(radix)
+    let rest = a.to_vec()
+    let rev: Vec<u8> = []
+    while rest.len() > 0 {
+        let part = mag_div_small(mut rest, chunk)
+        for _ in 0..width {
+            if part == 0 && rest.len() == 0 { break }
+            rev.push(digit_char(part % radix))
+            part /= radix
+        }
+    }
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(rev[i])
+    }
+}
+
+pub fn big_to_str(a: Big, radix: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if a.neg { out.push_byte('-') }
+    mag_digits(a.mag, radix, mut out)
+    out.to_str() ?? ""
+}
+
+/// The value of an ASCII digit in any radix up to 36, or 99.
+pub fn digit_value(c: u32) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_u64() + 10 }
+    99
+}
+
+/// The magnitude spelled by digit values, most significant first.
+pub fn mag_from_digits(digits: [u8], radix: u64) -> Vec<u64> {
+    let (chunk, width) = radix_chunk(radix)
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < digits.len() {
+        let part: u64 = 0
+        let scale: u64 = 1
+        let k: u64 = 0
+        while k < width && i < digits.len() {
+            part = part * radix + digits[i].to_u64()
+            scale *= radix
+            i += 1
+            k += 1
+        }
+        if k == width { scale = chunk }
+        mag_mul_add_small(mut out, scale, part)
+    }
+    mag_trim(mut out)
+    out
+}
+
+pub fn big_from_digits(neg: bool, digits: [u8], radix: u64) -> Big {
+    big_of(neg, mag_from_digits(digits, radix))
+}
+
+// ---- tests -------------------------------------------------------------
+
+priv fn dec(s: str) -> Big {
+    let digits: Vec<u8> = []
+    let neg = false
+    let raw: [u8] = s
+    for c in raw {
+        if c == '-' { neg = true } else { digits.push(c - '0') }
+    }
+    big_from_digits(neg, digits, 10)
+}
+
+test "bigint text round trip" {
+    let s = "123456789012345678901234567890123456789012345678901234567890"
+    assert big_to_str(dec(s), 10) == s
+    assert big_to_str(dec("-42"), 10) == "-42"
+    assert big_to_str(dec("0"), 10) == "0"
+    assert big_to_str(big_from_i64(255), 16) == "ff"
+    assert big_to_str(big_from_i64(-255), 2) == "-11111111"
+}
+
+test "bigint multiply and divide agree" {
+    let a = dec("987654321098765432109876543210987654321098765432109876543")
+    let b = dec("123456789123456789123456789123456789")
+    let p = big_mul(a, b)
+    let (q, r) = big_divmod(p, b)
+    assert big_cmp(q, a) == 0
+    assert big_is_zero(r)
+    let (q2, r2) = big_divmod(big_add(p, big_from_i64(17)), b)
+    assert big_cmp(q2, a) == 0
+    assert big_to_str(r2, 10) == "17"
+}
+
+test "bigint floor division signs" {
+    let (q, r) = big_divmod(big_from_i64(-7), big_from_i64(2))
+    assert big_to_str(q, 10) == "-4" && big_to_str(r, 10) == "1"
+    let (q2, r2) = big_divmod(big_from_i64(7), big_from_i64(-2))
+    assert big_to_str(q2, 10) == "-4" && big_to_str(r2, 10) == "-1"
+    let (q3, r3) = big_divmod(big_from_i64(-8), big_from_i64(2))
+    assert big_to_str(q3, 10) == "-4" && big_is_zero(r3)
+}
+
+test "bigint power and shifts" {
+    let p = big_pow(big_from_i64(2), 200)
+    assert big_bit_length(p) == 201
+    assert big_cmp(big_shr(p, 200), big_from_i64(1)) == 0
+    assert big_cmp(big_shl(big_from_i64(1), 200), p) == 0
+    assert big_to_str(big_shr(big_from_i64(-5), 1), 10) == "-3"
+    assert big_to_str(big_pow(big_from_i64(-3), 5), 10) == "-243"
+}
+
+test "bigint bitwise matches two's complement" {
+    let a = big_from_i64(-6)
+    let b = big_from_i64(5)
+    assert big_to_str(big_bitop(a, b, BIT_AND), 10) == "0"
+    assert big_to_str(big_bitop(a, b, BIT_OR), 10) == "-1"
+    assert big_to_str(big_bitop(a, b, BIT_XOR), 10) == "-1"
+    assert big_to_str(big_invert(a), 10) == "5"
+    let big = big_shl(big_from_i64(1), 100)
+    let m = big_bitop(big_neg(big), big_from_i64(-1), BIT_AND)
+    assert big_cmp(m, big_neg(big)) == 0
+}
+
+test "bigint float conversion" {
+    let (x, ok) = big_to_f64(big_shl(big_from_i64(1), 100))
+    assert ok && x == 1267650600228229401496703205376.0
+    let back = big_from_f64(1e30)
+    assert big_to_str(back, 10) == "1000000000000000019884624838656"
+    let (_, fits) = big_to_f64(big_shl(big_from_i64(1), 1024))
+    assert !fits
+    assert big_to_str(big_from_f64(-2.9), 10) == "-2"
+}
