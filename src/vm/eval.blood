@@ -1,0 +1,637 @@
+/// The bytecode interpreter.
+///
+/// `eval_frame` runs a frame until it returns or yields. A call from
+/// Python code to a Python function does not recurse natively: the loop
+/// switches to the callee's frame and switches back on return, so Python
+/// recursion depth is bounded by the recursion limit and not by the native
+/// stack. A frame marked `FF_ENTRY` is where a native caller came in;
+/// returning from it returns to that caller.
+///
+/// A failing instruction unwinds through `unwind`, which consults the
+/// exception table of each frame in turn, CPython's way.
+namespace bpython
+
+/// The interpreter's registers for the frame being run.
+pub struct Eval {
+    pub f: u64
+    /// Address of instruction word 0.
+    pub instr: u64
+    /// Index of the next instruction.
+    pub pc: u64
+    /// Index of the instruction being executed.
+    pub ipc: u64
+    /// Address of the first free stack word.
+    pub sp: u64
+    /// Address of fast local 0.
+    pub lp: u64
+    /// Address of constant 0 and of name 0.
+    pub consts: u64
+    pub names: u64
+    /// Keyword names for the next CALL, borrowed from the constants.
+    pub kwnames: Val
+    /// One more than the instruction index a RERAISE restored, or 0.
+    pub relasti: u64
+    /// The error in flight is a re-raise and gains no traceback entry.
+    pub quiet: bool
+}
+
+@inline(always)
+pub fn push(w: World, mut ev: Eval, v: Val) {
+    stv(w, ev.sp, v)
+    ev.sp += 1
+}
+
+@inline(always)
+pub fn pop(w: World, mut ev: Eval) -> Val {
+    ev.sp -= 1
+    ldv(w, ev.sp)
+}
+
+/// The value `n` words below the stack top; 1 is the top itself.
+@inline(always)
+pub fn peek(w: World, ev: Eval, n: u64) -> Val { ldv(w, ev.sp - n) }
+
+@inline(always)
+pub fn set_top(w: World, ev: Eval, v: Val) { stv(w, ev.sp - 1, v) }
+
+@inline(always)
+pub fn const_at(w: World, ev: Eval, i: u64) -> Val { ldv(w, ev.consts + i) }
+
+@inline(always)
+pub fn name_at(w: World, ev: Eval, i: u64) -> Val { ldv(w, ev.names + i) }
+
+/// Pops and releases `n` values.
+pub fn drop_n(w: World, mut t: Thread, mut ev: Eval, n: u64) needs { Sys } {
+    for _ in 0..n {
+        let v = pop(w, mut ev)
+        decref(w, mut t, v)
+    }
+}
+
+/// Points the registers at a frame, resuming where it stopped.
+pub fn load_frame(w: World, mut ev: Eval, f: u64) {
+    let code = ld(w, f + F_CODE)
+    ev.f = f
+    ev.instr = ld(w, code + CODE_INSTR)
+    ev.pc = ld(w, f + F_PC)
+    ev.ipc = if ev.pc == 0 { 0 } else { ev.pc - 1 }
+    ev.sp = ld(w, f + F_SP)
+    ev.lp = f + F_LOCALSPLUS
+    ev.consts = ld(w, code + CODE_CONSTS) + TUPLE_ITEMS
+    ev.names = ld(w, code + CODE_NAMES) + TUPLE_ITEMS
+    ev.kwnames = NULL
+}
+
+@inline
+pub fn save_frame(w: World, ev: Eval) {
+    st(w, ev.f + F_PC, ev.pc)
+    st(w, ev.f + F_SP, ev.sp)
+}
+
+/// Links a frame onto the thread's chain and makes it the running one.
+pub fn link_frame(w: World, mut t: Thread, f: u64, flags: u64)
+    needs { Sys } fails { PyErr } {
+    if t.depth >= ld(w, G_RECURSION_LIMIT) {
+        fail recursion_error(w, mut t, "")
+    }
+    t.depth += 1
+    st(w, f + F_BACK, t.frame)
+    st(w, f + F_FLAGS, ld(w, f + F_FLAGS) | flags)
+    st(w, f + F_STATE, FS_RUNNING)
+    t.frame = f
+}
+
+/// Takes the running frame off the thread's chain. Returns the caller.
+fn unlink_frame(w: World, mut t: Thread, f: u64) -> u64 {
+    let back = ld(w, f + F_BACK)
+    t.frame = back
+    t.depth -= 1
+    back
+}
+
+/// Leaves the frame in `ev` for good. Returns true when it was an entry
+/// frame; otherwise the registers now describe the caller.
+fn leave_frame(w: World, mut t: Thread, mut ev: Eval) -> bool
+    needs { Sys } {
+    let f = ev.f
+    let entry = (ld(w, f + F_FLAGS) & FF_ENTRY) != 0
+    st(w, f + F_SP, ev.sp)
+    let back = unlink_frame(w, mut t, f)
+    if ld(w, f + F_GEN) != 0 {
+        // The generator owns the frame and clears it.
+        st(w, f + F_BACK, 0)
+        st(w, f + F_STATE, FS_DONE)
+    } else {
+        frame_finish(w, mut t, f)
+    }
+    if entry { return true }
+    load_frame(w, mut ev, back)
+    false
+}
+
+/// Finds the handler for the exception in flight, unwinding frames that
+/// have none. Returns false when the entry frame itself was unwound.
+fn unwind(w: World, mut t: Thread, mut ev: Eval) -> bool needs { Sys } {
+    loop {
+        let f = ev.f
+        if !ev.quiet { traceback_here(w, mut t, f, ev.ipc) }
+        ev.quiet = false
+        let lasti = if ev.relasti != 0 { ev.relasti - 1 } else { ev.ipc }
+        ev.relasti = 0
+
+        let h = code_handler(w, ld(w, f + F_CODE), ev.ipc)
+        let floor = if h == 0 { ld(w, f + F_STACK) } else {
+            ld(w, f + F_STACK) + (ld(w, h + H_DEPTH_LASTI) >> 1)
+        }
+        while ev.sp > floor {
+            let v = pop(w, mut ev)
+            decref(w, mut t, v)
+        }
+        if h != 0 {
+            if (ld(w, h + H_DEPTH_LASTI) & 1) != 0 {
+                push(w, mut ev, imm(lasti.to_i64()))
+            }
+            push(w, mut ev, err_take(mut t))
+            ev.pc = ld(w, h + H_TARGET)
+            return true
+        }
+        if leave_frame(w, mut t, mut ev) { return false }
+    }
+}
+
+fn blank_eval() -> Eval {
+    Eval { f: 0, instr: 0, pc: 0, ipc: 0, sp: 0, lp: 0, consts: 0,
+        names: 0, kwnames: NULL, relasti: 0, quiet: false }
+}
+
+/// Runs the instruction loop, handling each failure, until the entry
+/// frame returns or yields.
+fn eval_loop(w: World, mut t: Thread, mut ev: Eval) -> Val
+    needs { Sys } fails { PyErr } {
+    loop {
+        let r = try { run(w, mut t, mut ev)? } catch {
+            PyErr { .. } => NULL
+        }
+        if r.bits != 0 { return r }
+        if !unwind(w, mut t, mut ev) { fail PyErr {} }
+    }
+}
+
+/// Runs a frame to its return or next yield. Consumes the caller's
+/// reference to a frame that no generator owns.
+pub fn eval_frame(w: World, mut t: Thread, f: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    try { link_frame(w, mut t, f, FF_ENTRY)? } catch {
+        PyErr { .. } => {
+            if ld(w, f + F_GEN) == 0 { decref(w, mut t, ptr(f)) }
+            fail PyErr {}
+        }
+    }
+    let ev = blank_eval()
+    load_frame(w, mut ev, f)
+    eval_loop(w, mut t, mut ev)?
+}
+
+/// Resumes a suspended generator frame with the exception in flight
+/// raised at the point where it stopped.
+pub fn eval_frame_throw(w: World, mut t: Thread, f: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    link_frame(w, mut t, f, FF_ENTRY)?
+    let ev = blank_eval()
+    load_frame(w, mut ev, f)
+    if !unwind(w, mut t, mut ev) { fail PyErr {} }
+    eval_loop(w, mut t, mut ev)?
+}
+
+/// Calls a Python function from native code.
+// @slot T_FUNCTION.tp_call
+pub fn func_call(w: World, mut t: Thread, func: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let f = frame_for_call(w, mut t, func, args)?
+    eval_frame(w, mut t, f)?
+}
+
+/// Runs a code object as a module or class body: `globals` for global
+/// names and `locals` for the names it defines.
+pub fn eval_code(w: World, mut t: Thread, code: Val, globals: Val,
+    locals: Val) -> Val needs { Sys } fails { PyErr } {
+    let func = func_new(w, mut t, code, globals)
+    defer decref(w, mut t, func)
+    let f = frame_new(w, mut t, func, locals)
+    eval_frame(w, mut t, f)?
+}
+
+/// Work the interpreter owes between instructions: signals, collection,
+/// requests from other threads.
+pub fn eval_breaker(w: World, mut t: Thread)
+    needs { Sys } fails { PyErr } {
+    if ld(w, G_EVAL_BREAKER) == 0 { return }
+    pending_work(w, mut t)?
+}
+
+/// Switches to a new frame for a call made by the running frame, whose
+/// registers are saved first. `ev.sp` already excludes the arguments.
+pub fn enter_call(w: World, mut t: Thread, mut ev: Eval, f: u64)
+    needs { Sys } fails { PyErr } {
+    save_frame(w, ev)
+    try { link_frame(w, mut t, f, 0)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, ptr(f))
+            fail PyErr {}
+        }
+    }
+    load_frame(w, mut ev, f)
+}
+
+/// Returns `v` from the running frame. True when it was the entry frame.
+fn do_return(w: World, mut t: Thread, mut ev: Eval, v: Val) -> bool
+    needs { Sys } {
+    if leave_frame(w, mut t, mut ev) { return true }
+    push(w, mut ev, v)
+    false
+}
+
+/// Suspends the running generator frame. The caller returns the yielded
+/// value to the native code that resumed the generator.
+fn do_yield(w: World, mut t: Thread, mut ev: Eval) {
+    let f = ev.f
+    save_frame(w, ev)
+    st(w, f + F_STATE, FS_SUSPENDED)
+    let _ = unlink_frame(w, mut t, f)
+    st(w, f + F_BACK, 0)
+    st(w, f + F_FLAGS, ld(w, f + F_FLAGS) & ~FF_ENTRY)
+}
+
+/// RETURN_GENERATOR: the running frame becomes the frame of a new
+/// generator, which is the result of the call.
+fn return_generator(w: World, mut t: Thread, mut ev: Eval) -> Val
+    needs { Sys } {
+    let f = ev.f
+    save_frame(w, ev)
+    let gen = gen_new(w, mut t, f)
+    let _ = unlink_frame(w, mut t, f)
+    st(w, f + F_BACK, 0)
+    st(w, f + F_STATE, FS_CREATED)
+    st(w, f + F_FLAGS, ld(w, f + F_FLAGS) & ~FF_ENTRY)
+    gen
+}
+
+fn jump_if(mut ev: Eval, cond: bool, arg: u64) {
+    if cond { ev.pc += arg }
+}
+
+fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
+    needs { Sys } fails { PyErr } {
+    loop {
+        let ins = ld(w, ev.instr + ev.pc)
+        ev.ipc = ev.pc
+        ev.pc += 1
+        let arg = ins >> 8
+        match ins & 0xFF {
+            OP_LOAD_FAST => {
+                let v = ldv(w, ev.lp + arg)
+                incref(w, t, v)
+                push(w, mut ev, v)
+            },
+            OP_LOAD_CONST => {
+                let v = const_at(w, ev, arg)
+                incref(w, t, v)
+                push(w, mut ev, v)
+            },
+            OP_STORE_FAST => {
+                let old = ldv(w, ev.lp + arg)
+                stv(w, ev.lp + arg, pop(w, mut ev))
+                decref(w, mut t, old)
+            },
+            OP_POP_TOP => {
+                let v = pop(w, mut ev)
+                decref(w, mut t, v)
+            },
+            OP_PUSH_NULL => { push(w, mut ev, NULL) },
+            OP_NOP => {},
+            OP_CACHE => {},
+            OP_RESUME => {
+                if arg < 2 { eval_breaker(w, mut t)? }
+            },
+            OP_COPY => {
+                let v = peek(w, ev, arg)
+                incref(w, t, v)
+                push(w, mut ev, v)
+            },
+            OP_SWAP => {
+                let top = peek(w, ev, 1)
+                set_top(w, ev, peek(w, ev, arg))
+                stv(w, ev.sp - arg, top)
+            },
+            OP_END_FOR => { drop_n(w, mut t, mut ev, 2) },
+            OP_END_SEND => {
+                let v = pop(w, mut ev)
+                let receiver = peek(w, ev, 1)
+                set_top(w, ev, v)
+                decref(w, mut t, receiver)
+            },
+
+            OP_JUMP_FORWARD => { ev.pc += arg },
+            OP_JUMP_BACKWARD => {
+                ev.pc -= arg
+                eval_breaker(w, mut t)?
+            },
+            OP_JUMP_BACKWARD_NO_INTERRUPT => { ev.pc -= arg },
+            OP_POP_JUMP_IF_FALSE => {
+                let v = pop(w, mut ev)
+                if v.bits == FALSE.bits {
+                    ev.pc += arg
+                } else if v.bits != TRUE.bits {
+                    defer decref(w, mut t, v)
+                    jump_if(mut ev, !obj_truth(w, mut t, v)?, arg)
+                }
+            },
+            OP_POP_JUMP_IF_TRUE => {
+                let v = pop(w, mut ev)
+                if v.bits == TRUE.bits {
+                    ev.pc += arg
+                } else if v.bits != FALSE.bits {
+                    defer decref(w, mut t, v)
+                    jump_if(mut ev, obj_truth(w, mut t, v)?, arg)
+                }
+            },
+            OP_POP_JUMP_IF_NONE => {
+                let v = pop(w, mut ev)
+                if v.bits == NONE.bits {
+                    ev.pc += arg
+                } else {
+                    decref(w, mut t, v)
+                }
+            },
+            OP_POP_JUMP_IF_NOT_NONE => {
+                let v = pop(w, mut ev)
+                if v.bits != NONE.bits {
+                    decref(w, mut t, v)
+                    ev.pc += arg
+                }
+            },
+            OP_FOR_ITER => op_for_iter(w, mut t, mut ev, arg)?,
+
+            OP_BINARY_OP => {
+                ev.pc += 1
+                op_binary(w, mut t, mut ev, arg)?
+            },
+            OP_COMPARE_OP => {
+                ev.pc += 1
+                op_compare(w, mut t, mut ev, arg >> 4)?
+            },
+            OP_IS_OP => {
+                let b = pop(w, mut ev)
+                let a = peek(w, ev, 1)
+                set_top(w, ev, bool_val((a.bits == b.bits) != (arg != 0)))
+                decref(w, mut t, a)
+                decref(w, mut t, b)
+            },
+            OP_CONTAINS_OP => op_contains(w, mut t, mut ev, arg)?,
+            OP_UNARY_NOT => {
+                let v = peek(w, ev, 1)
+                let r = obj_not(w, mut t, v)?
+                set_top(w, ev, r)
+                decref(w, mut t, v)
+            },
+            OP_UNARY_NEGATIVE =>
+                op_unary(w, mut t, mut ev, NB_NEG, "unary -")?,
+            OP_UNARY_INVERT =>
+                op_unary(w, mut t, mut ev, NB_INVERT, "unary ~")?,
+            OP_BINARY_SUBSCR => {
+                ev.pc += 1
+                op_subscr(w, mut t, mut ev)?
+            },
+            OP_STORE_SUBSCR => {
+                ev.pc += 1
+                op_store_subscr(w, mut t, mut ev)?
+            },
+            OP_DELETE_SUBSCR => op_delete_subscr(w, mut t, mut ev)?,
+            OP_BINARY_SLICE => op_binary_slice(w, mut t, mut ev)?,
+            OP_STORE_SLICE => op_store_slice(w, mut t, mut ev)?,
+            OP_GET_LEN => {
+                let n = obj_len(w, mut t, peek(w, ev, 1))?
+                push(w, mut ev, int_from_i64(w, mut t, n))
+            },
+            OP_GET_ITER => {
+                let v = peek(w, ev, 1)
+                let it = obj_iter(w, mut t, v)?
+                set_top(w, ev, it)
+                decref(w, mut t, v)
+            },
+
+            OP_LOAD_GLOBAL => {
+                ev.pc += 4
+                op_load_global(w, mut t, mut ev, arg)?
+            },
+            OP_STORE_GLOBAL => op_store_global(w, mut t, mut ev, arg)?,
+            OP_DELETE_GLOBAL => op_delete_global(w, mut t, mut ev, arg)?,
+            OP_LOAD_NAME => op_load_name(w, mut t, mut ev, arg)?,
+            OP_STORE_NAME => op_store_name(w, mut t, mut ev, arg)?,
+            OP_DELETE_NAME => op_delete_name(w, mut t, mut ev, arg)?,
+            OP_LOAD_LOCALS => op_load_locals(w, mut t, mut ev)?,
+            OP_LOAD_FROM_DICT_OR_GLOBALS =>
+                op_load_from_dict_or_globals(w, mut t, mut ev, arg)?,
+            OP_LOAD_FROM_DICT_OR_DEREF =>
+                op_load_from_dict_or_deref(w, mut t, mut ev, arg)?,
+            OP_LOAD_ATTR => {
+                ev.pc += 9
+                op_load_attr(w, mut t, mut ev, arg)?
+            },
+            OP_STORE_ATTR => {
+                ev.pc += 4
+                op_store_attr(w, mut t, mut ev, arg)?
+            },
+            OP_DELETE_ATTR => op_delete_attr(w, mut t, mut ev, arg)?,
+            OP_LOAD_SUPER_ATTR => {
+                ev.pc += 1
+                op_load_super_attr(w, mut t, mut ev, arg)?
+            },
+
+            OP_LOAD_FAST_CHECK => {
+                let v = ldv(w, ev.lp + arg)
+                if v.bits == 0 { fail unbound_local(w, mut t, ev, arg) }
+                incref(w, t, v)
+                push(w, mut ev, v)
+            },
+            OP_LOAD_FAST_AND_CLEAR => {
+                push(w, mut ev, ldv(w, ev.lp + arg))
+                st(w, ev.lp + arg, 0)
+            },
+            OP_DELETE_FAST => {
+                let v = ldv(w, ev.lp + arg)
+                if v.bits == 0 { fail unbound_local(w, mut t, ev, arg) }
+                st(w, ev.lp + arg, 0)
+                decref(w, mut t, v)
+            },
+            OP_MAKE_CELL => {
+                let v = ldv(w, ev.lp + arg)
+                let cell = cell_new(w, mut t, v)
+                stv(w, ev.lp + arg, cell)
+                decref(w, mut t, v)
+            },
+            OP_LOAD_CLOSURE => {
+                let v = ldv(w, ev.lp + arg)
+                if v.bits == 0 { fail unbound_local(w, mut t, ev, arg) }
+                incref(w, t, v)
+                push(w, mut ev, v)
+            },
+            OP_LOAD_DEREF => {
+                let v = ldv(w, ld(w, ev.lp + arg) + CELL_VALUE)
+                if v.bits == 0 { fail unbound_deref(w, mut t, ev, arg) }
+                incref(w, t, v)
+                push(w, mut ev, v)
+            },
+            OP_STORE_DEREF => {
+                let cell = ld(w, ev.lp + arg)
+                let old = ldv(w, cell + CELL_VALUE)
+                stv(w, cell + CELL_VALUE, pop(w, mut ev))
+                decref(w, mut t, old)
+            },
+            OP_DELETE_DEREF => {
+                let cell = ld(w, ev.lp + arg)
+                let old = ldv(w, cell + CELL_VALUE)
+                if old.bits == 0 { fail unbound_deref(w, mut t, ev, arg) }
+                st(w, cell + CELL_VALUE, 0)
+                decref(w, mut t, old)
+            },
+            OP_COPY_FREE_VARS => { op_copy_free_vars(w, t, ev, arg) },
+
+            OP_BUILD_TUPLE => {
+                let v = tuple_from_words(w, mut t, ev.sp - arg, arg)
+                drop_n(w, mut t, mut ev, arg)
+                push(w, mut ev, v)
+            },
+            OP_BUILD_LIST => {
+                let v = list_from_words(w, mut t, ev.sp - arg, arg)
+                drop_n(w, mut t, mut ev, arg)
+                push(w, mut ev, v)
+            },
+            OP_BUILD_SET => op_build_set(w, mut t, mut ev, arg)?,
+            OP_BUILD_MAP => op_build_map(w, mut t, mut ev, arg)?,
+            OP_BUILD_CONST_KEY_MAP =>
+                op_build_const_key_map(w, mut t, mut ev, arg)?,
+            OP_BUILD_STRING => {
+                let v = str_join_words(w, mut t, ev.sp - arg, arg)
+                drop_n(w, mut t, mut ev, arg)
+                push(w, mut ev, v)
+            },
+            OP_BUILD_SLICE => { op_build_slice(w, mut t, mut ev, arg) },
+            OP_LIST_APPEND => {
+                let v = pop(w, mut ev)
+                list_push(w, mut t, peek(w, ev, arg).bits, v)
+            },
+            OP_SET_ADD => {
+                let v = pop(w, mut ev)
+                defer decref(w, mut t, v)
+                set_add(w, mut t, peek(w, ev, arg).bits, v)?
+            },
+            OP_MAP_ADD => {
+                let value = pop(w, mut ev)
+                let key = pop(w, mut ev)
+                defer decref(w, mut t, value)
+                defer decref(w, mut t, key)
+                dict_set(w, mut t, peek(w, ev, arg).bits, key, value)?
+            },
+            OP_LIST_EXTEND => op_list_extend(w, mut t, mut ev, arg)?,
+            OP_SET_UPDATE => {
+                let v = pop(w, mut ev)
+                defer decref(w, mut t, v)
+                set_update(w, mut t, peek(w, ev, arg).bits, v)?
+            },
+            OP_DICT_UPDATE => op_dict_update(w, mut t, mut ev, arg)?,
+            OP_DICT_MERGE => op_dict_merge(w, mut t, mut ev, arg)?,
+            OP_UNPACK_SEQUENCE => {
+                ev.pc += 1
+                op_unpack_sequence(w, mut t, mut ev, arg)?
+            },
+            OP_UNPACK_EX => op_unpack_ex(w, mut t, mut ev, arg)?,
+            OP_FORMAT_VALUE => op_format_value(w, mut t, mut ev, arg)?,
+
+            OP_KW_NAMES => { ev.kwnames = const_at(w, ev, arg) },
+            OP_CALL => {
+                ev.pc += 3
+                op_call(w, mut t, mut ev, arg)?
+            },
+            OP_CALL_FUNCTION_EX => op_call_ex(w, mut t, mut ev, arg)?,
+            OP_CALL_INTRINSIC_1 => op_intrinsic_1(w, mut t, mut ev, arg)?,
+            OP_CALL_INTRINSIC_2 => op_intrinsic_2(w, mut t, mut ev, arg)?,
+            OP_MAKE_FUNCTION => { op_make_function(w, mut t, mut ev, arg) },
+            OP_LOAD_BUILD_CLASS => op_load_build_class(w, mut t, mut ev)?,
+            OP_RETURN_VALUE => {
+                let v = pop(w, mut ev)
+                if do_return(w, mut t, mut ev, v) { return v }
+            },
+            OP_RETURN_CONST => {
+                let v = newref(w, t, const_at(w, ev, arg))
+                if do_return(w, mut t, mut ev, v) { return v }
+            },
+            OP_RETURN_GENERATOR => {
+                let entry = (ld(w, ev.f + F_FLAGS) & FF_ENTRY) != 0
+                let back = ld(w, ev.f + F_BACK)
+                let gen = return_generator(w, mut t, mut ev)
+                if entry { return gen }
+                load_frame(w, mut ev, back)
+                push(w, mut ev, gen)
+            },
+            OP_YIELD_VALUE => {
+                let v = pop(w, mut ev)
+                do_yield(w, mut t, mut ev)
+                return v
+            },
+            OP_SEND => {
+                ev.pc += 1
+                op_send(w, mut t, mut ev, arg)?
+            },
+            OP_GET_YIELD_FROM_ITER =>
+                op_get_yield_from_iter(w, mut t, mut ev)?,
+            OP_GET_AWAITABLE => op_get_awaitable(w, mut t, mut ev, arg)?,
+            OP_GET_AITER => op_get_aiter(w, mut t, mut ev)?,
+            OP_GET_ANEXT => op_get_anext(w, mut t, mut ev)?,
+            OP_BEFORE_ASYNC_WITH => op_before_async_with(w, mut t, mut ev)?,
+            OP_END_ASYNC_FOR => op_end_async_for(w, mut t, mut ev)?,
+            OP_CLEANUP_THROW => op_cleanup_throw(w, mut t, mut ev)?,
+
+            OP_RAISE_VARARGS => op_raise(w, mut t, mut ev, arg)?,
+            OP_RERAISE => op_reraise(w, mut t, mut ev, arg)?,
+            OP_PUSH_EXC_INFO => {
+                let exc = peek(w, ev, 1)
+                let prev = if t.handled.bits == 0 { NONE } else { t.handled }
+                t.handled = newref(w, t, exc)
+                set_top(w, ev, prev)
+                push(w, mut ev, exc)
+            },
+            OP_POP_EXCEPT => {
+                let v = pop(w, mut ev)
+                let old = t.handled
+                t.handled = if v.bits == NONE.bits { NULL } else { v }
+                decref(w, mut t, old)
+            },
+            OP_CHECK_EXC_MATCH => op_check_exc_match(w, mut t, mut ev)?,
+            OP_CHECK_EG_MATCH => op_check_eg_match(w, mut t, mut ev)?,
+            OP_BEFORE_WITH => op_before_with(w, mut t, mut ev)?,
+            OP_WITH_EXCEPT_START => op_with_except_start(w, mut t, mut ev)?,
+            OP_LOAD_ASSERTION_ERROR => {
+                push(w, mut ev, ptr(T_ASSERTION_ERROR))
+            },
+            OP_SETUP_ANNOTATIONS => op_setup_annotations(w, mut t, ev)?,
+
+            OP_IMPORT_NAME => op_import_name(w, mut t, mut ev, arg)?,
+            OP_IMPORT_FROM => op_import_from(w, mut t, mut ev, arg)?,
+            OP_MATCH_MAPPING => {
+                let flags = type_flags(w, type_of(w, peek(w, ev, 1)))
+                push(w, mut ev, bool_val((flags & TPF_MAPPING) != 0))
+            },
+            OP_MATCH_SEQUENCE => {
+                let flags = type_flags(w, type_of(w, peek(w, ev, 1)))
+                push(w, mut ev, bool_val((flags & TPF_SEQUENCE) != 0))
+            },
+            OP_MATCH_KEYS => op_match_keys(w, mut t, mut ev)?,
+            OP_MATCH_CLASS => op_match_class(w, mut t, mut ev, arg)?,
+            _ => {
+                fail system_error(w, mut t,
+                    "unknown opcode ${op_name(ins & 0xFF)}")
+            },
+        }
+    }
+}

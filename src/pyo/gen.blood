@@ -1,0 +1,576 @@
+/// Generators and coroutines: a suspended frame with an owner.
+///
+/// The three kinds (generator, coroutine, async generator) share one
+/// layout. A generator owns its frame until the frame finishes; the
+/// frame's `F_STATE` is the generator's state.
+namespace bpython
+
+pub const GEN_FRAME: u64 = 3      // owned; NULL once the body finished
+pub const GEN_NAME: u64 = 4
+pub const GEN_QUALNAME: u64 = 5
+/// The exception the body was handling when it last yielded.
+pub const GEN_EXC: u64 = 6
+pub const GEN_CODE: u64 = 7
+pub const GEN_ORIGIN: u64 = 8     // cr_origin, or NULL
+pub const GEN_AG_FLAGS: u64 = 9   // async generator state bits
+pub const GEN_AG_FINALIZER: u64 = 10
+pub const GEN_WORDS: u64 = 11
+
+// @setup
+pub fn gen_setup(w: World) {
+    type_spec(w, T_GENERATOR, GEN_WORDS, PRE_GC, 0)
+    type_spec(w, T_COROUTINE, GEN_WORDS, PRE_GC, 0)
+    type_spec(w, T_ASYNC_GEN, GEN_WORDS, PRE_GC, 0)
+    type_spec(w, T_CORO_WRAPPER, CW_WORDS, PRE_GC, 0)
+}
+
+/// "generator", "coroutine" or "async generator", for messages.
+fn gen_kind(w: World, g: u64) -> str {
+    let tp = obj_type(w, g)
+    if tp == T_COROUTINE {
+        "coroutine"
+    } else if tp == T_ASYNC_GEN {
+        "async generator"
+    } else {
+        "generator"
+    }
+}
+
+/// Wraps the running frame `f` of a generator function in a generator
+/// object, which takes over the thread's reference to the frame.
+pub fn gen_new(w: World, mut t: Thread, f: u64) -> Val needs { Sys } {
+    let func = ld(w, f + F_FUNC)
+    let code = ld(w, f + F_CODE)
+    let flags = ld(w, code + CODE_FLAGS)
+    let tp = if (flags & CO_COROUTINE) != 0 {
+        T_COROUTINE
+    } else if (flags & CO_ASYNC_GENERATOR) != 0 {
+        T_ASYNC_GEN
+    } else {
+        T_GENERATOR
+    }
+    let g = type_alloc(w, mut t, tp, 0)
+    st(w, g + GEN_FRAME, f)
+    stv(w, g + GEN_NAME, newref(w, t, ldv(w, func + FN_NAME)))
+    stv(w, g + GEN_QUALNAME, newref(w, t, ldv(w, func + FN_QUALNAME)))
+    stv(w, g + GEN_CODE, newref(w, t, ptr(code)))
+    st(w, f + F_GEN, g)
+    gc_track(w, f)
+    ptr(g)
+}
+
+@inline
+pub fn is_gen_or_coro(w: World, v: Val) -> bool {
+    is_exact(w, v, T_GENERATOR) || is_exact(w, v, T_COROUTINE)
+}
+
+/// FS_DONE for a generator whose frame is gone.
+fn gen_state(w: World, g: u64) -> u64 {
+    let f = ld(w, g + GEN_FRAME)
+    if f == 0 { FS_DONE } else { ld(w, f + F_STATE) }
+}
+
+/// Releases a finished generator's frame.
+fn gen_drop_frame(w: World, mut t: Thread, g: u64) needs { Sys } {
+    let f = ld(w, g + GEN_FRAME)
+    if f == 0 { return }
+    st(w, g + GEN_FRAME, 0)
+    st(w, f + F_GEN, 0)
+    st(w, f + F_STATE, FS_DONE)
+    decref(w, mut t, ptr(f))
+}
+
+/// The error for resuming a generator that cannot run: one already
+/// running, or one that finished.
+fn gen_not_resumable(w: World, mut t: Thread, g: u64, state: u64,
+    sending: bool, closing: bool) -> PyErr needs { Sys } {
+    let kind = gen_kind(w, g)
+    if state == FS_RUNNING {
+        return value_error(w, mut t, "$kind already executing")
+    }
+    if obj_type(w, g) == T_COROUTINE && !closing {
+        return runtime_error(w, mut t,
+            "cannot reuse already awaited coroutine")
+    }
+    if sending {
+        if obj_type(w, g) == T_ASYNC_GEN {
+            return raise_bare(w, mut t, T_STOP_ASYNC_ITERATION)
+        }
+        return raise_bare(w, mut t, T_STOP_ITERATION)
+    }
+    PyErr {}
+}
+
+/// Runs the generator's frame with its own handled-exception state in
+/// place of the caller's.
+fn gen_run(w: World, mut t: Thread, g: u64, throwing: bool) -> Val
+    needs { Sys } fails { PyErr } {
+    let f = ld(w, g + GEN_FRAME)
+    t.exc_stack.push(t.handled)
+    t.handled = ldv(w, g + GEN_EXC)
+    st(w, g + GEN_EXC, 0)
+    let r = try {
+        if throwing {
+            eval_frame_throw(w, mut t, f)?
+        } else {
+            eval_frame(w, mut t, f)?
+        }
+    } catch {
+        PyErr { .. } => NULL
+    }
+    stv(w, g + GEN_EXC, t.handled)
+    let last = t.exc_stack.len() - 1
+    t.handled = t.exc_stack[last]
+    t.exc_stack.truncate(last)
+    if r.bits == 0 { fail PyErr {} }
+    r
+}
+
+/// Resumes a generator with `arg` (NULL for none) or, when `throwing`,
+/// with the exception in flight. Returns the value and true for a yield,
+/// or the return value and false when the body finished.
+pub fn gen_resume(w: World, mut t: Thread, gen: Val, arg: Val, throwing: bool,
+    closing: bool) -> (Val, bool) needs { Sys } fails { PyErr } {
+    let g = gen.bits
+    let state = gen_state(w, g)
+    if state == FS_RUNNING || state == FS_DONE {
+        let sending = arg.bits != 0 && !throwing
+        fail gen_not_resumable(w, mut t, g, state, sending, closing)
+    }
+    let f = ld(w, g + GEN_FRAME)
+    if state == FS_CREATED && !throwing && arg.bits != 0
+        && arg.bits != NONE.bits {
+        fail type_error2(w, mut t, "can't send non-None value to a ",
+            "just-started ${gen_kind(w, g)}")
+    }
+    let sent = if arg.bits == 0 { NONE } else { newref(w, t, arg) }
+    stv(w, ld(w, f + F_SP), sent)
+    st(w, f + F_SP, ld(w, f + F_SP) + 1)
+
+    // The generator may lose its last reference while its body runs.
+    incref(w, t, gen)
+    defer decref(w, mut t, gen)
+    let r = try { gen_run(w, mut t, g, throwing)? } catch {
+        PyErr { .. } => {
+            gen_drop_frame(w, mut t, g)
+            fail PyErr {}
+        }
+    }
+    if ld(w, f + F_STATE) == FS_SUSPENDED { return (r, true) }
+    gen_drop_frame(w, mut t, g)
+    (r, false)
+}
+
+/// Resumes a generator for a caller that wants Python's protocol: a
+/// yielded value, or StopIteration carrying the return value.
+fn gen_resume_stop(w: World, mut t: Thread, gen: Val, arg: Val,
+    throwing: bool) -> Val needs { Sys } fails { PyErr } {
+    let (r, yielded) = gen_resume(w, mut t, gen, arg, throwing, false)?
+    if yielded { return r }
+    defer decref(w, mut t, r)
+    if obj_type(w, gen.bits) == T_ASYNC_GEN {
+        fail raise_bare(w, mut t, T_STOP_ASYNC_ITERATION)
+    }
+    fail raise_stop(w, mut t, r)
+}
+
+// @slot T_GENERATOR.tp_iternext
+pub fn gen_iternext(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if gen_state(w, gen.bits) == FS_DONE { return NULL }
+    let (r, yielded) = gen_resume(w, mut t, gen, NULL, false, false)?
+    if yielded { return r }
+    if r.bits == NONE.bits { return NULL }
+    defer decref(w, mut t, r)
+    fail raise_stop(w, mut t, r)
+}
+
+// @slot T_GENERATOR.tp_iter
+pub fn gen_iter(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, gen)
+}
+
+// @meth1 T_GENERATOR.send
+// @meth1 T_COROUTINE.send
+pub fn gen_send(w: World, mut t: Thread, gen: Val, arg: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    gen_resume_stop(w, mut t, gen, arg, false)?
+}
+
+/// The iterator a suspended generator is delegating to with `yield from`
+/// or `await`, borrowed, or NULL. The compiler follows such a yield with
+/// `RESUME 2` or `RESUME 3`.
+pub fn gen_yield_from(w: World, g: u64) -> Val {
+    let f = ld(w, g + GEN_FRAME)
+    if f == 0 || ld(w, f + F_STATE) != FS_SUSPENDED { return NULL }
+    let next = ld(w, ld(w, ld(w, f + F_CODE) + CODE_INSTR) + ld(w, f + F_PC))
+    if (next & 0xFF) != OP_RESUME || (next >> 8) < 2 { return NULL }
+    ldv(w, ld(w, f + F_SP) - 1)
+}
+
+/// Closes the iterator a generator delegates to.
+fn gen_close_iter(w: World, mut t: Thread, yf: Val)
+    needs { Sys } fails { PyErr } {
+    if is_gen_or_coro(w, yf) {
+        let _ = gen_close(w, mut t, yf)?
+        return
+    }
+    let meth = lookup_attr_id(w, mut t, yf, S_CLOSE) ?? NULL
+    if t.exc.bits != 0 { err_unraisable(w, mut t, "in generator close") }
+    if meth.bits == 0 { return }
+    defer decref(w, mut t, meth)
+    let r = call0(w, mut t, meth)?
+    decref(w, mut t, r)
+}
+
+/// Closes a delegate; false when closing raised, with the exception left
+/// in flight.
+fn close_iter_ok(w: World, mut t: Thread, yf: Val) -> bool needs { Sys } {
+    try {
+        gen_close_iter(w, mut t, yf)?
+        true
+    } catch {
+        PyErr { .. } => false
+    }
+}
+
+/// Marks a suspended generator as running around a call into the
+/// iterator it delegates to.
+fn gen_set_state(w: World, g: u64, state: u64) {
+    let f = ld(w, g + GEN_FRAME)
+    if f != 0 { st(w, f + F_STATE, state) }
+}
+
+// @meth0 T_GENERATOR.close
+// @meth0 T_COROUTINE.close
+pub fn gen_close(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let g = gen.bits
+    let state = gen_state(w, g)
+    if state == FS_CREATED {
+        gen_drop_frame(w, mut t, g)
+        return NONE
+    }
+    if state == FS_DONE { return NONE }
+    let yf = gen_yield_from(w, g)
+    let closed = true
+    if yf.bits != 0 {
+        incref(w, t, yf)
+        gen_set_state(w, g, FS_RUNNING)
+        closed = close_iter_ok(w, mut t, yf)
+        gen_set_state(w, g, state)
+        decref(w, mut t, yf)
+    }
+    if closed {
+        let _ = raise_bare(w, mut t, T_GENERATOR_EXIT)
+    }
+    let r = try { gen_resume(w, mut t, gen, NULL, true, true)? } catch {
+        PyErr { .. } => {
+            if err_is(w, t, T_STOP_ITERATION)
+                || err_is(w, t, T_GENERATOR_EXIT) {
+                err_clear(w, mut t)
+                return NONE
+            }
+            fail PyErr {}
+        }
+    }
+    let (v, yielded) = r
+    decref(w, mut t, v)
+    if !yielded { return NONE }
+    fail runtime_error(w, mut t, "${gen_kind(w, g)} ignored GeneratorExit")
+}
+
+/// Puts the exception `throw(typ, val, tb)` describes in flight.
+fn throw_set(w: World, mut t: Thread, typ: Val, val: Val, tb: Val)
+    needs { Sys } fails { PyErr } {
+    if tb.bits != 0 && tb.bits != NONE.bits && !is_exact(w, tb, T_TRACEBACK) {
+        fail type_error(w, mut t,
+            "throw() third argument must be a traceback object")
+    }
+    let exc = if is_exc_class(w, typ) {
+        if val.bits != 0 && is_exc_instance(w, val) {
+            newref(w, t, val)
+        } else if val.bits == 0 || val.bits == NONE.bits {
+            call0(w, mut t, typ)?
+        } else if is_exact(w, val, T_TUPLE) {
+            call_tuple_dict(w, mut t, typ, val, NULL)?
+        } else {
+            call1(w, mut t, typ, val)?
+        }
+    } else if is_exc_instance(w, typ) {
+        if val.bits != 0 && val.bits != NONE.bits {
+            fail type_error(w, mut t,
+                "instance exception may not have a separate value")
+        }
+        newref(w, t, typ)
+    } else {
+        fail type_error2(w, mut t, "exceptions must be classes or instances ",
+            "deriving from BaseException, not ${tname(w, typ)}")
+    }
+    if tb.bits != 0 && tb.bits != NONE.bits {
+        set_slot(w, mut t, exc.bits + EXC_TB, newref(w, t, tb))
+    }
+    let _ = err_restore(w, mut t, exc)
+}
+
+/// Forwards a throw to the iterator `yf` a generator delegates to.
+/// Returns what it yields; fails when it raises or finishes.
+fn throw_into_delegate(w: World, mut t: Thread, g: u64, yf: Val, typ: Val,
+    val: Val, tb: Val) -> Val needs { Sys } fails { PyErr } {
+    if is_gen_or_coro(w, yf) {
+        return gen_throw(w, mut t, yf, typ, val, tb)?
+    }
+    let meth = lookup_attr_id(w, mut t, yf, S_THROW)?
+    if meth.bits == 0 {
+        throw_set(w, mut t, typ, val, tb)?
+        fail PyErr {}
+    }
+    defer decref(w, mut t, meth)
+    let base = args_push(w, mut t, 3)?
+    defer args_pop(mut t, base)
+    stv(w, base, typ)
+    stv(w, base + 1, val)
+    stv(w, base + 2, tb)
+    let n: u64 = if tb.bits != 0 { 3 } else if val.bits != 0 { 2 } else { 1 }
+    obj_call(w, mut t, meth, Args { base, n, kw: NULL })?
+}
+
+/// `gen.throw(typ[, val[, tb]])`: raises inside the generator at the
+/// point where it is suspended, or inside the iterator it delegates to.
+pub fn gen_throw(w: World, mut t: Thread, gen: Val, typ: Val, val: Val,
+    tb: Val) -> Val needs { Sys } fails { PyErr } {
+    let g = gen.bits
+    let yf = gen_yield_from(w, g)
+    if yf.bits == 0 {
+        throw_set(w, mut t, typ, val, tb)?
+        return gen_resume_stop(w, mut t, gen, NULL, true)?
+    }
+    incref(w, t, yf)
+    defer decref(w, mut t, yf)
+    let state = gen_state(w, g)
+    gen_set_state(w, g, FS_RUNNING)
+    if is_exc_class(w, typ) && type_is_subtype(w, typ.bits, T_GENERATOR_EXIT)
+        || is_exc_instance(w, typ)
+        && type_is_subtype(w, type_of(w, typ), T_GENERATOR_EXIT) {
+        let closed = close_iter_ok(w, mut t, yf)
+        gen_set_state(w, g, state)
+        if closed { throw_set(w, mut t, typ, val, tb)? }
+        return gen_resume_stop(w, mut t, gen, NULL, true)?
+    }
+    let r = try { throw_into_delegate(w, mut t, g, yf, typ, val, tb)? }
+    catch {
+        PyErr { .. } => NULL
+    }
+    gen_set_state(w, g, state)
+    if r.bits != 0 { return r }
+    gen_resume_stop(w, mut t, gen, NULL, true)?
+}
+
+// @meth T_GENERATOR.throw
+// @meth T_COROUTINE.throw
+pub fn gen_throw_m(w: World, mut t: Thread, gen: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "throw", 1, 3)?
+    gen_throw(w, mut t, gen, arg(w, args, 0), arg_or_null(w, args, 1),
+        arg_or_null(w, args, 2))?
+}
+
+/// A generator dropped while suspended is closed first, so its `finally`
+/// blocks and `with` exits run.
+// @slot T_GENERATOR.tp_finalize
+// @slot T_COROUTINE.tp_finalize
+pub fn gen_finalize(w: World, mut t: Thread, g: u64) needs { Sys } {
+    if gen_state(w, g) != FS_SUSPENDED { return }
+    let saved = err_take(mut t)
+    let r = gen_close(w, mut t, ptr(g)) ?? NULL
+    if r.bits == 0 { err_unraisable(w, mut t, "in generator close") }
+    if saved.bits != 0 {
+        let _ = err_restore(w, mut t, saved)
+    }
+}
+
+// @slot T_GENERATOR.tp_dealloc
+// @slot T_COROUTINE.tp_dealloc
+// @slot T_ASYNC_GEN.tp_dealloc
+pub fn gen_dealloc(w: World, mut t: Thread, g: u64) needs { Sys } {
+    let tp = obj_type(w, g)
+    if ld(w, tp + TP_FINALIZE) != 0 && finalize_survives(w, mut t, g, tp) {
+        return
+    }
+    gc_untrack(w, g)
+    weakrefs_clear(w, mut t, g)
+    gen_drop_frame(w, mut t, g)
+    for off in GEN_NAME..GEN_WORDS { clear_slot(w, mut t, g + off) }
+    obj_free(w, mut t, g)
+}
+
+// @slot T_GENERATOR.tp_traverse
+// @slot T_COROUTINE.tp_traverse
+// @slot T_ASYNC_GEN.tp_traverse
+pub fn gen_traverse(w: World, g: u64, mut out: Vec<u64>) {
+    for off in GEN_FRAME..GEN_WORDS { out.push(ld(w, g + off)) }
+}
+
+// @slot T_GENERATOR.tp_repr
+// @slot T_COROUTINE.tp_repr
+// @slot T_ASYNC_GEN.tp_repr
+pub fn gen_repr(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let kind = type_name(w, obj_type(w, gen.bits))
+    let q = str_text(w, ld(w, gen.bits + GEN_QUALNAME))
+    str_new(w, mut t, "<$kind object $q at ${addr_text(gen.bits)}>")
+}
+
+// @getter T_GENERATOR.__name__
+// @getter T_COROUTINE.__name__
+// @getter T_ASYNC_GEN.__name__
+pub fn gen_get_name(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, gen.bits + GEN_NAME))
+}
+
+// @setter T_GENERATOR.__name__
+// @setter T_COROUTINE.__name__
+// @setter T_ASYNC_GEN.__name__
+pub fn gen_set_name(w: World, mut t: Thread, gen: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 || !has_flag(w, v, TPF_STR) {
+        fail type_error(w, mut t, "__name__ must be set to a string object")
+    }
+    set_slot(w, mut t, gen.bits + GEN_NAME, newref(w, t, v))
+}
+
+// @getter T_GENERATOR.__qualname__
+// @getter T_COROUTINE.__qualname__
+// @getter T_ASYNC_GEN.__qualname__
+pub fn gen_get_qualname(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, gen.bits + GEN_QUALNAME))
+}
+
+// @setter T_GENERATOR.__qualname__
+// @setter T_COROUTINE.__qualname__
+// @setter T_ASYNC_GEN.__qualname__
+pub fn gen_set_qualname(w: World, mut t: Thread, gen: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 || !has_flag(w, v, TPF_STR) {
+        fail type_error(w, mut t,
+            "__qualname__ must be set to a string object")
+    }
+    set_slot(w, mut t, gen.bits + GEN_QUALNAME, newref(w, t, v))
+}
+
+// @getter T_GENERATOR.gi_frame
+// @getter T_COROUTINE.cr_frame
+// @getter T_ASYNC_GEN.ag_frame
+pub fn gen_get_frame(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let f = ldv(w, gen.bits + GEN_FRAME)
+    if f.bits == 0 { NONE } else { newref(w, t, f) }
+}
+
+// @getter T_GENERATOR.gi_code
+// @getter T_COROUTINE.cr_code
+// @getter T_ASYNC_GEN.ag_code
+pub fn gen_get_code(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, gen.bits + GEN_CODE))
+}
+
+// @getter T_GENERATOR.gi_running
+// @getter T_COROUTINE.cr_running
+// @getter T_ASYNC_GEN.ag_running
+pub fn gen_get_running(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(gen_state(w, gen.bits) == FS_RUNNING)
+}
+
+// @getter T_GENERATOR.gi_suspended
+// @getter T_COROUTINE.cr_suspended
+pub fn gen_get_suspended(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(gen_state(w, gen.bits) == FS_SUSPENDED)
+}
+
+// @getter T_GENERATOR.gi_yieldfrom
+// @getter T_COROUTINE.cr_await
+// @getter T_ASYNC_GEN.ag_await
+pub fn gen_get_yieldfrom(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let yf = gen_yield_from(w, gen.bits)
+    if yf.bits == 0 { NONE } else { newref(w, t, yf) }
+}
+
+// @getter T_COROUTINE.cr_origin
+pub fn coro_get_origin(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let o = ldv(w, gen.bits + GEN_ORIGIN)
+    if o.bits == 0 { NONE } else { newref(w, t, o) }
+}
+
+// ---- the iterator `coroutine.__await__()` returns ------------------------
+
+pub const CW_CORO: u64 = 3
+pub const CW_WORDS: u64 = 4
+
+// @slot T_COROUTINE.am_await
+pub fn coro_await(w: World, mut t: Thread, coro: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, T_CORO_WRAPPER, 0)
+    stv(w, a + CW_CORO, newref(w, t, coro))
+    ptr(a)
+}
+
+// @meth0 T_COROUTINE.__await__
+pub fn coro_await_m(w: World, mut t: Thread, coro: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    coro_await(w, mut t, coro)?
+}
+
+// @slot T_CORO_WRAPPER.tp_dealloc
+pub fn coro_wrapper_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + CW_CORO)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_CORO_WRAPPER.tp_traverse
+pub fn coro_wrapper_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + CW_CORO))
+}
+
+// @slot T_CORO_WRAPPER.tp_iter
+pub fn coro_wrapper_iter(w: World, mut t: Thread, cw: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, cw)
+}
+
+// @slot T_CORO_WRAPPER.tp_iternext
+pub fn coro_wrapper_next(w: World, mut t: Thread, cw: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let coro = ldv(w, cw.bits + CW_CORO)
+    let (r, yielded) = gen_resume(w, mut t, coro, NULL, false, false)?
+    if yielded { return r }
+    if r.bits == NONE.bits { return NULL }
+    defer decref(w, mut t, r)
+    fail raise_stop(w, mut t, r)
+}
+
+// @meth1 T_CORO_WRAPPER.send
+pub fn coro_wrapper_send(w: World, mut t: Thread, cw: Val, arg: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    gen_send(w, mut t, ldv(w, cw.bits + CW_CORO), arg)?
+}
+
+// @meth T_CORO_WRAPPER.throw
+pub fn coro_wrapper_throw(w: World, mut t: Thread, cw: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    gen_throw_m(w, mut t, ldv(w, cw.bits + CW_CORO), args)?
+}
+
+// @meth0 T_CORO_WRAPPER.close
+pub fn coro_wrapper_close(w: World, mut t: Thread, cw: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    gen_close(w, mut t, ldv(w, cw.bits + CW_CORO))?
+}

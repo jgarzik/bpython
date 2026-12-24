@@ -153,6 +153,61 @@ A runtime function that can raise declares `fails { PyErr }`. `PyErr`
 carries nothing; the exception object is in `Thread.exc`. Callers
 propagate with `?`.
 
+## Code and frames
+
+A code object keeps the bytecode CPython's compiler produced and a
+predecoded copy: one word per 16-bit code unit, with the opcode in the low
+byte and the argument above it. An `EXTENDED_ARG` prefix is folded into
+the instruction it extends and left behind as a `NOP`. Instruction indexes
+are therefore CPython's, so jump offsets, the exception table, the
+location table and `f_lasti` need no translation. The inline cache units
+that follow some instructions are skipped; they are reserved for inline
+caching.
+
+A frame is a heap object: fixed fields, then the fast locals (arguments,
+locals, cells, free variables), then the value stack. A running frame is
+owned by its thread. A frame that something still refers to when it
+finishes, such as a traceback, keeps its locals.
+
+## The interpreter loop
+
+`eval_frame` runs a frame until it returns or yields. A call from Python
+code to a Python function does not recurse natively: the loop switches to
+the callee's frame and back, so Python recursion is bounded by the
+recursion limit, not the native stack. A native function that calls Python
+(a slot such as `__init__`, or `map`) starts a nested `eval_frame`; the
+frame it starts at is marked as an entry frame, and returning from an
+entry frame returns to the native caller.
+
+The interpreter's registers live in one `Eval` value. Every instruction
+keeps the value stack holding owned references only, so a failure at any
+point can be unwound by releasing stack words.
+
+An instruction that fails returns `PyErr` out of the dispatch function.
+The loop around it then consults the exception table of the current
+frame, as CPython does: with a handler, it trims the stack, pushes the
+exception, and resumes at the handler; without one, it drops the frame and
+repeats in the caller, until an entry frame is dropped and the failure
+propagates to native code. Each frame the exception passes through adds a
+traceback entry, except when an instruction re-raises.
+
+## Exceptions being handled
+
+`Thread.handled` is the exception the innermost running `except` block is
+handling; it becomes the `__context__` of a new exception. A generator has
+its own: resuming a generator pushes the caller's on a per-thread stack
+and installs the generator's, and suspending swaps them back. A bare
+`raise` and `sys.exc_info` look through that stack.
+
+## Generators
+
+A generator, coroutine or async generator owns a suspended frame.
+`RETURN_GENERATOR` hands the running frame to a new generator object,
+which is the result of the call. Sending pushes a value on the frame's
+stack and runs it as an entry frame; a yield suspends the frame and
+returns to the sender. A generator dropped while suspended is closed
+first, so its `finally` blocks run.
+
 ## Strings
 
 A `str` stores code points in 1, 2, or 4 bytes each, the narrowest that

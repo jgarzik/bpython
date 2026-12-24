@@ -1,0 +1,204 @@
+/// Instruction bodies for `yield from`, `await` and the async protocols.
+namespace bpython
+
+/// The value a finished iterator returned: takes it from the
+/// StopIteration in flight, which is cleared, or gives None when the
+/// iterator just ended. Fails for any other exception.
+fn stop_value(w: World, mut t: Thread) -> Val needs { Sys } fails { PyErr } {
+    if t.exc.bits == 0 { return NONE }
+    if !err_is(w, t, T_STOP_ITERATION) { fail PyErr {} }
+    let v = ldv(w, t.exc.bits + EXC_X0)
+    let value = if v.bits == 0 { NONE } else { newref(w, t, v) }
+    err_clear(w, mut t)
+    value
+}
+
+/// Sends `v` to any iterator. Returns its next value and true, or its
+/// return value and false.
+fn send_generic(w: World, mut t: Thread, receiver: Val, v: Val)
+    -> (Val, bool) needs { Sys } fails { PyErr } {
+    let next = ld(w, type_of(w, receiver) + TP_ITERNEXT)
+    let r = try {
+        if v.bits == NONE.bits && next != 0 {
+            call_unary(w, mut t, next, receiver)?
+        } else {
+            call_method1(w, mut t, receiver, S_SEND, v)?
+        }
+    } catch {
+        PyErr { .. } => NULL
+    }
+    if r.bits != 0 { return (r, true) }
+    (stop_value(w, mut t)?, false)
+}
+
+/// SEND: resumes the delegate below the top with the value on top. When
+/// the delegate finishes, its return value replaces the sent value and
+/// control jumps to the END_SEND that follows the loop.
+pub fn op_send(w: World, mut t: Thread, mut ev: Eval, arg: u64)
+    needs { Sys } fails { PyErr } {
+    let v = pop(w, mut ev)
+    defer decref(w, mut t, v)
+    let receiver = peek(w, ev, 1)
+    let (r, yielded) = if is_gen_or_coro(w, receiver) {
+        gen_resume(w, mut t, receiver, v, false, false)?
+    } else {
+        send_generic(w, mut t, receiver, v)?
+    }
+    if !yielded { ev.pc += arg }
+    push(w, mut ev, r)
+}
+
+/// True for a generator whose function was decorated as a coroutine.
+fn is_iterable_coroutine(w: World, v: Val) -> bool {
+    is_exact(w, v, T_GENERATOR)
+        && (ld(w, ld(w, v.bits + GEN_CODE) + CODE_FLAGS)
+            & CO_ITERABLE_COROUTINE) != 0
+}
+
+pub fn op_get_yield_from_iter(w: World, mut t: Thread, mut ev: Eval)
+    needs { Sys } fails { PyErr } {
+    let v = peek(w, ev, 1)
+    if is_exact(w, v, T_COROUTINE) {
+        let flags = ld(w, ld(w, ev.f + F_CODE) + CODE_FLAGS)
+        if (flags & (CO_COROUTINE | CO_ITERABLE_COROUTINE)) == 0 {
+            fail type_error2(w, mut t, "cannot 'yield from' a coroutine ",
+                "object in a non-coroutine generator")
+        }
+        return
+    }
+    if is_exact(w, v, T_GENERATOR) { return }
+    let it = obj_iter(w, mut t, v)?
+    set_top(w, ev, it)
+    decref(w, mut t, v)
+}
+
+/// The iterator `await o` drives: `o` itself for a coroutine, otherwise
+/// what its `__await__` returns.
+pub fn awaitable_iter(w: World, mut t: Thread, o: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if is_exact(w, o, T_COROUTINE) || is_iterable_coroutine(w, o) {
+        return newref(w, t, o)
+    }
+    let getter = ld(w, type_of(w, o) + AM_AWAIT)
+    if getter == 0 {
+        fail type_error2(w, mut t, "object ${tname(w, o)} can't be used in ",
+            "'await' expression")
+    }
+    let res = call_unary(w, mut t, getter, o)?
+    if is_exact(w, res, T_COROUTINE) || is_iterable_coroutine(w, res) {
+        decref(w, mut t, res)
+        fail type_error(w, mut t, "__await__() returned a coroutine")
+    }
+    if !is_iterator(w, res) {
+        let name = tname(w, res)
+        decref(w, mut t, res)
+        fail type_error2(w, mut t, "__await__() returned non-iterator ",
+            "of type '$name'")
+    }
+    res
+}
+
+/// The message for a value `async with` cannot await: `which` is 1 for
+/// the result of `__aenter__` and 2 for that of `__aexit__`.
+fn awaitable_error(w: World, mut t: Thread, v: Val, which: u64)
+    needs { Sys } {
+    if ld(w, type_of(w, v) + AM_AWAIT) != 0 || which == 0 { return }
+    let method = if which == 1 { "__aenter__" } else { "__aexit__" }
+    let _ = type_error3(w, mut t, "'async with' received an object from ",
+        "$method that does not implement __await__: ", tname(w, v))
+}
+
+pub fn op_get_awaitable(w: World, mut t: Thread, mut ev: Eval, arg: u64)
+    needs { Sys } fails { PyErr } {
+    let v = pop(w, mut ev)
+    defer decref(w, mut t, v)
+    let it = try { awaitable_iter(w, mut t, v)? } catch {
+        PyErr { .. } => {
+            awaitable_error(w, mut t, v, arg)
+            fail PyErr {}
+        }
+    }
+    if is_exact(w, it, T_COROUTINE) && gen_yield_from(w, it.bits).bits != 0 {
+        decref(w, mut t, it)
+        fail runtime_error(w, mut t, "coroutine is being awaited already")
+    }
+    push(w, mut ev, it)
+}
+
+pub fn op_get_aiter(w: World, mut t: Thread, mut ev: Eval)
+    needs { Sys } fails { PyErr } {
+    let v = pop(w, mut ev)
+    defer decref(w, mut t, v)
+    let getter = ld(w, type_of(w, v) + AM_AITER)
+    if getter == 0 {
+        fail type_error2(w, mut t, "'async for' requires an object with ",
+            "__aiter__ method, got ${tname(w, v)}")
+    }
+    let it = call_unary(w, mut t, getter, v)?
+    if ld(w, type_of(w, it) + AM_ANEXT) == 0 {
+        let name = tname(w, it)
+        decref(w, mut t, it)
+        fail type_error3(w, mut t, "'async for' received an object from ",
+            "__aiter__ that does not implement __anext__: ", name)
+    }
+    push(w, mut ev, it)
+}
+
+pub fn op_get_anext(w: World, mut t: Thread, mut ev: Eval)
+    needs { Sys } fails { PyErr } {
+    let aiter = peek(w, ev, 1)
+    let getter = ld(w, type_of(w, aiter) + AM_ANEXT)
+    if getter == 0 {
+        fail type_error2(w, mut t, "'async for' requires an iterator with ",
+            "__anext__ method, got ${tname(w, aiter)}")
+    }
+    let next = call_unary(w, mut t, getter, aiter)?
+    if is_exact(w, aiter, T_ASYNC_GEN) {
+        push(w, mut ev, next)
+        return
+    }
+    defer decref(w, mut t, next)
+    let it = try { awaitable_iter(w, mut t, next)? } catch {
+        PyErr { .. } => {
+            let cause = err_take(mut t)
+            let e = type_error3(w, mut t, "'async for' received an invalid ",
+                "object from __anext__: ", tname(w, next))
+            let raised = t.exc
+            exc_set_cause(w, mut t, raised, cause)
+            fail e
+        }
+    }
+    push(w, mut ev, it)
+}
+
+/// END_ASYNC_FOR: ends the loop on StopAsyncIteration and re-raises any
+/// other exception.
+pub fn op_end_async_for(w: World, mut t: Thread, mut ev: Eval)
+    needs { Sys } fails { PyErr } {
+    let exc = pop(w, mut ev)
+    if !type_is_subtype(w, obj_type(w, exc.bits), T_STOP_ASYNC_ITERATION) {
+        ev.quiet = true
+        fail err_restore(w, mut t, exc)
+    }
+    decref(w, mut t, exc)
+    let awaitable = pop(w, mut ev)
+    decref(w, mut t, awaitable)
+}
+
+/// CLEANUP_THROW: after a throw into a delegate, a StopIteration means
+/// the delegate returned; its value becomes the result of the
+/// `yield from`. Anything else is re-raised.
+pub fn op_cleanup_throw(w: World, mut t: Thread, mut ev: Eval)
+    needs { Sys } fails { PyErr } {
+    let exc = pop(w, mut ev)
+    if !type_is_subtype(w, obj_type(w, exc.bits), T_STOP_ITERATION) {
+        ev.quiet = true
+        fail err_restore(w, mut t, exc)
+    }
+    let v = ldv(w, exc.bits + EXC_X0)
+    let value = if v.bits == 0 { NONE } else { newref(w, t, v) }
+    decref(w, mut t, exc)
+    drop_n(w, mut t, mut ev, 2)
+    push(w, mut ev, NONE)
+    push(w, mut ev, value)
+}

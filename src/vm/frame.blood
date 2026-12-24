@@ -1,0 +1,364 @@
+/// Frames: one activation of a code object.
+///
+/// A frame is a heap object holding the fast locals (arguments, locals,
+/// cells and free variables, in `co_localsplusnames` order) followed by
+/// the value stack. A running frame is owned by its thread's frame chain;
+/// a traceback, a generator or `sys._getframe` may keep it alive after it
+/// finishes.
+namespace bpython
+
+/// The caller. A raw address while the frame runs; an owned reference
+/// once the frame has finished and something still refers to it.
+pub const F_BACK: u64 = 3
+pub const F_FUNC: u64 = 4
+pub const F_CODE: u64 = 5
+/// Borrowed from the function, which never changes them.
+pub const F_GLOBALS: u64 = 6
+pub const F_BUILTINS: u64 = 7
+/// The namespace of a class body or module; NULL for an optimized frame.
+pub const F_LOCALS: u64 = 8
+/// The index of the next instruction to run.
+pub const F_PC: u64 = 9
+/// The address of the first free stack word.
+pub const F_SP: u64 = 10
+pub const F_STATE: u64 = 11
+pub const F_FLAGS: u64 = 12
+/// The generator that owns the frame, as a raw address, or 0.
+pub const F_GEN: u64 = 13
+/// The address of the first stack word.
+pub const F_STACK: u64 = 14
+pub const F_LOCALSPLUS: u64 = 15
+
+pub const FS_CREATED: u64 = 0     // a generator's frame before first send
+pub const FS_RUNNING: u64 = 1
+pub const FS_SUSPENDED: u64 = 2
+pub const FS_DONE: u64 = 3
+
+/// A native call into the interpreter started at this frame, so
+/// returning from it returns to native code.
+pub const FF_ENTRY: u64 = 1
+pub const FF_BACK_OWNED: u64 = 2
+
+// @setup
+pub fn frame_setup(w: World) {
+    type_spec(w, T_FRAME, F_LOCALSPLUS, PRE_GC, TPF_VARSIZE)
+}
+
+@inline(always)
+pub fn frame_code(w: World, f: u64) -> u64 { ld(w, f + F_CODE) }
+
+/// A frame for one call of `func`. `locals` is the namespace for a class
+/// body or module, NULL otherwise; the frame takes its own reference.
+pub fn frame_new(w: World, mut t: Thread, func: Val, locals: Val) -> u64
+    needs { Sys } {
+    let code = ld(w, func.bits + FN_CODE)
+    let nlp = ld(w, code + CODE_NLOCALSPLUS)
+    let size = F_LOCALSPLUS + nlp + ld(w, code + CODE_STACKSIZE)
+    let f = alloc_words(w, mut t, PRE_GC, size)
+    obj_init(w, t, f, T_FRAME)
+    stv(w, f + F_FUNC, newref(w, t, func))
+    stv(w, f + F_CODE, newref(w, t, ptr(code)))
+    st(w, f + F_GLOBALS, ld(w, func.bits + FN_GLOBALS))
+    st(w, f + F_BUILTINS, ld(w, func.bits + FN_BUILTINS))
+    stv(w, f + F_LOCALS, newref(w, t, locals))
+    st(w, f + F_STACK, f + F_LOCALSPLUS + nlp)
+    st(w, f + F_SP, f + F_LOCALSPLUS + nlp)
+    f
+}
+
+/// Releases everything a frame's locals and stack refer to.
+fn frame_clear_values(w: World, mut t: Thread, f: u64) needs { Sys } {
+    let sp = ld(w, f + F_SP)
+    st(w, f + F_SP, ld(w, f + F_STACK))
+    let i = f + F_LOCALSPLUS
+    while i < sp {
+        let v = ldv(w, i)
+        st(w, i, 0)
+        decref(w, mut t, v)
+        i += 1
+    }
+}
+
+// @slot T_FRAME.tp_dealloc
+pub fn frame_dealloc(w: World, mut t: Thread, f: u64) needs { Sys } {
+    gc_untrack(w, f)
+    frame_clear_values(w, mut t, f)
+    if (ld(w, f + F_FLAGS) & FF_BACK_OWNED) != 0 {
+        decref(w, mut t, ldv(w, f + F_BACK))
+    }
+    clear_slot(w, mut t, f + F_LOCALS)
+    clear_slot(w, mut t, f + F_CODE)
+    clear_slot(w, mut t, f + F_FUNC)
+    obj_free(w, mut t, f)
+}
+
+// @slot T_FRAME.tp_traverse
+pub fn frame_traverse(w: World, f: u64, mut out: Vec<u64>) {
+    if (ld(w, f + F_FLAGS) & FF_BACK_OWNED) != 0 {
+        out.push(ld(w, f + F_BACK))
+    }
+    out.push(ld(w, f + F_FUNC))
+    out.push(ld(w, f + F_CODE))
+    out.push(ld(w, f + F_LOCALS))
+    // A running frame's stack pointer lives in the interpreter loop, so
+    // only its locals are visited; unvisited references merely keep
+    // their targets alive.
+    let running = ld(w, f + F_STATE) == FS_RUNNING
+    let end = if running { ld(w, f + F_STACK) } else { ld(w, f + F_SP) }
+    let i = f + F_LOCALSPLUS
+    while i < end {
+        out.push(ld(w, i))
+        i += 1
+    }
+}
+
+// @slot T_FRAME.tp_clear
+pub fn frame_tp_clear(w: World, mut t: Thread, f: u64) needs { Sys } {
+    if ld(w, f + F_STATE) == FS_RUNNING { return }
+    frame_clear_values(w, mut t, f)
+    clear_slot(w, mut t, f + F_LOCALS)
+}
+
+/// Ends a frame that has returned or been unwound, dropping the running
+/// thread's reference. When something else still refers to the frame, it
+/// keeps its locals and gains a reference to its caller, so `f_back`
+/// stays valid.
+pub fn frame_finish(w: World, mut t: Thread, f: u64) needs { Sys } {
+    st(w, f + F_STATE, FS_DONE)
+    if refcount(w, f) > 1 {
+        let back = ldv(w, f + F_BACK)
+        if back.bits != 0 {
+            incref(w, t, back)
+            st(w, f + F_FLAGS, ld(w, f + F_FLAGS) | FF_BACK_OWNED)
+        }
+        gc_track(w, f)
+    } else {
+        st(w, f + F_BACK, 0)
+    }
+    decref(w, mut t, ptr(f))
+}
+
+// ---- argument binding ----------------------------------------------------
+
+fn fn_qualname(w: World, func: Val) -> str {
+    str_text(w, ld(w, func.bits + FN_QUALNAME))
+}
+
+fn local_name(w: World, code: u64, i: u64) -> Val {
+    tuple_get(w, ld(w, code + CODE_LPNAMES), i)
+}
+
+/// "'a'", "'a' and 'b'", or "'a', 'b', and 'c'".
+fn name_list(names: [str]) -> str {
+    let n = names.len()
+    if n == 1 { return "'${names[0]}'" }
+    if n == 2 { return "'${names[0]}' and '${names[1]}'" }
+    let out = "'${names[0]}'"
+    for i in 1..n - 1 { out = "$out, '${names[i]}'" }
+    "$out, and '${names[n - 1]}'"
+}
+
+fn missing_arguments(w: World, mut t: Thread, func: Val, f: u64, from: u64,
+    to: u64, kind: str) -> PyErr needs { Sys } {
+    let code = ld(w, func.bits + FN_CODE)
+    let names: Vec<str> = []
+    for i in from..to {
+        if ld(w, f + F_LOCALSPLUS + i) == 0 {
+            names.push(str_text(w, local_name(w, code, i).bits))
+        }
+    }
+    let n = names.len()
+    let s = if n == 1 { "" } else { "s" }
+    type_error2(w, mut t, "${fn_qualname(w, func)}() missing $n required ",
+        "$kind argument$s: ${name_list(names)}")
+}
+
+fn too_many_positional(w: World, mut t: Thread, func: Val, f: u64,
+    given: u64) -> PyErr needs { Sys } {
+    let code = ld(w, func.bits + FN_CODE)
+    let argcount = ld(w, code + CODE_ARGCOUNT)
+    let kwonly = ld(w, code + CODE_KWONLY)
+    let defaults = ld(w, func.bits + FN_DEFAULTS)
+    let defcount = if defaults == 0 { 0 } else { tuple_len(w, defaults) }
+
+    let kwonly_given: u64 = 0
+    for i in argcount..argcount + kwonly {
+        if ld(w, f + F_LOCALSPLUS + i) != 0 { kwonly_given += 1 }
+    }
+    let sig = if defcount != 0 {
+        "from ${argcount - defcount} to $argcount"
+    } else {
+        "$argcount"
+    }
+    let plural = if defcount != 0 || argcount != 1 { "s" } else { "" }
+    let extra = if kwonly_given == 0 { "" } else {
+        let ps = if given != 1 { "s" } else { "" }
+        let ks = if kwonly_given != 1 { "s" } else { "" }
+        " positional argument$ps (and $kwonly_given keyword-only argument$ks)"
+    }
+    let verb = if given == 1 && kwonly_given == 0 { "was" } else { "were" }
+    type_error3(w, mut t, "${fn_qualname(w, func)}() takes $sig positional ",
+        "argument$plural but $given$extra ", "$verb given")
+}
+
+/// The error for keywords that name positional-only parameters, or no
+/// error when none does.
+fn posonly_as_keyword(w: World, mut t: Thread, func: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    let code = ld(w, func.bits + FN_CODE)
+    let hits = ""
+    for k in 0..ld(w, code + CODE_POSONLY) {
+        let name = local_name(w, code, k)
+        for j in 0..args_nkw(w, args) {
+            let kw = tuple_get(w, args.kw.bits, j)
+            if kw.bits == name.bits || str_eq(w, kw.bits, name.bits) {
+                let text = str_text(w, name.bits)
+                hits = if hits.len() == 0 { text } else { "$hits, $text" }
+            }
+        }
+    }
+    if hits.len() == 0 { return }
+    fail type_error3(w, mut t, "${fn_qualname(w, func)}() got some ",
+        "positional-only arguments passed as keyword arguments: ",
+        "'$hits'")
+}
+
+/// The parameter a keyword names, or `total` when it names none.
+fn find_param(w: World, code: u64, kw: Val, total: u64) -> u64 {
+    let names = ld(w, code + CODE_LPNAMES)
+    let first = ld(w, code + CODE_POSONLY)
+    for j in first..total {
+        if tuple_get(w, names, j).bits == kw.bits { return j }
+    }
+    for j in first..total {
+        if str_eq(w, tuple_get(w, names, j).bits, kw.bits) { return j }
+    }
+    total
+}
+
+fn bind_keywords(w: World, mut t: Thread, func: Val, f: u64, args: Args,
+    kwdict: Val) needs { Sys } fails { PyErr } {
+    let code = ld(w, func.bits + FN_CODE)
+    let total = ld(w, code + CODE_ARGCOUNT) + ld(w, code + CODE_KWONLY)
+    for i in 0..args_nkw(w, args) {
+        let kw = tuple_get(w, args.kw.bits, i)
+        let value = ldv(w, args.base + args.n + i)
+        if !has_flag(w, kw, TPF_STR) {
+            fail type_error(w, mut t,
+                "${fn_qualname(w, func)}() keywords must be strings")
+        }
+        let j = find_param(w, code, kw, total)
+        if j < total {
+            if ld(w, f + F_LOCALSPLUS + j) != 0 {
+                fail type_error2(w, mut t, "${fn_qualname(w, func)}() got ",
+                    "multiple values for argument '${str_text(w, kw.bits)}'")
+            }
+            stv(w, f + F_LOCALSPLUS + j, newref(w, t, value))
+            continue
+        }
+        if kwdict.bits == 0 {
+            posonly_as_keyword(w, mut t, func, args)?
+            fail type_error2(w, mut t, "${fn_qualname(w, func)}() got an ",
+                "unexpected keyword argument '${str_text(w, kw.bits)}'")
+        }
+        dict_set(w, mut t, kwdict.bits, kw, value)?
+    }
+}
+
+fn bind_defaults(w: World, mut t: Thread, func: Val, f: u64, given: u64)
+    needs { Sys } fails { PyErr } {
+    let code = ld(w, func.bits + FN_CODE)
+    let argcount = ld(w, code + CODE_ARGCOUNT)
+    if given >= argcount { return }
+    let defaults = ld(w, func.bits + FN_DEFAULTS)
+    let defcount = if defaults == 0 { 0 } else { tuple_len(w, defaults) }
+    let required = argcount - defcount
+    for i in given..required {
+        if ld(w, f + F_LOCALSPLUS + i) == 0 {
+            fail missing_arguments(w, mut t, func, f, 0, required,
+                "positional")
+        }
+    }
+    let first = if given > required { given - required } else { 0 }
+    for i in first..defcount {
+        let slot = f + F_LOCALSPLUS + required + i
+        if ld(w, slot) == 0 {
+            stv(w, slot, newref(w, t, tuple_get(w, defaults, i)))
+        }
+    }
+}
+
+fn bind_kwdefaults(w: World, mut t: Thread, func: Val, f: u64)
+    needs { Sys } fails { PyErr } {
+    let code = ld(w, func.bits + FN_CODE)
+    let argcount = ld(w, code + CODE_ARGCOUNT)
+    let total = argcount + ld(w, code + CODE_KWONLY)
+    let kwdefs = ld(w, func.bits + FN_KWDEFAULTS)
+    let missing = false
+    for i in argcount..total {
+        let slot = f + F_LOCALSPLUS + i
+        if ld(w, slot) != 0 { continue }
+        let d = if kwdefs == 0 { NULL } else {
+            dict_get(w, mut t, kwdefs, local_name(w, code, i))?
+        }
+        if d.bits == 0 { missing = true } else { stv(w, slot, d) }
+    }
+    if missing {
+        fail missing_arguments(w, mut t, func, f, argcount, total,
+            "keyword-only")
+    }
+}
+
+/// Binds a call's arguments to the parameters of a new frame, as
+/// CPython's `initialize_locals` does, with the same error messages.
+pub fn frame_bind(w: World, mut t: Thread, f: u64, func: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    let code = ld(w, func.bits + FN_CODE)
+    let flags = ld(w, code + CODE_FLAGS)
+    let argcount = ld(w, code + CODE_ARGCOUNT)
+    let total = argcount + ld(w, code + CODE_KWONLY)
+    let n = args.n
+    let npos = if n < argcount { n } else { argcount }
+    for i in 0..npos {
+        stv(w, f + F_LOCALSPLUS + i, newref(w, t, ldv(w, args.base + i)))
+    }
+
+    let next = total
+    if (flags & CO_VARARGS) != 0 {
+        let rest = tuple_from_words(w, mut t, args.base + npos, n - npos)
+        stv(w, f + F_LOCALSPLUS + next, rest)
+        next += 1
+    }
+    let kwdict = if (flags & CO_VARKEYWORDS) != 0 {
+        let d = dict_new(w, mut t)
+        stv(w, f + F_LOCALSPLUS + next, d)
+        d
+    } else {
+        NULL
+    }
+
+    if args.kw.bits != 0 { bind_keywords(w, mut t, func, f, args, kwdict)? }
+    if n > argcount && (flags & CO_VARARGS) == 0 {
+        fail too_many_positional(w, mut t, func, f, n)
+    }
+    bind_defaults(w, mut t, func, f, n)?
+    if total > argcount { bind_kwdefaults(w, mut t, func, f)? }
+}
+
+/// A frame ready to run `func` with `args`. The frame is not yet linked
+/// into the thread's chain.
+pub fn frame_for_call(w: World, mut t: Thread, func: Val, args: Args) -> u64
+    needs { Sys } fails { PyErr } {
+    let f = frame_new(w, mut t, func, NULL)
+    let nlp = ld(w, ld(w, f + F_CODE) + CODE_NLOCALSPLUS)
+    // The binder leaves owned values in the locals, so a failed bind
+    // releases them through the frame.
+    st(w, f + F_SP, f + F_LOCALSPLUS + nlp)
+    try { frame_bind(w, mut t, f, func, args)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, ptr(f))
+            fail PyErr {}
+        }
+    }
+    f
+}

@@ -1,0 +1,335 @@
+/// Instruction bodies for calls, function creation and imports.
+namespace bpython
+
+/// Replaces a bound method in the callable slot by its function, with its
+/// instance in the slot above, the form CALL uses for a method call.
+fn unpack_bound_method(w: World, mut t: Thread, slot: u64) needs { Sys } {
+    let m = ldv(w, slot + 1)
+    stv(w, slot, newref(w, t, ldv(w, m.bits + M_FUNC)))
+    stv(w, slot + 1, newref(w, t, ldv(w, m.bits + M_SELF)))
+    decref(w, mut t, m)
+}
+
+/// CALL: the stack holds a method-or-NULL word, the callable or the
+/// instance, then `argc` arguments, the last of which are the values for
+/// the pending keyword names.
+pub fn op_call(w: World, mut t: Thread, mut ev: Eval, argc: u64)
+    needs { Sys } fails { PyErr } {
+    let kw = ev.kwnames
+    ev.kwnames = NULL
+    let slot = ev.sp - argc - 2
+    if ld(w, slot) == 0 && is_exact(w, ldv(w, slot + 1), T_METHOD) {
+        unpack_bound_method(w, mut t, slot)
+    }
+    let is_meth = ld(w, slot) != 0
+    let callable = if is_meth { ldv(w, slot) } else { ldv(w, slot + 1) }
+    let base = if is_meth { slot + 1 } else { slot + 2 }
+    let total = if is_meth { argc + 1 } else { argc }
+    let nkw = if kw.bits == 0 { 0 } else { tuple_len(w, kw.bits) }
+    let args = Args { base, n: total - nkw, kw }
+
+    if is_exact(w, callable, T_FUNCTION) {
+        let f = frame_for_call(w, mut t, callable, args)?
+        drop_n(w, mut t, mut ev, argc + 2)
+        enter_call(w, mut t, mut ev, f)?
+        return
+    }
+    let r = obj_call(w, mut t, callable, args)?
+    drop_n(w, mut t, mut ev, argc + 2)
+    push(w, mut ev, r)
+    eval_breaker(w, mut t)?
+}
+
+/// The text CPython uses to name a callable in an argument error:
+/// its qualified name with the module in front unless that is builtins.
+pub fn function_str(w: World, mut t: Thread, f: Val) -> str
+    needs { Sys } fails { PyErr } {
+    let q = lookup_attr_id(w, mut t, f, SD_QUALNAME)?
+    if q.bits == 0 || !has_flag(w, q, TPF_STR) {
+        decref(w, mut t, q)
+        let s = obj_str(w, mut t, f)?
+        defer decref(w, mut t, s)
+        return str_text(w, s.bits)
+    }
+    defer decref(w, mut t, q)
+    let m = lookup_attr_id(w, mut t, f, SD_MODULE)?
+    defer decref(w, mut t, m)
+    let name = str_text(w, q.bits)
+    if m.bits != 0 && has_flag(w, m, TPF_STR)
+        && !str_is(w, m.bits, "builtins") {
+        return "${str_text(w, m.bits)}.$name()"
+    }
+    "$name()"
+}
+
+/// Adds the entries of a mapping to a dict of keyword arguments, failing
+/// on a key that is already there.
+fn kwargs_merge(w: World, mut t: Thread, d: u64, update: Val)
+    needs { Sys } fails { PyErr } {
+    let keys = call_method0(w, mut t, update, S_KEYS)?
+    defer decref(w, mut t, keys)
+    let it = obj_iter(w, mut t, keys)?
+    defer decref(w, mut t, it)
+    loop {
+        let k = iter_next(w, mut t, it)?
+        if k.bits == 0 { return }
+        defer decref(w, mut t, k)
+        if dict_contains(w, mut t, d, k)? { fail key_error(w, mut t, k) }
+        let v = obj_getitem(w, mut t, update, k)?
+        defer decref(w, mut t, v)
+        dict_set(w, mut t, d, k, v)?
+    }
+}
+
+/// Rewrites the error of a failed `**` merge into the TypeError CPython
+/// reports for the call.
+fn kwargs_error(w: World, mut t: Thread, func: Val, update: Val) -> PyErr
+    needs { Sys } {
+    let exc = t.exc
+    if err_is(w, t, T_ATTRIBUTE_ERROR) {
+        let name = function_str(w, mut t, func) ?? "function"
+        return type_error2(w, mut t, "$name argument after ** must be a ",
+            "mapping, not ${tname(w, update)}")
+    }
+    if err_is(w, t, T_KEY_ERROR) {
+        let args = ld(w, exc.bits + EXC_ARGS)
+        if tuple_len(w, args) == 1
+            && has_flag(w, tuple_get(w, args, 0), TPF_STR) {
+            let key = str_text(w, tuple_get(w, args, 0).bits)
+            let name = function_str(w, mut t, func) ?? "function"
+            return type_error2(w, mut t, "$name got multiple values for ",
+                "keyword argument '$key'")
+        }
+    }
+    PyErr {}
+}
+
+pub fn op_dict_merge(w: World, mut t: Thread, mut ev: Eval, arg: u64)
+    needs { Sys } fails { PyErr } {
+    let update = pop(w, mut ev)
+    defer decref(w, mut t, update)
+    let d = peek(w, ev, arg).bits
+    let func = peek(w, ev, arg + 2)
+    try { kwargs_merge(w, mut t, d, update)? } catch {
+        PyErr { .. } => { fail kwargs_error(w, mut t, func, update) }
+    }
+}
+
+/// The positional arguments of a `f(*args)` call as a tuple.
+fn star_args(w: World, mut t: Thread, func: Val, callargs: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if is_exact(w, callargs, T_TUPLE) { return newref(w, t, callargs) }
+    let tp = type_of(w, callargs)
+    if ld(w, tp + TP_ITER) == 0 && ld(w, tp + SQ_ITEM) == 0 {
+        let name = function_str(w, mut t, func)?
+        fail type_error2(w, mut t, "$name argument after * must be an ",
+            "iterable, not ${type_name(w, tp)}")
+    }
+    seq_to_tuple(w, mut t, callargs)?
+}
+
+pub fn op_call_ex(w: World, mut t: Thread, mut ev: Eval, arg: u64)
+    needs { Sys } fails { PyErr } {
+    let kwargs = if (arg & 1) != 0 { pop(w, mut ev) } else { NULL }
+    let callargs = pop(w, mut ev)
+    let func = pop(w, mut ev)
+    let _ = pop(w, mut ev)
+    defer decref(w, mut t, kwargs)
+    defer decref(w, mut t, callargs)
+    defer decref(w, mut t, func)
+    let pos = star_args(w, mut t, func, callargs)?
+    defer decref(w, mut t, pos)
+    let r = call_tuple_dict(w, mut t, func, pos, kwargs)?
+    push(w, mut ev, r)
+    eval_breaker(w, mut t)?
+}
+
+pub fn op_make_function(w: World, mut t: Thread, mut ev: Eval, arg: u64)
+    needs { Sys } {
+    let code = pop(w, mut ev)
+    let func = func_new(w, mut t, code, ldv(w, ev.f + F_GLOBALS))
+    decref(w, mut t, code)
+    if (arg & 8) != 0 { stv(w, func.bits + FN_CLOSURE, pop(w, mut ev)) }
+    if (arg & 4) != 0 { stv(w, func.bits + FN_ANNOTATIONS, pop(w, mut ev)) }
+    if (arg & 2) != 0 { stv(w, func.bits + FN_KWDEFAULTS, pop(w, mut ev)) }
+    if (arg & 1) != 0 { stv(w, func.bits + FN_DEFAULTS, pop(w, mut ev)) }
+    push(w, mut ev, func)
+}
+
+pub fn op_load_build_class(w: World, mut t: Thread, mut ev: Eval)
+    needs { Sys } fails { PyErr } {
+    let b = ldv(w, ev.f + F_BUILTINS)
+    let name = nm(w, SD_BUILD_CLASS)
+    let v = if is_exact(w, b, T_DICT) {
+        dict_get_str(w, t, b.bits, name)
+    } else {
+        obj_getitem(w, mut t, b, name) ?? NULL
+    }
+    if v.bits == 0 {
+        fail raise_msg(w, mut t, T_NAME_ERROR, "__build_class__ not found")
+    }
+    push(w, mut ev, v)
+}
+
+// ---- intrinsics ------------------------------------------------------------
+
+/// Turns a StopIteration that escaped a generator body into the
+/// RuntimeError PEP 479 requires; other exceptions pass through.
+fn stopiteration_error(w: World, mut t: Thread, ev: Eval, exc: Val) -> Val
+    needs { Sys } {
+    let flags = ld(w, ld(w, ev.f + F_CODE) + CODE_FLAGS)
+    let tp = obj_type(w, exc.bits)
+    let msg = if type_is_subtype(w, tp, T_STOP_ITERATION) {
+        if (flags & CO_ASYNC_GENERATOR) != 0 {
+            "async generator raised StopIteration"
+        } else if (flags & CO_COROUTINE) != 0 {
+            "coroutine raised StopIteration"
+        } else {
+            "generator raised StopIteration"
+        }
+    } else if (flags & CO_ASYNC_GENERATOR) != 0
+        && type_is_subtype(w, tp, T_STOP_ASYNC_ITERATION) {
+        "async generator raised StopAsyncIteration"
+    } else {
+        return newref(w, t, exc)
+    }
+    let text = str_new(w, mut t, msg)
+    let args = tuple1(w, mut t, text)
+    let e = exc_new(w, mut t, T_RUNTIME_ERROR, args)
+    decref(w, mut t, text)
+    stv(w, e.bits + EXC_CAUSE, newref(w, t, exc))
+    stv(w, e.bits + EXC_CONTEXT, newref(w, t, exc))
+    st(w, e.bits + EXC_SUPPRESS, 1)
+    e
+}
+
+fn intrinsic_1(w: World, mut t: Thread, ev: Eval, which: u64, v: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    match which {
+        INTRINSIC_PRINT => {
+            display_hook(w, mut t, v)?
+            NONE
+        },
+        INTRINSIC_IMPORT_STAR => {
+            import_star(w, mut t, ev.f, v)?
+            NONE
+        },
+        INTRINSIC_STOPITERATION_ERROR => stopiteration_error(w, mut t, ev, v),
+        INTRINSIC_ASYNC_GEN_WRAP => async_gen_wrap(w, mut t, v),
+        INTRINSIC_UNARY_POSITIVE =>
+            number_unary(w, mut t, v, NB_POS, "unary +")?,
+        INTRINSIC_LIST_TO_TUPLE => list_to_tuple(w, mut t, v.bits),
+        INTRINSIC_TYPEVAR => typing_intrinsic(w, mut t, which, v, NULL)?,
+        INTRINSIC_PARAMSPEC => typing_intrinsic(w, mut t, which, v, NULL)?,
+        INTRINSIC_TYPEVARTUPLE =>
+            typing_intrinsic(w, mut t, which, v, NULL)?,
+        INTRINSIC_SUBSCRIPT_GENERIC =>
+            typing_intrinsic(w, mut t, which, v, NULL)?,
+        INTRINSIC_TYPEALIAS => typing_intrinsic(w, mut t, which, v, NULL)?,
+        _ => { fail system_error(w, mut t, "invalid intrinsic function") },
+    }
+}
+
+pub fn op_intrinsic_1(w: World, mut t: Thread, mut ev: Eval, which: u64)
+    needs { Sys } fails { PyErr } {
+    let v = pop(w, mut ev)
+    defer decref(w, mut t, v)
+    let r = intrinsic_1(w, mut t, ev, which, v)?
+    push(w, mut ev, r)
+}
+
+fn intrinsic_2(w: World, mut t: Thread, which: u64, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    match which {
+        INTRINSIC_PREP_RERAISE_STAR => prep_reraise_star(w, mut t, a, b)?,
+        INTRINSIC_TYPEVAR_WITH_BOUND =>
+            typing_intrinsic(w, mut t, 100 + which, a, b)?,
+        INTRINSIC_TYPEVAR_WITH_CONSTRAINTS =>
+            typing_intrinsic(w, mut t, 100 + which, a, b)?,
+        INTRINSIC_SET_FUNCTION_TYPE_PARAMS => {
+            set_slot(w, mut t, a.bits + FN_TYPEPARAMS, newref(w, t, b))
+            newref(w, t, a)
+        },
+        _ => { fail system_error(w, mut t, "invalid intrinsic function") },
+    }
+}
+
+pub fn op_intrinsic_2(w: World, mut t: Thread, mut ev: Eval, which: u64)
+    needs { Sys } fails { PyErr } {
+    let b = pop(w, mut ev)
+    let a = pop(w, mut ev)
+    defer decref(w, mut t, b)
+    defer decref(w, mut t, a)
+    let r = intrinsic_2(w, mut t, which, a, b)?
+    push(w, mut ev, r)
+}
+
+// ---- imports ---------------------------------------------------------------
+
+/// IMPORT_NAME: calls the `__import__` found in builtins, as CPython does,
+/// so a program that replaces it is honored.
+pub fn op_import_name(w: World, mut t: Thread, mut ev: Eval, arg: u64)
+    needs { Sys } fails { PyErr } {
+    let fromlist = pop(w, mut ev)
+    let level = pop(w, mut ev)
+    defer decref(w, mut t, fromlist)
+    defer decref(w, mut t, level)
+    let b = ldv(w, ev.f + F_BUILTINS)
+    let imp = ns_get(w, mut t, b, nm(w, SD_IMPORT))?
+    if imp.bits == 0 {
+        fail raise_msg(w, mut t, T_IMPORT_ERROR, "__import__ not found")
+    }
+    defer decref(w, mut t, imp)
+    let locals = ldv(w, ev.f + F_LOCALS)
+    let base = args_push(w, mut t, 5)?
+    defer args_pop(mut t, base)
+    stv(w, base, name_at(w, ev, arg))
+    stv(w, base + 1, ldv(w, ev.f + F_GLOBALS))
+    stv(w, base + 2, if locals.bits == 0 { NONE } else { locals })
+    stv(w, base + 3, fromlist)
+    stv(w, base + 4, level)
+    let m = obj_call(w, mut t, imp, Args { base, n: 5, kw: NULL })?
+    push(w, mut ev, m)
+}
+
+/// The text of a str attribute, or `fallback` when it is missing or not
+/// a str. Never fails.
+fn attr_text(w: World, mut t: Thread, v: Val, name: u64, fallback: str)
+    -> str needs { Sys } {
+    let a = lookup_attr_id(w, mut t, v, name) ?? NULL
+    if t.exc.bits != 0 { err_clear(w, mut t) }
+    if a.bits == 0 { return "$fallback" }
+    defer decref(w, mut t, a)
+    if has_flag(w, a, TPF_STR) { str_text(w, a.bits) } else { "$fallback" }
+}
+
+/// The submodule `pkg.name` from sys.modules, for a package whose
+/// attribute is not set yet during a circular import. NULL when absent.
+fn import_from_modules(w: World, mut t: Thread, from: Val, name: Val)
+    -> Val needs { Sys } {
+    let pkg = attr_text(w, mut t, from, SD_NAME, "")
+    if pkg.len() == 0 { return NULL }
+    let full = str_new(w, mut t, "$pkg.${str_text(w, name.bits)}")
+    defer decref(w, mut t, full)
+    let found = dict_get(w, mut t, ld(w, G_SYS_MODULES), full) ?? NULL
+    if t.exc.bits != 0 { err_clear(w, mut t) }
+    found
+}
+
+pub fn op_import_from(w: World, mut t: Thread, mut ev: Eval, arg: u64)
+    needs { Sys } fails { PyErr } {
+    let from = peek(w, ev, 1)
+    let name = name_at(w, ev, arg)
+    let v = obj_lookup_attr(w, mut t, from, name)?
+    if v.bits == 0 { v = import_from_modules(w, mut t, from, name) }
+    if v.bits != 0 {
+        push(w, mut ev, v)
+        return
+    }
+    let mod_name = attr_text(w, mut t, from, SD_NAME, "<unknown module name>")
+    let path = attr_text(w, mut t, from, SD_FILE, "")
+    let place = if path.len() == 0 { "unknown location" } else { path }
+    let n = str_text(w, name.bits)
+    fail raise_msg2(w, mut t, T_IMPORT_ERROR,
+        "cannot import name '$n' from '$mod_name' ", "($place)")
+}

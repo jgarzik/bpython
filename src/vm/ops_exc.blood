@@ -1,0 +1,149 @@
+/// Instruction bodies for raising and handling exceptions and for `with`.
+namespace bpython
+
+/// The exception a `raise` statement names: the instance itself, or a
+/// new instance when it names a class.
+fn raise_instance(w: World, mut t: Thread, exc: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if is_exc_instance(w, exc) { return newref(w, t, exc) }
+    if !is_exc_class(w, exc) {
+        fail type_error(w, mut t,
+            "exceptions must derive from BaseException")
+    }
+    let value = call0(w, mut t, exc)?
+    if is_exc_instance(w, value) { return value }
+    defer decref(w, mut t, value)
+    let cls = repr_text(w, mut t, exc)?
+    let got = repr_text(w, mut t, ptr(type_of(w, value)))?
+    fail type_error2(w, mut t, "calling $cls should have returned an ",
+        "instance of BaseException, not $got")
+}
+
+/// The object a `raise ... from cause` stores: NULL for None.
+fn raise_cause(w: World, mut t: Thread, cause: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if cause.bits == NONE.bits { return NULL }
+    if is_exc_instance(w, cause) { return newref(w, t, cause) }
+    if is_exc_class(w, cause) { return call0(w, mut t, cause)? }
+    fail type_error(w, mut t,
+        "exception causes must derive from BaseException")
+}
+
+pub fn op_raise(w: World, mut t: Thread, mut ev: Eval, argc: u64)
+    needs { Sys } fails { PyErr } {
+    if argc == 0 {
+        let exc = handled_top(t)
+        if exc.bits == 0 {
+            fail runtime_error(w, mut t, "No active exception to reraise")
+        }
+        ev.quiet = true
+        fail err_restore(w, mut t, newref(w, t, exc))
+    }
+    let cause = if argc == 2 { pop(w, mut ev) } else { NULL }
+    let exc = pop(w, mut ev)
+    defer decref(w, mut t, cause)
+    defer decref(w, mut t, exc)
+    let value = raise_instance(w, mut t, exc)?
+    if cause.bits != 0 {
+        let c = try { raise_cause(w, mut t, cause)? } catch {
+            PyErr { .. } => {
+                decref(w, mut t, value)
+                fail PyErr {}
+            }
+        }
+        exc_set_cause(w, mut t, value, c)
+    }
+    fail raise_obj(w, mut t, value)
+}
+
+pub fn op_reraise(w: World, mut t: Thread, mut ev: Eval, arg: u64)
+    needs { Sys } fails { PyErr } {
+    let exc = pop(w, mut ev)
+    if arg != 0 {
+        let lasti = peek(w, ev, arg)
+        if !lasti.is_int() {
+            decref(w, mut t, exc)
+            fail system_error(w, mut t, "lasti is not an int")
+        }
+        ev.relasti = lasti.int().to_u64() + 1
+    }
+    ev.quiet = true
+    fail err_restore(w, mut t, exc)
+}
+
+const CANNOT_CATCH: str =
+    "catching classes that do not inherit from BaseException is not allowed"
+
+fn check_except_type(w: World, mut t: Thread, pattern: Val)
+    needs { Sys } fails { PyErr } {
+    if is_exact(w, pattern, T_TUPLE) {
+        for i in 0..tuple_len(w, pattern.bits) {
+            if !is_exc_class(w, tuple_get(w, pattern.bits, i)) {
+                fail type_error(w, mut t, CANNOT_CATCH)
+            }
+        }
+        return
+    }
+    if !is_exc_class(w, pattern) { fail type_error(w, mut t, CANNOT_CATCH) }
+}
+
+pub fn op_check_exc_match(w: World, mut t: Thread, mut ev: Eval)
+    needs { Sys } fails { PyErr } {
+    let pattern = pop(w, mut ev)
+    defer decref(w, mut t, pattern)
+    check_except_type(w, mut t, pattern)?
+    let exc = peek(w, ev, 1)
+    let hit = exc_class_matches(w, obj_type(w, exc.bits), pattern)
+    push(w, mut ev, bool_val(hit))
+}
+
+/// Pops the context manager; pushes its bound exit method and the result
+/// of calling its enter method. `enter` and `exit` name the two methods.
+fn before_with(w: World, mut t: Thread, mut ev: Eval, enter: u64, exit: u64,
+    protocol: str) needs { Sys } fails { PyErr } {
+    let mgr = pop(w, mut ev)
+    defer decref(w, mut t, mgr)
+    let en = lookup_special(w, mut t, mgr, enter)?
+    if en.bits == 0 {
+        fail type_error2(w, mut t, "'${tname(w, mgr)}' object does not ",
+            "support the $protocol protocol")
+    }
+    defer decref(w, mut t, en)
+    let ex = lookup_special(w, mut t, mgr, exit)?
+    if ex.bits == 0 {
+        let missed = str_text(w, nm(w, exit).bits)
+        fail type_error3(w, mut t, "'${tname(w, mgr)}' object does not ",
+            "support the $protocol protocol ", "(missed $missed method)")
+    }
+    let res = try { call0(w, mut t, en)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, ex)
+            fail PyErr {}
+        }
+    }
+    push(w, mut ev, ex)
+    push(w, mut ev, res)
+}
+
+pub fn op_before_with(w: World, mut t: Thread, mut ev: Eval)
+    needs { Sys } fails { PyErr } {
+    before_with(w, mut t, mut ev, SD_ENTER, SD_EXIT, "context manager")?
+}
+
+pub fn op_before_async_with(w: World, mut t: Thread, mut ev: Eval)
+    needs { Sys } fails { PyErr } {
+    before_with(w, mut t, mut ev, SD_AENTER, SD_AEXIT,
+        "asynchronous context manager")?
+}
+
+/// Calls the exit method four words down with the exception on top, as
+/// `exit(type, value, traceback)`, and pushes what it returns.
+pub fn op_with_except_start(w: World, mut t: Thread, mut ev: Eval)
+    needs { Sys } fails { PyErr } {
+    let exit = peek(w, ev, 4)
+    let val = peek(w, ev, 1)
+    let tb = ldv(w, val.bits + EXC_TB)
+    let res = call3(w, mut t, exit, ptr(obj_type(w, val.bits)), val,
+        if tb.bits == 0 { NONE } else { tb })?
+    push(w, mut ev, res)
+}
