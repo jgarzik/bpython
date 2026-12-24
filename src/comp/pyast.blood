@@ -1,0 +1,2727 @@
+/// Native `_ast` module and bidirectional `AstArena` <-> Python `_ast`
+/// bridge matching CPython 3.12 (`Python/Python-ast.c`).
+namespace bpython
+
+/// Compile flags exposed by `_ast` and `ast`.
+pub const PYCF_ONLY_AST: i64 = 1024
+pub const PYCF_TYPE_COMMENTS: i64 = 4096
+pub const PYCF_ALLOW_TOP_LEVEL_AWAIT: i64 = 8192
+
+/// Maximum AST traversal depth to prevent native stack overflow on cyclic
+/// Python AST graphs (matching CPython's C recursion guard).
+const PYAST_MAX_DEPTH: u64 = 250
+
+fn pyast_enter(w: World, mut t: Thread, what: str)
+    needs { Sys } fails { PyErr } {
+    if t.native_depth >= PYAST_MAX_DEPTH {
+        fail recursion_error(w, mut t, what)
+    }
+    t.native_depth += 1
+}
+
+/// Slots in `PyAstOut.singles` for shared operator/context instances.
+const PYAST_S_LOAD: u64 = 0
+const PYAST_S_STORE: u64 = 1
+const PYAST_S_DEL: u64 = 2
+const PYAST_S_AND: u64 = 3
+const PYAST_S_OR: u64 = 4
+const PYAST_S_ADD: u64 = 5
+const PYAST_S_SUB: u64 = 6
+const PYAST_S_MULT: u64 = 7
+const PYAST_S_MATMULT: u64 = 8
+const PYAST_S_DIV: u64 = 9
+const PYAST_S_MOD: u64 = 10
+const PYAST_S_POW: u64 = 11
+const PYAST_S_LSHIFT: u64 = 12
+const PYAST_S_RSHIFT: u64 = 13
+const PYAST_S_BITOR: u64 = 14
+const PYAST_S_BITXOR: u64 = 15
+const PYAST_S_BITAND: u64 = 16
+const PYAST_S_FLOORDIV: u64 = 17
+const PYAST_S_INVERT: u64 = 18
+const PYAST_S_NOT: u64 = 19
+const PYAST_S_UADD: u64 = 20
+const PYAST_S_USUB: u64 = 21
+const PYAST_S_EQ: u64 = 22
+const PYAST_S_NOTEQ: u64 = 23
+const PYAST_S_LT: u64 = 24
+const PYAST_S_LTE: u64 = 25
+const PYAST_S_GT: u64 = 26
+const PYAST_S_GTE: u64 = 27
+const PYAST_S_IS: u64 = 28
+const PYAST_S_ISNOT: u64 = 29
+const PYAST_S_IN: u64 = 30
+const PYAST_S_NOTIN: u64 = 31
+const PYAST_N_SINGLES: u64 = 32
+
+// ---- AST.__init__ and AST.__reduce__ -----------------------------------
+
+// @native meth
+pub fn pyast_init(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let tp = type_of(w, slf)
+    let fk = intern_new(w, mut t, "_fields")
+    defer decref(w, mut t, fk)
+    let fields = obj_getattr(w, mut t, ptr(tp), fk)?
+    defer decref(w, mut t, fields)
+    let nfields = obj_len(w, mut t, fields)?
+    if nfields < args.n.to_i64() {
+        let s = if nfields == 1 { "" } else { "s" }
+        fail type_error2(w, mut t,
+            "${type_name(w, tp)} constructor takes at most ",
+            "$nfields positional argument$s")
+    }
+    for i in 0..args.n {
+        let fname = obj_getitem(w, mut t, fields, imm(i.to_i64()))?
+        defer decref(w, mut t, fname)
+        obj_setattr(w, mut t, slf, fname, arg(w, args, i))?
+    }
+    let nkw = args_nkw(w, args)
+    for k in 0..nkw {
+        let key = tuple_get(w, args.kw.bits, k)
+        let val = arg(w, args, args.n + k)
+        if obj_contains(w, mut t, fields, key)? {
+            let p = seq_index_of(w, mut t, fields, key)?
+            if p < args.n.to_i64() {
+                fail type_error2(w, mut t,
+                    "${type_name(w, tp)} got multiple values for ",
+                    "argument '${str_text(w, key.bits)}'")
+            }
+        }
+        obj_setattr(w, mut t, slf, key, val)?
+    }
+    NONE
+}
+
+// @native meth0
+pub fn pyast_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tp = ptr(type_of(w, slf))
+    let d = lookup_attr_id(w, mut t, slf, SD_DICT)?
+    if d.bits != 0 {
+        let tup = tuple_alloc(w, mut t, 3)
+        tuple_put(w, tup, 0, newref(w, t, tp))
+        tuple_put(w, tup, 1, tuple_empty(w))
+        tuple_put(w, tup, 2, d)
+        return ptr(tup)
+    }
+    let tup = tuple_alloc(w, mut t, 2)
+    tuple_put(w, tup, 0, newref(w, t, tp))
+    tuple_put(w, tup, 1, tuple_empty(w))
+    ptr(tup)
+}
+
+// ---- _ast class construction helpers -----------------------------------
+
+fn pyast_str_tuple(w: World, mut t: Thread, names: [str]) -> Val
+    needs { Sys } {
+    if names.len() == 0 { return tuple_empty(w) }
+    let tup = tuple_alloc(w, mut t, names.len())
+    for i in 0..names.len() {
+        let s = intern_new(w, mut t, names[i])
+        tuple_put(w, tup, i, s)
+    }
+    ptr(tup)
+}
+
+/// Builds a heap type for an AST node, installs it in `_ast.__dict__`, and
+/// returns a new reference to the type.
+fn pyast_make_type(w: World, mut t: Thread, md: u64, mod_name: Val,
+    name: str, base: Val, fields: [str], attrs: [str], nones: [str]) -> Val
+    needs { Sys } fails { PyErr } {
+    let name_v = intern_new(w, mut t, name)
+    defer decref(w, mut t, name_v)
+    let bases = tuple1(w, mut t, base)
+    defer decref(w, mut t, bases)
+    let ns = dict_new(w, mut t)
+    defer decref(w, mut t, ns)
+
+    let fnames = pyast_str_tuple(w, mut t, fields)
+    defer decref(w, mut t, fnames)
+    let fk = intern_new(w, mut t, "_fields")
+    defer decref(w, mut t, fk)
+    dict_set_str(w, mut t, ns.bits, nm(w, SD_MODULE), mod_name)
+    dict_set_str(w, mut t, ns.bits, fk, fnames)
+    dict_set_str(w, mut t, ns.bits, nm(w, SD_MATCH_ARGS), fnames)
+    if attrs.len() > 0 {
+        let ak = intern_new(w, mut t, "_attributes")
+        let anames = pyast_str_tuple(w, mut t, attrs)
+        dict_set_str(w, mut t, ns.bits, ak, anames)
+        decref(w, mut t, anames)
+        decref(w, mut t, ak)
+    }
+    for i in 0..nones.len() {
+        let k = intern_new(w, mut t, nones[i])
+        dict_set_str(w, mut t, ns.bits, k, NONE)
+        decref(w, mut t, k)
+    }
+
+    let tp = call3(w, mut t, ptr(T_TYPE), name_v, bases, ns)?
+    dict_set_str(w, mut t, md, name_v, tp)
+    tp
+}
+
+/// Builds a leaf AST node type and registers it in `_ast.__dict__`.
+fn pyast_def(w: World, mut t: Thread, md: u64, mod_name: Val, name: str,
+    base: Val, fields: [str], nones: [str])
+    needs { Sys } fails { PyErr } {
+    let tp = pyast_make_type(w, mut t, md, mod_name, name, base, fields,
+        [], nones)?
+    decref(w, mut t, tp)
+}
+
+fn pyast_def_bare(w: World, mut t: Thread, md: u64, mod_name: Val,
+    base: Val, names: [str]) needs { Sys } fails { PyErr } {
+    for i in 0..names.len() {
+        pyast_def(w, mut t, md, mod_name, names[i], base, [], [])?
+    }
+}
+
+fn pyast_init_stmts(w: World, mut t: Thread, md: u64, mn: Val, stmt_t: Val)
+    needs { Sys } fails { PyErr } {
+    let fn_f: [str; 7] = ["name", "args", "body", "decorator_list",
+        "returns", "type_comment", "type_params"]
+    let fn_n: [str; 2] = ["returns", "type_comment"]
+    pyast_def(w, mut t, md, mn, "FunctionDef", stmt_t, fn_f, fn_n)?
+    pyast_def(w, mut t, md, mn, "AsyncFunctionDef", stmt_t, fn_f, fn_n)?
+    pyast_def(w, mut t, md, mn, "ClassDef", stmt_t,
+        ["name", "bases", "keywords", "body", "decorator_list",
+         "type_params"], [])?
+    pyast_def(w, mut t, md, mn, "Return", stmt_t, ["value"], ["value"])?
+    pyast_def(w, mut t, md, mn, "Delete", stmt_t, ["targets"], [])?
+    pyast_def(w, mut t, md, mn, "Assign", stmt_t,
+        ["targets", "value", "type_comment"], ["type_comment"])?
+    pyast_def(w, mut t, md, mn, "TypeAlias", stmt_t,
+        ["name", "type_params", "value"], [])?
+    pyast_def(w, mut t, md, mn, "AugAssign", stmt_t,
+        ["target", "op", "value"], [])?
+    pyast_def(w, mut t, md, mn, "AnnAssign", stmt_t,
+        ["target", "annotation", "value", "simple"], ["value"])?
+    let for_f: [str; 5] = ["target", "iter", "body", "orelse",
+        "type_comment"]
+    let tc_n: [str; 1] = ["type_comment"]
+    pyast_def(w, mut t, md, mn, "For", stmt_t, for_f, tc_n)?
+    pyast_def(w, mut t, md, mn, "AsyncFor", stmt_t, for_f, tc_n)?
+    pyast_def(w, mut t, md, mn, "While", stmt_t,
+        ["test", "body", "orelse"], [])?
+    pyast_def(w, mut t, md, mn, "If", stmt_t,
+        ["test", "body", "orelse"], [])?
+    let with_f: [str; 3] = ["items", "body", "type_comment"]
+    pyast_def(w, mut t, md, mn, "With", stmt_t, with_f, tc_n)?
+    pyast_def(w, mut t, md, mn, "AsyncWith", stmt_t, with_f, tc_n)?
+    pyast_def(w, mut t, md, mn, "Match", stmt_t, ["subject", "cases"], [])?
+    pyast_def(w, mut t, md, mn, "Raise", stmt_t,
+        ["exc", "cause"], ["exc", "cause"])?
+    let try_f: [str; 4] = ["body", "handlers", "orelse", "finalbody"]
+    pyast_def(w, mut t, md, mn, "Try", stmt_t, try_f, [])?
+    pyast_def(w, mut t, md, mn, "TryStar", stmt_t, try_f, [])?
+    pyast_def(w, mut t, md, mn, "Assert", stmt_t, ["test", "msg"], ["msg"])?
+    pyast_def(w, mut t, md, mn, "Import", stmt_t, ["names"], [])?
+    pyast_def(w, mut t, md, mn, "ImportFrom", stmt_t,
+        ["module", "names", "level"], ["module", "level"])?
+    pyast_def(w, mut t, md, mn, "Global", stmt_t, ["names"], [])?
+    pyast_def(w, mut t, md, mn, "Nonlocal", stmt_t, ["names"], [])?
+    pyast_def(w, mut t, md, mn, "Expr", stmt_t, ["value"], [])?
+    pyast_def_bare(w, mut t, md, mn, stmt_t, ["Pass", "Break", "Continue"])?
+}
+
+fn pyast_init_exprs(w: World, mut t: Thread, md: u64, mn: Val, expr_t: Val)
+    needs { Sys } fails { PyErr } {
+    pyast_def(w, mut t, md, mn, "BoolOp", expr_t, ["op", "values"], [])?
+    pyast_def(w, mut t, md, mn, "NamedExpr", expr_t,
+        ["target", "value"], [])?
+    pyast_def(w, mut t, md, mn, "BinOp", expr_t,
+        ["left", "op", "right"], [])?
+    pyast_def(w, mut t, md, mn, "UnaryOp", expr_t, ["op", "operand"], [])?
+    pyast_def(w, mut t, md, mn, "Lambda", expr_t, ["args", "body"], [])?
+    pyast_def(w, mut t, md, mn, "IfExp", expr_t,
+        ["test", "body", "orelse"], [])?
+    pyast_def(w, mut t, md, mn, "Dict", expr_t, ["keys", "values"], [])?
+    pyast_def(w, mut t, md, mn, "Set", expr_t, ["elts"], [])?
+    let comp_f: [str; 2] = ["elt", "generators"]
+    pyast_def(w, mut t, md, mn, "ListComp", expr_t, comp_f, [])?
+    pyast_def(w, mut t, md, mn, "SetComp", expr_t, comp_f, [])?
+    pyast_def(w, mut t, md, mn, "DictComp", expr_t,
+        ["key", "value", "generators"], [])?
+    pyast_def(w, mut t, md, mn, "GeneratorExp", expr_t, comp_f, [])?
+    pyast_def(w, mut t, md, mn, "Await", expr_t, ["value"], [])?
+    pyast_def(w, mut t, md, mn, "Yield", expr_t, ["value"], ["value"])?
+    pyast_def(w, mut t, md, mn, "YieldFrom", expr_t, ["value"], [])?
+    pyast_def(w, mut t, md, mn, "Compare", expr_t,
+        ["left", "ops", "comparators"], [])?
+    pyast_def(w, mut t, md, mn, "Call", expr_t,
+        ["func", "args", "keywords"], [])?
+    pyast_def(w, mut t, md, mn, "FormattedValue", expr_t,
+        ["value", "conversion", "format_spec"], ["format_spec"])?
+    pyast_def(w, mut t, md, mn, "JoinedStr", expr_t, ["values"], [])?
+    pyast_def(w, mut t, md, mn, "Constant", expr_t,
+        ["value", "kind"], ["kind"])?
+    pyast_def(w, mut t, md, mn, "Attribute", expr_t,
+        ["value", "attr", "ctx"], [])?
+    pyast_def(w, mut t, md, mn, "Subscript", expr_t,
+        ["value", "slice", "ctx"], [])?
+    pyast_def(w, mut t, md, mn, "Starred", expr_t, ["value", "ctx"], [])?
+    pyast_def(w, mut t, md, mn, "Name", expr_t, ["id", "ctx"], [])?
+    pyast_def(w, mut t, md, mn, "List", expr_t, ["elts", "ctx"], [])?
+    pyast_def(w, mut t, md, mn, "Tuple", expr_t, ["elts", "ctx"], [])?
+    pyast_def(w, mut t, md, mn, "Slice", expr_t,
+        ["lower", "upper", "step"], ["lower", "upper", "step"])?
+}
+
+fn pyast_init_misc(w: World, mut t: Thread, md: u64, mn: Val, ast_t: Val)
+    needs { Sys } fails { PyErr } {
+    let pos: [str; 4] = ["lineno", "col_offset", "end_lineno",
+        "end_col_offset"]
+    let end_n: [str; 2] = ["end_lineno", "end_col_offset"]
+
+    let ctx_t = pyast_make_type(w, mut t, md, mn, "expr_context", ast_t,
+        [], [], [])?
+    defer decref(w, mut t, ctx_t)
+    pyast_def_bare(w, mut t, md, mn, ctx_t, ["Load", "Store", "Del"])?
+
+    let bop_t = pyast_make_type(w, mut t, md, mn, "boolop", ast_t,
+        [], [], [])?
+    defer decref(w, mut t, bop_t)
+    pyast_def_bare(w, mut t, md, mn, bop_t, ["And", "Or"])?
+
+    let op_t = pyast_make_type(w, mut t, md, mn, "operator", ast_t,
+        [], [], [])?
+    defer decref(w, mut t, op_t)
+    pyast_def_bare(w, mut t, md, mn, op_t, [
+        "Add", "Sub", "Mult", "MatMult", "Div", "Mod", "Pow",
+        "LShift", "RShift", "BitOr", "BitXor", "BitAnd", "FloorDiv",
+    ])?
+
+    let uop_t = pyast_make_type(w, mut t, md, mn, "unaryop", ast_t,
+        [], [], [])?
+    defer decref(w, mut t, uop_t)
+    pyast_def_bare(w, mut t, md, mn, uop_t,
+        ["Invert", "Not", "UAdd", "USub"])?
+
+    let cmp_t = pyast_make_type(w, mut t, md, mn, "cmpop", ast_t,
+        [], [], [])?
+    defer decref(w, mut t, cmp_t)
+    pyast_def_bare(w, mut t, md, mn, cmp_t, [
+        "Eq", "NotEq", "Lt", "LtE", "Gt", "GtE", "Is", "IsNot",
+        "In", "NotIn",
+    ])?
+
+    pyast_def(w, mut t, md, mn, "comprehension", ast_t,
+        ["target", "iter", "ifs", "is_async"], [])?
+
+    let eh_t = pyast_make_type(w, mut t, md, mn, "excepthandler", ast_t,
+        [], pos, end_n)?
+    defer decref(w, mut t, eh_t)
+    pyast_def(w, mut t, md, mn, "ExceptHandler", eh_t,
+        ["type", "name", "body"], ["type", "name"])?
+
+    pyast_def(w, mut t, md, mn, "arguments", ast_t,
+        ["posonlyargs", "args", "vararg", "kwonlyargs", "kw_defaults",
+         "kwarg", "defaults"], ["vararg", "kwarg"])?
+
+    let arg_t = pyast_make_type(w, mut t, md, mn, "arg", ast_t,
+        ["arg", "annotation", "type_comment"], pos,
+        ["annotation", "type_comment", "end_lineno", "end_col_offset"])?
+    decref(w, mut t, arg_t)
+
+    let kw_t = pyast_make_type(w, mut t, md, mn, "keyword", ast_t,
+        ["arg", "value"], pos, ["arg", "end_lineno", "end_col_offset"])?
+    decref(w, mut t, kw_t)
+
+    let al_t = pyast_make_type(w, mut t, md, mn, "alias", ast_t,
+        ["name", "asname"], pos, ["asname", "end_lineno", "end_col_offset"])?
+    decref(w, mut t, al_t)
+
+    pyast_def(w, mut t, md, mn, "withitem", ast_t,
+        ["context_expr", "optional_vars"], ["optional_vars"])?
+    pyast_def(w, mut t, md, mn, "match_case", ast_t,
+        ["pattern", "guard", "body"], ["guard"])?
+
+    let pat_t = pyast_make_type(w, mut t, md, mn, "pattern", ast_t,
+        [], pos, [])?
+    defer decref(w, mut t, pat_t)
+    pyast_def(w, mut t, md, mn, "MatchValue", pat_t, ["value"], [])?
+    pyast_def(w, mut t, md, mn, "MatchSingleton", pat_t, ["value"], [])?
+    pyast_def(w, mut t, md, mn, "MatchSequence", pat_t, ["patterns"], [])?
+    pyast_def(w, mut t, md, mn, "MatchMapping", pat_t,
+        ["keys", "patterns", "rest"], ["rest"])?
+    pyast_def(w, mut t, md, mn, "MatchClass", pat_t,
+        ["cls", "patterns", "kwd_attrs", "kwd_patterns"], [])?
+    pyast_def(w, mut t, md, mn, "MatchStar", pat_t, ["name"], ["name"])?
+    pyast_def(w, mut t, md, mn, "MatchAs", pat_t,
+        ["pattern", "name"], ["pattern", "name"])?
+    pyast_def(w, mut t, md, mn, "MatchOr", pat_t, ["patterns"], [])?
+
+    let ti_t = pyast_make_type(w, mut t, md, mn, "type_ignore", ast_t,
+        [], [], [])?
+    defer decref(w, mut t, ti_t)
+    pyast_def(w, mut t, md, mn, "TypeIgnore", ti_t, ["lineno", "tag"], [])?
+
+    let tp_t = pyast_make_type(w, mut t, md, mn, "type_param", ast_t,
+        [], pos, [])?
+    defer decref(w, mut t, tp_t)
+    pyast_def(w, mut t, md, mn, "TypeVar", tp_t,
+        ["name", "bound"], ["bound"])?
+    pyast_def(w, mut t, md, mn, "ParamSpec", tp_t, ["name"], [])?
+    pyast_def(w, mut t, md, mn, "TypeVarTuple", tp_t, ["name"], [])?
+}
+
+// @modinit _ast
+pub fn ast_modinit(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    dict_put_text(w, mut t, d, "PyCF_ONLY_AST", imm(PYCF_ONLY_AST))
+    dict_put_text(w, mut t, d, "PyCF_TYPE_COMMENTS",
+        imm(PYCF_TYPE_COMMENTS))
+    dict_put_text(w, mut t, d, "PyCF_ALLOW_TOP_LEVEL_AWAIT",
+        imm(PYCF_ALLOW_TOP_LEVEL_AWAIT))
+
+    let mn = intern_new(w, mut t, "ast")
+    defer decref(w, mut t, mn)
+
+    // Base class `AST` with custom `__init__` and `__reduce__`.
+    let ast_name = intern_new(w, mut t, "AST")
+    defer decref(w, mut t, ast_name)
+    let obj_bases = tuple1(w, mut t, ptr(T_OBJECT))
+    defer decref(w, mut t, obj_bases)
+    let ns = dict_new(w, mut t)
+    defer decref(w, mut t, ns)
+    let fk = intern_new(w, mut t, "_fields")
+    defer decref(w, mut t, fk)
+    let ak = intern_new(w, mut t, "_attributes")
+    defer decref(w, mut t, ak)
+    dict_set_str(w, mut t, ns.bits, nm(w, SD_MODULE), mn)
+    dict_set_str(w, mut t, ns.bits, fk, tuple_empty(w))
+    dict_set_str(w, mut t, ns.bits, ak, tuple_empty(w))
+    dict_set_str(w, mut t, ns.bits, nm(w, SD_MATCH_ARGS), tuple_empty(w))
+    let ast_t = call3(w, mut t, ptr(T_TYPE), ast_name, obj_bases, ns)?
+    defer decref(w, mut t, ast_t)
+    type_def_method(w, mut t, ast_t.bits, SD_INIT, N_PYAST_INIT, MK_VAR,
+        MF_PLAIN)
+    type_def_method(w, mut t, ast_t.bits, SD_REDUCE, N_PYAST_REDUCE,
+        MK_NOARGS, MF_PLAIN)
+    fixup_slots(w, mut t, ast_t.bits)
+    dict_set_str(w, mut t, d, ast_name, ast_t)
+
+    let pos: [str; 4] = ["lineno", "col_offset", "end_lineno",
+        "end_col_offset"]
+    let end_n: [str; 2] = ["end_lineno", "end_col_offset"]
+
+    let mod_t = pyast_make_type(w, mut t, d, mn, "mod", ast_t, [], [], [])?
+    defer decref(w, mut t, mod_t)
+    pyast_def(w, mut t, d, mn, "Module", mod_t,
+        ["body", "type_ignores"], [])?
+    pyast_def(w, mut t, d, mn, "Interactive", mod_t, ["body"], [])?
+    pyast_def(w, mut t, d, mn, "Expression", mod_t, ["body"], [])?
+    pyast_def(w, mut t, d, mn, "FunctionType", mod_t,
+        ["argtypes", "returns"], [])?
+
+    let stmt_t = pyast_make_type(w, mut t, d, mn, "stmt", ast_t,
+        [], pos, end_n)?
+    defer decref(w, mut t, stmt_t)
+    pyast_init_stmts(w, mut t, d, mn, stmt_t)?
+
+    let expr_t = pyast_make_type(w, mut t, d, mn, "expr", ast_t,
+        [], pos, end_n)?
+    defer decref(w, mut t, expr_t)
+    pyast_init_exprs(w, mut t, d, mn, expr_t)?
+
+    pyast_init_misc(w, mut t, d, mn, ast_t)?
+}
+
+// ---- _ast module and class lookup helpers ------------------------------
+
+/// Returns a new reference to the `_ast` module, importing it if needed.
+pub fn pyast_get_mod(w: World, mut t: Thread) -> Val
+    needs { Sys } fails { PyErr } {
+    let k = intern_new(w, mut t, "_ast")
+    defer decref(w, mut t, k)
+    let m = dict_get_str(w, t, ld(w, G_SYS_MODULES), k)
+    if m.bits != 0 && m.bits != NONE.bits && is_exact(w, m, T_MODULE) {
+        return m
+    }
+    decref(w, mut t, m)
+    import_module(w, mut t, "_ast")?
+}
+
+/// Looks up a class by name in `_ast.__dict__`. Returns a new reference.
+pub fn pyast_get_type(w: World, mut t: Thread, md: u64, name: str) -> Val
+    needs { Sys } fails { PyErr } {
+    let k = intern_new(w, mut t, name)
+    defer decref(w, mut t, k)
+    let cls = dict_get_str(w, t, md, k)
+    if cls.bits == 0 {
+        fail raise_msg(w, mut t, T_RUNTIME_ERROR,
+            "_ast module is missing '$name'")
+    }
+    cls
+}
+
+// ---- AstArena -> Python _ast (`ast_to_py`) -----------------------------
+
+/// Per-conversion cache of `_ast.__dict__` and shared operator/context
+/// singleton instances.
+struct PyAstOut {
+    md: u64
+    singles: Vec<Val>
+}
+
+fn pyast_out_new(md: u64) -> PyAstOut {
+    PyAstOut { md, singles: Vec.filled(PYAST_N_SINGLES, NULL) }
+}
+
+fn pyast_out_drop(w: World, mut t: Thread, mut o: PyAstOut) needs { Sys } {
+    for i in 0..o.singles.len() {
+        if o.singles[i].bits != 0 {
+            decref(w, mut t, o.singles[i])
+            o.singles[i] = NULL
+        }
+    }
+}
+
+fn pyast_new_node(w: World, mut t: Thread, md: u64, name: str) -> Val
+    needs { Sys } fails { PyErr } {
+    let cls = pyast_get_type(w, mut t, md, name)?
+    defer decref(w, mut t, cls)
+    if is_type(w, cls) && ld(w, cls.bits + TP_NEW) == N_OBJECT_NEW {
+        return ptr(type_alloc(w, mut t, cls.bits, 0))
+    }
+    call0(w, mut t, cls)?
+}
+
+fn pyast_single(w: World, mut t: Thread, mut o: PyAstOut, slot: u64,
+    name: str) -> Val needs { Sys } fails { PyErr } {
+    if o.singles[slot].bits == 0 {
+        o.singles[slot] = pyast_new_node(w, mut t, o.md, name)?
+    }
+    newref(w, t, o.singles[slot])
+}
+
+/// Sets attribute `name` on `obj` and releases the caller's ref to `val`.
+fn pyast_set(w: World, mut t: Thread, obj: Val, name: u64, val: Val)
+    needs { Sys } fails { PyErr } {
+    defer decref(w, mut t, val)
+    setattr_id(w, mut t, obj, name, val)?
+}
+
+fn pyast_set_str(w: World, mut t: Thread, obj: Val, name: u64, text: str)
+    needs { Sys } fails { PyErr } {
+    let v = str_new(w, mut t, text)
+    pyast_set(w, mut t, obj, name, v)?
+}
+
+fn pyast_set_opt_str(w: World, mut t: Thread, obj: Val, name: u64,
+    present: bool, text: str) needs { Sys } fails { PyErr } {
+    let v = if present { str_new(w, mut t, text) } else { NONE }
+    pyast_set(w, mut t, obj, name, v)?
+}
+
+fn pyast_set_span(w: World, mut t: Thread, obj: Val, sp: Span)
+    needs { Sys } fails { PyErr } {
+    setattr_id(w, mut t, obj, S_LINENO, imm(sp.lineno.to_i64()))?
+    setattr_id(w, mut t, obj, S_COL_OFFSET, imm(sp.col.to_i64()))?
+    setattr_id(w, mut t, obj, S_END_LINENO, imm(sp.end_lineno.to_i64()))?
+    setattr_id(w, mut t, obj, S_END_COL_OFFSET, imm(sp.end_col.to_i64()))?
+}
+
+fn pyast_ctx_to_py(w: World, mut t: Thread, mut o: PyAstOut, c: ExprCtx)
+    -> Val needs { Sys } fails { PyErr } {
+    match c {
+        ExprCtx.Load => pyast_single(w, mut t, mut o, PYAST_S_LOAD, "Load")?,
+        ExprCtx.Store =>
+            pyast_single(w, mut t, mut o, PYAST_S_STORE, "Store")?,
+        ExprCtx.Del => pyast_single(w, mut t, mut o, PYAST_S_DEL, "Del")?,
+    }
+}
+
+fn pyast_boolop_to_py(w: World, mut t: Thread, mut o: PyAstOut,
+    op: BoolOpKind) -> Val needs { Sys } fails { PyErr } {
+    match op {
+        BoolOpKind.And => pyast_single(w, mut t, mut o, PYAST_S_AND, "And")?,
+        BoolOpKind.Or => pyast_single(w, mut t, mut o, PYAST_S_OR, "Or")?,
+    }
+}
+
+fn pyast_binop_to_py(w: World, mut t: Thread, mut o: PyAstOut, op: BinOpKind)
+    -> Val needs { Sys } fails { PyErr } {
+    match op {
+        BinOpKind.Add => pyast_single(w, mut t, mut o, PYAST_S_ADD, "Add")?,
+        BinOpKind.Sub => pyast_single(w, mut t, mut o, PYAST_S_SUB, "Sub")?,
+        BinOpKind.Mult =>
+            pyast_single(w, mut t, mut o, PYAST_S_MULT, "Mult")?,
+        BinOpKind.MatMult =>
+            pyast_single(w, mut t, mut o, PYAST_S_MATMULT, "MatMult")?,
+        BinOpKind.Div => pyast_single(w, mut t, mut o, PYAST_S_DIV, "Div")?,
+        BinOpKind.Mod => pyast_single(w, mut t, mut o, PYAST_S_MOD, "Mod")?,
+        BinOpKind.Pow => pyast_single(w, mut t, mut o, PYAST_S_POW, "Pow")?,
+        BinOpKind.LShift =>
+            pyast_single(w, mut t, mut o, PYAST_S_LSHIFT, "LShift")?,
+        BinOpKind.RShift =>
+            pyast_single(w, mut t, mut o, PYAST_S_RSHIFT, "RShift")?,
+        BinOpKind.BitOr =>
+            pyast_single(w, mut t, mut o, PYAST_S_BITOR, "BitOr")?,
+        BinOpKind.BitXor =>
+            pyast_single(w, mut t, mut o, PYAST_S_BITXOR, "BitXor")?,
+        BinOpKind.BitAnd =>
+            pyast_single(w, mut t, mut o, PYAST_S_BITAND, "BitAnd")?,
+        BinOpKind.FloorDiv =>
+            pyast_single(w, mut t, mut o, PYAST_S_FLOORDIV, "FloorDiv")?,
+    }
+}
+
+fn pyast_unop_to_py(w: World, mut t: Thread, mut o: PyAstOut,
+    op: UnaryOpKind) -> Val needs { Sys } fails { PyErr } {
+    match op {
+        UnaryOpKind.Invert =>
+            pyast_single(w, mut t, mut o, PYAST_S_INVERT, "Invert")?,
+        UnaryOpKind.Not =>
+            pyast_single(w, mut t, mut o, PYAST_S_NOT, "Not")?,
+        UnaryOpKind.UAdd =>
+            pyast_single(w, mut t, mut o, PYAST_S_UADD, "UAdd")?,
+        UnaryOpKind.USub =>
+            pyast_single(w, mut t, mut o, PYAST_S_USUB, "USub")?,
+    }
+}
+
+fn pyast_cmpop_to_py(w: World, mut t: Thread, mut o: PyAstOut, op: CmpOpKind)
+    -> Val needs { Sys } fails { PyErr } {
+    match op {
+        CmpOpKind.Eq => pyast_single(w, mut t, mut o, PYAST_S_EQ, "Eq")?,
+        CmpOpKind.NotEq =>
+            pyast_single(w, mut t, mut o, PYAST_S_NOTEQ, "NotEq")?,
+        CmpOpKind.Lt => pyast_single(w, mut t, mut o, PYAST_S_LT, "Lt")?,
+        CmpOpKind.LtE => pyast_single(w, mut t, mut o, PYAST_S_LTE, "LtE")?,
+        CmpOpKind.Gt => pyast_single(w, mut t, mut o, PYAST_S_GT, "Gt")?,
+        CmpOpKind.GtE => pyast_single(w, mut t, mut o, PYAST_S_GTE, "GtE")?,
+        CmpOpKind.Is => pyast_single(w, mut t, mut o, PYAST_S_IS, "Is")?,
+        CmpOpKind.IsNot =>
+            pyast_single(w, mut t, mut o, PYAST_S_ISNOT, "IsNot")?,
+        CmpOpKind.In => pyast_single(w, mut t, mut o, PYAST_S_IN, "In")?,
+        CmpOpKind.NotIn =>
+            pyast_single(w, mut t, mut o, PYAST_S_NOTIN, "NotIn")?,
+    }
+}
+
+fn pyast_const_to_py(w: World, mut t: Thread, c: AstConst) -> Val
+    needs { Sys } fails { PyErr } {
+    match c {
+        AstConst.NoneVal => NONE,
+        AstConst.EllipsisVal => ELLIPSIS,
+        AstConst.BoolVal { v } => bool_val(v),
+        AstConst.IntVal { raw, base } => {
+            let p = int_parse(raw, base.to_u64(), 0)
+            if p.status != INT_PARSE_OK {
+                fail value_error(w, mut t,
+                    "invalid int literal in AST: $raw")
+            }
+            int_from_big(w, mut t, p.value)
+        },
+        AstConst.FloatVal { bits } =>
+            float_new(w, mut t, std.f64.from_bits(bits)),
+        AstConst.ImagVal { bits } =>
+            complex_new(w, mut t, 0.0, std.f64.from_bits(bits)),
+        AstConst.ComplexVal { re_bits, im_bits } =>
+            complex_new(w, mut t, std.f64.from_bits(re_bits),
+                std.f64.from_bits(im_bits)),
+        AstConst.StrVal { chars } => str_from_chars(w, mut t, chars),
+        AstConst.BytesVal { data } => bytes_new(w, mut t, data),
+        AstConst.PyVal { val } => newref(w, t, val),
+    }
+}
+
+fn pyast_str_list_to_py(w: World, mut t: Thread, xs: [str]) -> Val
+    needs { Sys } {
+    let l = list_with_capacity(w, mut t, xs.len())
+    for i in 0..xs.len() {
+        let s = str_new(w, mut t, xs[i])
+        list_push(w, mut t, l.bits, s)
+    }
+    l
+}
+
+fn pyast_expr_opt_to_py(w: World, mut t: Thread, mut o: PyAstOut,
+    a: AstArena, id: u32) -> Val needs { Sys } fails { PyErr } {
+    if id == AST_NONE { return NONE }
+    pyast_expr_to_py(w, mut t, mut o, a, id)?
+}
+
+fn pyast_expr_list_to_py(w: World, mut t: Thread, mut o: PyAstOut,
+    a: AstArena, ids: [u32]) -> Val needs { Sys } fails { PyErr } {
+    let l = list_with_capacity(w, mut t, ids.len())
+    errdefer decref(w, mut t, l)
+    for i in 0..ids.len() {
+        let v = pyast_expr_opt_to_py(w, mut t, mut o, a, ids[i])?
+        list_push(w, mut t, l.bits, v)
+    }
+    l
+}
+
+fn pyast_stmt_list_to_py(w: World, mut t: Thread, mut o: PyAstOut,
+    a: AstArena, ids: [u32]) -> Val needs { Sys } fails { PyErr } {
+    let l = list_with_capacity(w, mut t, ids.len())
+    errdefer decref(w, mut t, l)
+    for i in 0..ids.len() {
+        let v = pyast_stmt_to_py(w, mut t, mut o, a, ids[i])?
+        list_push(w, mut t, l.bits, v)
+    }
+    l
+}
+
+fn pyast_pat_list_to_py(w: World, mut t: Thread, mut o: PyAstOut,
+    a: AstArena, ids: [u32]) -> Val needs { Sys } fails { PyErr } {
+    let l = list_with_capacity(w, mut t, ids.len())
+    errdefer decref(w, mut t, l)
+    for i in 0..ids.len() {
+        let v = pyast_pat_to_py(w, mut t, mut o, a, ids[i])?
+        list_push(w, mut t, l.bits, v)
+    }
+    l
+}
+
+fn pyast_arg_to_py(w: World, mut t: Thread, mut o: PyAstOut, a: AstArena,
+    id: u32) -> Val needs { Sys } fails { PyErr } {
+    if id == AST_NONE { return NONE }
+    let ar = a.args[(id - 1).to_u64()]
+    let n = pyast_new_node(w, mut t, o.md, "arg")?
+    errdefer decref(w, mut t, n)
+    pyast_set_str(w, mut t, n, S_ARG, ar.name)?
+    let ann = pyast_expr_opt_to_py(w, mut t, mut o, a, ar.annotation)?
+    pyast_set(w, mut t, n, S_ANNOTATION, ann)?
+    pyast_set_opt_str(w, mut t, n, S_TYPE_COMMENT, ar.has_type_comment,
+        ar.type_comment)?
+    pyast_set_span(w, mut t, n, ar.span)?
+    n
+}
+
+fn pyast_arg_list_to_py(w: World, mut t: Thread, mut o: PyAstOut,
+    a: AstArena, ids: [u32]) -> Val needs { Sys } fails { PyErr } {
+    let l = list_with_capacity(w, mut t, ids.len())
+    errdefer decref(w, mut t, l)
+    for i in 0..ids.len() {
+        let v = pyast_arg_to_py(w, mut t, mut o, a, ids[i])?
+        list_push(w, mut t, l.bits, v)
+    }
+    l
+}
+
+fn pyast_arguments_to_py(w: World, mut t: Thread, mut o: PyAstOut,
+    a: AstArena, ag: AstArguments) -> Val needs { Sys } fails { PyErr } {
+    let n = pyast_new_node(w, mut t, o.md, "arguments")?
+    errdefer decref(w, mut t, n)
+    let pos = pyast_arg_list_to_py(w, mut t, mut o, a, ag.posonlyargs)?
+    pyast_set(w, mut t, n, S_POSONLYARGS, pos)?
+    let ar = pyast_arg_list_to_py(w, mut t, mut o, a, ag.args)?
+    pyast_set(w, mut t, n, S_ARGS, ar)?
+    let va = pyast_arg_to_py(w, mut t, mut o, a, ag.vararg)?
+    pyast_set(w, mut t, n, S_VARARG, va)?
+    let kwo = pyast_arg_list_to_py(w, mut t, mut o, a, ag.kwonlyargs)?
+    pyast_set(w, mut t, n, S_KWONLYARGS, kwo)?
+    let kwd = pyast_expr_list_to_py(w, mut t, mut o, a, ag.kw_defaults)?
+    pyast_set(w, mut t, n, S_KW_DEFAULTS, kwd)?
+    let kwa = pyast_arg_to_py(w, mut t, mut o, a, ag.kwarg)?
+    pyast_set(w, mut t, n, S_KWARG, kwa)?
+    let defs = pyast_expr_list_to_py(w, mut t, mut o, a, ag.defaults)?
+    pyast_set(w, mut t, n, S_DEFAULTS, defs)?
+    n
+}
+
+fn pyast_kw_list_to_py(w: World, mut t: Thread, mut o: PyAstOut,
+    a: AstArena, kws: [AstKeyword]) -> Val needs { Sys } fails { PyErr } {
+    let l = list_with_capacity(w, mut t, kws.len())
+    errdefer decref(w, mut t, l)
+    for i in 0..kws.len() {
+        let n = pyast_new_node(w, mut t, o.md, "keyword")?
+        errdefer decref(w, mut t, n)
+        pyast_set_opt_str(w, mut t, n, S_ARG, kws[i].has_arg, kws[i].arg)?
+        let v = pyast_expr_to_py(w, mut t, mut o, a, kws[i].value)?
+        pyast_set(w, mut t, n, S_VALUE, v)?
+        pyast_set_span(w, mut t, n, kws[i].span)?
+        list_push(w, mut t, l.bits, n)
+    }
+    l
+}
+
+fn pyast_alias_list_to_py(w: World, mut t: Thread, mut o: PyAstOut,
+    als: [AstAlias]) -> Val needs { Sys } fails { PyErr } {
+    let l = list_with_capacity(w, mut t, als.len())
+    errdefer decref(w, mut t, l)
+    for i in 0..als.len() {
+        let n = pyast_new_node(w, mut t, o.md, "alias")?
+        errdefer decref(w, mut t, n)
+        pyast_set_str(w, mut t, n, S_NAME, als[i].name)?
+        pyast_set_opt_str(w, mut t, n, S_ASNAME, als[i].has_asname,
+            als[i].asname)?
+        pyast_set_span(w, mut t, n, als[i].span)?
+        list_push(w, mut t, l.bits, n)
+    }
+    l
+}
+
+fn pyast_comp_list_to_py(w: World, mut t: Thread, mut o: PyAstOut,
+    a: AstArena, cs: [AstComp]) -> Val needs { Sys } fails { PyErr } {
+    let l = list_with_capacity(w, mut t, cs.len())
+    errdefer decref(w, mut t, l)
+    for i in 0..cs.len() {
+        let n = pyast_new_node(w, mut t, o.md, "comprehension")?
+        errdefer decref(w, mut t, n)
+        let tgt = pyast_expr_to_py(w, mut t, mut o, a, cs[i].target)?
+        pyast_set(w, mut t, n, S_TARGET, tgt)?
+        let it = pyast_expr_to_py(w, mut t, mut o, a, cs[i].iter)?
+        pyast_set(w, mut t, n, S_ITER, it)?
+        let ifs = pyast_expr_list_to_py(w, mut t, mut o, a, cs[i].ifs)?
+        pyast_set(w, mut t, n, S_IFS, ifs)?
+        let ia = if cs[i].is_async { 1 } else { 0 }
+        setattr_id(w, mut t, n, S_IS_ASYNC, imm(ia))?
+        list_push(w, mut t, l.bits, n)
+    }
+    l
+}
+
+fn pyast_tparam_list_to_py(w: World, mut t: Thread, mut o: PyAstOut,
+    a: AstArena, ids: [u32]) -> Val needs { Sys } fails { PyErr } {
+    let l = list_with_capacity(w, mut t, ids.len())
+    errdefer decref(w, mut t, l)
+    for i in 0..ids.len() {
+        let tp = a.type_params[(ids[i] - 1).to_u64()]
+        let n = match tp.kind {
+            TypeParamKind.TypeVar { name, bound } => {
+                let node = pyast_new_node(w, mut t, o.md, "TypeVar")?
+                errdefer decref(w, mut t, node)
+                pyast_set_str(w, mut t, node, S_NAME, name)?
+                let b = pyast_expr_opt_to_py(w, mut t, mut o, a, bound)?
+                pyast_set(w, mut t, node, S_BOUND, b)?
+                node
+            },
+            TypeParamKind.ParamSpec { name } => {
+                let node = pyast_new_node(w, mut t, o.md, "ParamSpec")?
+                errdefer decref(w, mut t, node)
+                pyast_set_str(w, mut t, node, S_NAME, name)?
+                node
+            },
+            TypeParamKind.TypeVarTuple { name } => {
+                let node = pyast_new_node(w, mut t, o.md, "TypeVarTuple")?
+                errdefer decref(w, mut t, node)
+                pyast_set_str(w, mut t, node, S_NAME, name)?
+                node
+            },
+        }
+        errdefer decref(w, mut t, n)
+        pyast_set_span(w, mut t, n, tp.span)?
+        list_push(w, mut t, l.bits, n)
+    }
+    l
+}
+
+fn pyast_pat_to_py(w: World, mut t: Thread, mut o: PyAstOut, a: AstArena,
+    id: u32) -> Val needs { Sys } fails { PyErr } {
+    pyast_enter(w, mut t, " while converting AST pattern")?
+    defer leave(mut t)
+    let p = a.pats[(id - 1).to_u64()]
+    let n = match p.kind {
+        PatKind.MatchValue { value } => {
+            let node = pyast_new_node(w, mut t, o.md, "MatchValue")?
+            errdefer decref(w, mut t, node)
+            let v = pyast_expr_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, v)?
+            node
+        },
+        PatKind.MatchSingleton { val } => {
+            let node = pyast_new_node(w, mut t, o.md, "MatchSingleton")?
+            errdefer decref(w, mut t, node)
+            let v = pyast_const_to_py(w, mut t, val)?
+            pyast_set(w, mut t, node, S_VALUE, v)?
+            node
+        },
+        PatKind.MatchSequence { patterns } => {
+            let node = pyast_new_node(w, mut t, o.md, "MatchSequence")?
+            errdefer decref(w, mut t, node)
+            let ps = pyast_pat_list_to_py(w, mut t, mut o, a, patterns)?
+            pyast_set(w, mut t, node, S_PATTERNS, ps)?
+            node
+        },
+        PatKind.MatchMapping { keys, patterns, has_rest, rest } => {
+            let node = pyast_new_node(w, mut t, o.md, "MatchMapping")?
+            errdefer decref(w, mut t, node)
+            let ks = pyast_expr_list_to_py(w, mut t, mut o, a, keys)?
+            pyast_set(w, mut t, node, S_KEYS, ks)?
+            let ps = pyast_pat_list_to_py(w, mut t, mut o, a, patterns)?
+            pyast_set(w, mut t, node, S_PATTERNS, ps)?
+            pyast_set_opt_str(w, mut t, node, S_REST, has_rest, rest)?
+            node
+        },
+        PatKind.MatchClass { cls, patterns, kwd_attrs, kwd_patterns } => {
+            let node = pyast_new_node(w, mut t, o.md, "MatchClass")?
+            errdefer decref(w, mut t, node)
+            let cv = pyast_expr_to_py(w, mut t, mut o, a, cls)?
+            pyast_set(w, mut t, node, S_CLS, cv)?
+            let ps = pyast_pat_list_to_py(w, mut t, mut o, a, patterns)?
+            pyast_set(w, mut t, node, S_PATTERNS, ps)?
+            let ka = pyast_str_list_to_py(w, mut t, kwd_attrs)
+            pyast_set(w, mut t, node, S_KWD_ATTRS, ka)?
+            let kp = pyast_pat_list_to_py(w, mut t, mut o, a, kwd_patterns)?
+            pyast_set(w, mut t, node, S_KWD_PATTERNS, kp)?
+            node
+        },
+        PatKind.MatchStar { has_name, name } => {
+            let node = pyast_new_node(w, mut t, o.md, "MatchStar")?
+            errdefer decref(w, mut t, node)
+            pyast_set_opt_str(w, mut t, node, S_NAME, has_name, name)?
+            node
+        },
+        PatKind.MatchAs { pattern, has_name, name } => {
+            let node = pyast_new_node(w, mut t, o.md, "MatchAs")?
+            errdefer decref(w, mut t, node)
+            let pv = if pattern == AST_NONE { NONE } else {
+                pyast_pat_to_py(w, mut t, mut o, a, pattern)?
+            }
+            pyast_set(w, mut t, node, S_PATTERN, pv)?
+            pyast_set_opt_str(w, mut t, node, S_NAME, has_name, name)?
+            node
+        },
+        PatKind.MatchOr { patterns } => {
+            let node = pyast_new_node(w, mut t, o.md, "MatchOr")?
+            errdefer decref(w, mut t, node)
+            let ps = pyast_pat_list_to_py(w, mut t, mut o, a, patterns)?
+            pyast_set(w, mut t, node, S_PATTERNS, ps)?
+            node
+        },
+    }
+    errdefer decref(w, mut t, n)
+    pyast_set_span(w, mut t, n, p.span)?
+    n
+}
+
+fn pyast_expr_to_py(w: World, mut t: Thread, mut o: PyAstOut, a: AstArena,
+    id: u32) -> Val needs { Sys } fails { PyErr } {
+    pyast_enter(w, mut t, " while converting AST expr")?
+    defer leave(mut t)
+    let e = a.exprs[(id - 1).to_u64()]
+    let n = match e.kind {
+        ExprKind.BoolOp { op, values } => {
+            let node = pyast_new_node(w, mut t, o.md, "BoolOp")?
+            errdefer decref(w, mut t, node)
+            let opv = pyast_boolop_to_py(w, mut t, mut o, op)?
+            pyast_set(w, mut t, node, S_OP, opv)?
+            let vs = pyast_expr_list_to_py(w, mut t, mut o, a, values)?
+            pyast_set(w, mut t, node, S_VALUES, vs)?
+            node
+        },
+        ExprKind.NamedExpr { target, value } => {
+            let node = pyast_new_node(w, mut t, o.md, "NamedExpr")?
+            errdefer decref(w, mut t, node)
+            let tv = pyast_expr_to_py(w, mut t, mut o, a, target)?
+            pyast_set(w, mut t, node, S_TARGET, tv)?
+            let vv = pyast_expr_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            node
+        },
+        ExprKind.BinOp { left, op, right } => {
+            let node = pyast_new_node(w, mut t, o.md, "BinOp")?
+            errdefer decref(w, mut t, node)
+            let lv = pyast_expr_to_py(w, mut t, mut o, a, left)?
+            pyast_set(w, mut t, node, S_LEFT, lv)?
+            let opv = pyast_binop_to_py(w, mut t, mut o, op)?
+            pyast_set(w, mut t, node, S_OP, opv)?
+            let rv = pyast_expr_to_py(w, mut t, mut o, a, right)?
+            pyast_set(w, mut t, node, S_RIGHT, rv)?
+            node
+        },
+        ExprKind.UnaryOp { op, operand } => {
+            let node = pyast_new_node(w, mut t, o.md, "UnaryOp")?
+            errdefer decref(w, mut t, node)
+            let opv = pyast_unop_to_py(w, mut t, mut o, op)?
+            pyast_set(w, mut t, node, S_OP, opv)?
+            let ov = pyast_expr_to_py(w, mut t, mut o, a, operand)?
+            pyast_set(w, mut t, node, S_OPERAND, ov)?
+            node
+        },
+        ExprKind.Lambda { args, body } => {
+            let node = pyast_new_node(w, mut t, o.md, "Lambda")?
+            errdefer decref(w, mut t, node)
+            let av = pyast_arguments_to_py(w, mut t, mut o, a, args)?
+            pyast_set(w, mut t, node, S_ARGS, av)?
+            let bv = pyast_expr_to_py(w, mut t, mut o, a, body)?
+            pyast_set(w, mut t, node, S_BODY, bv)?
+            node
+        },
+        ExprKind.IfExp { cond, body, orelse } => {
+            let node = pyast_new_node(w, mut t, o.md, "IfExp")?
+            errdefer decref(w, mut t, node)
+            let cv = pyast_expr_to_py(w, mut t, mut o, a, cond)?
+            pyast_set(w, mut t, node, S_TEST, cv)?
+            let bv = pyast_expr_to_py(w, mut t, mut o, a, body)?
+            pyast_set(w, mut t, node, S_BODY, bv)?
+            let ov = pyast_expr_to_py(w, mut t, mut o, a, orelse)?
+            pyast_set(w, mut t, node, S_ORELSE, ov)?
+            node
+        },
+        ExprKind.Dict { keys, values } => {
+            let node = pyast_new_node(w, mut t, o.md, "Dict")?
+            errdefer decref(w, mut t, node)
+            let ks = pyast_expr_list_to_py(w, mut t, mut o, a, keys)?
+            pyast_set(w, mut t, node, S_KEYS, ks)?
+            let vs = pyast_expr_list_to_py(w, mut t, mut o, a, values)?
+            pyast_set(w, mut t, node, S_VALUES, vs)?
+            node
+        },
+        ExprKind.Set { elts } => {
+            let node = pyast_new_node(w, mut t, o.md, "Set")?
+            errdefer decref(w, mut t, node)
+            let es = pyast_expr_list_to_py(w, mut t, mut o, a, elts)?
+            pyast_set(w, mut t, node, S_ELTS, es)?
+            node
+        },
+        ExprKind.ListComp { elt, generators } => {
+            let node = pyast_new_node(w, mut t, o.md, "ListComp")?
+            errdefer decref(w, mut t, node)
+            let ev = pyast_expr_to_py(w, mut t, mut o, a, elt)?
+            pyast_set(w, mut t, node, S_ELT, ev)?
+            let gs = pyast_comp_list_to_py(w, mut t, mut o, a, generators)?
+            pyast_set(w, mut t, node, S_GENERATORS, gs)?
+            node
+        },
+        ExprKind.SetComp { elt, generators } => {
+            let node = pyast_new_node(w, mut t, o.md, "SetComp")?
+            errdefer decref(w, mut t, node)
+            let ev = pyast_expr_to_py(w, mut t, mut o, a, elt)?
+            pyast_set(w, mut t, node, S_ELT, ev)?
+            let gs = pyast_comp_list_to_py(w, mut t, mut o, a, generators)?
+            pyast_set(w, mut t, node, S_GENERATORS, gs)?
+            node
+        },
+        ExprKind.DictComp { key, value, generators } => {
+            let node = pyast_new_node(w, mut t, o.md, "DictComp")?
+            errdefer decref(w, mut t, node)
+            let kv = pyast_expr_to_py(w, mut t, mut o, a, key)?
+            pyast_set(w, mut t, node, S_KEY, kv)?
+            let vv = pyast_expr_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            let gs = pyast_comp_list_to_py(w, mut t, mut o, a, generators)?
+            pyast_set(w, mut t, node, S_GENERATORS, gs)?
+            node
+        },
+        ExprKind.GeneratorExp { elt, generators } => {
+            let node = pyast_new_node(w, mut t, o.md, "GeneratorExp")?
+            errdefer decref(w, mut t, node)
+            let ev = pyast_expr_to_py(w, mut t, mut o, a, elt)?
+            pyast_set(w, mut t, node, S_ELT, ev)?
+            let gs = pyast_comp_list_to_py(w, mut t, mut o, a, generators)?
+            pyast_set(w, mut t, node, S_GENERATORS, gs)?
+            node
+        },
+        ExprKind.Await { value } => {
+            let node = pyast_new_node(w, mut t, o.md, "Await")?
+            errdefer decref(w, mut t, node)
+            let vv = pyast_expr_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            node
+        },
+        ExprKind.Yield { value } => {
+            let node = pyast_new_node(w, mut t, o.md, "Yield")?
+            errdefer decref(w, mut t, node)
+            let vv = pyast_expr_opt_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            node
+        },
+        ExprKind.YieldFrom { value } => {
+            let node = pyast_new_node(w, mut t, o.md, "YieldFrom")?
+            errdefer decref(w, mut t, node)
+            let vv = pyast_expr_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            node
+        },
+        ExprKind.Compare { left, ops, comparators } => {
+            let node = pyast_new_node(w, mut t, o.md, "Compare")?
+            errdefer decref(w, mut t, node)
+            let lv = pyast_expr_to_py(w, mut t, mut o, a, left)?
+            pyast_set(w, mut t, node, S_LEFT, lv)?
+            let op_l = list_with_capacity(w, mut t, ops.len())
+            errdefer decref(w, mut t, op_l)
+            for i in 0..ops.len() {
+                let ov = pyast_cmpop_to_py(w, mut t, mut o, ops[i])?
+                list_push(w, mut t, op_l.bits, ov)
+            }
+            pyast_set(w, mut t, node, S_OPS, op_l)?
+            let cs = pyast_expr_list_to_py(w, mut t, mut o, a, comparators)?
+            pyast_set(w, mut t, node, S_COMPARATORS, cs)?
+            node
+        },
+        ExprKind.Call { func, args, keywords } => {
+            let node = pyast_new_node(w, mut t, o.md, "Call")?
+            errdefer decref(w, mut t, node)
+            let fv = pyast_expr_to_py(w, mut t, mut o, a, func)?
+            pyast_set(w, mut t, node, S_FUNC, fv)?
+            let av = pyast_expr_list_to_py(w, mut t, mut o, a, args)?
+            pyast_set(w, mut t, node, S_ARGS, av)?
+            let kv = pyast_kw_list_to_py(w, mut t, mut o, a, keywords)?
+            pyast_set(w, mut t, node, S_KEYWORDS, kv)?
+            node
+        },
+        ExprKind.FormattedValue { value, conversion, format_spec } => {
+            let node = pyast_new_node(w, mut t, o.md, "FormattedValue")?
+            errdefer decref(w, mut t, node)
+            let vv = pyast_expr_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            setattr_id(w, mut t, node, S_CONVERSION,
+                imm(conversion.to_i64()))?
+            let fs = pyast_expr_opt_to_py(w, mut t, mut o, a, format_spec)?
+            pyast_set(w, mut t, node, S_FORMAT_SPEC, fs)?
+            node
+        },
+        ExprKind.JoinedStr { values } => {
+            let node = pyast_new_node(w, mut t, o.md, "JoinedStr")?
+            errdefer decref(w, mut t, node)
+            let vs = pyast_expr_list_to_py(w, mut t, mut o, a, values)?
+            pyast_set(w, mut t, node, S_VALUES, vs)?
+            node
+        },
+        ExprKind.Constant { val, has_kind, kind } => {
+            let node = pyast_new_node(w, mut t, o.md, "Constant")?
+            errdefer decref(w, mut t, node)
+            let vv = pyast_const_to_py(w, mut t, val)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            pyast_set_opt_str(w, mut t, node, S_KIND, has_kind, kind)?
+            node
+        },
+        ExprKind.Attribute { value, attr, ctx } => {
+            let node = pyast_new_node(w, mut t, o.md, "Attribute")?
+            errdefer decref(w, mut t, node)
+            let vv = pyast_expr_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            pyast_set_str(w, mut t, node, S_ATTR, attr)?
+            let cv = pyast_ctx_to_py(w, mut t, mut o, ctx)?
+            pyast_set(w, mut t, node, S_CTX, cv)?
+            node
+        },
+        ExprKind.Subscript { value, slice, ctx } => {
+            let node = pyast_new_node(w, mut t, o.md, "Subscript")?
+            errdefer decref(w, mut t, node)
+            let vv = pyast_expr_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            let sv = pyast_expr_to_py(w, mut t, mut o, a, slice)?
+            pyast_set(w, mut t, node, S_SLICE, sv)?
+            let cv = pyast_ctx_to_py(w, mut t, mut o, ctx)?
+            pyast_set(w, mut t, node, S_CTX, cv)?
+            node
+        },
+        ExprKind.Starred { value, ctx } => {
+            let node = pyast_new_node(w, mut t, o.md, "Starred")?
+            errdefer decref(w, mut t, node)
+            let vv = pyast_expr_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            let cv = pyast_ctx_to_py(w, mut t, mut o, ctx)?
+            pyast_set(w, mut t, node, S_CTX, cv)?
+            node
+        },
+        ExprKind.Name { id: name, ctx } => {
+            let node = pyast_new_node(w, mut t, o.md, "Name")?
+            errdefer decref(w, mut t, node)
+            pyast_set_str(w, mut t, node, S_ID, name)?
+            let cv = pyast_ctx_to_py(w, mut t, mut o, ctx)?
+            pyast_set(w, mut t, node, S_CTX, cv)?
+            node
+        },
+        ExprKind.List { elts, ctx } => {
+            let node = pyast_new_node(w, mut t, o.md, "List")?
+            errdefer decref(w, mut t, node)
+            let es = pyast_expr_list_to_py(w, mut t, mut o, a, elts)?
+            pyast_set(w, mut t, node, S_ELTS, es)?
+            let cv = pyast_ctx_to_py(w, mut t, mut o, ctx)?
+            pyast_set(w, mut t, node, S_CTX, cv)?
+            node
+        },
+        ExprKind.Tuple { elts, ctx } => {
+            let node = pyast_new_node(w, mut t, o.md, "Tuple")?
+            errdefer decref(w, mut t, node)
+            let es = pyast_expr_list_to_py(w, mut t, mut o, a, elts)?
+            pyast_set(w, mut t, node, S_ELTS, es)?
+            let cv = pyast_ctx_to_py(w, mut t, mut o, ctx)?
+            pyast_set(w, mut t, node, S_CTX, cv)?
+            node
+        },
+        ExprKind.Slice { lower, upper, step } => {
+            let node = pyast_new_node(w, mut t, o.md, "Slice")?
+            errdefer decref(w, mut t, node)
+            let lv = pyast_expr_opt_to_py(w, mut t, mut o, a, lower)?
+            pyast_set(w, mut t, node, S_LOWER, lv)?
+            let uv = pyast_expr_opt_to_py(w, mut t, mut o, a, upper)?
+            pyast_set(w, mut t, node, S_UPPER, uv)?
+            let sv = pyast_expr_opt_to_py(w, mut t, mut o, a, step)?
+            pyast_set(w, mut t, node, S_STEP, sv)?
+            node
+        },
+    }
+    errdefer decref(w, mut t, n)
+    pyast_set_span(w, mut t, n, e.span)?
+    n
+}
+
+fn pyast_stmt_to_py(w: World, mut t: Thread, mut o: PyAstOut, a: AstArena,
+    id: u32) -> Val needs { Sys } fails { PyErr } {
+    pyast_enter(w, mut t, " while converting AST stmt")?
+    defer leave(mut t)
+    let st_node = a.stmts[(id - 1).to_u64()]
+    let n = match st_node.kind {
+        StmtKind.FunctionDef {
+            is_async, name, args, body, decorators, returns,
+            has_type_comment, type_comment, type_params,
+        } => {
+            let cname = if is_async { "AsyncFunctionDef" } else {
+                "FunctionDef"
+            }
+            let node = pyast_new_node(w, mut t, o.md, cname)?
+            errdefer decref(w, mut t, node)
+            pyast_set_str(w, mut t, node, S_NAME, name)?
+            let av = pyast_arguments_to_py(w, mut t, mut o, a, args)?
+            pyast_set(w, mut t, node, S_ARGS, av)?
+            let bv = pyast_stmt_list_to_py(w, mut t, mut o, a, body)?
+            pyast_set(w, mut t, node, S_BODY, bv)?
+            let dv = pyast_expr_list_to_py(w, mut t, mut o, a, decorators)?
+            pyast_set(w, mut t, node, S_DECORATOR_LIST, dv)?
+            let rv = pyast_expr_opt_to_py(w, mut t, mut o, a, returns)?
+            pyast_set(w, mut t, node, S_RETURNS, rv)?
+            pyast_set_opt_str(w, mut t, node, S_TYPE_COMMENT,
+                has_type_comment, type_comment)?
+            let tpv = pyast_tparam_list_to_py(w, mut t, mut o, a,
+                type_params)?
+            pyast_set(w, mut t, node, S_TYPE_PARAMS, tpv)?
+            node
+        },
+        StmtKind.ClassDef {
+            name, bases, keywords, body, decorators, type_params,
+        } => {
+            let node = pyast_new_node(w, mut t, o.md, "ClassDef")?
+            errdefer decref(w, mut t, node)
+            pyast_set_str(w, mut t, node, S_NAME, name)?
+            let bsv = pyast_expr_list_to_py(w, mut t, mut o, a, bases)?
+            pyast_set(w, mut t, node, S_BASES, bsv)?
+            let kwv = pyast_kw_list_to_py(w, mut t, mut o, a, keywords)?
+            pyast_set(w, mut t, node, S_KEYWORDS, kwv)?
+            let bv = pyast_stmt_list_to_py(w, mut t, mut o, a, body)?
+            pyast_set(w, mut t, node, S_BODY, bv)?
+            let dv = pyast_expr_list_to_py(w, mut t, mut o, a, decorators)?
+            pyast_set(w, mut t, node, S_DECORATOR_LIST, dv)?
+            let tpv = pyast_tparam_list_to_py(w, mut t, mut o, a,
+                type_params)?
+            pyast_set(w, mut t, node, S_TYPE_PARAMS, tpv)?
+            node
+        },
+        StmtKind.Return { value } => {
+            let node = pyast_new_node(w, mut t, o.md, "Return")?
+            errdefer decref(w, mut t, node)
+            let vv = pyast_expr_opt_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            node
+        },
+        StmtKind.Delete { targets } => {
+            let node = pyast_new_node(w, mut t, o.md, "Delete")?
+            errdefer decref(w, mut t, node)
+            let ts = pyast_expr_list_to_py(w, mut t, mut o, a, targets)?
+            pyast_set(w, mut t, node, S_TARGETS, ts)?
+            node
+        },
+        StmtKind.Assign { targets, value, has_type_comment, type_comment } => {
+            let node = pyast_new_node(w, mut t, o.md, "Assign")?
+            errdefer decref(w, mut t, node)
+            let ts = pyast_expr_list_to_py(w, mut t, mut o, a, targets)?
+            pyast_set(w, mut t, node, S_TARGETS, ts)?
+            let vv = pyast_expr_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            pyast_set_opt_str(w, mut t, node, S_TYPE_COMMENT,
+                has_type_comment, type_comment)?
+            node
+        },
+        StmtKind.TypeAlias { name, type_params, value } => {
+            let node = pyast_new_node(w, mut t, o.md, "TypeAlias")?
+            errdefer decref(w, mut t, node)
+            let nv = pyast_expr_to_py(w, mut t, mut o, a, name)?
+            pyast_set(w, mut t, node, S_NAME, nv)?
+            let tpv = pyast_tparam_list_to_py(w, mut t, mut o, a,
+                type_params)?
+            pyast_set(w, mut t, node, S_TYPE_PARAMS, tpv)?
+            let vv = pyast_expr_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            node
+        },
+        StmtKind.AugAssign { target, op, value } => {
+            let node = pyast_new_node(w, mut t, o.md, "AugAssign")?
+            errdefer decref(w, mut t, node)
+            let tv = pyast_expr_to_py(w, mut t, mut o, a, target)?
+            pyast_set(w, mut t, node, S_TARGET, tv)?
+            let opv = pyast_binop_to_py(w, mut t, mut o, op)?
+            pyast_set(w, mut t, node, S_OP, opv)?
+            let vv = pyast_expr_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            node
+        },
+        StmtKind.AnnAssign { target, annotation, value, simple } => {
+            let node = pyast_new_node(w, mut t, o.md, "AnnAssign")?
+            errdefer decref(w, mut t, node)
+            let tv = pyast_expr_to_py(w, mut t, mut o, a, target)?
+            pyast_set(w, mut t, node, S_TARGET, tv)?
+            let av = pyast_expr_to_py(w, mut t, mut o, a, annotation)?
+            pyast_set(w, mut t, node, S_ANNOTATION, av)?
+            let vv = pyast_expr_opt_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            setattr_id(w, mut t, node, S_SIMPLE,
+                imm(if simple { 1 } else { 0 }))?
+            node
+        },
+        StmtKind.For {
+            is_async, target, iter, body, orelse,
+            has_type_comment, type_comment,
+        } => {
+            let cname = if is_async { "AsyncFor" } else { "For" }
+            let node = pyast_new_node(w, mut t, o.md, cname)?
+            errdefer decref(w, mut t, node)
+            let tv = pyast_expr_to_py(w, mut t, mut o, a, target)?
+            pyast_set(w, mut t, node, S_TARGET, tv)?
+            let iv = pyast_expr_to_py(w, mut t, mut o, a, iter)?
+            pyast_set(w, mut t, node, S_ITER, iv)?
+            let bv = pyast_stmt_list_to_py(w, mut t, mut o, a, body)?
+            pyast_set(w, mut t, node, S_BODY, bv)?
+            let ov = pyast_stmt_list_to_py(w, mut t, mut o, a, orelse)?
+            pyast_set(w, mut t, node, S_ORELSE, ov)?
+            pyast_set_opt_str(w, mut t, node, S_TYPE_COMMENT,
+                has_type_comment, type_comment)?
+            node
+        },
+        StmtKind.While { cond, body, orelse } => {
+            let node = pyast_new_node(w, mut t, o.md, "While")?
+            errdefer decref(w, mut t, node)
+            let cv = pyast_expr_to_py(w, mut t, mut o, a, cond)?
+            pyast_set(w, mut t, node, S_TEST, cv)?
+            let bv = pyast_stmt_list_to_py(w, mut t, mut o, a, body)?
+            pyast_set(w, mut t, node, S_BODY, bv)?
+            let ov = pyast_stmt_list_to_py(w, mut t, mut o, a, orelse)?
+            pyast_set(w, mut t, node, S_ORELSE, ov)?
+            node
+        },
+        StmtKind.If { cond, body, orelse } => {
+            let node = pyast_new_node(w, mut t, o.md, "If")?
+            errdefer decref(w, mut t, node)
+            let cv = pyast_expr_to_py(w, mut t, mut o, a, cond)?
+            pyast_set(w, mut t, node, S_TEST, cv)?
+            let bv = pyast_stmt_list_to_py(w, mut t, mut o, a, body)?
+            pyast_set(w, mut t, node, S_BODY, bv)?
+            let ov = pyast_stmt_list_to_py(w, mut t, mut o, a, orelse)?
+            pyast_set(w, mut t, node, S_ORELSE, ov)?
+            node
+        },
+        StmtKind.With {
+            is_async, items, body, has_type_comment, type_comment,
+        } => {
+            let cname = if is_async { "AsyncWith" } else { "With" }
+            let node = pyast_new_node(w, mut t, o.md, cname)?
+            errdefer decref(w, mut t, node)
+            let il = list_with_capacity(w, mut t, items.len())
+            errdefer decref(w, mut t, il)
+            for i in 0..items.len() {
+                let wi = pyast_new_node(w, mut t, o.md, "withitem")?
+                errdefer decref(w, mut t, wi)
+                let ce = pyast_expr_to_py(w, mut t, mut o, a,
+                    items[i].context_expr)?
+                pyast_set(w, mut t, wi, S_CONTEXT_EXPR, ce)?
+                let ov = pyast_expr_opt_to_py(w, mut t, mut o, a,
+                    items[i].optional_vars)?
+                pyast_set(w, mut t, wi, S_OPTIONAL_VARS, ov)?
+                list_push(w, mut t, il.bits, wi)
+            }
+            pyast_set(w, mut t, node, S_ITEMS, il)?
+            let bv = pyast_stmt_list_to_py(w, mut t, mut o, a, body)?
+            pyast_set(w, mut t, node, S_BODY, bv)?
+            pyast_set_opt_str(w, mut t, node, S_TYPE_COMMENT,
+                has_type_comment, type_comment)?
+            node
+        },
+        StmtKind.Match { subject, cases } => {
+            let node = pyast_new_node(w, mut t, o.md, "Match")?
+            errdefer decref(w, mut t, node)
+            let sv = pyast_expr_to_py(w, mut t, mut o, a, subject)?
+            pyast_set(w, mut t, node, S_SUBJECT, sv)?
+            let cl = list_with_capacity(w, mut t, cases.len())
+            errdefer decref(w, mut t, cl)
+            for i in 0..cases.len() {
+                let mc = pyast_new_node(w, mut t, o.md, "match_case")?
+                errdefer decref(w, mut t, mc)
+                let pv = pyast_pat_to_py(w, mut t, mut o, a,
+                    cases[i].pattern)?
+                pyast_set(w, mut t, mc, S_PATTERN, pv)?
+                let gv = pyast_expr_opt_to_py(w, mut t, mut o, a,
+                    cases[i].guard)?
+                pyast_set(w, mut t, mc, S_GUARD, gv)?
+                let bv = pyast_stmt_list_to_py(w, mut t, mut o, a,
+                    cases[i].body)?
+                pyast_set(w, mut t, mc, S_BODY, bv)?
+                list_push(w, mut t, cl.bits, mc)
+            }
+            pyast_set(w, mut t, node, S_CASES, cl)?
+            node
+        },
+        StmtKind.Raise { exc, cause } => {
+            let node = pyast_new_node(w, mut t, o.md, "Raise")?
+            errdefer decref(w, mut t, node)
+            let ev = pyast_expr_opt_to_py(w, mut t, mut o, a, exc)?
+            pyast_set(w, mut t, node, S_EXC, ev)?
+            let cv = pyast_expr_opt_to_py(w, mut t, mut o, a, cause)?
+            pyast_set(w, mut t, node, S_CAUSE, cv)?
+            node
+        },
+        StmtKind.Try { is_star, body, handlers, orelse, finalbody } => {
+            let cname = if is_star { "TryStar" } else { "Try" }
+            let node = pyast_new_node(w, mut t, o.md, cname)?
+            errdefer decref(w, mut t, node)
+            let bv = pyast_stmt_list_to_py(w, mut t, mut o, a, body)?
+            pyast_set(w, mut t, node, S_BODY, bv)?
+            let hl = list_with_capacity(w, mut t, handlers.len())
+            errdefer decref(w, mut t, hl)
+            for i in 0..handlers.len() {
+                let eh = pyast_new_node(w, mut t, o.md, "ExceptHandler")?
+                errdefer decref(w, mut t, eh)
+                let tv = pyast_expr_opt_to_py(w, mut t, mut o, a,
+                    handlers[i].typ)?
+                pyast_set(w, mut t, eh, S_TYPE, tv)?
+                pyast_set_opt_str(w, mut t, eh, S_NAME, handlers[i].has_name,
+                    handlers[i].name)?
+                let hbv = pyast_stmt_list_to_py(w, mut t, mut o, a,
+                    handlers[i].body)?
+                pyast_set(w, mut t, eh, S_BODY, hbv)?
+                pyast_set_span(w, mut t, eh, handlers[i].span)?
+                list_push(w, mut t, hl.bits, eh)
+            }
+            pyast_set(w, mut t, node, S_HANDLERS, hl)?
+            let ov = pyast_stmt_list_to_py(w, mut t, mut o, a, orelse)?
+            pyast_set(w, mut t, node, S_ORELSE, ov)?
+            let fv = pyast_stmt_list_to_py(w, mut t, mut o, a, finalbody)?
+            pyast_set(w, mut t, node, S_FINALBODY, fv)?
+            node
+        },
+        StmtKind.Assert { cond, msg } => {
+            let node = pyast_new_node(w, mut t, o.md, "Assert")?
+            errdefer decref(w, mut t, node)
+            let cv = pyast_expr_to_py(w, mut t, mut o, a, cond)?
+            pyast_set(w, mut t, node, S_TEST, cv)?
+            let mv = pyast_expr_opt_to_py(w, mut t, mut o, a, msg)?
+            pyast_set(w, mut t, node, S_MSG, mv)?
+            node
+        },
+        StmtKind.Import { names } => {
+            let node = pyast_new_node(w, mut t, o.md, "Import")?
+            errdefer decref(w, mut t, node)
+            let ns = pyast_alias_list_to_py(w, mut t, mut o, names)?
+            pyast_set(w, mut t, node, S_NAMES, ns)?
+            node
+        },
+        StmtKind.ImportFrom { has_module, module, names, level } => {
+            let node = pyast_new_node(w, mut t, o.md, "ImportFrom")?
+            errdefer decref(w, mut t, node)
+            pyast_set_opt_str(w, mut t, node, S_MODULE, has_module, module)?
+            let ns = pyast_alias_list_to_py(w, mut t, mut o, names)?
+            pyast_set(w, mut t, node, S_NAMES, ns)?
+            setattr_id(w, mut t, node, S_LEVEL, imm(level.to_i64()))?
+            node
+        },
+        StmtKind.Global { names } => {
+            let node = pyast_new_node(w, mut t, o.md, "Global")?
+            errdefer decref(w, mut t, node)
+            let ns = pyast_str_list_to_py(w, mut t, names)
+            pyast_set(w, mut t, node, S_NAMES, ns)?
+            node
+        },
+        StmtKind.Nonlocal { names } => {
+            let node = pyast_new_node(w, mut t, o.md, "Nonlocal")?
+            errdefer decref(w, mut t, node)
+            let ns = pyast_str_list_to_py(w, mut t, names)
+            pyast_set(w, mut t, node, S_NAMES, ns)?
+            node
+        },
+        StmtKind.ExprStmt { value } => {
+            let node = pyast_new_node(w, mut t, o.md, "Expr")?
+            errdefer decref(w, mut t, node)
+            let vv = pyast_expr_to_py(w, mut t, mut o, a, value)?
+            pyast_set(w, mut t, node, S_VALUE, vv)?
+            node
+        },
+        StmtKind.Pass => pyast_new_node(w, mut t, o.md, "Pass")?,
+        StmtKind.Break => pyast_new_node(w, mut t, o.md, "Break")?,
+        StmtKind.Continue => pyast_new_node(w, mut t, o.md, "Continue")?,
+    }
+    errdefer decref(w, mut t, n)
+    pyast_set_span(w, mut t, n, st_node.span)?
+    n
+}
+
+/// Converts a Blood `AstArena` into its Python `_ast.mod` object tree.
+pub fn ast_to_py(w: World, mut t: Thread, arena: AstArena) -> Val
+    needs { Sys } fails { PyErr } {
+    let m = pyast_get_mod(w, mut t)?
+    defer decref(w, mut t, m)
+    let md = module_dict(w, mut t, m.bits)
+    let o = pyast_out_new(md)
+    defer pyast_out_drop(w, mut t, mut o)
+
+    match arena.root {
+        AstMod.Module { body, type_ignores } => {
+            let node = pyast_new_node(w, mut t, o.md, "Module")?
+            errdefer decref(w, mut t, node)
+            let bv = pyast_stmt_list_to_py(w, mut t, mut o, arena, body)?
+            pyast_set(w, mut t, node, S_BODY, bv)?
+            let til = list_with_capacity(w, mut t, type_ignores.len())
+            errdefer decref(w, mut t, til)
+            for i in 0..type_ignores.len() {
+                let ti = pyast_new_node(w, mut t, o.md, "TypeIgnore")?
+                errdefer decref(w, mut t, ti)
+                setattr_id(w, mut t, ti, S_LINENO,
+                    imm(type_ignores[i].lineno.to_i64()))?
+                pyast_set_str(w, mut t, ti, S_TAG, type_ignores[i].tag)?
+                list_push(w, mut t, til.bits, ti)
+            }
+            pyast_set(w, mut t, node, S_TYPE_IGNORES, til)?
+            node
+        },
+        AstMod.Interactive { body } => {
+            let node = pyast_new_node(w, mut t, o.md, "Interactive")?
+            errdefer decref(w, mut t, node)
+            let bv = pyast_stmt_list_to_py(w, mut t, mut o, arena, body)?
+            pyast_set(w, mut t, node, S_BODY, bv)?
+            node
+        },
+        AstMod.Expression { body } => {
+            let node = pyast_new_node(w, mut t, o.md, "Expression")?
+            errdefer decref(w, mut t, node)
+            let bv = pyast_expr_to_py(w, mut t, mut o, arena, body)?
+            pyast_set(w, mut t, node, S_BODY, bv)?
+            node
+        },
+        AstMod.FunctionType { argtypes, returns } => {
+            let node = pyast_new_node(w, mut t, o.md, "FunctionType")?
+            errdefer decref(w, mut t, node)
+            let av = pyast_expr_list_to_py(w, mut t, mut o, arena, argtypes)?
+            pyast_set(w, mut t, node, S_ARGTYPES, av)?
+            let rv = pyast_expr_to_py(w, mut t, mut o, arena, returns)?
+            pyast_set(w, mut t, node, S_RETURNS, rv)?
+            node
+        },
+    }
+}
+
+// ---- Python _ast -> AstArena (`py_to_ast`) -----------------------------
+
+/// Returns the `_ast` class name of `obj` if its exact type lives in `_ast`,
+/// or `""` when a subclass check is needed.
+fn pyast_exact_ast_name(w: World, md: u64, obj: Val) -> str {
+    let tp = type_of(w, obj)
+    let nv = ldv(w, tp + TP_NAME)
+    if nv.bits == 0 || !is_exact(w, nv, T_STR) { return "" }
+    let e = dict_find_str(w, md, nv.bits, str_hash(w, nv.bits))
+    if e == 0 || ld(w, e + E_VALUE) != tp { return "" }
+    str_text(w, nv.bits)
+}
+
+/// Checks `isinstance(obj, _ast.<name>)`.
+fn pyast_is_inst(w: World, mut t: Thread, md: u64, obj: Val, name: str)
+    -> bool needs { Sys } fails { PyErr } {
+    let cls = pyast_get_type(w, mut t, md, name)?
+    defer decref(w, mut t, cls)
+    obj_is_instance(w, mut t, obj, cls)?
+}
+
+/// Finds the first class name in `candidates` matching `obj` (O(1) for
+/// exact `_ast` classes, falling back to `isinstance` for subclasses).
+fn pyast_match_kind(w: World, mut t: Thread, md: u64, obj: Val,
+    candidates: [str]) -> str needs { Sys } fails { PyErr } {
+    let exact = pyast_exact_ast_name(w, md, obj)
+    if exact.len() > 0 {
+        for i in 0..candidates.len() {
+            if exact == candidates[i] { return candidates[i].clone() }
+        }
+        return ""
+    }
+    for i in 0..candidates.len() {
+        if pyast_is_inst(w, mut t, md, obj, candidates[i])? {
+            return candidates[i].clone()
+        }
+    }
+    ""
+}
+
+fn pyast_bad_sort(w: World, mut t: Thread, cat: str, obj: Val) -> PyErr
+    needs { Sys } {
+    let r = repr_text(w, mut t, obj) ?? "?"
+    type_error(w, mut t, "expected some sort of $cat, but got $r")
+}
+
+fn pyast_missing(w: World, mut t: Thread, field: str, node: str) -> PyErr
+    needs { Sys } {
+    type_error2(w, mut t, "required field \"$field\" ", "missing from $node")
+}
+
+fn pyast_required_val(w: World, mut t: Thread, field: str, node: str)
+    -> PyErr needs { Sys } {
+    value_error(w, mut t, "field '$field' is required for $node")
+}
+
+fn pyast_as_cint(w: World, mut t: Thread, v: Val) -> i32
+    needs { Sys } fails { PyErr } {
+    if !is_int(w, v) {
+        let r = repr_text(w, mut t, v)?
+        fail value_error(w, mut t, "invalid integer value: $r")
+    }
+    let (i, ok) = int_as_i64(w, v)
+    if !ok || i < -2147483648 || i > 2147483647 {
+        fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
+            "Python int too large to convert to C int")
+    }
+    i.to_i32()
+}
+
+fn pyast_cint_to_u32(x: i32) -> u32 {
+    if x < 0 { 0 } else { x.to_u32() }
+}
+
+fn pyast_req_cint(w: World, mut t: Thread, obj: Val, fid: u64, fname: str,
+    node: str) -> i32 needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, obj, fid)?
+    if v.bits == 0 { fail pyast_missing(w, mut t, fname, node) }
+    defer decref(w, mut t, v)
+    pyast_as_cint(w, mut t, v)?
+}
+
+fn pyast_read_span(w: World, mut t: Thread, obj: Val, node: str,
+    req_end: bool) -> Span needs { Sys } fails { PyErr } {
+    let ln = pyast_req_cint(w, mut t, obj, S_LINENO, "lineno", node)?
+    let col = pyast_req_cint(w, mut t, obj, S_COL_OFFSET, "col_offset",
+        node)?
+    let eln = ln
+    let ecol = col
+    let ev = lookup_attr_id(w, mut t, obj, S_END_LINENO)?
+    if ev.bits == 0 {
+        if req_end { fail pyast_missing(w, mut t, "end_lineno", node) }
+    } else if ev.bits == NONE.bits {
+        decref(w, mut t, ev)
+        if req_end {
+            let r = repr_text(w, mut t, NONE)?
+            fail value_error(w, mut t, "invalid integer value: $r")
+        }
+    } else {
+        defer decref(w, mut t, ev)
+        eln = pyast_as_cint(w, mut t, ev)?
+    }
+    let ecv = lookup_attr_id(w, mut t, obj, S_END_COL_OFFSET)?
+    if ecv.bits == 0 {
+        if req_end { fail pyast_missing(w, mut t, "end_col_offset", node) }
+    } else if ecv.bits == NONE.bits {
+        decref(w, mut t, ecv)
+        if req_end {
+            let r = repr_text(w, mut t, NONE)?
+            fail value_error(w, mut t, "invalid integer value: $r")
+        }
+    } else {
+        defer decref(w, mut t, ecv)
+        ecol = pyast_as_cint(w, mut t, ecv)?
+    }
+    span_new(pyast_cint_to_u32(ln), pyast_cint_to_u32(col),
+        pyast_cint_to_u32(eln), pyast_cint_to_u32(ecol))
+}
+
+fn pyast_req_ident(w: World, mut t: Thread, obj: Val, fid: u64, fname: str,
+    node: str) -> str needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, obj, fid)?
+    if v.bits == 0 { fail pyast_missing(w, mut t, fname, node) }
+    defer decref(w, mut t, v)
+    if v.bits == NONE.bits { fail pyast_required_val(w, mut t, fname, node) }
+    if !is_exact(w, v, T_STR) {
+        fail type_error(w, mut t, "AST identifier must be of type str")
+    }
+    str_text(w, v.bits)
+}
+
+fn pyast_opt_ident(w: World, mut t: Thread, obj: Val, fid: u64)
+    -> (bool, str) needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, obj, fid)?
+    if v.bits == 0 || v.bits == NONE.bits {
+        decref(w, mut t, v)
+        return (false, "")
+    }
+    defer decref(w, mut t, v)
+    if !is_exact(w, v, T_STR) {
+        fail type_error(w, mut t, "AST identifier must be of type str")
+    }
+    (true, str_text(w, v.bits))
+}
+
+fn pyast_opt_str(w: World, mut t: Thread, obj: Val, fid: u64)
+    -> (bool, str) needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, obj, fid)?
+    if v.bits == 0 || v.bits == NONE.bits {
+        decref(w, mut t, v)
+        return (false, "")
+    }
+    defer decref(w, mut t, v)
+    if !is_exact(w, v, T_STR) {
+        fail type_error(w, mut t, "AST string must be of type str")
+    }
+    (true, str_text(w, v.bits))
+}
+
+/// Reads a list-valued field, returning NULL when the attribute is absent
+/// (meaning empty list). Raises TypeError if present and not a list.
+fn pyast_get_list(w: World, mut t: Thread, obj: Val, fid: u64, fname: str,
+    node: str) -> Val needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, obj, fid)?
+    if v.bits == 0 { return NULL }
+    if !has_flag(w, v, TPF_LIST) {
+        let got = tname(w, v)
+        decref(w, mut t, v)
+        fail type_error2(w, mut t,
+            "$node field \"$fname\" must be a list, ", "not a $got")
+    }
+    v
+}
+
+fn pyast_check_list_len(w: World, mut t: Thread, lst: u64, n: u64,
+    fname: str, node: str) needs { Sys } fails { PyErr } {
+    if list_len(w, lst) != n {
+        fail raise_msg2(w, mut t, T_RUNTIME_ERROR,
+            "$node field \"$fname\" ", "changed size during iteration")
+    }
+}
+
+fn pyast_ident_list(w: World, mut t: Thread, obj: Val, fid: u64, fname: str,
+    node: str) -> Vec<str> needs { Sys } fails { PyErr } {
+    let lst = pyast_get_list(w, mut t, obj, fid, fname, node)?
+    if lst.bits == 0 { return [] }
+    defer decref(w, mut t, lst)
+    let n = list_len(w, lst.bits)
+    let out: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = newref(w, t, list_get(w, lst.bits, i))
+        defer decref(w, mut t, item)
+        if !is_exact(w, item, T_STR) {
+            fail type_error(w, mut t, "AST identifier must be of type str")
+        }
+        out.push(str_text(w, item.bits))
+        pyast_check_list_len(w, mut t, lst.bits, n, fname, node)?
+    }
+    out
+}
+
+fn pyast_py_to_const(w: World, mut t: Thread, v: Val) -> AstConst
+    needs { Sys } {
+    if v.bits == NONE.bits { return AstConst.NoneVal }
+    if v.bits == ELLIPSIS.bits { return AstConst.EllipsisVal }
+    if v.bits == TRUE.bits { return AstConst.BoolVal { v: true } }
+    if v.bits == FALSE.bits { return AstConst.BoolVal { v: false } }
+    let tp = type_of(w, v)
+    if tp == T_INT {
+        let b = int_big(w, v)
+        let (radix, base): (u64, u8) = if b.mag.len() > 8 { (16, 16) } else {
+            (10, 10)
+        }
+        return AstConst.IntVal { raw: big_to_str(b, radix), base }
+    }
+    if tp == T_FLOAT {
+        return AstConst.FloatVal { bits: float_val(w, v).to_bits() }
+    }
+    if tp == T_COMPLEX {
+        let (re, im) = complex_parts(w, v)
+        if re.to_bits() == 0 {
+            return AstConst.ImagVal { bits: im.to_bits() }
+        }
+        return AstConst.ComplexVal {
+            re_bits: re.to_bits(), im_bits: im.to_bits(),
+        }
+    }
+    if tp == T_STR {
+        let chars: Vec<u32> = Vec.with_capacity(str_len(w, v.bits))
+        str_chars(w, v.bits, mut chars)
+        return AstConst.StrVal { chars: move chars }
+    }
+    if tp == T_BYTES {
+        let n = bytes_len(w, v.bits)
+        let data: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n { data.push(bytes_get(w, v.bits, i)) }
+        return AstConst.BytesVal { data: move data }
+    }
+    AstConst.PyVal { val: newref(w, t, v) }
+}
+
+fn pyast_obj_to_ctx(w: World, mut t: Thread, md: u64, obj: Val, node: str)
+    -> ExprCtx needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, obj, S_CTX)?
+    if v.bits == 0 { fail pyast_missing(w, mut t, "ctx", node) }
+    defer decref(w, mut t, v)
+    let k = pyast_match_kind(w, mut t, md, v, ["Load", "Store", "Del"])?
+    if k == "Load" { return ExprCtx.Load }
+    if k == "Store" { return ExprCtx.Store }
+    if k == "Del" { return ExprCtx.Del }
+    fail pyast_bad_sort(w, mut t, "expr_context", v)
+}
+
+fn pyast_obj_to_boolop(w: World, mut t: Thread, md: u64, obj: Val, node: str)
+    -> BoolOpKind needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, obj, S_OP)?
+    if v.bits == 0 { fail pyast_missing(w, mut t, "op", node) }
+    defer decref(w, mut t, v)
+    let k = pyast_match_kind(w, mut t, md, v, ["And", "Or"])?
+    if k == "And" { return BoolOpKind.And }
+    if k == "Or" { return BoolOpKind.Or }
+    fail pyast_bad_sort(w, mut t, "boolop", v)
+}
+
+fn pyast_obj_to_binop(w: World, mut t: Thread, md: u64, obj: Val, node: str)
+    -> BinOpKind needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, obj, S_OP)?
+    if v.bits == 0 { fail pyast_missing(w, mut t, "op", node) }
+    defer decref(w, mut t, v)
+    let k = pyast_match_kind(w, mut t, md, v, [
+        "Add", "Sub", "Mult", "MatMult", "Div", "Mod", "Pow",
+        "LShift", "RShift", "BitOr", "BitXor", "BitAnd", "FloorDiv",
+    ])?
+    if k == "Add" { return BinOpKind.Add }
+    if k == "Sub" { return BinOpKind.Sub }
+    if k == "Mult" { return BinOpKind.Mult }
+    if k == "MatMult" { return BinOpKind.MatMult }
+    if k == "Div" { return BinOpKind.Div }
+    if k == "Mod" { return BinOpKind.Mod }
+    if k == "Pow" { return BinOpKind.Pow }
+    if k == "LShift" { return BinOpKind.LShift }
+    if k == "RShift" { return BinOpKind.RShift }
+    if k == "BitOr" { return BinOpKind.BitOr }
+    if k == "BitXor" { return BinOpKind.BitXor }
+    if k == "BitAnd" { return BinOpKind.BitAnd }
+    if k == "FloorDiv" { return BinOpKind.FloorDiv }
+    fail pyast_bad_sort(w, mut t, "operator", v)
+}
+
+fn pyast_obj_to_unop(w: World, mut t: Thread, md: u64, obj: Val, node: str)
+    -> UnaryOpKind needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, obj, S_OP)?
+    if v.bits == 0 { fail pyast_missing(w, mut t, "op", node) }
+    defer decref(w, mut t, v)
+    let k = pyast_match_kind(w, mut t, md, v,
+        ["Invert", "Not", "UAdd", "USub"])?
+    if k == "Invert" { return UnaryOpKind.Invert }
+    if k == "Not" { return UnaryOpKind.Not }
+    if k == "UAdd" { return UnaryOpKind.UAdd }
+    if k == "USub" { return UnaryOpKind.USub }
+    fail pyast_bad_sort(w, mut t, "unaryop", v)
+}
+
+fn pyast_obj_to_cmpop(w: World, mut t: Thread, md: u64, v: Val)
+    -> CmpOpKind needs { Sys } fails { PyErr } {
+    let k = pyast_match_kind(w, mut t, md, v, [
+        "Eq", "NotEq", "Lt", "LtE", "Gt", "GtE", "Is", "IsNot",
+        "In", "NotIn",
+    ])?
+    if k == "Eq" { return CmpOpKind.Eq }
+    if k == "NotEq" { return CmpOpKind.NotEq }
+    if k == "Lt" { return CmpOpKind.Lt }
+    if k == "LtE" { return CmpOpKind.LtE }
+    if k == "Gt" { return CmpOpKind.Gt }
+    if k == "GtE" { return CmpOpKind.GtE }
+    if k == "Is" { return CmpOpKind.Is }
+    if k == "IsNot" { return CmpOpKind.IsNot }
+    if k == "In" { return CmpOpKind.In }
+    if k == "NotIn" { return CmpOpKind.NotIn }
+    fail pyast_bad_sort(w, mut t, "cmpop", v)
+}
+
+fn pyast_req_expr(w: World, mut t: Thread, md: u64, obj: Val, fid: u64,
+    fname: str, node: str, mut arena: AstArena) -> u32
+    needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, obj, fid)?
+    if v.bits == 0 { fail pyast_missing(w, mut t, fname, node) }
+    defer decref(w, mut t, v)
+    if v.bits == NONE.bits { fail pyast_required_val(w, mut t, fname, node) }
+    pyast_obj_to_expr(w, mut t, md, v, mut arena)?
+}
+
+fn pyast_opt_expr(w: World, mut t: Thread, md: u64, obj: Val, fid: u64,
+    mut arena: AstArena) -> u32 needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, obj, fid)?
+    if v.bits == 0 || v.bits == NONE.bits {
+        decref(w, mut t, v)
+        return AST_NONE
+    }
+    defer decref(w, mut t, v)
+    pyast_obj_to_expr(w, mut t, md, v, mut arena)?
+}
+
+fn pyast_expr_list(w: World, mut t: Thread, md: u64, obj: Val, fid: u64,
+    fname: str, node: str, allow_none: bool, mut arena: AstArena) -> Vec<u32>
+    needs { Sys } fails { PyErr } {
+    let lst = pyast_get_list(w, mut t, obj, fid, fname, node)?
+    if lst.bits == 0 { return [] }
+    defer decref(w, mut t, lst)
+    let n = list_len(w, lst.bits)
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = newref(w, t, list_get(w, lst.bits, i))
+        defer decref(w, mut t, item)
+        if item.bits == NONE.bits {
+            if !allow_none {
+                fail pyast_bad_sort(w, mut t, "expr", item)
+            }
+            out.push(AST_NONE)
+        } else {
+            out.push(pyast_obj_to_expr(w, mut t, md, item, mut arena)?)
+        }
+        pyast_check_list_len(w, mut t, lst.bits, n, fname, node)?
+    }
+    out
+}
+
+fn pyast_stmt_list(w: World, mut t: Thread, md: u64, obj: Val, fid: u64,
+    fname: str, node: str, mut arena: AstArena) -> Vec<u32>
+    needs { Sys } fails { PyErr } {
+    let lst = pyast_get_list(w, mut t, obj, fid, fname, node)?
+    if lst.bits == 0 { return [] }
+    defer decref(w, mut t, lst)
+    let n = list_len(w, lst.bits)
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = newref(w, t, list_get(w, lst.bits, i))
+        defer decref(w, mut t, item)
+        if item.bits == NONE.bits {
+            fail pyast_bad_sort(w, mut t, "stmt", item)
+        }
+        out.push(pyast_obj_to_stmt(w, mut t, md, item, mut arena)?)
+        pyast_check_list_len(w, mut t, lst.bits, n, fname, node)?
+    }
+    out
+}
+
+fn pyast_pat_list(w: World, mut t: Thread, md: u64, obj: Val, fid: u64,
+    fname: str, node: str, mut arena: AstArena) -> Vec<u32>
+    needs { Sys } fails { PyErr } {
+    let lst = pyast_get_list(w, mut t, obj, fid, fname, node)?
+    if lst.bits == 0 { return [] }
+    defer decref(w, mut t, lst)
+    let n = list_len(w, lst.bits)
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = newref(w, t, list_get(w, lst.bits, i))
+        defer decref(w, mut t, item)
+        if item.bits == NONE.bits {
+            fail pyast_bad_sort(w, mut t, "pattern", item)
+        }
+        out.push(pyast_obj_to_pat(w, mut t, md, item, mut arena)?)
+        pyast_check_list_len(w, mut t, lst.bits, n, fname, node)?
+    }
+    out
+}
+
+fn pyast_obj_to_arg(w: World, mut t: Thread, md: u64, obj: Val,
+    mut arena: AstArena) -> u32 needs { Sys } fails { PyErr } {
+    let name = pyast_req_ident(w, mut t, obj, S_ARG, "arg", "arg")?
+    let ann = pyast_opt_expr(w, mut t, md, obj, S_ANNOTATION, mut arena)?
+    let (htc, tc) = pyast_opt_str(w, mut t, obj, S_TYPE_COMMENT)?
+    let span = pyast_read_span(w, mut t, obj, "arg", false)?
+    let ar = AstArg {
+        name, annotation: ann, has_type_comment: htc, type_comment: tc,
+        span,
+    }
+    AstArena.add_arg(mut arena, move ar)
+}
+
+fn pyast_arg_list(w: World, mut t: Thread, md: u64, obj: Val, fid: u64,
+    fname: str, mut arena: AstArena) -> Vec<u32>
+    needs { Sys } fails { PyErr } {
+    let lst = pyast_get_list(w, mut t, obj, fid, fname, "arguments")?
+    if lst.bits == 0 { return [] }
+    defer decref(w, mut t, lst)
+    let n = list_len(w, lst.bits)
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = newref(w, t, list_get(w, lst.bits, i))
+        defer decref(w, mut t, item)
+        out.push(pyast_obj_to_arg(w, mut t, md, item, mut arena)?)
+        pyast_check_list_len(w, mut t, lst.bits, n, fname, "arguments")?
+    }
+    out
+}
+
+fn pyast_obj_to_arguments(w: World, mut t: Thread, md: u64, obj: Val,
+    node: str, mut arena: AstArena) -> AstArguments
+    needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, obj, S_ARGS)?
+    if v.bits == 0 { fail pyast_missing(w, mut t, "args", node) }
+    defer decref(w, mut t, v)
+    if v.bits == NONE.bits { return ast_arguments_empty() }
+    let pos = pyast_arg_list(w, mut t, md, v, S_POSONLYARGS, "posonlyargs",
+        mut arena)?
+    let ar = pyast_arg_list(w, mut t, md, v, S_ARGS, "args", mut arena)?
+    let va_v = lookup_attr_id(w, mut t, v, S_VARARG)?
+    let va = if va_v.bits == 0 || va_v.bits == NONE.bits {
+        decref(w, mut t, va_v)
+        AST_NONE
+    } else {
+        defer decref(w, mut t, va_v)
+        pyast_obj_to_arg(w, mut t, md, va_v, mut arena)?
+    }
+    let kwo = pyast_arg_list(w, mut t, md, v, S_KWONLYARGS, "kwonlyargs",
+        mut arena)?
+    let kwd = pyast_expr_list(w, mut t, md, v, S_KW_DEFAULTS, "kw_defaults",
+        "arguments", true, mut arena)?
+    let kwa_v = lookup_attr_id(w, mut t, v, S_KWARG)?
+    let kwa = if kwa_v.bits == 0 || kwa_v.bits == NONE.bits {
+        decref(w, mut t, kwa_v)
+        AST_NONE
+    } else {
+        defer decref(w, mut t, kwa_v)
+        pyast_obj_to_arg(w, mut t, md, kwa_v, mut arena)?
+    }
+    let defs = pyast_expr_list(w, mut t, md, v, S_DEFAULTS, "defaults",
+        "arguments", false, mut arena)?
+    AstArguments {
+        posonlyargs: move pos, args: move ar, vararg: va,
+        kwonlyargs: move kwo, kw_defaults: move kwd, kwarg: kwa,
+        defaults: move defs,
+    }
+}
+
+fn pyast_kw_list(w: World, mut t: Thread, md: u64, obj: Val, node: str,
+    mut arena: AstArena) -> Vec<AstKeyword> needs { Sys } fails { PyErr } {
+    let lst = pyast_get_list(w, mut t, obj, S_KEYWORDS, "keywords", node)?
+    if lst.bits == 0 { return [] }
+    defer decref(w, mut t, lst)
+    let n = list_len(w, lst.bits)
+    let out: Vec<AstKeyword> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = newref(w, t, list_get(w, lst.bits, i))
+        defer decref(w, mut t, item)
+        let (ha, arg_s) = pyast_opt_ident(w, mut t, item, S_ARG)?
+        let val = pyast_req_expr(w, mut t, md, item, S_VALUE, "value",
+            "keyword", mut arena)?
+        let span = pyast_read_span(w, mut t, item, "keyword", false)?
+        out.push(AstKeyword { has_arg: ha, arg: arg_s, value: val, span })
+        pyast_check_list_len(w, mut t, lst.bits, n, "keywords", node)?
+    }
+    out
+}
+
+fn pyast_alias_list(w: World, mut t: Thread, obj: Val, node: str)
+    -> Vec<AstAlias> needs { Sys } fails { PyErr } {
+    let lst = pyast_get_list(w, mut t, obj, S_NAMES, "names", node)?
+    if lst.bits == 0 { return [] }
+    defer decref(w, mut t, lst)
+    let n = list_len(w, lst.bits)
+    let out: Vec<AstAlias> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = newref(w, t, list_get(w, lst.bits, i))
+        defer decref(w, mut t, item)
+        let name = pyast_req_ident(w, mut t, item, S_NAME, "name", "alias")?
+        let (has_as, asname) = pyast_opt_ident(w, mut t, item, S_ASNAME)?
+        let span = pyast_read_span(w, mut t, item, "alias", false)?
+        out.push(AstAlias { name, has_asname: has_as, asname, span })
+        pyast_check_list_len(w, mut t, lst.bits, n, "names", node)?
+    }
+    out
+}
+
+fn pyast_comp_list(w: World, mut t: Thread, md: u64, obj: Val, node: str,
+    mut arena: AstArena) -> Vec<AstComp> needs { Sys } fails { PyErr } {
+    let lst = pyast_get_list(w, mut t, obj, S_GENERATORS, "generators",
+        node)?
+    if lst.bits == 0 { return [] }
+    defer decref(w, mut t, lst)
+    let n = list_len(w, lst.bits)
+    let out: Vec<AstComp> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = newref(w, t, list_get(w, lst.bits, i))
+        defer decref(w, mut t, item)
+        let tgt = pyast_req_expr(w, mut t, md, item, S_TARGET, "target",
+            "comprehension", mut arena)?
+        let it = pyast_req_expr(w, mut t, md, item, S_ITER, "iter",
+            "comprehension", mut arena)?
+        let ifs = pyast_expr_list(w, mut t, md, item, S_IFS, "ifs",
+            "comprehension", false, mut arena)?
+        let ia = pyast_req_cint(w, mut t, item, S_IS_ASYNC, "is_async",
+            "comprehension")?
+        out.push(AstComp {
+            target: tgt, iter: it, ifs: move ifs, is_async: ia != 0,
+        })
+        pyast_check_list_len(w, mut t, lst.bits, n, "generators", node)?
+    }
+    out
+}
+
+fn pyast_tparam_list(w: World, mut t: Thread, md: u64, obj: Val, node: str,
+    mut arena: AstArena) -> Vec<u32> needs { Sys } fails { PyErr } {
+    let lst = pyast_get_list(w, mut t, obj, S_TYPE_PARAMS, "type_params",
+        node)?
+    if lst.bits == 0 { return [] }
+    defer decref(w, mut t, lst)
+    let n = list_len(w, lst.bits)
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = newref(w, t, list_get(w, lst.bits, i))
+        defer decref(w, mut t, item)
+        let id = pyast_obj_to_tparam(w, mut t, md, item, mut arena)?
+        out.push(id)
+        pyast_check_list_len(w, mut t, lst.bits, n, "type_params", node)?
+    }
+    out
+}
+
+fn pyast_obj_to_tparam(w: World, mut t: Thread, md: u64, obj: Val,
+    mut arena: AstArena) -> u32 needs { Sys } fails { PyErr } {
+    pyast_enter(w, mut t, " while traversing 'type_param' node")?
+    defer leave(mut t)
+    if obj.bits == NONE.bits {
+        fail pyast_bad_sort(w, mut t, "type_param", obj)
+    }
+    let span = pyast_read_span(w, mut t, obj, "type_param", true)?
+    let k = pyast_match_kind(w, mut t, md, obj,
+        ["TypeVar", "ParamSpec", "TypeVarTuple"])?
+    let kind = if k == "TypeVar" {
+        let name = pyast_req_ident(w, mut t, obj, S_NAME, "name",
+            "TypeVar")?
+        let bound = pyast_opt_expr(w, mut t, md, obj, S_BOUND, mut arena)?
+        TypeParamKind.TypeVar { name, bound }
+    } else if k == "ParamSpec" {
+        let name = pyast_req_ident(w, mut t, obj, S_NAME, "name",
+            "ParamSpec")?
+        TypeParamKind.ParamSpec { name }
+    } else if k == "TypeVarTuple" {
+        let name = pyast_req_ident(w, mut t, obj, S_NAME, "name",
+            "TypeVarTuple")?
+        TypeParamKind.TypeVarTuple { name }
+    } else {
+        fail pyast_bad_sort(w, mut t, "type_param", obj)
+    }
+    let tp = AstTypeParam { kind: move kind, span }
+    AstArena.add_tparam(mut arena, move tp)
+}
+
+fn pyast_obj_to_pat(w: World, mut t: Thread, md: u64, obj: Val,
+    mut arena: AstArena) -> u32 needs { Sys } fails { PyErr } {
+    pyast_enter(w, mut t, " while traversing 'pattern' node")?
+    defer leave(mut t)
+    if obj.bits == NONE.bits {
+        fail pyast_bad_sort(w, mut t, "pattern", obj)
+    }
+    let span = pyast_read_span(w, mut t, obj, "pattern", true)?
+    let k = pyast_match_kind(w, mut t, md, obj, [
+        "MatchValue", "MatchSingleton", "MatchSequence", "MatchMapping",
+        "MatchClass", "MatchStar", "MatchAs", "MatchOr",
+    ])?
+    let kind = if k == "MatchValue" {
+        let v = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
+            "MatchValue", mut arena)?
+        PatKind.MatchValue { value: v }
+    } else if k == "MatchSingleton" {
+        let v = lookup_attr_id(w, mut t, obj, S_VALUE)?
+        if v.bits == 0 {
+            fail pyast_missing(w, mut t, "value", "MatchSingleton")
+        }
+        defer decref(w, mut t, v)
+        PatKind.MatchSingleton { val: pyast_py_to_const(w, mut t, v) }
+    } else if k == "MatchSequence" {
+        let ps = pyast_pat_list(w, mut t, md, obj, S_PATTERNS, "patterns",
+            "MatchSequence", mut arena)?
+        PatKind.MatchSequence { patterns: move ps }
+    } else if k == "MatchMapping" {
+        let ks = pyast_expr_list(w, mut t, md, obj, S_KEYS, "keys",
+            "MatchMapping", false, mut arena)?
+        let ps = pyast_pat_list(w, mut t, md, obj, S_PATTERNS, "patterns",
+            "MatchMapping", mut arena)?
+        let (hr, r) = pyast_opt_ident(w, mut t, obj, S_REST)?
+        PatKind.MatchMapping {
+            keys: move ks, patterns: move ps, has_rest: hr, rest: r,
+        }
+    } else if k == "MatchClass" {
+        let cls = pyast_req_expr(w, mut t, md, obj, S_CLS, "cls",
+            "MatchClass", mut arena)?
+        let ps = pyast_pat_list(w, mut t, md, obj, S_PATTERNS, "patterns",
+            "MatchClass", mut arena)?
+        let ka = pyast_ident_list(w, mut t, obj, S_KWD_ATTRS, "kwd_attrs",
+            "MatchClass")?
+        let kp = pyast_pat_list(w, mut t, md, obj, S_KWD_PATTERNS,
+            "kwd_patterns", "MatchClass", mut arena)?
+        PatKind.MatchClass {
+            cls, patterns: move ps, kwd_attrs: move ka,
+            kwd_patterns: move kp,
+        }
+    } else if k == "MatchStar" {
+        let (hn, nm_s) = pyast_opt_ident(w, mut t, obj, S_NAME)?
+        PatKind.MatchStar { has_name: hn, name: nm_s }
+    } else if k == "MatchAs" {
+        let pv = lookup_attr_id(w, mut t, obj, S_PATTERN)?
+        let pid = if pv.bits == 0 || pv.bits == NONE.bits {
+            decref(w, mut t, pv)
+            AST_NONE
+        } else {
+            defer decref(w, mut t, pv)
+            pyast_obj_to_pat(w, mut t, md, pv, mut arena)?
+        }
+        let (hn, nm_s) = pyast_opt_ident(w, mut t, obj, S_NAME)?
+        PatKind.MatchAs { pattern: pid, has_name: hn, name: nm_s }
+    } else if k == "MatchOr" {
+        let ps = pyast_pat_list(w, mut t, md, obj, S_PATTERNS, "patterns",
+            "MatchOr", mut arena)?
+        PatKind.MatchOr { patterns: move ps }
+    } else {
+        fail pyast_bad_sort(w, mut t, "pattern", obj)
+    }
+    let pat = AstPat { kind: move kind, span }
+    AstArena.add_pat(mut arena, move pat)
+}
+
+fn pyast_obj_to_expr(w: World, mut t: Thread, md: u64, obj: Val,
+    mut arena: AstArena) -> u32 needs { Sys } fails { PyErr } {
+    pyast_enter(w, mut t, " while traversing 'expr' node")?
+    defer leave(mut t)
+    if obj.bits == NONE.bits {
+        fail pyast_bad_sort(w, mut t, "expr", obj)
+    }
+    let span = pyast_read_span(w, mut t, obj, "expr", false)?
+    let k = pyast_match_kind(w, mut t, md, obj, [
+        "BoolOp", "NamedExpr", "BinOp", "UnaryOp", "Lambda", "IfExp",
+        "Dict", "Set", "ListComp", "SetComp", "DictComp", "GeneratorExp",
+        "Await", "Yield", "YieldFrom", "Compare", "Call", "FormattedValue",
+        "JoinedStr", "Constant", "Attribute", "Subscript", "Starred",
+        "Name", "List", "Tuple", "Slice",
+    ])?
+    let kind = if k == "BoolOp" {
+        let op = pyast_obj_to_boolop(w, mut t, md, obj, "BoolOp")?
+        let vs = pyast_expr_list(w, mut t, md, obj, S_VALUES, "values",
+            "BoolOp", false, mut arena)?
+        ExprKind.BoolOp { op, values: move vs }
+    } else if k == "NamedExpr" {
+        let tgt = pyast_req_expr(w, mut t, md, obj, S_TARGET, "target",
+            "NamedExpr", mut arena)?
+        let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
+            "NamedExpr", mut arena)?
+        ExprKind.NamedExpr { target: tgt, value: val }
+    } else if k == "BinOp" {
+        let l = pyast_req_expr(w, mut t, md, obj, S_LEFT, "left", "BinOp",
+            mut arena)?
+        let op = pyast_obj_to_binop(w, mut t, md, obj, "BinOp")?
+        let r = pyast_req_expr(w, mut t, md, obj, S_RIGHT, "right", "BinOp",
+            mut arena)?
+        ExprKind.BinOp { left: l, op, right: r }
+    } else if k == "UnaryOp" {
+        let op = pyast_obj_to_unop(w, mut t, md, obj, "UnaryOp")?
+        let opr = pyast_req_expr(w, mut t, md, obj, S_OPERAND, "operand",
+            "UnaryOp", mut arena)?
+        ExprKind.UnaryOp { op, operand: opr }
+    } else if k == "Lambda" {
+        let ag = pyast_obj_to_arguments(w, mut t, md, obj, "Lambda",
+            mut arena)?
+        let b = pyast_req_expr(w, mut t, md, obj, S_BODY, "body", "Lambda",
+            mut arena)?
+        ExprKind.Lambda { args: move ag, body: b }
+    } else if k == "IfExp" {
+        let c = pyast_req_expr(w, mut t, md, obj, S_TEST, "test", "IfExp",
+            mut arena)?
+        let b = pyast_req_expr(w, mut t, md, obj, S_BODY, "body", "IfExp",
+            mut arena)?
+        let oe = pyast_req_expr(w, mut t, md, obj, S_ORELSE, "orelse",
+            "IfExp", mut arena)?
+        ExprKind.IfExp { cond: c, body: b, orelse: oe }
+    } else if k == "Dict" {
+        let ks = pyast_expr_list(w, mut t, md, obj, S_KEYS, "keys", "Dict",
+            true, mut arena)?
+        let vs = pyast_expr_list(w, mut t, md, obj, S_VALUES, "values",
+            "Dict", false, mut arena)?
+        ExprKind.Dict { keys: move ks, values: move vs }
+    } else if k == "Set" {
+        let es = pyast_expr_list(w, mut t, md, obj, S_ELTS, "elts", "Set",
+            false, mut arena)?
+        ExprKind.Set { elts: move es }
+    } else if k == "ListComp" {
+        let elt = pyast_req_expr(w, mut t, md, obj, S_ELT, "elt",
+            "ListComp", mut arena)?
+        let gs = pyast_comp_list(w, mut t, md, obj, "ListComp", mut arena)?
+        ExprKind.ListComp { elt, generators: move gs }
+    } else if k == "SetComp" {
+        let elt = pyast_req_expr(w, mut t, md, obj, S_ELT, "elt", "SetComp",
+            mut arena)?
+        let gs = pyast_comp_list(w, mut t, md, obj, "SetComp", mut arena)?
+        ExprKind.SetComp { elt, generators: move gs }
+    } else if k == "DictComp" {
+        let key = pyast_req_expr(w, mut t, md, obj, S_KEY, "key",
+            "DictComp", mut arena)?
+        let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
+            "DictComp", mut arena)?
+        let gs = pyast_comp_list(w, mut t, md, obj, "DictComp", mut arena)?
+        ExprKind.DictComp { key, value: val, generators: move gs }
+    } else if k == "GeneratorExp" {
+        let elt = pyast_req_expr(w, mut t, md, obj, S_ELT, "elt",
+            "GeneratorExp", mut arena)?
+        let gs = pyast_comp_list(w, mut t, md, obj, "GeneratorExp",
+            mut arena)?
+        ExprKind.GeneratorExp { elt, generators: move gs }
+    } else if k == "Await" {
+        let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
+            "Await", mut arena)?
+        ExprKind.Await { value: val }
+    } else if k == "Yield" {
+        let val = pyast_opt_expr(w, mut t, md, obj, S_VALUE, mut arena)?
+        ExprKind.Yield { value: val }
+    } else if k == "YieldFrom" {
+        let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
+            "YieldFrom", mut arena)?
+        ExprKind.YieldFrom { value: val }
+    } else if k == "Compare" {
+        let l = pyast_req_expr(w, mut t, md, obj, S_LEFT, "left", "Compare",
+            mut arena)?
+        let op_l = pyast_get_list(w, mut t, obj, S_OPS, "ops", "Compare")?
+        let ops: Vec<CmpOpKind> = []
+        if op_l.bits != 0 {
+            defer decref(w, mut t, op_l)
+            let n = list_len(w, op_l.bits)
+            for i in 0..n {
+                let item = newref(w, t, list_get(w, op_l.bits, i))
+                defer decref(w, mut t, item)
+                ops.push(pyast_obj_to_cmpop(w, mut t, md, item)?)
+                pyast_check_list_len(w, mut t, op_l.bits, n, "ops",
+                    "Compare")?
+            }
+        }
+        let cs = pyast_expr_list(w, mut t, md, obj, S_COMPARATORS,
+            "comparators", "Compare", false, mut arena)?
+        ExprKind.Compare { left: l, ops: move ops, comparators: move cs }
+    } else if k == "Call" {
+        let f = pyast_req_expr(w, mut t, md, obj, S_FUNC, "func", "Call",
+            mut arena)?
+        let av = pyast_expr_list(w, mut t, md, obj, S_ARGS, "args", "Call",
+            false, mut arena)?
+        let kw = pyast_kw_list(w, mut t, md, obj, "Call", mut arena)?
+        ExprKind.Call { func: f, args: move av, keywords: move kw }
+    } else if k == "FormattedValue" {
+        let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
+            "FormattedValue", mut arena)?
+        let conv = pyast_req_cint(w, mut t, obj, S_CONVERSION, "conversion",
+            "FormattedValue")?
+        let fs = pyast_opt_expr(w, mut t, md, obj, S_FORMAT_SPEC,
+            mut arena)?
+        ExprKind.FormattedValue {
+            value: val, conversion: conv, format_spec: fs,
+        }
+    } else if k == "JoinedStr" {
+        let vs = pyast_expr_list(w, mut t, md, obj, S_VALUES, "values",
+            "JoinedStr", false, mut arena)?
+        ExprKind.JoinedStr { values: move vs }
+    } else if k == "Constant" {
+        let v = lookup_attr_id(w, mut t, obj, S_VALUE)?
+        if v.bits == 0 {
+            fail pyast_missing(w, mut t, "value", "Constant")
+        }
+        defer decref(w, mut t, v)
+        let (hk, ks) = pyast_opt_str(w, mut t, obj, S_KIND)?
+        let c = pyast_py_to_const(w, mut t, v)
+        ExprKind.Constant { val: move c, has_kind: hk, kind: ks }
+    } else if k == "Attribute" {
+        let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
+            "Attribute", mut arena)?
+        let attr = pyast_req_ident(w, mut t, obj, S_ATTR, "attr",
+            "Attribute")?
+        let ctx = pyast_obj_to_ctx(w, mut t, md, obj, "Attribute")?
+        ExprKind.Attribute { value: val, attr, ctx }
+    } else if k == "Subscript" {
+        let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
+            "Subscript", mut arena)?
+        let sl = pyast_req_expr(w, mut t, md, obj, S_SLICE, "slice",
+            "Subscript", mut arena)?
+        let ctx = pyast_obj_to_ctx(w, mut t, md, obj, "Subscript")?
+        ExprKind.Subscript { value: val, slice: sl, ctx }
+    } else if k == "Starred" {
+        let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
+            "Starred", mut arena)?
+        let ctx = pyast_obj_to_ctx(w, mut t, md, obj, "Starred")?
+        ExprKind.Starred { value: val, ctx }
+    } else if k == "Name" {
+        let id = pyast_req_ident(w, mut t, obj, S_ID, "id", "Name")?
+        let ctx = pyast_obj_to_ctx(w, mut t, md, obj, "Name")?
+        ExprKind.Name { id, ctx }
+    } else if k == "List" {
+        let es = pyast_expr_list(w, mut t, md, obj, S_ELTS, "elts", "List",
+            false, mut arena)?
+        let ctx = pyast_obj_to_ctx(w, mut t, md, obj, "List")?
+        ExprKind.List { elts: move es, ctx }
+    } else if k == "Tuple" {
+        let es = pyast_expr_list(w, mut t, md, obj, S_ELTS, "elts", "Tuple",
+            false, mut arena)?
+        let ctx = pyast_obj_to_ctx(w, mut t, md, obj, "Tuple")?
+        ExprKind.Tuple { elts: move es, ctx }
+    } else if k == "Slice" {
+        let lo = pyast_opt_expr(w, mut t, md, obj, S_LOWER, mut arena)?
+        let hi = pyast_opt_expr(w, mut t, md, obj, S_UPPER, mut arena)?
+        let st = pyast_opt_expr(w, mut t, md, obj, S_STEP, mut arena)?
+        ExprKind.Slice { lower: lo, upper: hi, step: st }
+    } else {
+        fail pyast_bad_sort(w, mut t, "expr", obj)
+    }
+    let expr = AstExpr { kind: move kind, span }
+    AstArena.add_expr(mut arena, move expr)
+}
+
+fn pyast_with_items(w: World, mut t: Thread, md: u64, obj: Val, node: str,
+    mut arena: AstArena) -> Vec<AstWithItem> needs { Sys } fails { PyErr } {
+    let lst = pyast_get_list(w, mut t, obj, S_ITEMS, "items", node)?
+    if lst.bits == 0 { return [] }
+    defer decref(w, mut t, lst)
+    let n = list_len(w, lst.bits)
+    let out: Vec<AstWithItem> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = newref(w, t, list_get(w, lst.bits, i))
+        defer decref(w, mut t, item)
+        let ce = pyast_req_expr(w, mut t, md, item, S_CONTEXT_EXPR,
+            "context_expr", "withitem", mut arena)?
+        let ov = pyast_opt_expr(w, mut t, md, item, S_OPTIONAL_VARS,
+            mut arena)?
+        out.push(AstWithItem { context_expr: ce, optional_vars: ov })
+        pyast_check_list_len(w, mut t, lst.bits, n, "items", node)?
+    }
+    out
+}
+
+fn pyast_match_cases(w: World, mut t: Thread, md: u64, obj: Val,
+    mut arena: AstArena) -> Vec<AstMatchCase> needs { Sys } fails { PyErr } {
+    let lst = pyast_get_list(w, mut t, obj, S_CASES, "cases", "Match")?
+    if lst.bits == 0 { return [] }
+    defer decref(w, mut t, lst)
+    let n = list_len(w, lst.bits)
+    let out: Vec<AstMatchCase> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = newref(w, t, list_get(w, lst.bits, i))
+        defer decref(w, mut t, item)
+        let pv = lookup_attr_id(w, mut t, item, S_PATTERN)?
+        if pv.bits == 0 {
+            fail pyast_missing(w, mut t, "pattern", "match_case")
+        }
+        defer decref(w, mut t, pv)
+        if pv.bits == NONE.bits {
+            fail pyast_required_val(w, mut t, "pattern", "match_case")
+        }
+        let pid = pyast_obj_to_pat(w, mut t, md, pv, mut arena)?
+        let g = pyast_opt_expr(w, mut t, md, item, S_GUARD, mut arena)?
+        let b = pyast_stmt_list(w, mut t, md, item, S_BODY, "body",
+            "match_case", mut arena)?
+        out.push(AstMatchCase { pattern: pid, guard: g, body: move b })
+        pyast_check_list_len(w, mut t, lst.bits, n, "cases", "Match")?
+    }
+    out
+}
+
+fn pyast_handlers(w: World, mut t: Thread, md: u64, obj: Val, node: str,
+    mut arena: AstArena) -> Vec<AstExceptHandler>
+    needs { Sys } fails { PyErr } {
+    let lst = pyast_get_list(w, mut t, obj, S_HANDLERS, "handlers", node)?
+    if lst.bits == 0 { return [] }
+    defer decref(w, mut t, lst)
+    let n = list_len(w, lst.bits)
+    let out: Vec<AstExceptHandler> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = newref(w, t, list_get(w, lst.bits, i))
+        defer decref(w, mut t, item)
+        if item.bits == NONE.bits {
+            fail pyast_bad_sort(w, mut t, "excepthandler", item)
+        }
+        let span = pyast_read_span(w, mut t, item, "excepthandler", false)?
+        let k = pyast_match_kind(w, mut t, md, item, ["ExceptHandler"])?
+        if k != "ExceptHandler" {
+            fail pyast_bad_sort(w, mut t, "excepthandler", item)
+        }
+        let typ = pyast_opt_expr(w, mut t, md, item, S_TYPE, mut arena)?
+        let (hn, nm_s) = pyast_opt_ident(w, mut t, item, S_NAME)?
+        let body = pyast_stmt_list(w, mut t, md, item, S_BODY, "body",
+            "ExceptHandler", mut arena)?
+        out.push(AstExceptHandler {
+            typ, has_name: hn, name: nm_s, body: move body, span,
+        })
+        pyast_check_list_len(w, mut t, lst.bits, n, "handlers", node)?
+    }
+    out
+}
+
+fn pyast_obj_to_stmt(w: World, mut t: Thread, md: u64, obj: Val,
+    mut arena: AstArena) -> u32 needs { Sys } fails { PyErr } {
+    pyast_enter(w, mut t, " while traversing 'stmt' node")?
+    defer leave(mut t)
+    if obj.bits == NONE.bits {
+        fail pyast_bad_sort(w, mut t, "stmt", obj)
+    }
+    let span = pyast_read_span(w, mut t, obj, "stmt", false)?
+    let k = pyast_match_kind(w, mut t, md, obj, [
+        "FunctionDef", "AsyncFunctionDef", "ClassDef", "Return", "Delete",
+        "Assign", "TypeAlias", "AugAssign", "AnnAssign", "For", "AsyncFor",
+        "While", "If", "With", "AsyncWith", "Match", "Raise", "Try",
+        "TryStar", "Assert", "Import", "ImportFrom", "Global", "Nonlocal",
+        "Expr", "Pass", "Break", "Continue",
+    ])?
+    let kind = if k == "FunctionDef" || k == "AsyncFunctionDef" {
+        let is_async = k == "AsyncFunctionDef"
+        let name = pyast_req_ident(w, mut t, obj, S_NAME, "name", k)?
+        let args = pyast_obj_to_arguments(w, mut t, md, obj, k, mut arena)?
+        let body = pyast_stmt_list(w, mut t, md, obj, S_BODY, "body", k,
+            mut arena)?
+        let decs = pyast_expr_list(w, mut t, md, obj, S_DECORATOR_LIST,
+            "decorator_list", k, false, mut arena)?
+        let ret = pyast_opt_expr(w, mut t, md, obj, S_RETURNS, mut arena)?
+        let (htc, tc) = pyast_opt_str(w, mut t, obj, S_TYPE_COMMENT)?
+        let tps = pyast_tparam_list(w, mut t, md, obj, k, mut arena)?
+        StmtKind.FunctionDef {
+            is_async, name, args: move args, body: move body,
+            decorators: move decs, returns: ret, has_type_comment: htc,
+            type_comment: tc, type_params: move tps,
+        }
+    } else if k == "ClassDef" {
+        let name = pyast_req_ident(w, mut t, obj, S_NAME, "name",
+            "ClassDef")?
+        let bases = pyast_expr_list(w, mut t, md, obj, S_BASES, "bases",
+            "ClassDef", false, mut arena)?
+        let kws = pyast_kw_list(w, mut t, md, obj, "ClassDef", mut arena)?
+        let body = pyast_stmt_list(w, mut t, md, obj, S_BODY, "body",
+            "ClassDef", mut arena)?
+        let decs = pyast_expr_list(w, mut t, md, obj, S_DECORATOR_LIST,
+            "decorator_list", "ClassDef", false, mut arena)?
+        let tps = pyast_tparam_list(w, mut t, md, obj, "ClassDef",
+            mut arena)?
+        StmtKind.ClassDef {
+            name, bases: move bases, keywords: move kws, body: move body,
+            decorators: move decs, type_params: move tps,
+        }
+    } else if k == "Return" {
+        let val = pyast_opt_expr(w, mut t, md, obj, S_VALUE, mut arena)?
+        StmtKind.Return { value: val }
+    } else if k == "Delete" {
+        let ts = pyast_expr_list(w, mut t, md, obj, S_TARGETS, "targets",
+            "Delete", false, mut arena)?
+        StmtKind.Delete { targets: move ts }
+    } else if k == "Assign" {
+        let ts = pyast_expr_list(w, mut t, md, obj, S_TARGETS, "targets",
+            "Assign", false, mut arena)?
+        let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
+            "Assign", mut arena)?
+        let (htc, tc) = pyast_opt_str(w, mut t, obj, S_TYPE_COMMENT)?
+        StmtKind.Assign {
+            targets: move ts, value: val, has_type_comment: htc,
+            type_comment: tc,
+        }
+    } else if k == "TypeAlias" {
+        let name = pyast_req_expr(w, mut t, md, obj, S_NAME, "name",
+            "TypeAlias", mut arena)?
+        let tps = pyast_tparam_list(w, mut t, md, obj, "TypeAlias",
+            mut arena)?
+        let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
+            "TypeAlias", mut arena)?
+        StmtKind.TypeAlias { name, type_params: move tps, value: val }
+    } else if k == "AugAssign" {
+        let tgt = pyast_req_expr(w, mut t, md, obj, S_TARGET, "target",
+            "AugAssign", mut arena)?
+        let op = pyast_obj_to_binop(w, mut t, md, obj, "AugAssign")?
+        let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
+            "AugAssign", mut arena)?
+        StmtKind.AugAssign { target: tgt, op, value: val }
+    } else if k == "AnnAssign" {
+        let tgt = pyast_req_expr(w, mut t, md, obj, S_TARGET, "target",
+            "AnnAssign", mut arena)?
+        let ann = pyast_req_expr(w, mut t, md, obj, S_ANNOTATION,
+            "annotation", "AnnAssign", mut arena)?
+        let val = pyast_opt_expr(w, mut t, md, obj, S_VALUE, mut arena)?
+        let sim = pyast_req_cint(w, mut t, obj, S_SIMPLE, "simple",
+            "AnnAssign")?
+        StmtKind.AnnAssign {
+            target: tgt, annotation: ann, value: val, simple: sim != 0,
+        }
+    } else if k == "For" || k == "AsyncFor" {
+        let is_async = k == "AsyncFor"
+        let tgt = pyast_req_expr(w, mut t, md, obj, S_TARGET, "target", k,
+            mut arena)?
+        let it = pyast_req_expr(w, mut t, md, obj, S_ITER, "iter", k,
+            mut arena)?
+        let body = pyast_stmt_list(w, mut t, md, obj, S_BODY, "body", k,
+            mut arena)?
+        let oe = pyast_stmt_list(w, mut t, md, obj, S_ORELSE, "orelse", k,
+            mut arena)?
+        let (htc, tc) = pyast_opt_str(w, mut t, obj, S_TYPE_COMMENT)?
+        StmtKind.For {
+            is_async, target: tgt, iter: it, body: move body,
+            orelse: move oe, has_type_comment: htc, type_comment: tc,
+        }
+    } else if k == "While" {
+        let cond = pyast_req_expr(w, mut t, md, obj, S_TEST, "test",
+            "While", mut arena)?
+        let body = pyast_stmt_list(w, mut t, md, obj, S_BODY, "body",
+            "While", mut arena)?
+        let oe = pyast_stmt_list(w, mut t, md, obj, S_ORELSE, "orelse",
+            "While", mut arena)?
+        StmtKind.While { cond, body: move body, orelse: move oe }
+    } else if k == "If" {
+        let cond = pyast_req_expr(w, mut t, md, obj, S_TEST, "test", "If",
+            mut arena)?
+        let body = pyast_stmt_list(w, mut t, md, obj, S_BODY, "body", "If",
+            mut arena)?
+        let oe = pyast_stmt_list(w, mut t, md, obj, S_ORELSE, "orelse",
+            "If", mut arena)?
+        StmtKind.If { cond, body: move body, orelse: move oe }
+    } else if k == "With" || k == "AsyncWith" {
+        let is_async = k == "AsyncWith"
+        let items = pyast_with_items(w, mut t, md, obj, k, mut arena)?
+        let body = pyast_stmt_list(w, mut t, md, obj, S_BODY, "body", k,
+            mut arena)?
+        let (htc, tc) = pyast_opt_str(w, mut t, obj, S_TYPE_COMMENT)?
+        StmtKind.With {
+            is_async, items: move items, body: move body,
+            has_type_comment: htc, type_comment: tc,
+        }
+    } else if k == "Match" {
+        let subj = pyast_req_expr(w, mut t, md, obj, S_SUBJECT, "subject",
+            "Match", mut arena)?
+        let cases = pyast_match_cases(w, mut t, md, obj, mut arena)?
+        StmtKind.Match { subject: subj, cases: move cases }
+    } else if k == "Raise" {
+        let exc = pyast_opt_expr(w, mut t, md, obj, S_EXC, mut arena)?
+        let cause = pyast_opt_expr(w, mut t, md, obj, S_CAUSE, mut arena)?
+        StmtKind.Raise { exc, cause }
+    } else if k == "Try" || k == "TryStar" {
+        let is_star = k == "TryStar"
+        let body = pyast_stmt_list(w, mut t, md, obj, S_BODY, "body", k,
+            mut arena)?
+        let hs = pyast_handlers(w, mut t, md, obj, k, mut arena)?
+        let oe = pyast_stmt_list(w, mut t, md, obj, S_ORELSE, "orelse", k,
+            mut arena)?
+        let fb = pyast_stmt_list(w, mut t, md, obj, S_FINALBODY,
+            "finalbody", k, mut arena)?
+        StmtKind.Try {
+            is_star, body: move body, handlers: move hs, orelse: move oe,
+            finalbody: move fb,
+        }
+    } else if k == "Assert" {
+        let cond = pyast_req_expr(w, mut t, md, obj, S_TEST, "test",
+            "Assert", mut arena)?
+        let msg = pyast_opt_expr(w, mut t, md, obj, S_MSG, mut arena)?
+        StmtKind.Assert { cond, msg }
+    } else if k == "Import" {
+        let names = pyast_alias_list(w, mut t, obj, "Import")?
+        StmtKind.Import { names: move names }
+    } else if k == "ImportFrom" {
+        let (hm, mod_s) = pyast_opt_ident(w, mut t, obj, S_MODULE)?
+        let names = pyast_alias_list(w, mut t, obj, "ImportFrom")?
+        let lv = lookup_attr_id(w, mut t, obj, S_LEVEL)?
+        let level: u32 = if lv.bits == 0 || lv.bits == NONE.bits {
+            decref(w, mut t, lv)
+            0
+        } else {
+            defer decref(w, mut t, lv)
+            let li = pyast_as_cint(w, mut t, lv)?
+            if li < 0 {
+                fail value_error(w, mut t,
+                    "Negative ImportFrom level")
+            }
+            li.to_u32()
+        }
+        StmtKind.ImportFrom {
+            has_module: hm, module: mod_s, names: move names, level,
+        }
+    } else if k == "Global" {
+        let names = pyast_ident_list(w, mut t, obj, S_NAMES, "names",
+            "Global")?
+        StmtKind.Global { names: move names }
+    } else if k == "Nonlocal" {
+        let names = pyast_ident_list(w, mut t, obj, S_NAMES, "names",
+            "Nonlocal")?
+        StmtKind.Nonlocal { names: move names }
+    } else if k == "Expr" {
+        let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
+            "Expr", mut arena)?
+        StmtKind.ExprStmt { value: val }
+    } else if k == "Pass" {
+        StmtKind.Pass
+    } else if k == "Break" {
+        StmtKind.Break
+    } else if k == "Continue" {
+        StmtKind.Continue
+    } else {
+        fail pyast_bad_sort(w, mut t, "stmt", obj)
+    }
+    let stmt = AstStmt { kind: move kind, span }
+    AstArena.add_stmt(mut arena, move stmt)
+}
+
+fn pyast_type_ignores(w: World, mut t: Thread, md: u64, obj: Val)
+    -> Vec<AstTypeIgnore> needs { Sys } fails { PyErr } {
+    let lst = pyast_get_list(w, mut t, obj, S_TYPE_IGNORES, "type_ignores",
+        "Module")?
+    if lst.bits == 0 { return [] }
+    defer decref(w, mut t, lst)
+    let n = list_len(w, lst.bits)
+    let out: Vec<AstTypeIgnore> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = newref(w, t, list_get(w, lst.bits, i))
+        defer decref(w, mut t, item)
+        let k = pyast_match_kind(w, mut t, md, item, ["TypeIgnore"])?
+        if k != "TypeIgnore" {
+            fail pyast_bad_sort(w, mut t, "type_ignore", item)
+        }
+        let ln = pyast_req_cint(w, mut t, item, S_LINENO, "lineno",
+            "TypeIgnore")?
+        let tv = lookup_attr_id(w, mut t, item, S_TAG)?
+        if tv.bits == 0 {
+            fail pyast_missing(w, mut t, "tag", "TypeIgnore")
+        }
+        defer decref(w, mut t, tv)
+        if !is_exact(w, tv, T_STR) {
+            fail type_error(w, mut t, "AST string must be of type str")
+        }
+        out.push(AstTypeIgnore {
+            lineno: pyast_cint_to_u32(ln), tag: str_text(w, tv.bits),
+        })
+        pyast_check_list_len(w, mut t, lst.bits, n, "type_ignores",
+            "Module")?
+    }
+    out
+}
+
+fn pyast_obj_to_mod(w: World, mut t: Thread, md: u64, obj: Val,
+    mut arena: AstArena) -> AstMod needs { Sys } fails { PyErr } {
+    let k = pyast_match_kind(w, mut t, md, obj,
+        ["Module", "Interactive", "Expression", "FunctionType"])?
+    if k == "Module" {
+        let body = pyast_stmt_list(w, mut t, md, obj, S_BODY, "body",
+            "Module", mut arena)?
+        let tis = pyast_type_ignores(w, mut t, md, obj)?
+        return AstMod.Module { body: move body, type_ignores: move tis }
+    }
+    if k == "Interactive" {
+        let body = pyast_stmt_list(w, mut t, md, obj, S_BODY, "body",
+            "Interactive", mut arena)?
+        return AstMod.Interactive { body: move body }
+    }
+    if k == "Expression" {
+        let body = pyast_req_expr(w, mut t, md, obj, S_BODY, "body",
+            "Expression", mut arena)?
+        return AstMod.Expression { body }
+    }
+    if k == "FunctionType" {
+        let at = pyast_expr_list(w, mut t, md, obj, S_ARGTYPES, "argtypes",
+            "FunctionType", false, mut arena)?
+        let ret = pyast_req_expr(w, mut t, md, obj, S_RETURNS, "returns",
+            "FunctionType", mut arena)?
+        return AstMod.FunctionType { argtypes: move at, returns: ret }
+    }
+    fail pyast_bad_sort(w, mut t, "mod", obj)
+}
+
+/// Converts a Python `_ast.mod` object into a validated Blood `AstArena`.
+pub fn py_to_ast(w: World, mut t: Thread, obj: Val, filename: str)
+    -> AstArena needs { Sys } fails { PyErr } {
+    let m = pyast_get_mod(w, mut t)?
+    defer decref(w, mut t, m)
+    let md = module_dict(w, mut t, m.bits)
+    let arena = AstArena.new(filename)
+    let ok = try {
+        arena.root = pyast_obj_to_mod(w, mut t, md, obj, mut arena)?
+        true
+    } catch {
+        PyErr { .. } => false
+    }
+    if !ok {
+        AstArena.release_pyvals(w, mut t, arena)
+        fail PyErr {}
+    }
+    arena
+}

@@ -1,0 +1,975 @@
+/// Unit tests for the `_ast` native module and `AstArena` <-> `_ast` bridge.
+namespace bpython
+
+/// Registers minimal test-only stubs for `re`, `contextlib`, and `enum` so
+/// `stdlib/ast.py` can import before `builtins.eval` exists (which
+/// `functools` -> `collections.namedtuple` calls during `import re`).
+fn pyast_test_stub_deps(w: World, mut t: Thread)
+    needs { Sys } fails { PyErr } {
+    let mods = ld(w, G_SYS_MODULES)
+    let typ = import_module(w, mut t, "_typing")?
+    defer decref(w, mut t, typ)
+    let idfn = pyast_test_cls(w, mut t, typ, "_idfunc")?
+    defer decref(w, mut t, idfn)
+
+    let re_m = module_new_text(w, mut t, "re")
+    let re_d = module_dict(w, mut t, re_m.bits)
+    dict_put_text(w, mut t, re_d, "compile", newref(w, t, ptr(T_STR)))
+    dict_put_text(w, mut t, mods, "re", re_m)
+
+    let ctx_m = module_new_text(w, mut t, "contextlib")
+    let ctx_d = module_dict(w, mut t, ctx_m.bits)
+    dict_put_text(w, mut t, ctx_d, "contextmanager", newref(w, t, idfn))
+    dict_put_text(w, mut t, ctx_d, "nullcontext",
+        newref(w, t, ptr(T_OBJECT)))
+    dict_put_text(w, mut t, mods, "contextlib", ctx_m)
+
+    let en_m = module_new_text(w, mut t, "enum")
+    let en_d = module_dict(w, mut t, en_m.bits)
+    dict_put_text(w, mut t, en_d, "IntEnum", newref(w, t, ptr(T_INT)))
+    dict_put_text(w, mut t, en_d, "auto", newref(w, t, ptr(T_INT)))
+    let tbl = dict_new(w, mut t)
+    dict_set(w, mut t, tbl.bits, ptr(T_INT), idfn)?
+    let simp = getattr_id(w, mut t, tbl, S_GET)?
+    decref(w, mut t, tbl)
+    dict_put_text(w, mut t, en_d, "_simple_enum", simp)
+    dict_put_text(w, mut t, mods, "enum", en_m)
+
+    let fi = module_new_text(w, mut t, "float_info")
+    let fi_d = module_dict(w, mut t, fi.bits)
+    dict_put_text(w, mut t, fi_d, "max_10_exp", imm(308))
+    dict_put_text(w, mut t, ld(w, G_SYS_DICT), "float_info", fi)
+}
+
+/// Starts a VM with builtins, `sys`, and `./stdlib` on `sys.path`.
+fn pyast_test_init_vm(w: World, mut t: Thread)
+    needs { Sys } fails { PyErr } {
+    builtins_init(w, mut t)
+    sys_init(w, mut t, [])
+    let sp = sys_get(w, mut t, S_PATH)
+    let entry = str_new(w, mut t, "stdlib")
+    list_push(w, mut t, sp.bits, entry)
+    decref(w, mut t, sp)
+    pyast_test_stub_deps(w, mut t)?
+}
+
+fn pyast_test_dump(w: World, mut t: Thread, ast_mod: Val, node: Val,
+    with_attrs: bool) -> str needs { Sys } fails { PyErr } {
+    let dump_fn = getattr_id(w, mut t, ast_mod, S_DUMP)?
+    defer decref(w, mut t, dump_fn)
+    let res = call3(w, mut t, dump_fn, node, TRUE, bool_val(with_attrs))?
+    defer decref(w, mut t, res)
+    str_text(w, res.bits)
+}
+
+fn pyast_test_cls(w: World, mut t: Thread, m: Val, name: str) -> Val
+    needs { Sys } fails { PyErr } {
+    let k = str_new(w, mut t, name)
+    defer decref(w, mut t, k)
+    obj_getattr(w, mut t, m, k)?
+}
+
+fn pyast_test_call_kw(w: World, mut t: Thread, f: Val, pos: [Val],
+    knames: [str], kvals: [Val]) -> Val needs { Sys } fails { PyErr } {
+    let n = pos.len()
+    let nkw = knames.len()
+    let base = args_push(w, mut t, n + nkw)?
+    defer args_pop(mut t, base)
+    for i in 0..n { stv(w, base + i, pos[i]) }
+    for i in 0..nkw { stv(w, base + n + i, kvals[i]) }
+    let kw = if nkw == 0 { NULL } else {
+        let tup = tuple_alloc(w, mut t, nkw)
+        for i in 0..nkw {
+            tuple_put(w, tup, i, intern_new(w, mut t, knames[i]))
+        }
+        ptr(tup)
+    }
+    defer decref(w, mut t, kw)
+    obj_call(w, mut t, f, Args { base, n, kw })?
+}
+
+/// Helper to add a Name expression with span.
+fn pyast_t_name(mut a: AstArena, id: str, ctx: ExprCtx, sp: Span) -> u32 {
+    let e = AstExpr {
+        kind: ExprKind.Name { id: id.clone(), ctx }, span: sp,
+    }
+    AstArena.add_expr(mut a, move e)
+}
+
+/// Helper to add a Constant expression with span.
+fn pyast_t_const(mut a: AstArena, move val: AstConst, has_kind: bool,
+    kind: str, sp: Span) -> u32 {
+    let e = AstExpr {
+        kind: ExprKind.Constant {
+            val: move val, has_kind, kind: kind.clone(),
+        },
+        span: sp,
+    }
+    AstArena.add_expr(mut a, move e)
+}
+
+test "_ast module constants, class hierarchy, and AST.__init__" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        pyast_test_init_vm(w, mut t)?
+        let m = import_module(w, mut t, "_ast")?
+        defer decref(w, mut t, m)
+
+        let c1 = pyast_test_cls(w, mut t, m, "PyCF_ONLY_AST")?
+        let c2 = pyast_test_cls(w, mut t, m, "PyCF_TYPE_COMMENTS")?
+        let c3 = pyast_test_cls(w, mut t, m, "PyCF_ALLOW_TOP_LEVEL_AWAIT")?
+        assert c1.bits == imm(1024).bits
+        assert c2.bits == imm(4096).bits
+        assert c3.bits == imm(8192).bits
+
+        let ast_t = pyast_test_cls(w, mut t, m, "AST")?
+        let mod_t = pyast_test_cls(w, mut t, m, "mod")?
+        let module_t = pyast_test_cls(w, mut t, m, "Module")?
+        let stmt_t = pyast_test_cls(w, mut t, m, "stmt")?
+        let fdef_t = pyast_test_cls(w, mut t, m, "FunctionDef")?
+        let expr_t = pyast_test_cls(w, mut t, m, "expr")?
+        let name_t = pyast_test_cls(w, mut t, m, "Name")?
+        let load_t = pyast_test_cls(w, mut t, m, "Load")?
+        let ctx_t = pyast_test_cls(w, mut t, m, "expr_context")?
+        let const_t = pyast_test_cls(w, mut t, m, "Constant")?
+        let pat_t = pyast_test_cls(w, mut t, m, "pattern")?
+        let mas_t = pyast_test_cls(w, mut t, m, "MatchAs")?
+        let tp_t = pyast_test_cls(w, mut t, m, "type_param")?
+        let tv_t = pyast_test_cls(w, mut t, m, "TypeVar")?
+        defer decref(w, mut t, ast_t)
+        defer decref(w, mut t, mod_t)
+        defer decref(w, mut t, module_t)
+        defer decref(w, mut t, stmt_t)
+        defer decref(w, mut t, fdef_t)
+        defer decref(w, mut t, expr_t)
+        defer decref(w, mut t, name_t)
+        defer decref(w, mut t, load_t)
+        defer decref(w, mut t, ctx_t)
+        defer decref(w, mut t, const_t)
+        defer decref(w, mut t, pat_t)
+        defer decref(w, mut t, mas_t)
+        defer decref(w, mut t, tp_t)
+        defer decref(w, mut t, tv_t)
+
+        assert type_is_subtype(w, module_t.bits, mod_t.bits)
+        assert type_is_subtype(w, mod_t.bits, ast_t.bits)
+        assert type_is_subtype(w, fdef_t.bits, stmt_t.bits)
+        assert type_is_subtype(w, name_t.bits, expr_t.bits)
+        assert type_is_subtype(w, load_t.bits, ctx_t.bits)
+        assert type_is_subtype(w, mas_t.bits, pat_t.bits)
+        assert type_is_subtype(w, tv_t.bits, tp_t.bits)
+
+        // __module__, _fields, _attributes, __match_args__
+        let mod_attr = getattr_id(w, mut t, name_t, SD_MODULE)?
+        assert str_text(w, mod_attr.bits) == "ast"
+        decref(w, mut t, mod_attr)
+
+        let nf = pyast_test_cls(w, mut t, name_t, "_fields")?
+        let nm_a = getattr_id(w, mut t, name_t, SD_MATCH_ARGS)?
+        let na = pyast_test_cls(w, mut t, name_t, "_attributes")?
+        assert test_repr(w, mut t, nf)? == "('id', 'ctx')"
+        assert test_repr(w, mut t, nm_a)? == "('id', 'ctx')"
+        assert test_repr(w, mut t, na)?
+            == "('lineno', 'col_offset', 'end_lineno', 'end_col_offset')"
+        decref(w, mut t, nf)
+        decref(w, mut t, nm_a)
+        decref(w, mut t, na)
+
+        // Constant(42) has kind defaulting to None; __reduce__ works.
+        let c = call1(w, mut t, const_t, imm(42))?
+        defer decref(w, mut t, c)
+        let cv = getattr_id(w, mut t, c, S_VALUE)?
+        let ck = getattr_id(w, mut t, c, S_KIND)?
+        assert cv.bits == imm(42).bits
+        assert ck.bits == NONE.bits
+        let red = call_method0(w, mut t, c, SD_REDUCE)?
+        assert tuple_len(w, red.bits) == 3
+        assert tuple_get(w, red.bits, 0).bits == const_t.bits
+        decref(w, mut t, red)
+
+        // Positional + keyword + arbitrary attribute in AST.__init__.
+        let id_s = str_new(w, mut t, "x")
+        defer decref(w, mut t, id_s)
+        let ld_i = call0(w, mut t, load_t)?
+        defer decref(w, mut t, ld_i)
+        let node = pyast_test_call_kw(w, mut t, name_t, [id_s, ld_i],
+            ["lineno", "extra"], [imm(3), imm(99)])?
+        defer decref(w, mut t, node)
+        let got_id = getattr_id(w, mut t, node, S_ID)?
+        let got_ln = getattr_id(w, mut t, node, S_LINENO)?
+        let got_ex = pyast_test_cls(w, mut t, node, "extra")?
+        assert str_text(w, got_id.bits) == "x"
+        assert got_ln.bits == imm(3).bits
+        assert got_ex.bits == imm(99).bits
+        decref(w, mut t, got_id)
+
+        // Too many positional args -> TypeError.
+        let bad1 = call3(w, mut t, name_t, id_s, ld_i, imm(1)) ?? NULL
+        assert bad1.bits == 0
+        let e1 = "TypeError: Name constructor takes at most 2 "
+        let e2 = "positional arguments"
+        assert test_error(w, mut t) == "$e1$e2"
+
+        // Duplicate positional + keyword -> TypeError.
+        let bad2 = pyast_test_call_kw(w, mut t, name_t, [id_s],
+            ["id"], [id_s]) ?? NULL
+        assert bad2.bits == 0
+        assert test_error(w, mut t)
+            == "TypeError: Name got multiple values for argument 'id'"
+    }
+}
+
+test "stdlib ast.py imports and dump/walk/NodeVisitor/literal_eval work" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        pyast_test_init_vm(w, mut t)?
+        let ast_m = import_module(w, mut t, "ast")?
+        defer decref(w, mut t, ast_m)
+
+        // Build `Module([Assign([Name('x', Store())], Constant(42))], [])`.
+        let sp = span_new(1, 0, 1, 6)
+        let a = AstArena.new("<test>")
+        let lhs = pyast_t_name(mut a, "x", ExprCtx.Store,
+            span_new(1, 0, 1, 1))
+        let rhs = pyast_t_const(mut a, AstConst.IntVal {
+            raw: "42", base: 10,
+        }, false, "", span_new(1, 4, 1, 6))
+        let st_i = AstStmt {
+            kind: StmtKind.Assign {
+                targets: [lhs], value: rhs,
+                has_type_comment: false, type_comment: "",
+            },
+            span: sp,
+        }
+        let sid = AstArena.add_stmt(mut a, move st_i)
+        a.root = AstMod.Module { body: [sid], type_ignores: [] }
+
+        let py = ast_to_py(w, mut t, a)?
+        defer decref(w, mut t, py)
+
+        let d = pyast_test_dump(w, mut t, ast_m, py, false)?
+        let exp_a = "Module(body=[Assign(targets=[Name(id='x', ctx=Store())]"
+        let exp_b = ", value=Constant(value=42))], type_ignores=[])"
+        assert d == "$exp_a$exp_b"
+
+        let d_attr = pyast_test_dump(w, mut t, ast_m, py, true)?
+        assert d_attr.contains("lineno=1, col_offset=0, end_lineno=1")
+
+        // ast.walk visits all nodes (Module, Assign, Name, Store, Constant).
+        let walk_fn = getattr_id(w, mut t, ast_m, S_WALK)?
+        defer decref(w, mut t, walk_fn)
+        let it = call1(w, mut t, walk_fn, py)?
+        defer decref(w, mut t, it)
+        let count: u64 = 0
+        loop {
+            let x = iter_next(w, mut t, it)?
+            if x.bits == 0 { break }
+            count += 1
+            decref(w, mut t, x)
+        }
+        assert count == 5
+
+        // ast.NodeVisitor and ast.NodeTransformer can be instantiated and
+        // visit the tree cleanly.
+        let nv_t = pyast_test_cls(w, mut t, ast_m, "NodeVisitor")?
+        defer decref(w, mut t, nv_t)
+        let nv = call0(w, mut t, nv_t)?
+        defer decref(w, mut t, nv)
+        let vr = call_method1(w, mut t, nv, S_VISIT, py)?
+        assert vr.bits == NONE.bits
+
+        let nt_t = pyast_test_cls(w, mut t, ast_m, "NodeTransformer")?
+        defer decref(w, mut t, nt_t)
+        let nt = call0(w, mut t, nt_t)?
+        defer decref(w, mut t, nt)
+        let tr = call_method1(w, mut t, nt, S_VISIT, py)?
+        assert tr.bits == py.bits
+        decref(w, mut t, tr)
+
+        // stdlib/ast.py installs Constant.n / Constant.s properties, and
+        // Constant(42) exposes .value == 42 and .kind == None.
+        let const_t = pyast_test_cls(w, mut t, ast_m, "Constant")?
+        defer decref(w, mut t, const_t)
+        let n_prop = getattr_id(w, mut t, const_t, S_N)?
+        assert is_exact(w, n_prop, T_PROPERTY)
+        decref(w, mut t, n_prop)
+        let c42 = call1(w, mut t, const_t, imm(42))?
+        defer decref(w, mut t, c42)
+        let cv = getattr_id(w, mut t, c42, S_VALUE)?
+        let ck = getattr_id(w, mut t, c42, S_KIND)?
+        assert cv.bits == imm(42).bits
+        assert ck.bits == NONE.bits
+
+        // ast.fix_missing_locations populates lineno/col_offset on c42.
+        let fix_fn = pyast_test_cls(w, mut t, ast_m,
+            "fix_missing_locations")?
+        defer decref(w, mut t, fix_fn)
+        let fixed = call1(w, mut t, fix_fn, c42)?
+        assert fixed.bits == c42.bits
+        decref(w, mut t, fixed)
+        let cln = getattr_id(w, mut t, c42, S_LINENO)?
+        let ccol = getattr_id(w, mut t, c42, S_COL_OFFSET)?
+        assert cln.bits == imm(1).bits
+        assert ccol.bits == imm(0).bits
+
+        // ast.literal_eval on an AST Expression node.
+        let le_fn = getattr_id(w, mut t, ast_m, S_LITERAL_EVAL)?
+        defer decref(w, mut t, le_fn)
+        let expr_m = pyast_test_cls(w, mut t, ast_m, "Expression")?
+        defer decref(w, mut t, expr_m)
+        let ex = call1(w, mut t, expr_m, c42)?
+        defer decref(w, mut t, ex)
+        let ev = call1(w, mut t, le_fn, ex)?
+        assert ev.bits == imm(42).bits
+    }
+}
+
+test "round-trip functions with PEP 695 type_params, classes, try/except*" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        pyast_test_init_vm(w, mut t)?
+        let ast_m = import_module(w, mut t, "ast")?
+        defer decref(w, mut t, ast_m)
+
+        let sp1 = span_new(1, 0, 1, 20)
+        let sp2 = span_new(2, 4, 2, 12)
+        let a = AstArena.new("<rt1>")
+
+        // PEP 695 type params: T: int, *Ts, **P
+        let int_n = pyast_t_name(mut a, "int", ExprCtx.Load, sp1)
+        let tp1 = AstArena.add_tparam(mut a, AstTypeParam {
+            kind: TypeParamKind.TypeVar { name: "T", bound: int_n },
+            span: sp1,
+        })
+        let tp2 = AstArena.add_tparam(mut a, AstTypeParam {
+            kind: TypeParamKind.TypeVarTuple { name: "Ts" }, span: sp1,
+        })
+        let tp3 = AstArena.add_tparam(mut a, AstTypeParam {
+            kind: TypeParamKind.ParamSpec { name: "P" }, span: sp1,
+        })
+
+        // Full arguments: (p, /, x: T = 1, *va, k1, k2=2, **kw)
+        let t_n = pyast_t_name(mut a, "T", ExprCtx.Load, sp1)
+        let arg_p = AstArena.add_arg(mut a, AstArg {
+            name: "p", annotation: AST_NONE, has_type_comment: false,
+            type_comment: "", span: sp1,
+        })
+        let arg_x = AstArena.add_arg(mut a, AstArg {
+            name: "x", annotation: t_n, has_type_comment: true,
+            type_comment: "T", span: sp1,
+        })
+        let arg_va = AstArena.add_arg(mut a, AstArg {
+            name: "va", annotation: AST_NONE, has_type_comment: false,
+            type_comment: "", span: sp1,
+        })
+        let arg_k1 = AstArena.add_arg(mut a, AstArg {
+            name: "k1", annotation: AST_NONE, has_type_comment: false,
+            type_comment: "", span: sp1,
+        })
+        let arg_k2 = AstArena.add_arg(mut a, AstArg {
+            name: "k2", annotation: AST_NONE, has_type_comment: false,
+            type_comment: "", span: sp1,
+        })
+        let arg_kw = AstArena.add_arg(mut a, AstArg {
+            name: "kw", annotation: AST_NONE, has_type_comment: false,
+            type_comment: "", span: sp1,
+        })
+        let d1 = pyast_t_const(mut a, AstConst.IntVal { raw: "1", base: 10 },
+            false, "", sp1)
+        let d2 = pyast_t_const(mut a, AstConst.IntVal { raw: "2", base: 10 },
+            false, "", sp1)
+        let fargs = AstArguments {
+            posonlyargs: [arg_p],
+            args: [arg_x],
+            vararg: arg_va,
+            kwonlyargs: [arg_k1, arg_k2],
+            kw_defaults: [AST_NONE, d2],
+            kwarg: arg_kw,
+            defaults: [d1],
+        }
+        let dec = pyast_t_name(mut a, "deco", ExprCtx.Load, sp1)
+        let ret_t = pyast_t_name(mut a, "T", ExprCtx.Load, sp1)
+        let x_val = pyast_t_name(mut a, "x", ExprCtx.Load, sp2)
+        let aw = AstArena.add_expr(mut a, AstExpr {
+            kind: ExprKind.Await { value: x_val }, span: sp2,
+        })
+        let ret_s = AstArena.add_stmt(mut a, AstStmt {
+            kind: StmtKind.Return { value: aw }, span: sp2,
+        })
+        let fdef = AstArena.add_stmt(mut a, AstStmt {
+            kind: StmtKind.FunctionDef {
+                is_async: true, name: "af", args: move fargs,
+                body: [ret_s], decorators: [dec], returns: ret_t,
+                has_type_comment: true, type_comment: "(T) -> T",
+                type_params: [tp1, tp2, tp3],
+            },
+            span: sp1,
+        })
+
+        // ClassDef with base, keyword, decorator, type_param
+        let base_e = pyast_t_name(mut a, "Base", ExprCtx.Load, sp1)
+        let meta_e = pyast_t_name(mut a, "Meta", ExprCtx.Load, sp1)
+        let pass_s = AstArena.add_stmt(mut a, AstStmt {
+            kind: StmtKind.Pass, span: sp2,
+        })
+        let ctp = AstArena.add_tparam(mut a, AstTypeParam {
+            kind: TypeParamKind.TypeVar { name: "U", bound: AST_NONE },
+            span: sp1,
+        })
+        let cdef = AstArena.add_stmt(mut a, AstStmt {
+            kind: StmtKind.ClassDef {
+                name: "Box", bases: [base_e],
+                keywords: [AstKeyword {
+                    has_arg: true, arg: "metaclass", value: meta_e,
+                    span: sp1,
+                }],
+                body: [pass_s], decorators: [], type_params: [ctp],
+            },
+            span: sp1,
+        })
+
+        // TryStar with ExceptHandler, orelse, finalbody
+        let ve = pyast_t_name(mut a, "ValueError", ExprCtx.Load, sp2)
+        let p1 = AstArena.add_stmt(mut a, AstStmt {
+            kind: StmtKind.Pass, span: sp2,
+        })
+        let p2 = AstArena.add_stmt(mut a, AstStmt {
+            kind: StmtKind.Pass, span: sp2,
+        })
+        let p3 = AstArena.add_stmt(mut a, AstStmt {
+            kind: StmtKind.Pass, span: sp2,
+        })
+        let p4 = AstArena.add_stmt(mut a, AstStmt {
+            kind: StmtKind.Pass, span: sp2,
+        })
+        let trystar = AstArena.add_stmt(mut a, AstStmt {
+            kind: StmtKind.Try {
+                is_star: true,
+                body: [p1],
+                handlers: [AstExceptHandler {
+                    typ: ve, has_name: true, name: "eg",
+                    body: [p2], span: sp2,
+                }],
+                orelse: [p3],
+                finalbody: [p4],
+            },
+            span: sp1,
+        })
+
+        a.root = AstMod.Module {
+            body: [fdef, cdef, trystar],
+            type_ignores: [AstTypeIgnore { lineno: 1, tag: "" }],
+        }
+
+        let py1 = ast_to_py(w, mut t, a)?
+        defer decref(w, mut t, py1)
+        let dump1 = pyast_test_dump(w, mut t, ast_m, py1, true)?
+
+        let a2 = py_to_ast(w, mut t, py1, "<rt1>")?
+        let py2 = ast_to_py(w, mut t, a2)?
+        defer decref(w, mut t, py2)
+        let dump2 = pyast_test_dump(w, mut t, ast_m, py2, true)?
+        AstArena.release_pyvals(w, mut t, a2)
+
+        assert dump1 == dump2
+        assert dump1.contains("AsyncFunctionDef")
+        assert dump1.contains("TypeVarTuple")
+        assert dump1.contains("ParamSpec")
+        assert dump1.contains("TryStar")
+        assert dump1.contains("TypeIgnore")
+    }
+}
+
+test "round-trip match/case patterns, comprehensions, f-strings, operators" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        pyast_test_init_vm(w, mut t)?
+        let ast_m = import_module(w, mut t, "ast")?
+        defer decref(w, mut t, ast_m)
+
+        let sp = span_new(3, 4, 3, 18)
+        let a = AstArena.new("<rt2>")
+
+        // Match statement covering all 8 pattern kinds.
+        let subj = pyast_t_name(mut a, "v", ExprCtx.Load, sp)
+        let c1 = pyast_t_const(mut a, AstConst.IntVal { raw: "1", base: 10 },
+            false, "", sp)
+        let pat_val = AstArena.add_pat(mut a, AstPat {
+            kind: PatKind.MatchValue { value: c1 }, span: sp,
+        })
+        let pat_sing = AstArena.add_pat(mut a, AstPat {
+            kind: PatKind.MatchSingleton { val: AstConst.BoolVal { v: true } },
+            span: sp,
+        })
+        let pat_star = AstArena.add_pat(mut a, AstPat {
+            kind: PatKind.MatchStar { has_name: true, name: "rest" },
+            span: sp,
+        })
+        let pat_seq = AstArena.add_pat(mut a, AstPat {
+            kind: PatKind.MatchSequence { patterns: [pat_val, pat_star] },
+            span: sp,
+        })
+        let mk = pyast_t_const(mut a, AstConst.StrVal { chars: ['k'] },
+            false, "", sp)
+        let pat_as = AstArena.add_pat(mut a, AstPat {
+            kind: PatKind.MatchAs {
+                pattern: pat_sing, has_name: true, name: "flag",
+            },
+            span: sp,
+        })
+        let pat_map = AstArena.add_pat(mut a, AstPat {
+            kind: PatKind.MatchMapping {
+                keys: [mk], patterns: [pat_as], has_rest: true, rest: "more",
+            },
+            span: sp,
+        })
+        let cls_e = pyast_t_name(mut a, "Point", ExprCtx.Load, sp)
+        let wild = AstArena.add_pat(mut a, AstPat {
+            kind: PatKind.MatchAs {
+                pattern: AST_NONE, has_name: false, name: "",
+            },
+            span: sp,
+        })
+        let pat_cls = AstArena.add_pat(mut a, AstPat {
+            kind: PatKind.MatchClass {
+                cls: cls_e, patterns: [pat_seq],
+                kwd_attrs: ["y"], kwd_patterns: [wild],
+            },
+            span: sp,
+        })
+        let pat_or = AstArena.add_pat(mut a, AstPat {
+            kind: PatKind.MatchOr { patterns: [pat_map, pat_cls] },
+            span: sp,
+        })
+        let guard = pyast_t_name(mut a, "ok", ExprCtx.Load, sp)
+        let pbody = AstArena.add_stmt(mut a, AstStmt {
+            kind: StmtKind.Pass, span: sp,
+        })
+        let mstmt = AstArena.add_stmt(mut a, AstStmt {
+            kind: StmtKind.Match {
+                subject: subj,
+                cases: [AstMatchCase {
+                    pattern: pat_or, guard, body: [pbody],
+                }],
+            },
+            span: sp,
+        })
+
+        // Async ListComp with if-filter and JoinedStr / FormattedValue.
+        let i_st = pyast_t_name(mut a, "i", ExprCtx.Store, sp)
+        let r_ld = pyast_t_name(mut a, "r", ExprCtx.Load, sp)
+        let i_ld = pyast_t_name(mut a, "i", ExprCtx.Load, sp)
+        let i_if = pyast_t_name(mut a, "i", ExprCtx.Load, sp)
+        let fspec = pyast_t_const(mut a, AstConst.StrVal { chars: ['>', '5'] },
+            false, "", sp)
+        let fv = AstArena.add_expr(mut a, AstExpr {
+            kind: ExprKind.FormattedValue {
+                value: i_ld, conversion: 114, format_spec: fspec,
+            },
+            span: sp,
+        })
+        let lit = pyast_t_const(mut a, AstConst.StrVal { chars: ['!'] },
+            false, "", sp)
+        let js = AstArena.add_expr(mut a, AstExpr {
+            kind: ExprKind.JoinedStr { values: [fv, lit] }, span: sp,
+        })
+        let lcomp = AstArena.add_expr(mut a, AstExpr {
+            kind: ExprKind.ListComp {
+                elt: js,
+                generators: [AstComp {
+                    target: i_st, iter: r_ld, ifs: [i_if], is_async: true,
+                }],
+            },
+            span: sp,
+        })
+        let s_expr = AstArena.add_stmt(mut a, AstStmt {
+            kind: StmtKind.ExprStmt { value: lcomp }, span: sp,
+        })
+
+        // Dict with None key (**unpack), Compare, BoolOp, BinOp, UnaryOp.
+        let dk = pyast_t_const(mut a, AstConst.StrVal { chars: ['a'] },
+            false, "", sp)
+        let dv1 = pyast_t_name(mut a, "x", ExprCtx.Load, sp)
+        let dv2 = pyast_t_name(mut a, "d", ExprCtx.Load, sp)
+        let dict_e = AstArena.add_expr(mut a, AstExpr {
+            kind: ExprKind.Dict {
+                keys: [dk, AST_NONE], values: [dv1, dv2],
+            },
+            span: sp,
+        })
+        let s_dict = AstArena.add_stmt(mut a, AstStmt {
+            kind: StmtKind.ExprStmt { value: dict_e }, span: sp,
+        })
+
+        // Compare + BoolOp + BinOp + UnaryOp + Slice + Subscript
+        let n1 = pyast_t_name(mut a, "a", ExprCtx.Load, sp)
+        let n2 = pyast_t_name(mut a, "b", ExprCtx.Load, sp)
+        let bo = AstArena.add_expr(mut a, AstExpr {
+            kind: ExprKind.BinOp { left: n1, op: BinOpKind.MatMult, right: n2 },
+            span: sp,
+        })
+        let uo = AstArena.add_expr(mut a, AstExpr {
+            kind: ExprKind.UnaryOp { op: UnaryOpKind.Invert, operand: bo },
+            span: sp,
+        })
+        let c0 = pyast_t_const(mut a, AstConst.IntVal { raw: "0", base: 10 },
+            false, "", sp)
+        let cmp = AstArena.add_expr(mut a, AstExpr {
+            kind: ExprKind.Compare {
+                left: uo, ops: [CmpOpKind.NotIn, CmpOpKind.IsNot],
+                comparators: [c0, pyast_t_const(mut a, AstConst.NoneVal,
+                    false, "", sp)],
+            },
+            span: sp,
+        })
+        let bl = AstArena.add_expr(mut a, AstExpr {
+            kind: ExprKind.BoolOp {
+                op: BoolOpKind.Or,
+                values: [cmp, pyast_t_name(mut a, "z", ExprCtx.Load, sp)],
+            },
+            span: sp,
+        })
+        let s_bl = AstArena.add_stmt(mut a, AstStmt {
+            kind: StmtKind.ExprStmt { value: bl }, span: sp,
+        })
+
+        a.root = AstMod.Module {
+            body: [mstmt, s_expr, s_dict, s_bl], type_ignores: [],
+        }
+
+        let py1 = ast_to_py(w, mut t, a)?
+        defer decref(w, mut t, py1)
+        let dump1 = pyast_test_dump(w, mut t, ast_m, py1, true)?
+
+        let a2 = py_to_ast(w, mut t, py1, "<rt2>")?
+        let py2 = ast_to_py(w, mut t, a2)?
+        defer decref(w, mut t, py2)
+        let dump2 = pyast_test_dump(w, mut t, ast_m, py2, true)?
+        AstArena.release_pyvals(w, mut t, a2)
+
+        assert dump1 == dump2
+        assert dump1.contains("MatchOr")
+        assert dump1.contains("MatchMapping")
+        assert dump1.contains("MatchClass")
+        assert dump1.contains("FormattedValue")
+        assert dump1.contains("MatMult")
+        assert dump1.contains("keys=[Constant(value='a'")
+
+        // Verify shared Load singleton across the tree.
+        let body_l = getattr_id(w, mut t, py1, S_BODY)?
+        defer decref(w, mut t, body_l)
+        let st_bl = list_get(w, body_l.bits, 3)
+        let bl_v = getattr_id(w, mut t, st_bl, S_VALUE)?
+        defer decref(w, mut t, bl_v)
+        let vals = getattr_id(w, mut t, bl_v, S_VALUES)?
+        defer decref(w, mut t, vals)
+        let z_node = list_get(w, vals.bits, 1)
+        let z_ctx = getattr_id(w, mut t, z_node, S_CTX)?
+        defer decref(w, mut t, z_ctx)
+        let st_d = list_get(w, body_l.bits, 2)
+        let dv_e = getattr_id(w, mut t, st_d, S_VALUE)?
+        defer decref(w, mut t, dv_e)
+        let dvs = getattr_id(w, mut t, dv_e, S_VALUES)?
+        defer decref(w, mut t, dvs)
+        let x_ctx = getattr_id(w, mut t, list_get(w, dvs.bits, 0), S_CTX)?
+        defer decref(w, mut t, x_ctx)
+        assert z_ctx.bits == x_ctx.bits
+    }
+}
+
+test "round-trip constants: -0.0, bigints, lone surrogates, bytes, PyVal" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        pyast_test_init_vm(w, mut t)?
+        let ast_m = import_module(w, mut t, "ast")?
+        defer decref(w, mut t, ast_m)
+
+        let sp = span_new(1, 0, 1, 5)
+        let a = AstArena.new("<consts>")
+
+        let neg_zero_bits: u64 = 0x8000_0000_0000_0000
+        let big_str = "12345678901234567890123456789012345678901234567890"
+        let neg_big = "-99999999999999999999999999999999999999999999999999"
+        let surr: Vec<u32> = [0x61, 0xD800, 0xDC00, 0x1F600, 0x62]
+        let raw_b: Vec<u8> = [0, 1, 127, 128, 255]
+
+        let c_none = pyast_t_const(mut a, AstConst.NoneVal, false, "", sp)
+        let c_ell = pyast_t_const(mut a, AstConst.EllipsisVal, false, "", sp)
+        let c_bool = pyast_t_const(mut a, AstConst.BoolVal { v: false },
+            false, "", sp)
+        let c_nz = pyast_t_const(mut a, AstConst.FloatVal {
+            bits: neg_zero_bits,
+        }, false, "", sp)
+        let c_big = pyast_t_const(mut a, AstConst.IntVal {
+            raw: big_str, base: 10,
+        }, false, "", sp)
+        let c_nbig = pyast_t_const(mut a, AstConst.IntVal {
+            raw: neg_big, base: 10,
+        }, false, "", sp)
+        let c_im = pyast_t_const(mut a, AstConst.ImagVal {
+            bits: 2.5f64.to_bits(),
+        }, false, "", sp)
+        let c_cx = pyast_t_const(mut a, AstConst.ComplexVal {
+            re_bits: neg_zero_bits, im_bits: (-1.25f64).to_bits(),
+        }, false, "", sp)
+        let c_str = pyast_t_const(mut a, AstConst.StrVal { chars: move surr },
+            true, "u", sp)
+        let c_bytes = pyast_t_const(mut a, AstConst.BytesVal {
+            data: move raw_b,
+        }, false, "", sp)
+
+        // Arbitrary Python tuple constant via AstConst.PyVal.
+        let tup = tuple_alloc(w, mut t, 2)
+        tuple_put(w, tup, 0, imm(7))
+        tuple_put(w, tup, 1, str_new(w, mut t, "hi"))
+        let c_pyv = pyast_t_const(mut a, AstConst.PyVal { val: ptr(tup) },
+            false, "", sp)
+
+        let t_expr = AstArena.add_expr(mut a, AstExpr {
+            kind: ExprKind.Tuple {
+                elts: [c_none, c_ell, c_bool, c_nz, c_big, c_nbig, c_im,
+                    c_cx, c_str, c_bytes, c_pyv],
+                ctx: ExprCtx.Load,
+            },
+            span: sp,
+        })
+        a.root = AstMod.Expression { body: t_expr }
+
+        let py1 = ast_to_py(w, mut t, a)?
+        defer decref(w, mut t, py1)
+        AstArena.release_pyvals(w, mut t, a)
+
+        let a2 = py_to_ast(w, mut t, py1, "<consts>")?
+        let py2 = ast_to_py(w, mut t, a2)?
+        defer decref(w, mut t, py2)
+        AstArena.release_pyvals(w, mut t, a2)
+
+        let d1 = pyast_test_dump(w, mut t, ast_m, py1, true)?
+        let d2 = pyast_test_dump(w, mut t, ast_m, py2, true)?
+        assert d1 == d2
+
+        // Check exact -0.0 sign bit, complex -0.0 real sign bit, lone
+        // surrogate code points, bigint, bytes, and tuple PyVal in py2.
+        let body2 = getattr_id(w, mut t, py2, S_BODY)?
+        defer decref(w, mut t, body2)
+        let elts2 = getattr_id(w, mut t, body2, S_ELTS)?
+        defer decref(w, mut t, elts2)
+
+        let v_nz = getattr_id(w, mut t, list_get(w, elts2.bits, 3), S_VALUE)?
+        assert float_val(w, v_nz).to_bits() == neg_zero_bits
+        decref(w, mut t, v_nz)
+
+        let v_cx = getattr_id(w, mut t, list_get(w, elts2.bits, 7), S_VALUE)?
+        let (re, im) = complex_parts(w, v_cx)
+        assert re.to_bits() == neg_zero_bits
+        assert im.to_bits() == (-1.25f64).to_bits()
+        decref(w, mut t, v_cx)
+
+        let n_str = list_get(w, elts2.bits, 8)
+        let v_str = getattr_id(w, mut t, n_str, S_VALUE)?
+        let v_knd = getattr_id(w, mut t, n_str, S_KIND)?
+        assert str_len(w, v_str.bits) == 5
+        assert str_char(w, v_str.bits, 1) == 0xD800
+        assert str_char(w, v_str.bits, 2) == 0xDC00
+        assert str_char(w, v_str.bits, 3) == 0x1F600
+        assert str_text(w, v_knd.bits) == "u"
+        decref(w, mut t, v_str)
+        decref(w, mut t, v_knd)
+
+        let v_b = getattr_id(w, mut t, list_get(w, elts2.bits, 9), S_VALUE)?
+        assert bytes_len(w, v_b.bits) == 5
+        assert bytes_get(w, v_b.bits, 0) == 0
+        assert bytes_get(w, v_b.bits, 4) == 255
+        decref(w, mut t, v_b)
+
+        let v_p = getattr_id(w, mut t, list_get(w, elts2.bits, 10), S_VALUE)?
+        assert is_exact(w, v_p, T_TUPLE)
+        assert tuple_get(w, v_p.bits, 0).bits == imm(7).bits
+        decref(w, mut t, v_p)
+    }
+}
+
+test "round-trip Interactive and FunctionType roots" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        pyast_test_init_vm(w, mut t)?
+        let ast_m = import_module(w, mut t, "ast")?
+        defer decref(w, mut t, ast_m)
+
+        let sp = span_new(1, 0, 1, 4)
+
+        // Interactive
+        let a1 = AstArena.new("<inter>")
+        let p = AstArena.add_stmt(mut a1, AstStmt {
+            kind: StmtKind.Pass, span: sp,
+        })
+        a1.root = AstMod.Interactive { body: [p] }
+        let py1 = ast_to_py(w, mut t, a1)?
+        defer decref(w, mut t, py1)
+        let a1b = py_to_ast(w, mut t, py1, "<inter>")?
+        let py1b = ast_to_py(w, mut t, a1b)?
+        defer decref(w, mut t, py1b)
+        assert pyast_test_dump(w, mut t, ast_m, py1, true)?
+            == pyast_test_dump(w, mut t, ast_m, py1b, true)?
+
+        // FunctionType
+        let a2 = AstArena.new("<ftype>")
+        let t_int = pyast_t_name(mut a2, "int", ExprCtx.Load, sp)
+        let t_str = pyast_t_name(mut a2, "str", ExprCtx.Load, sp)
+        a2.root = AstMod.FunctionType { argtypes: [t_int], returns: t_str }
+        let py2 = ast_to_py(w, mut t, a2)?
+        defer decref(w, mut t, py2)
+        let a2b = py_to_ast(w, mut t, py2, "<ftype>")?
+        let py2b = ast_to_py(w, mut t, a2b)?
+        defer decref(w, mut t, py2b)
+        assert pyast_test_dump(w, mut t, ast_m, py2, true)?
+            == pyast_test_dump(w, mut t, ast_m, py2b, true)?
+    }
+}
+
+test "py_to_ast validates malformed AST objects and cycles" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        pyast_test_init_vm(w, mut t)?
+        let m = import_module(w, mut t, "_ast")?
+        defer decref(w, mut t, m)
+
+        let mod_t = pyast_test_cls(w, mut t, m, "Module")?
+        let expr_t = pyast_test_cls(w, mut t, m, "Expression")?
+        let pass_t = pyast_test_cls(w, mut t, m, "Pass")?
+        let name_t = pyast_test_cls(w, mut t, m, "Name")?
+        let load_t = pyast_test_cls(w, mut t, m, "Load")?
+        let add_t = pyast_test_cls(w, mut t, m, "Add")?
+        let list_t = pyast_test_cls(w, mut t, m, "List")?
+        let const_t = pyast_test_cls(w, mut t, m, "Constant")?
+        defer decref(w, mut t, mod_t)
+        defer decref(w, mut t, expr_t)
+        defer decref(w, mut t, pass_t)
+        defer decref(w, mut t, name_t)
+        defer decref(w, mut t, load_t)
+        defer decref(w, mut t, add_t)
+        defer decref(w, mut t, list_t)
+        defer decref(w, mut t, const_t)
+
+        // 1. Not a mod root.
+        let r1 = try { let _ = py_to_ast(w, mut t, imm(42), "<e>")?; true }
+            catch { PyErr { .. } => false }
+        assert !r1
+        assert test_error(w, mut t)
+            == "TypeError: expected some sort of mod, but got 42"
+
+        // 2. Module with non-list body.
+        let ti2 = list_new(w, mut t)
+        let bad_mod = call2(w, mut t, mod_t, imm(9), ti2)?
+        decref(w, mut t, ti2)
+        defer decref(w, mut t, bad_mod)
+        let r2 = try { let _ = py_to_ast(w, mut t, bad_mod, "<e>")?; true }
+            catch { PyErr { .. } => false }
+        assert !r2
+        assert test_error(w, mut t)
+            == "TypeError: Module field \"body\" must be a list, not a int"
+
+        // 3. Expression missing body.
+        let bad_ex = call0(w, mut t, expr_t)?
+        defer decref(w, mut t, bad_ex)
+        let r3 = try { let _ = py_to_ast(w, mut t, bad_ex, "<e>")?; true }
+            catch { PyErr { .. } => false }
+        assert !r3
+        assert test_error(w, mut t)
+            == "TypeError: required field \"body\" missing from Expression"
+
+        // 4. Expression(None).
+        let none_ex = call1(w, mut t, expr_t, NONE)?
+        defer decref(w, mut t, none_ex)
+        let r4 = try { let _ = py_to_ast(w, mut t, none_ex, "<e>")?; true }
+            catch { PyErr { .. } => false }
+        assert !r4
+        assert test_error(w, mut t)
+            == "ValueError: field 'body' is required for Expression"
+
+        // 5. Missing lineno on stmt.
+        let p_nolin = call0(w, mut t, pass_t)?
+        let blist = list_new(w, mut t)
+        list_push(w, mut t, blist.bits, p_nolin)
+        let ti5 = list_new(w, mut t)
+        let m_nolin = call2(w, mut t, mod_t, blist, ti5)?
+        decref(w, mut t, ti5)
+        decref(w, mut t, blist)
+        defer decref(w, mut t, m_nolin)
+        let r5 = try { let _ = py_to_ast(w, mut t, m_nolin, "<e>")?; true }
+            catch { PyErr { .. } => false }
+        assert !r5
+        assert test_error(w, mut t)
+            == "TypeError: required field \"lineno\" missing from stmt"
+
+        // 6. Wrong identifier type in Name(123, Load()).
+        let ld_o = call0(w, mut t, load_t)?
+        defer decref(w, mut t, ld_o)
+        let bad_n = pyast_test_call_kw(w, mut t, name_t, [imm(123), ld_o],
+            ["lineno", "col_offset"], [imm(1), imm(0)])?
+        let ex_bn = call1(w, mut t, expr_t, bad_n)?
+        decref(w, mut t, bad_n)
+        defer decref(w, mut t, ex_bn)
+        let r6 = try { let _ = py_to_ast(w, mut t, ex_bn, "<e>")?; true }
+            catch { PyErr { .. } => false }
+        assert !r6
+        assert test_error(w, mut t)
+            == "TypeError: AST identifier must be of type str"
+
+        // 7. Wrong expr_context in Name("x", Add()).
+        let add_o = call0(w, mut t, add_t)?
+        defer decref(w, mut t, add_o)
+        let x_s = str_new(w, mut t, "x")
+        defer decref(w, mut t, x_s)
+        let bad_ctx = pyast_test_call_kw(w, mut t, name_t, [x_s, add_o],
+            ["lineno", "col_offset"], [imm(1), imm(0)])?
+        let ex_bc = call1(w, mut t, expr_t, bad_ctx)?
+        decref(w, mut t, bad_ctx)
+        defer decref(w, mut t, ex_bc)
+        let r7 = try { let _ = py_to_ast(w, mut t, ex_bc, "<e>")?; true }
+            catch { PyErr { .. } => false }
+        assert !r7
+        assert test_error(w, mut t)
+            .starts_with("TypeError: expected some sort of expr_context")
+
+        // 8. Cyclic AST list raises RecursionError cleanly.
+        let elts = list_new(w, mut t)
+        let cyc = pyast_test_call_kw(w, mut t, list_t, [elts, ld_o],
+            ["lineno", "col_offset"], [imm(1), imm(0)])?
+        list_append(w, mut t, elts.bits, cyc)
+        let ex_cyc = call1(w, mut t, expr_t, cyc)?
+        let r8 = try { let _ = py_to_ast(w, mut t, ex_cyc, "<e>")?; true }
+            catch { PyErr { .. } => false }
+        list_clear(w, mut t, elts.bits)
+        decref(w, mut t, elts)
+        decref(w, mut t, cyc)
+        decref(w, mut t, ex_cyc)
+        assert !r8
+        assert test_error(w, mut t).starts_with("RecursionError:")
+
+        // 9. Subclass of _ast.Name is accepted by py_to_ast.
+        let sub_nm = str_new(w, mut t, "MyName")
+        let sub_bases = tuple1(w, mut t, name_t)
+        let sub_ns = dict_new(w, mut t)
+        let my_name_t = call3(w, mut t, ptr(T_TYPE), sub_nm, sub_bases,
+            sub_ns)?
+        decref(w, mut t, sub_nm)
+        decref(w, mut t, sub_bases)
+        decref(w, mut t, sub_ns)
+        defer decref(w, mut t, my_name_t)
+        let sub_inst = pyast_test_call_kw(w, mut t, my_name_t, [x_s, ld_o],
+            ["lineno", "col_offset"], [imm(1), imm(0)])?
+        let ex_sub = call1(w, mut t, expr_t, sub_inst)?
+        decref(w, mut t, sub_inst)
+        defer decref(w, mut t, ex_sub)
+        let a_sub = py_to_ast(w, mut t, ex_sub, "<sub?>")?
+        assert a_sub.exprs.len() == 1
+    }
+}
