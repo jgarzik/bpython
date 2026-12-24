@@ -1,15 +1,28 @@
-/// Import: the `__import__` function behind the `import` statement.
+/// Import: the `__import__` function behind the `import` statement, and
+/// the loading of modules from compiled files and from the interpreter
+/// itself. The names, their order and the messages follow CPython's
+/// importlib; `sys.meta_path` and `sys.path_hooks` are not consulted.
 namespace bpython
 
-/// ModuleNotFoundError for `name`, with its `name` attribute set.
+// ---- errors ----------------------------------------------------------------
+
+/// An ImportError of type `tp` with its `name` and `path` attributes;
+/// either may be NULL.
+pub fn import_error(w: World, mut t: Thread, tp: u64, text: str, name: Val,
+    path: Val) -> PyErr needs { Sys } {
+    let msg = str_new(w, mut t, text)
+    let args = tuple1(w, mut t, msg)
+    let e = exc_new(w, mut t, tp, args)
+    stv(w, e.bits + EXC_X0, msg)
+    if name.bits != 0 { stv(w, e.bits + EXC_X1, newref(w, t, name)) }
+    if path.bits != 0 { stv(w, e.bits + EXC_X2, newref(w, t, path)) }
+    raise_obj(w, mut t, e)
+}
+
 fn no_module(w: World, mut t: Thread, name: Val) -> PyErr needs { Sys } {
     let r = repr_text(w, mut t, name) ?? "?"
-    let msg = str_new(w, mut t, "No module named $r")
-    let args = tuple1(w, mut t, msg)
-    let e = exc_new(w, mut t, T_MODULE_NOT_FOUND_ERROR, args)
-    stv(w, e.bits + EXC_X0, msg)
-    stv(w, e.bits + EXC_X1, newref(w, t, name))
-    raise_obj(w, mut t, e)
+    import_error(w, mut t, T_MODULE_NOT_FOUND_ERROR, "No module named $r",
+        name, NULL)
 }
 
 /// The module registered under `name` in `sys.modules`, or NULL.
@@ -18,35 +31,542 @@ pub fn import_loaded(w: World, mut t: Thread, name: Val) -> Val
     let m = dict_get(w, mut t, ld(w, G_SYS_MODULES), name)?
     if m.bits == NONE.bits {
         // None in sys.modules blocks the import.
-        decref(w, mut t, m)
-        let r = repr_text(w, mut t, name)?
-        fail raise_msg2(w, mut t, T_MODULE_NOT_FOUND_ERROR,
-            "import of ${str_text(w, name.bits)} halted; ",
-            "None in sys.modules")
+        fail import_error(w, mut t, T_MODULE_NOT_FOUND_ERROR,
+            "import of ${str_text(w, name.bits)} halted; None in sys.modules",
+            name, NULL)
     }
     m
 }
 
+// ---- module names ----------------------------------------------------------
+
+/// The name up to the last dot, "" for a top-level name.
+fn mod_parent(name: str) -> str {
+    let dot = name.rfind(".") ?? name.len()
+    if dot == name.len() { return "" }
+    "${name[0..dot]}"
+}
+
+/// The name after the last dot.
+fn mod_tail(name: str) -> str {
+    let dot = name.rfind(".") ?? name.len()
+    if dot == name.len() { return "$name" }
+    "${name[dot + 1..]}"
+}
+
+/// The name before the first dot.
+fn mod_head(name: str) -> str {
+    let dot = name.find(".") ?? name.len()
+    "${name[0..dot]}"
+}
+
+// ---- relative names --------------------------------------------------------
+
+fn no_parent_package(w: World, mut t: Thread) -> PyErr needs { Sys } {
+    raise_msg(w, mut t, T_IMPORT_ERROR,
+        "attempted relative import with no known parent package")
+}
+
+fn name_not_in_globals(w: World, mut t: Thread) -> PyErr needs { Sys } {
+    let msg = str_new(w, mut t, "'__name__' not in globals")
+    defer decref(w, mut t, msg)
+    key_error(w, mut t, msg)
+}
+
+/// The package named by a module's `__name__`: the name itself for a
+/// package, which has a `__path__`, and its parent otherwise.
+fn package_from_name(w: World, mut t: Thread, globals: u64) -> str
+    needs { Sys } fails { PyErr } {
+    let name = dict_get_str(w, t, globals, nm(w, SD_NAME))
+    if name.bits == 0 { fail name_not_in_globals(w, mut t) }
+    defer decref(w, mut t, name)
+    if !has_flag(w, name, TPF_STR) {
+        fail type_error(w, mut t, "__name__ must be a string")
+    }
+    let text = str_text(w, name.bits)
+    if dict_has_str(w, globals, nm(w, SD_PATH)) { return text }
+    if !text.contains(".") { fail no_parent_package(w, mut t) }
+    mod_parent(text)
+}
+
+/// The package a relative import starts from: `__package__`, then
+/// `__spec__.parent`, then what `__name__` and `__path__` imply.
+fn import_package(w: World, mut t: Thread, globals: Val) -> str
+    needs { Sys } fails { PyErr } {
+    if globals.bits == 0 || globals.bits == NONE.bits {
+        fail name_not_in_globals(w, mut t)
+    }
+    if !has_flag(w, globals, TPF_DICT) {
+        fail type_error(w, mut t, "globals must be a dict")
+    }
+    let package = dict_get_str(w, t, globals.bits, nm(w, SD_PACKAGE))
+    defer decref(w, mut t, package)
+    if package.bits != 0 && package.bits != NONE.bits {
+        if !has_flag(w, package, TPF_STR) {
+            fail type_error(w, mut t, "package must be a string")
+        }
+        return str_text(w, package.bits)
+    }
+    let spec = dict_get_str(w, t, globals.bits, nm(w, SD_SPEC))
+    defer decref(w, mut t, spec)
+    if spec.bits == 0 || spec.bits == NONE.bits {
+        return package_from_name(w, mut t, globals.bits)?
+    }
+    let parent = getattr_id(w, mut t, spec, S_PARENT)?
+    defer decref(w, mut t, parent)
+    if !has_flag(w, parent, TPF_STR) {
+        fail type_error(w, mut t, "__spec__.parent must be a string")
+    }
+    str_text(w, parent.bits)
+}
+
+/// The absolute name for `name` imported at `level` dots from the module
+/// whose globals are given.
+fn import_resolve(w: World, mut t: Thread, name: str, globals: Val,
+    level: i64) -> str needs { Sys } fails { PyErr } {
+    let package = import_package(w, mut t, globals)?
+    if package.len() == 0 { fail no_parent_package(w, mut t) }
+    let end = package.len()
+    for _ in 1..level {
+        let head: view str = package[0..end]
+        end = head.rfind(".") ?? package.len()
+        if end == package.len() {
+            fail raise_msg(w, mut t, T_IMPORT_ERROR,
+                "attempted relative import beyond top-level package")
+        }
+    }
+    let base: view str = package[0..end]
+    if name.len() == 0 { return "$base" }
+    "$base.$name"
+}
+
+// ---- loading ---------------------------------------------------------------
+
+/// A list of str for the directories of a package.
+fn dirs_list(w: World, mut t: Thread, dirs: [str]) -> Val needs { Sys } {
+    let l = list_new(w, mut t)
+    for i in 0..dirs.len() {
+        let s = str_new(w, mut t, dirs[i])
+        list_push(w, mut t, l.bits, s)
+    }
+    l
+}
+
+/// Stores `v` under a static name and releases the caller's reference.
+fn put(w: World, mut t: Thread, d: u64, name: u64, v: Val) needs { Sys } {
+    dict_set_str(w, mut t, d, nm(w, name), v)
+    decref(w, mut t, v)
+}
+
+/// The spec of a found module, and the module attributes that describe
+/// where it came from. Returns the spec, borrowed from the module dict.
+fn import_describe(w: World, mut t: Thread, d: u64, key: Val, name: str,
+    found: Found) -> Val needs { Sys } {
+    let package = found.kind != FOUND_MODULE
+    let origin = if found.kind == FOUND_NAMESPACE { NONE } else {
+        str_new(w, mut t, if found.source.len() > 0 { found.source } else {
+            found.pyc
+        })
+    }
+    let cached = if found.kind == FOUND_NAMESPACE { NONE } else {
+        str_new(w, mut t, found.pyc)
+    }
+    let locations = if package { dirs_list(w, mut t, found.dirs) } else {
+        NONE
+    }
+    let spec = modspec_new(w, mut t, key, origin, locations, cached,
+        found.kind != FOUND_NAMESPACE)
+    put(w, mut t, d, SD_FILE, origin)
+    if found.kind != FOUND_NAMESPACE { put(w, mut t, d, SD_CACHED, cached) }
+    if package {
+        put(w, mut t, d, SD_PATH, locations)
+        dict_set_str(w, mut t, d, nm(w, SD_PACKAGE), key)
+    } else {
+        let parent = str_new(w, mut t, mod_parent(name))
+        put(w, mut t, d, SD_PACKAGE, parent)
+    }
+    dict_set_str(w, mut t, d, nm(w, SD_BUILTINS), ldv(w, G_BUILTINS))
+    put(w, mut t, d, SD_SPEC, spec)
+    spec
+}
+
+/// The code object of a found module. Until the source compiler exists
+/// a module needs a compiled file that matches its source.
+fn import_code(w: World, mut t: Thread, key: Val, found: Found) -> Val
+    needs { Sys } fails { PyErr } {
+    let shown = if found.source.len() > 0 { found.source } else { found.pyc }
+    let path = str_new(w, mut t, shown)
+    defer decref(w, mut t, path)
+    let data = try { std.sys.Fs.read(found.pyc)? } catch {
+        std.sys.IoError { .. } => {
+            fail import_error(w, mut t, T_IMPORT_ERROR,
+                "no compiled file '${found.pyc}' for '$shown'", key, path)
+        }
+    }
+    if found.source.len() > 0 && !pyc_is_current(data, found.source) {
+        fail import_error(w, mut t, T_IMPORT_ERROR,
+            "compiled file '${found.pyc}' is out of date", key, path)
+    }
+    pyc_load(w, mut t, data)?
+}
+
+/// Runs a module body with its spec marked as initializing. A failure
+/// takes the module out of `sys.modules` again.
+fn import_run(w: World, mut t: Thread, key: Val, code: Val, d: u64,
+    spec: Val) needs { Sys } fails { PyErr } {
+    spec_set_initializing(w, spec, true)
+    let r = try { eval_code(w, mut t, code, ptr(d), ptr(d))? } catch {
+        PyErr { .. } => {
+            let failure = err_take(mut t)
+            let _ = dict_del_str(w, mut t, ld(w, G_SYS_MODULES), key)
+            fail err_restore(w, mut t, failure)
+        }
+    }
+    decref(w, mut t, r)
+    spec_set_initializing(w, spec, false)
+}
+
+/// Creates the module for what the search found and runs its body.
+/// Returns the entry in `sys.modules`, which the body may have replaced.
+fn import_exec(w: World, mut t: Thread, key: Val, name: str, found: Found)
+    -> Val needs { Sys } fails { PyErr } {
+    let m = module_new(w, mut t, key)
+    let d = module_dict(w, mut t, m.bits)
+    let spec = import_describe(w, mut t, d, key, name, found)
+    if found.kind == FOUND_NAMESPACE {
+        dict_set_str(w, mut t, ld(w, G_SYS_MODULES), key, m)
+        return m
+    }
+    defer decref(w, mut t, m)
+    let code = import_code(w, mut t, key, found)?
+    defer decref(w, mut t, code)
+    dict_set_str(w, mut t, ld(w, G_SYS_MODULES), key, m)
+    import_run(w, mut t, key, code, d, spec)?
+    let current = dict_get_str(w, t, ld(w, G_SYS_MODULES), key)
+    if current.bits == 0 { fail key_error(w, mut t, key) }
+    current
+}
+
+/// A module the interpreter implements itself, or NULL when there is
+/// none of that name.
+fn import_builtin(w: World, mut t: Thread, key: Val, name: str) -> Val
+    needs { Sys } {
+    let m = module_new(w, mut t, key)
+    let d = module_dict(w, mut t, m.bits)
+    if !natives_install_module(w, mut t, name, ptr(d)) {
+        decref(w, mut t, m)
+        return NULL
+    }
+    let origin = str_new(w, mut t, "built-in")
+    let spec = modspec_new(w, mut t, key, origin, NONE, NONE, false)
+    decref(w, mut t, origin)
+    put(w, mut t, d, SD_SPEC, spec)
+    let package = str_new(w, mut t, "")
+    put(w, mut t, d, SD_PACKAGE, package)
+    dict_set_str(w, mut t, ld(w, G_SYS_MODULES), key, m)
+    m
+}
+
+/// Finds and loads the module `name`, whose parent is already loaded.
+/// `path` is the parent's `__path__`, or NULL for a top-level module,
+/// which is searched for among the built-in modules and on `sys.path`.
+fn import_load(w: World, mut t: Thread, key: Val, name: str, path: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    if path.bits != 0 {
+        let found = import_search(w, mut t, mod_tail(name), path)?
+        if found.kind == FOUND_NONE { fail no_module(w, mut t, key) }
+        return import_exec(w, mut t, key, name, found)?
+    }
+    let b = import_builtin(w, mut t, key, name)
+    if b.bits != 0 { return b }
+    let sys_path = sys_get(w, mut t, S_PATH)
+    if sys_path.bits == 0 { fail no_module(w, mut t, key) }
+    defer decref(w, mut t, sys_path)
+    let found = import_search(w, mut t, name, sys_path)?
+    if found.kind == FOUND_NONE { fail no_module(w, mut t, key) }
+    import_exec(w, mut t, key, name, found)?
+}
+
+/// The list of submodules a parent's spec says are being loaded, or 0.
+fn uninit_list(w: World, mut t: Thread, parent: Val) -> u64 needs { Sys } {
+    let d = module_dict(w, mut t, parent.bits)
+    let spec = dict_get_str(w, t, d, nm(w, SD_SPEC))
+    decref(w, mut t, spec)
+    if spec.bits == 0 || !is_exact(w, spec, T_MODULE_SPEC) { return 0 }
+    let l = ldv(w, spec.bits + SPEC_UNINIT)
+    if is_exact(w, l, T_LIST) { l.bits } else { 0 }
+}
+
+/// Loads `name` as a submodule of the loaded package `parent` and binds
+/// it there. While it loads, the parent's spec lists it, which is what
+/// lets attribute access report a circular import.
+fn import_child(w: World, mut t: Thread, key: Val, name: str, parent: Val,
+    parent_name: str) -> Val needs { Sys } fails { PyErr } {
+    let path = lookup_attr_id(w, mut t, parent, SD_PATH)?
+    if path.bits == 0 {
+        let r = repr_text(w, mut t, key)?
+        fail import_error(w, mut t, T_MODULE_NOT_FOUND_ERROR,
+            "No module named $r; '$parent_name' is not a package", key, NULL)
+    }
+    defer decref(w, mut t, path)
+    let tail = str_new(w, mut t, mod_tail(name))
+    defer decref(w, mut t, tail)
+    let pending = if is_exact(w, parent, T_MODULE) {
+        uninit_list(w, mut t, parent)
+    } else { 0 }
+    if pending != 0 { list_append(w, mut t, pending, tail) }
+    let loaded = try { import_load(w, mut t, key, name, path)? } catch {
+        PyErr { .. } => NULL
+    }
+    if pending != 0 && list_len(w, pending) > 0 {
+        list_truncate(w, mut t, pending, list_len(w, pending) - 1)
+    }
+    if loaded.bits == 0 { fail PyErr {} }
+    errdefer decref(w, mut t, loaded)
+    obj_setattr(w, mut t, parent, tail, loaded)?
+    loaded
+}
+
+/// The module `name`, loading it and its parent packages as needed.
+pub fn import_module(w: World, mut t: Thread, name: str) -> Val
+    needs { Sys } fails { PyErr } {
+    let key = str_new(w, mut t, name)
+    defer decref(w, mut t, key)
+    let m = import_loaded(w, mut t, key)?
+    if m.bits != 0 { return m }
+    let parent_name = mod_parent(name)
+    if parent_name.len() == 0 {
+        return import_load(w, mut t, key, name, NULL)?
+    }
+    let parent = import_module(w, mut t, parent_name)?
+    defer decref(w, mut t, parent)
+    // Importing the parent may have imported this module too.
+    let again = import_loaded(w, mut t, key)?
+    if again.bits != 0 { return again }
+    import_child(w, mut t, key, name, parent, parent_name)?
+}
+
+// ---- from lists ------------------------------------------------------------
+
+/// True when the pending error is the ModuleNotFoundError for exactly
+/// `name`, and `sys.modules` does not block that name with None.
+fn missing_exactly(w: World, mut t: Thread, name: Val) -> bool
+    needs { Sys } {
+    let e = t.exc
+    if !type_is_subtype(w, type_of(w, e), T_MODULE_NOT_FOUND_ERROR) {
+        return false
+    }
+    let missing = ldv(w, e.bits + EXC_X1)
+    if missing.bits == 0 || !has_flag(w, missing, TPF_STR) { return false }
+    if !str_is(w, missing.bits, str_text(w, name.bits)) { return false }
+    let entry = dict_get_str(w, t, ld(w, G_SYS_MODULES), name)
+    decref(w, mut t, entry)
+    entry.bits != NONE.bits
+}
+
+/// Imports `pkg.item` for a from-list name the package does not have
+/// yet. A submodule that does not exist is not an error here: the
+/// `from` statement reports the missing name itself.
+fn import_from_item(w: World, mut t: Thread, module: Val, item: Val)
+    needs { Sys } fails { PyErr } {
+    let pkg = getattr_id(w, mut t, module, SD_NAME)?
+    defer decref(w, mut t, pkg)
+    let pkg_text = repr_or_text(w, mut t, pkg)?
+    let full = "$pkg_text.${str_text(w, item.bits)}"
+    let key = str_new(w, mut t, full)
+    defer decref(w, mut t, key)
+    let sub = try { import_module(w, mut t, full)? } catch {
+        PyErr { .. } => {
+            if !missing_exactly(w, mut t, key) { fail PyErr {} }
+            err_clear(w, mut t)
+            NULL
+        }
+    }
+    decref(w, mut t, sub)
+}
+
+/// The text of a str, or the `str()` of anything else.
+fn repr_or_text(w: World, mut t: Thread, v: Val) -> str
+    needs { Sys } fails { PyErr } {
+    if has_flag(w, v, TPF_STR) { return str_text(w, v.bits) }
+    let s = obj_str(w, mut t, v)?
+    defer decref(w, mut t, s)
+    str_text(w, s.bits)
+}
+
+fn fromlist_item_error(w: World, mut t: Thread, module: Val, item: Val,
+    in_all: bool) -> PyErr needs { Sys } {
+    let place = "``from list''"
+    if in_all {
+        let name = getattr_id(w, mut t, module, SD_NAME) ?? NULL
+        if name.bits == 0 { return PyErr {} }
+        let text = repr_or_text(w, mut t, name) ?? "?"
+        decref(w, mut t, name)
+        place = "$text.__all__"
+    }
+    type_error2(w, mut t, "Item in $place must be str, ",
+        "not ${tname(w, item)}")
+}
+
+/// Makes the names of a from-list available on a package by importing
+/// the ones that are submodules. `*` stands for the package's `__all__`.
+fn import_fromlist(w: World, mut t: Thread, module: Val, fromlist: Val,
+    in_all: bool) needs { Sys } fails { PyErr } {
+    let it = obj_iter(w, mut t, fromlist)?
+    defer decref(w, mut t, it)
+    loop {
+        let item = iter_next(w, mut t, it)?
+        if item.bits == 0 { return }
+        defer decref(w, mut t, item)
+        if !has_flag(w, item, TPF_STR) {
+            fail fromlist_item_error(w, mut t, module, item, in_all)
+        }
+        if str_is(w, item.bits, "*") {
+            if in_all { continue }
+            let all = lookup_attr_id(w, mut t, module, SD_ALL)?
+            if all.bits == 0 { continue }
+            defer decref(w, mut t, all)
+            import_fromlist(w, mut t, module, all, true)?
+            continue
+        }
+        let have = obj_lookup_attr(w, mut t, module, item)?
+        if have.bits != 0 {
+            decref(w, mut t, have)
+            continue
+        }
+        import_from_item(w, mut t, module, item)?
+    }
+}
+
+// ---- __import__ ------------------------------------------------------------
+
+/// What `import a.b.c` binds when there is no from-list: the top-level
+/// package for an absolute import, and for a relative one the module
+/// that stands where the first component of `name` does.
+fn import_binding(w: World, mut t: Thread, m: Val, name: str, level: i64)
+    -> Val needs { Sys } fails { PyErr } {
+    if level == 0 { return import_module(w, mut t, mod_head(name))? }
+    if name.len() == 0 { return newref(w, t, m) }
+    let own = getattr_id(w, mut t, m, SD_NAME)?
+    defer decref(w, mut t, own)
+    let full = repr_or_text(w, mut t, own)?
+    let cut = name.len() - mod_head(name).len()
+    let wanted = str_new(w, mut t, full[0..full.len() - cut])
+    defer decref(w, mut t, wanted)
+    let found = dict_get_str(w, t, ld(w, G_SYS_MODULES), wanted)
+    if found.bits != 0 { return found }
+    let r = repr_text(w, mut t, wanted)?
+    let msg = str_new(w, mut t, "$r not in sys.modules as expected")
+    defer decref(w, mut t, msg)
+    fail key_error(w, mut t, msg)
+}
+
 /// `__import__(name, globals=None, locals=None, fromlist=(), level=0)`.
-/// Resolves modules that are already loaded.
 // @func builtins.__import__
 pub fn bi_import(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     let names: Vec<u64> = [S_NAME, S_GLOBALS, S_LOCALS, S_FROMLIST, S_LEVEL]
     let out: Vec<Val> = [NULL, NULL, NULL, NULL, NULL]
     unpack_args(w, mut t, args, "__import__", names, 0, 5, 1, mut out)?
-    let name = out[0]
-    if !has_flag(w, name, TPF_STR) {
+    if !has_flag(w, out[0], TPF_STR) {
         fail type_error(w, mut t, "module name must be a string")
     }
     let level = if out[4].bits == 0 { 0 } else {
         as_ssize(w, mut t, out[4], T_OVERFLOW_ERROR)?
     }
     if level < 0 { fail value_error(w, mut t, "level must be >= 0") }
-    if str_len(w, name.bits) == 0 && level == 0 {
+    let name = str_text(w, out[0].bits)
+    if name.len() == 0 && level == 0 {
         fail value_error(w, mut t, "Empty module name")
     }
-    let m = import_loaded(w, mut t, name)?
-    if m.bits == 0 { fail no_module(w, mut t, name) }
+    let full = if level == 0 { name } else {
+        import_resolve(w, mut t, name, out[1], level)?
+    }
+    let m = import_module(w, mut t, full)?
+    let fromlist = out[3]
+    if fromlist.bits == 0 || !obj_truth(w, mut t, fromlist)? {
+        defer decref(w, mut t, m)
+        return import_binding(w, mut t, m, name, level)?
+    }
+    errdefer decref(w, mut t, m)
+    let path = lookup_attr_id(w, mut t, m, SD_PATH)?
+    if path.bits == 0 { return m }
+    decref(w, mut t, path)
+    import_fromlist(w, mut t, m, fromlist, false)?
     m
+}
+
+// ---- import * --------------------------------------------------------------
+
+/// The names `from module import *` binds: `__all__`, or the keys of
+/// the module's dict. The second value is true for the dict's keys,
+/// from which names with a leading underscore are left out.
+fn star_names(w: World, mut t: Thread, module: Val) -> (Val, bool)
+    needs { Sys } fails { PyErr } {
+    let all = lookup_attr_id(w, mut t, module, SD_ALL)?
+    if all.bits != 0 { return (all, false) }
+    let d = lookup_attr_id(w, mut t, module, SD_DICT)?
+    if d.bits == 0 {
+        fail raise_msg(w, mut t, T_IMPORT_ERROR,
+            "from-import-* object has no __dict__ and no __all__")
+    }
+    defer decref(w, mut t, d)
+    let keys = call_method0(w, mut t, d, S_KEYS)?
+    defer decref(w, mut t, keys)
+    (seq_to_list(w, mut t, keys)?, true)
+}
+
+fn star_name_error(w: World, mut t: Thread, module: Val, item: Val,
+    from_dict: bool) -> PyErr needs { Sys } {
+    let name = getattr_id(w, mut t, module, SD_NAME) ?? NULL
+    if name.bits == 0 { return PyErr {} }
+    defer decref(w, mut t, name)
+    if !has_flag(w, name, TPF_STR) {
+        return type_error2(w, mut t, "module __name__ must be a string, ",
+            "not ${tname(w, name)}")
+    }
+    let what = if from_dict { "Key" } else { "Item" }
+    let place = if from_dict { "__dict__" } else { "__all__" }
+    type_error3(w, mut t, "$what in ${str_text(w, name.bits)}.$place ",
+        "must be str, not ", tname(w, item))
+}
+
+/// The item at `i`, or NULL past the end, which a sequence reports
+/// with IndexError.
+fn star_item(w: World, mut t: Thread, names: Val, i: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    try { seq_get_item(w, mut t, names, i)? } catch {
+        PyErr { .. } => {
+            if !err_is(w, t, T_INDEX_ERROR) { fail PyErr {} }
+            err_clear(w, mut t)
+            NULL
+        }
+    }
+}
+
+/// `from module import *` into the locals of frame `f`.
+pub fn import_star(w: World, mut t: Thread, f: u64, module: Val)
+    needs { Sys } fails { PyErr } {
+    let locals = ldv(w, f + F_LOCALS)
+    if locals.bits == 0 {
+        fail system_error(w, mut t, "no locals found during 'import *'")
+    }
+    let (names, from_dict) = star_names(w, mut t, module)?
+    defer decref(w, mut t, names)
+    let i: i64 = 0
+    loop {
+        let item = star_item(w, mut t, names, i)?
+        if item.bits == 0 { return }
+        defer decref(w, mut t, item)
+        i += 1
+        if !has_flag(w, item, TPF_STR) {
+            fail star_name_error(w, mut t, module, item, from_dict)
+        }
+        let hidden = str_len(w, item.bits) > 0
+            && str_char(w, item.bits, 0) == 0x5F
+        if from_dict && hidden { continue }
+        let v = obj_getattr(w, mut t, module, item)?
+        defer decref(w, mut t, v)
+        obj_setitem(w, mut t, locals, item, v)?
+    }
 }

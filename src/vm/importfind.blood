@@ -1,0 +1,182 @@
+/// Where the import system looks for a module on disk, and the paths of
+/// the files it loads.
+namespace bpython
+
+pub const FOUND_NONE: u64 = 0
+pub const FOUND_MODULE: u64 = 1
+pub const FOUND_PACKAGE: u64 = 2
+pub const FOUND_NAMESPACE: u64 = 3
+
+/// The tag CPython 3.12 puts in the names of its compiled files.
+const CACHE_TAG: str = "cpython-312"
+
+pub struct Found {
+    kind: u64
+    /// The `.py` file, or "" for a module that has only a compiled file.
+    source: str
+    /// The compiled file to load.
+    pyc: str
+    /// A package's directories: one for a regular package, every portion
+    /// for a namespace package.
+    dirs: Vec<str>
+}
+
+const PATH_ABSENT: u64 = 0
+const PATH_FILE: u64 = 1
+const PATH_DIR: u64 = 2
+
+fn path_kind(path: str) -> u64 needs { Sys } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => { return PATH_ABSENT }
+    }
+    match st.kind {
+        std.sys.FileKind.File => PATH_FILE,
+        std.sys.FileKind.Dir => PATH_DIR,
+        _ => PATH_ABSENT,
+    }
+}
+
+/// True for a path that names a file or a directory.
+pub fn path_exists(path: str) -> bool needs { Sys } {
+    path_kind(path) != PATH_ABSENT
+}
+
+pub fn path_join(dir: str, leaf: str) -> str {
+    if dir.len() == 0 { return "$leaf" }
+    if dir.ends_with("/") { return "$dir$leaf" }
+    "$dir/$leaf"
+}
+
+/// The directory part of a path, "" for a bare file name.
+pub fn path_dirname(path: str) -> str {
+    let slash = path.rfind("/") ?? path.len()
+    if slash == path.len() { return "" }
+    if slash == 0 { return "/" }
+    "${path[0..slash]}"
+}
+
+/// The working directory. Linux reports it as the target of a link in
+/// /proc, which is the one way to learn it without a system call of its
+/// own in std.
+pub fn path_cwd() -> str needs { Sys } {
+    try { std.sys.Fs.read_link("/proc/self/cwd")? } catch {
+        std.sys.IoError { .. } => ".",
+    }
+}
+
+/// Drops empty and `.` components and resolves `..` textually, as
+/// `os.path.normpath` does.
+pub fn path_normalize(path: str) -> str {
+    let absolute = path.starts_with("/")
+    let kept: Vec<str> = []
+    for part in path.split("/") {
+        if part.len() == 0 || part == "." { continue }
+        if part == ".." && kept.len() > 0 && kept[kept.len() - 1] != ".." {
+            let _ = kept.pop() ?? ""
+            continue
+        }
+        if part == ".." && absolute { continue }
+        kept.push("$part")
+    }
+    let out = if absolute { "/" } else { "" }
+    for i in 0..kept.len() {
+        out = if i == 0 { "$out${kept[i]}" } else { "$out/${kept[i]}" }
+    }
+    if out.len() == 0 { return "." }
+    out
+}
+
+/// An absolute, normalized form of a path; "" is the working directory.
+pub fn path_abs(path: str) -> str needs { Sys } {
+    if path.starts_with("/") { return path_normalize(path) }
+    path_normalize(path_join(path_cwd(), path))
+}
+
+/// The compiled file CPython keeps for the source `dir/stem.py`.
+pub fn cache_path(dir: str, stem: str) -> str {
+    path_join(dir, "__pycache__/$stem.$CACHE_TAG.pyc")
+}
+
+/// The compiled file for a source path, or the path itself when it is
+/// not a `.py` file.
+pub fn cache_path_of(source: str) -> str {
+    if !source.ends_with(".py") { return "$source" }
+    let dir = path_dirname(source)
+    let from = if dir.len() == 0 { 0 } else if dir == "/" { 1 } else {
+        dir.len() + 1
+    }
+    let stem: view str = source[from..source.len() - 3]
+    cache_path(dir, stem)
+}
+
+/// Sets `found` to the module file `dir/stem.py`, or to the compiled
+/// file `dir/stem.pyc` standing alone. False when neither exists.
+fn find_file(dir: str, stem: str, kind: u64, mut found: Found) -> bool
+    needs { Sys } {
+    let source = path_join(dir, "$stem.py")
+    if path_kind(source) == PATH_FILE {
+        found.kind = kind
+        found.pyc = cache_path(dir, stem)
+        found.source = source
+        return true
+    }
+    let bare = path_join(dir, "$stem.pyc")
+    if path_kind(bare) != PATH_FILE { return false }
+    found.kind = kind
+    found.pyc = bare
+    found.source = ""
+    true
+}
+
+/// Looks for `tail` in one directory, in CPython's order: a package,
+/// then a module file. A directory with no `__init__` is remembered as
+/// a portion of a namespace package and the search goes on.
+fn find_in_dir(dir: str, tail: str, mut found: Found) -> bool needs { Sys } {
+    let pkg = path_join(dir, tail)
+    let is_dir = path_kind(pkg) == PATH_DIR
+    if is_dir && find_file(pkg, "__init__", FOUND_PACKAGE, mut found) {
+        found.dirs = [pkg]
+        return true
+    }
+    if find_file(dir, tail, FOUND_MODULE, mut found) { return true }
+    if is_dir { found.dirs.push(pkg) }
+    false
+}
+
+/// Searches the entries of `path`, a `sys.path` or a package's
+/// `__path__`, for the module whose last name component is `tail`.
+/// Entries that are not str are skipped, as CPython skips them.
+pub fn import_search(w: World, mut t: Thread, tail: str, path: Val)
+    -> Found needs { Sys } fails { PyErr } {
+    let found = Found { kind: FOUND_NONE, source: "", pyc: "", dirs: [] }
+    let entries = seq_to_list(w, mut t, path)?
+    defer decref(w, mut t, entries)
+    for i in 0..list_len(w, entries.bits) {
+        if i >= list_len(w, entries.bits) { break }
+        let e = list_get(w, entries.bits, i)
+        if !has_flag(w, e, TPF_STR) { continue }
+        let dir = path_abs(str_text(w, e.bits))
+        if find_in_dir(dir, tail, mut found) { return found }
+    }
+    if found.dirs.len() > 0 { found.kind = FOUND_NAMESPACE }
+    found
+}
+
+fn le32(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8)
+        | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+}
+
+/// Whether a compiled file was made from the source as it is now. A
+/// file that records the source's time and size must match both. One
+/// that records a hash is trusted: checking it needs the source bytes'
+/// SipHash, which arrives with the source compiler.
+pub fn pyc_is_current(data: [u8], source: str) -> bool needs { Sys } {
+    if data.len() < PYC_HEADER { return false }
+    if le32(data, 4) & 1 != 0 { return true }
+    let st = try { std.sys.Fs.stat(source)? } catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    let seconds = (st.modified.ns / 1_000_000_000).to_u64() & 0xFFFF_FFFF
+    le32(data, 8) == seconds && le32(data, 12) == (st.len & 0xFFFF_FFFF)
+}

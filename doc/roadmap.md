@@ -19,7 +19,9 @@ Run CPython 3.12 `.pyc` files produced by `python3.12`.
 
 ## 2. Runtime
 
-- Import system running CPython's `importlib`, with the vendored `Lib/`.
+- Import: finders on `sys.meta_path` and `sys.path_hooks`, loaders in
+  `__loader__` and `__spec__.loader`, `importlib` from the vendored
+  `Lib/`, hash-checked compiled files.
 - Native modules: `sys`, `_io`, `posix`, `time`, `math`, `_thread`, and
   the others CPython implements in C, within what `std.sys` exposes.
 - Cycle collector.

@@ -208,6 +208,28 @@ stack and runs it as an entry frame; a yield suspends the frame and
 returns to the sender. A generator dropped while suspended is closed
 first, so its `finally` blocks run.
 
+## Imports
+
+`__import__` is native. It resolves a relative name against
+`__package__`, `__spec__.parent`, or `__name__`, then walks the dotted
+name, loading each part that is not in `sys.modules`: a top-level name is
+looked for among the modules the interpreter implements and then along
+`sys.path`; a submodule along its parent's `__path__`. In each directory
+a package wins over a module file, and directories without an `__init__`
+add up to a namespace package. The order, the attributes a module
+receives, and the messages are those of CPython's importlib.
+
+A module's body runs from its compiled file, which CPython names
+`__pycache__/NAME.cpython-312.pyc`, or from a `.pyc` standing in for the
+source. A compiled file that
+records its source's modification time and size must match both; a stale
+or missing one is an ImportError, since there is no source compiler to
+rebuild it. `__spec__` is a native `ModuleSpec`; its `_initializing` flag
+is what lets a failed attribute or `from` import report a circular
+import.
+
+`sys.meta_path` and `sys.path_hooks` exist but are not consulted.
+
 ## Strings
 
 A `str` stores code points in 1, 2, or 4 bytes each, the narrowest that

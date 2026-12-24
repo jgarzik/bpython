@@ -21,7 +21,6 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS = os.path.join(ROOT, "tests")
-BUILD = os.path.join(ROOT, "build", "difftest")
 FLOOR = os.path.join(TESTS, "passing.txt")
 TIMEOUT = 60
 
@@ -41,9 +40,8 @@ def run_case(name, bpython):
     """Returns (name, passed, report); passed is None for a test that
     cannot be judged."""
     src = os.path.join(TESTS, name + ".py")
-    pyc = os.path.join(BUILD, name + ".pyc")
     try:
-        py_compile.compile(src, cfile=pyc, dfile=name + ".py", doraise=True)
+        py_compile.compile(src, doraise=True)
     except py_compile.PyCompileError as e:
         return name, False, f"does not compile: {e.msg.strip()}"
     want_out, want_rc, want_err = run([sys.executable, src])
@@ -51,7 +49,7 @@ def run_case(name, bpython):
         # Not a usable reference: bpython failing too would look like
         # agreement.
         return name, None, "fails under CPython"
-    got_out, got_rc, got_err = run([bpython, pyc])
+    got_out, got_rc, got_err = run([bpython, src])
     if (want_out, want_rc) == (got_out, got_rc):
         return name, True, ""
     report = []
@@ -65,6 +63,21 @@ def run_case(name, bpython):
     tail = got_err.decode("utf-8", "replace").strip().splitlines()[-6:]
     report.extend("stderr: " + line for line in tail)
     return name, False, "\n".join(report)
+
+
+def compile_helpers():
+    """Compiles the modules and packages the tests import. bpython
+    loads compiled files only, until it has a source compiler. A helper
+    that does not compile is left alone: some are broken on purpose."""
+    for folder, dirs, files in os.walk(TESTS):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for f in files:
+            is_test = folder == TESTS and f.startswith("test_")
+            if f.endswith(".py") and not is_test:
+                try:
+                    py_compile.compile(os.path.join(folder, f), doraise=True)
+                except (py_compile.PyCompileError, OSError):
+                    pass
 
 
 def all_cases():
@@ -92,7 +105,7 @@ def main():
     if not os.path.exists(args.bpython):
         sys.exit(f"difftest: {args.bpython} not found; build it first")
 
-    os.makedirs(BUILD, exist_ok=True)
+    compile_helpers()
     names = [n.removesuffix(".py") for n in args.names] or all_cases()
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         results = list(pool.map(lambda n: run_case(n, args.bpython), names))

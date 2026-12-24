@@ -16,12 +16,16 @@ blood build -o bpython        # build ./bpython
 ```
 
 bpython runs bytecode that CPython 3.12 compiled. To run a script, compile
-it first; `bpython` finds the `.pyc` beside a `.py` path:
+it and the modules it imports first; `bpython` loads the file CPython
+keeps in `__pycache__` for each source, and refuses one that is older
+than its source:
 
 ```sh
-python3.12 -m py_compile script.py
+python3.12 -m py_compile script.py helper.py
 ./bpython script.py
 ```
+
+`PYTHONPATH` adds directories to `sys.path` after the script's own.
 
 `blood build --dev --symbols -o bpython-dev` makes a binary whose traps
 print a symbolic backtrace.
@@ -195,10 +199,11 @@ exception as `"TypeError: message"`.
 
 All files share one namespace, so prefix the helpers of a test file
 (`tdict_`, `tset_`), and do not start your own constants with `S_` or
-`SD_`: `tools/gen.py` interns every such token as a name. A native that a test binds as a method of a class it
-builds goes in `src/pyo/testsupport.blood`, not in the test file: the
-dispatch tables are generated for the whole package and a normal build
-leaves test files out. `tools/gen.py` refuses a native in a test file.
+`SD_`: `tools/gen.py` interns every such token as a name. A native that
+a test binds as a method of a class it builds goes in
+`src/pyo/testsupport.blood`, not in the test file: the dispatch tables
+are generated for the whole package and a normal build leaves test files
+out. `tools/gen.py` refuses a native in a test file.
 
 Behaviour that Python code can observe is better covered by a
 differential test in `tests/`.
