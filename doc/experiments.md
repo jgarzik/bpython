@@ -89,6 +89,8 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
     405 unit, 491 / 1392
   - `+ posix` (`96ab720`): 405 unit, 495 / 1393
   - `+ _io` (`9f4a48c`): 405 unit, 512 / 1394
+  - `+ fresh-eyes review fixes`: 405 unit, 519 / 1394 (complex formatting,
+    GC/refcount/reentrancy, structseq caching, `_io` bounds)
 - **Stdlib import probe at `9f4a48c`:** 23 of 33 probed modules import
   cleanly (`types`, `weakref`, `gc`, `sys`, `math`, `time`, `posix`,
   `os`, `os.path`, `io`, `_io`, `_string`, `itertools`, `_collections`,
