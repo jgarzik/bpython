@@ -16,6 +16,7 @@ import concurrent.futures
 import difflib
 import os
 import py_compile
+import shutil
 import signal
 import subprocess
 import sys
@@ -25,11 +26,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS = os.path.join(ROOT, "tests")
 FLOOR = os.path.join(TESTS, "passing.txt")
 TIMEOUT = 60
+PRLIMIT = shutil.which("prlimit")
+CPY_AS_LIMIT = 3 << 30      # 3 GiB soft cap prevents 8+ GiB fuzz spikes
+BPY_AS_LIMIT = 3 << 30      # 3 GiB soft cap (1 GiB World.mem + runtime)
 
 
-def run(argv):
+def run(argv, as_limit=None):
     """Standard output and exit status of a command, or the reason it
     could not finish."""
+    if PRLIMIT and as_limit is not None:
+        argv = [PRLIMIT, f"--as={as_limit}:", "--", *argv]
     p = subprocess.Popen(argv, cwd=TESTS, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                          start_new_session=True)
@@ -58,12 +64,12 @@ def run_case(name, bpython):
         py_compile.compile(src, doraise=True)
     except py_compile.PyCompileError as e:
         return name, False, f"does not compile: {e.msg.strip()}"
-    want_out, want_rc, want_err = run([sys.executable, src])
+    want_out, want_rc, want_err = run([sys.executable, src], CPY_AS_LIMIT)
     if want_rc != 0 and b"Traceback (most recent call last)" in want_err:
         # Not a usable reference: bpython failing too would look like
         # agreement.
         return name, None, "fails under CPython"
-    got_out, got_rc, got_err = run([bpython, src])
+    got_out, got_rc, got_err = run([bpython, src], BPY_AS_LIMIT)
     if (want_out, want_rc) == (got_out, got_rc):
         return name, True, ""
     report = []
