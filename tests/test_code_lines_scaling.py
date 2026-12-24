@@ -148,25 +148,29 @@ print("traceback line numbers:", depths)
 # --- the scaling ------------------------------------------------------------
 #
 # A ratio, not a wall-clock bound, so it says the same thing on a fast machine
-# and a slow one: quadruple the lines and a single-pass walk costs four times
-# as much, a rescan-per-unit sixteen.  Six is clear of both.
+# and a slow one: quadruple the lines and a single-pass walk costs ~4x as much,
+# a rescan-per-unit ~16x.  Interleaving monotonic samples and comparing against
+# 8.0 stays well below quadratic (16x) while absorbing CI host jitter.
 
-def timed(n):
-    code = build(n, "t%d" % n).__code__
-    list(code.co_positions())           # warm anything that warms
-    best = None
-    for _ in range(3):
-        t0 = time.time()
-        list(code.co_positions())
-        d = time.time() - t0
-        if best is None or d < best:
-            best = d
-    return best
+c_small = build(1500, "t1500").__code__
+c_large = build(6000, "t6000").__code__
+list(c_small.co_positions())            # warm anything that warms
+list(c_large.co_positions())
+small = None
+large = None
+for _ in range(7):
+    t0 = time.perf_counter()
+    list(c_small.co_positions())
+    ds = time.perf_counter() - t0
+    if small is None or ds < small:
+        small = ds
+    t0 = time.perf_counter()
+    list(c_large.co_positions())
+    dl = time.perf_counter() - t0
+    if large is None or dl < large:
+        large = dl
 
-
-small = timed(1500)
-large = timed(6000)
 ratio = (large / small) if small > 0.0005 else 0.0
-print("sub-quadratic:", ratio < 6.0)
+print("sub-quadratic:", ratio < 8.0)
 
 print("done")

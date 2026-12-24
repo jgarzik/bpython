@@ -1,7 +1,6 @@
 /// Import: the `__import__` function behind the `import` statement, and
-/// the loading of modules from compiled files and from the interpreter
-/// itself. The names, their order and the messages follow CPython's
-/// importlib; `sys.meta_path` and `sys.path_hooks` are not consulted.
+/// the loading of modules via bootstrapped `importlib._bootstrap` /
+/// `_bootstrap_external` (with early-startup fallback before bootstrap).
 namespace bpython
 
 // ---- errors ----------------------------------------------------------------
@@ -348,7 +347,27 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
     let key = str_new(w, mut t, name)
     defer decref(w, mut t, key)
     let m = import_loaded(w, mut t, key)?
-    if m.bits != 0 { return m }
+    let gcd = ld(w, G_IMPORTLIB_GCD)
+    if m.bits != 0 {
+        if gcd != 0 {
+            let spec = if is_exact(w, m, T_MODULE) {
+                dict_get_str(w, t, module_dict(w, mut t, m.bits), nm(w, SD_SPEC))
+            } else {
+                lookup_attr_id(w, mut t, m, SD_SPEC) ?? NULL
+            }
+            if t.exc.bits != 0 { err_clear(w, mut t) }
+            let initing = spec_is_initializing(w, mut t, spec)
+            decref(w, mut t, spec)
+            if initing {
+                decref(w, mut t, m)
+                return call1(w, mut t, ptr(gcd), key)?
+            }
+        }
+        return m
+    }
+    if gcd != 0 {
+        return call1(w, mut t, ptr(gcd), key)?
+    }
     let parent_name = mod_parent(name)
     if parent_name.len() == 0 {
         return import_load(w, mut t, key, name, NULL)?
@@ -359,6 +378,110 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
     let again = import_loaded(w, mut t, key)?
     if again.bits != 0 { return again }
     import_child(w, mut t, key, name, parent, parent_name)?
+}
+
+fn importlib_load_code(w: World, mut t: Thread, src_path: str) -> Val
+    needs { Sys } fails { PyErr } {
+    if ld(w, G_OPTIMIZE) == 0 {
+        let pyc = cache_path_of(src_path)
+        let pair: (Vec<u8>, bool) = try {
+            let d = std.sys.Fs.read(pyc)?
+            (d, true)
+        } catch { std.sys.IoError { .. } => ([], false) }
+        let (pdata, pok) = pair
+        if pok && pyc_is_current(pdata, src_path) {
+            let c = try { pyc_load(w, mut t, pdata)? } catch {
+                PyErr { .. } => { err_clear(w, mut t); NULL }
+            }
+            if c.bits != 0 { return c }
+        }
+    }
+    let raw = try { std.sys.Fs.read(src_path)? } catch {
+        std.sys.IoError { .. } => return NULL
+    }
+    compile_bytes(w, mut t, raw, src_path, PARSE_EXEC, 0,
+        ld(w, G_OPTIMIZE).to_i64())?
+}
+
+fn importlib_exec_frozen(w: World, mut t: Thread, mod_name: str,
+    src_path: str) -> Val needs { Sys } fails { PyErr } {
+    let code = importlib_load_code(w, mut t, src_path)?
+    if code.bits == 0 { return NULL }
+    defer decref(w, mut t, code)
+    let m = module_new_text(w, mut t, mod_name)
+    errdefer decref(w, mut t, m)
+    let d = module_dict(w, mut t, m.bits)
+    let builtins = dict_get_str(w, t, ld(w, G_SYS_MODULES), nm(w, S_BUILTINS))
+    dict_set_str(w, mut t, d, nm(w, SD_BUILTINS), builtins)
+    decref(w, mut t, builtins)
+    let mod_key = str_new(w, mut t, mod_name)
+    defer decref(w, mut t, mod_key)
+    dict_set_str(w, mut t, ld(w, G_SYS_MODULES), mod_key, m)
+    let r = try { eval_code(w, mut t, code, ptr(d), ptr(d))? } catch {
+        PyErr { .. } => {
+            let _ = try { dict_del(w, mut t, ld(w, G_SYS_MODULES), mod_key)? }
+                catch { PyErr { .. } => false }
+            fail PyErr {}
+        }
+    }
+    decref(w, mut t, r)
+    m
+}
+
+/// Bootstraps CPython's `importlib._bootstrap` and
+/// `importlib._bootstrap_external` at startup, populating `sys.meta_path`,
+/// `sys.path_hooks`, and wiring `G_IMPORTLIB_GCD` / `G_IMPORTLIB_REPR`
+/// while keeping native `bi_import` as `builtins.__import__`.
+pub fn importlib_bootstrap_init(w: World, mut t: Thread) needs { Sys } {
+    let stdlib = stdlib_dir()
+    if stdlib.len() == 0 { return }
+    let _ = try {
+        let boot_path = "$stdlib/importlib/_bootstrap.py"
+        let ext_path = "$stdlib/importlib/_bootstrap_external.py"
+        let m_boot = importlib_exec_frozen(w, mut t, "_frozen_importlib",
+            boot_path)?
+        if m_boot.bits == 0 { return }
+        defer decref(w, mut t, m_boot)
+        let m_ext = importlib_exec_frozen(w, mut t,
+            "_frozen_importlib_external", ext_path)?
+        if m_ext.bits == 0 { return }
+        defer decref(w, mut t, m_ext)
+
+        let sys_mod = dict_get_str(w, t, ld(w, G_SYS_MODULES), nm(w, S_SYS))
+        defer decref(w, mut t, sys_mod)
+        let imp_mod = import_module(w, mut t, "_imp")?
+        defer decref(w, mut t, imp_mod)
+
+        let inst_k = str_new(w, mut t, "_install")
+        defer decref(w, mut t, inst_k)
+        let inst_fn = obj_getattr(w, mut t, m_boot, inst_k)?
+        defer decref(w, mut t, inst_fn)
+        let r1 = call2(w, mut t, inst_fn, sys_mod, imp_mod)?
+        decref(w, mut t, r1)
+
+        let ext_k = str_new(w, mut t, "_install_external_importers")
+        defer decref(w, mut t, ext_k)
+        let ext_fn = obj_getattr(w, mut t, m_boot, ext_k)?
+        defer decref(w, mut t, ext_fn)
+        let r2 = call0(w, mut t, ext_fn)?
+        decref(w, mut t, r2)
+
+        let gcd_k = str_new(w, mut t, "_gcd_import")
+        defer decref(w, mut t, gcd_k)
+        let gcd_fn = obj_getattr(w, mut t, m_boot, gcd_k)?
+        st(w, G_IMPORTLIB_GCD, gcd_fn.bits)
+
+        let mr_k = str_new(w, mut t, "_module_repr")
+        defer decref(w, mut t, mr_k)
+        let mr_fn = obj_getattr(w, mut t, m_boot, mr_k)?
+        st(w, G_IMPORTLIB_REPR, mr_fn.bits)
+        true
+    } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            false
+        }
+    }
 }
 
 /// Runs a module or package (`-m mod`) as `__main__`, matching `runpy`

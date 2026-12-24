@@ -1,0 +1,1136 @@
+/// Native `_csv` module (`Modules/_csv.c`): `Dialect`, `reader`, `writer`,
+/// dialect registry, `field_size_limit`, and RFC 4180 / Excel CSV state
+/// machine. Thread-safe via `G_CSV_LOCK` and per-object locking.
+namespace bpython
+
+const CSV_QUOTE_MINIMAL: i64 = 0
+const CSV_QUOTE_ALL: i64 = 1
+const CSV_QUOTE_NONNUMERIC: i64 = 2
+const CSV_QUOTE_NONE: i64 = 3
+const CSV_QUOTE_STRINGS: i64 = 4
+const CSV_QUOTE_NOTNULL: i64 = 5
+
+const CSV_DEFAULT_FIELD_LIMIT: u64 = 131072
+const CSV_NO_CHAR: u64 = 0xffff_ffff
+
+// ---- Dialect layout ----------------------------------------------------
+
+const CD_DELIM: u64 = 3        // u32 codepoint
+const CD_QUOTE: u64 = 4        // u32 codepoint (CSV_NO_CHAR = None)
+const CD_ESCAPE: u64 = 5       // u32 codepoint (CSV_NO_CHAR = None)
+const CD_DOUBLEQUOTE: u64 = 6  // 0 or 1
+const CD_SKIPSPACE: u64 = 7    // 0 or 1
+const CD_LINETERM: u64 = 8     // str Val
+const CD_QUOTING: u64 = 9      // i64 (0..=5)
+const CD_STRICT: u64 = 10      // 0 or 1
+const CD_WORDS: u64 = 11
+
+// ---- Reader layout -----------------------------------------------------
+
+const CR_ITER: u64 = 3         // iterator Val
+const CR_DIALECT: u64 = 4      // Dialect Val
+const CR_LINE_NUM: u64 = 5     // u64
+const CR_WORDS: u64 = 6
+
+// ---- Writer layout -----------------------------------------------------
+
+const CSVW_WRITE: u64 = 3        // bound write callable Val
+const CSVW_DIALECT: u64 = 4      // Dialect Val
+const CSVW_WORDS: u64 = 5
+
+// @setup
+pub fn csv_mod_setup(w: World) {
+    type_spec(w, T_CSV_ERROR, EXC_WORDS, PRE_GC_DICT,
+        TPF_BASETYPE | TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_CSV_DIALECT, CD_WORDS, PRE_GC, TPF_BASETYPE | TPF_DOTTED)
+    type_spec(w, T_CSV_READER, CR_WORDS, PRE_GC,
+        TPF_BASETYPE | TPF_NO_INSTANCES | TPF_DOTTED)
+    type_spec(w, T_CSV_WRITER, CSVW_WORDS, PRE_GC,
+        TPF_BASETYPE | TPF_NO_INSTANCES | TPF_DOTTED)
+}
+
+fn csv_ensure_globals(w: World, mut t: Thread) needs { Sys } {
+    spin_lock(w, G_CSV_LOCK)
+    if ld(w, G_CSV_DIALECTS) == 0 {
+        let d = dict_new(w, mut t)
+        obj_immortalize(w, d.bits)
+        st(w, G_CSV_DIALECTS, d.bits)
+        st(w, G_CSV_FIELD_LIMIT, CSV_DEFAULT_FIELD_LIMIT)
+    }
+    spin_unlock(w, G_CSV_LOCK)
+}
+
+// @modinit _csv
+pub fn csv_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    csv_ensure_globals(w, mut t)
+    dict_put_text(w, mut t, d, "Error", ptr(T_CSV_ERROR))
+    dict_put_text(w, mut t, d, "Dialect", ptr(T_CSV_DIALECT))
+    dict_put_text(w, mut t, d, "Reader", ptr(T_CSV_READER))
+    dict_put_text(w, mut t, d, "Writer", ptr(T_CSV_WRITER))
+    dict_put_text(w, mut t, d, "_dialects",
+        newref(w, t, ptr(ld(w, G_CSV_DIALECTS))))
+    dict_put_text(w, mut t, d, "QUOTE_MINIMAL", imm(CSV_QUOTE_MINIMAL))
+    dict_put_text(w, mut t, d, "QUOTE_ALL", imm(CSV_QUOTE_ALL))
+    dict_put_text(w, mut t, d, "QUOTE_NONNUMERIC", imm(CSV_QUOTE_NONNUMERIC))
+    dict_put_text(w, mut t, d, "QUOTE_NONE", imm(CSV_QUOTE_NONE))
+    dict_put_text(w, mut t, d, "QUOTE_STRINGS", imm(CSV_QUOTE_STRINGS))
+    dict_put_text(w, mut t, d, "QUOTE_NOTNULL", imm(CSV_QUOTE_NOTNULL))
+    let ver = str_new(w, mut t, "1.0")
+    dict_put_text(w, mut t, d, "__version__", ver)
+    let doc = str_new(w, mut t, "CSV parsing and writing.\n")
+    dict_put_text(w, mut t, d, "__doc__", doc)
+}
+
+fn csv_err(w: World, mut t: Thread, msg: str) -> PyErr needs { Sys } {
+    raise_msg(w, mut t, T_CSV_ERROR, msg)
+}
+
+// ---- Dialect construction & validation ---------------------------------
+
+fn csv_char_opt(w: World, mut t: Thread, v: Val, name: str, allow_none: bool)
+    -> u64 needs { Sys } fails { PyErr } {
+    if v.bits == NONE.bits {
+        if allow_none { return CSV_NO_CHAR }
+        fail type_error(w, mut t, "\"$name\" must be string, not NoneType")
+    }
+    if !is_str(w, v) {
+        if allow_none {
+            fail type_error(w, mut t,
+                "\"$name\" must be string or None, not ${tname(w, v)}")
+        }
+        fail type_error(w, mut t,
+            "\"$name\" must be string, not ${tname(w, v)}")
+    }
+    if str_len(w, v.bits) != 1 {
+        fail type_error(w, mut t, "\"$name\" must be a 1-character string")
+    }
+    str_char(w, v.bits, 0).to_u64()
+}
+
+fn csv_lookup_dialect(w: World, mut t: Thread, name_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    csv_ensure_globals(w, mut t)
+    let tbl = ld(w, G_CSV_DIALECTS)
+    let found = dict_get(w, mut t, tbl, name_v)?
+    if found.bits == 0 {
+        fail csv_err(w, mut t, "unknown dialect")
+    }
+    found
+}
+
+fn csv_get_opt_attr(w: World, mut t: Thread, obj: Val, name: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if obj.bits == 0 || obj.bits == NONE.bits { return NULL }
+    try { getattr_id(w, mut t, obj, name)? } catch {
+        PyErr { .. } => {
+            if err_is(w, t, T_ATTRIBUTE_ERROR) {
+                err_clear(w, mut t)
+                return NULL
+            }
+            fail PyErr {}
+        }
+    }
+}
+
+fn csv_build_dialect(w: World, mut t: Thread, tp_addr: u64, base_v: Val,
+    args: Args, pos_offset: u64, allow_pos_fields: bool) -> Val
+    needs { Sys } fails { PyErr } {
+    let n_pos = if args.n > pos_offset { args.n - pos_offset } else { 0 }
+    if allow_pos_fields && n_pos > 9 {
+        fail type_error(w, mut t,
+            "function takes at most 9 arguments ($n_pos given)")
+    }
+    let delim_kw = if allow_pos_fields && n_pos >= 2 { arg(w, args, pos_offset + 1) } else { NULL }
+    let dq_kw = if allow_pos_fields && n_pos >= 3 { arg(w, args, pos_offset + 2) } else { NULL }
+    let esc_kw = if allow_pos_fields && n_pos >= 4 { arg(w, args, pos_offset + 3) } else { NULL }
+    let lt_kw = if allow_pos_fields && n_pos >= 5 { arg(w, args, pos_offset + 4) } else { NULL }
+    let quote_kw = if allow_pos_fields && n_pos >= 6 { arg(w, args, pos_offset + 5) } else { NULL }
+    let qt_kw = if allow_pos_fields && n_pos >= 7 { arg(w, args, pos_offset + 6) } else { NULL }
+    let skip_kw = if allow_pos_fields && n_pos >= 8 { arg(w, args, pos_offset + 7) } else { NULL }
+    let st_kw = if allow_pos_fields && n_pos >= 9 { arg(w, args, pos_offset + 8) } else { NULL }
+
+    let dial_arg = base_v
+    let nkw = args_nkw(w, args)
+    let has_override = (allow_pos_fields && n_pos >= 2)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        if ks == "dialect" {
+            if n_pos >= 1 {
+                fail type_error(w, mut t,
+                    "argument for function given by name ('dialect') and position (1)")
+            }
+            dial_arg = kv
+        } else if ks == "delimiter" {
+            if allow_pos_fields && n_pos >= 2 {
+                fail type_error(w, mut t,
+                    "argument for function given by name ('delimiter') and position (2)")
+            }
+            delim_kw = kv
+            has_override = true
+        } else if ks == "doublequote" {
+            if allow_pos_fields && n_pos >= 3 {
+                fail type_error(w, mut t,
+                    "argument for function given by name ('doublequote') and position (3)")
+            }
+            dq_kw = kv
+            has_override = true
+        } else if ks == "escapechar" {
+            if allow_pos_fields && n_pos >= 4 {
+                fail type_error(w, mut t,
+                    "argument for function given by name ('escapechar') and position (4)")
+            }
+            esc_kw = kv
+            has_override = true
+        } else if ks == "lineterminator" {
+            if allow_pos_fields && n_pos >= 5 {
+                fail type_error(w, mut t,
+                    "argument for function given by name ('lineterminator') and position (5)")
+            }
+            lt_kw = kv
+            has_override = true
+        } else if ks == "quotechar" {
+            if allow_pos_fields && n_pos >= 6 {
+                fail type_error(w, mut t,
+                    "argument for function given by name ('quotechar') and position (6)")
+            }
+            quote_kw = kv
+            has_override = true
+        } else if ks == "quoting" {
+            if allow_pos_fields && n_pos >= 7 {
+                fail type_error(w, mut t,
+                    "argument for function given by name ('quoting') and position (7)")
+            }
+            qt_kw = kv
+            has_override = true
+        } else if ks == "skipinitialspace" {
+            if allow_pos_fields && n_pos >= 8 {
+                fail type_error(w, mut t,
+                    "argument for function given by name ('skipinitialspace') and position (8)")
+            }
+            skip_kw = kv
+            has_override = true
+        } else if ks == "strict" {
+            if allow_pos_fields && n_pos >= 9 {
+                fail type_error(w, mut t,
+                    "argument for function given by name ('strict') and position (9)")
+            }
+            st_kw = kv
+            has_override = true
+        } else {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for this function")
+        }
+    }
+
+    let base_obj = if dial_arg.bits == 0 || dial_arg.bits == NONE.bits {
+        NULL
+    } else if is_str(w, dial_arg) {
+        csv_lookup_dialect(w, mut t, dial_arg)?
+    } else {
+        newref(w, t, dial_arg)
+    }
+    defer decref(w, mut t, base_obj)
+
+    if !has_override && tp_addr == T_CSV_DIALECT && base_obj.bits != 0
+        && is_exact(w, base_obj, T_CSV_DIALECT) {
+        return newref(w, t, base_obj)
+    }
+
+    let delim_v = csv_get_opt_attr(w, mut t, base_obj, S_DELIMITER)?
+    defer decref(w, mut t, delim_v)
+    let quote_v = csv_get_opt_attr(w, mut t, base_obj, S_QUOTECHAR)?
+    defer decref(w, mut t, quote_v)
+    let esc_v = csv_get_opt_attr(w, mut t, base_obj, S_ESCAPECHAR)?
+    defer decref(w, mut t, esc_v)
+    let dq_v = csv_get_opt_attr(w, mut t, base_obj, S_DOUBLEQUOTE)?
+    defer decref(w, mut t, dq_v)
+    let skip_v = csv_get_opt_attr(w, mut t, base_obj, S_SKIPINITIALSPACE)?
+    defer decref(w, mut t, skip_v)
+    let lt_v = csv_get_opt_attr(w, mut t, base_obj, S_LINETERMINATOR)?
+    defer decref(w, mut t, lt_v)
+    let qt_v = csv_get_opt_attr(w, mut t, base_obj, S_QUOTING)?
+    defer decref(w, mut t, qt_v)
+    let st_v = csv_get_opt_attr(w, mut t, base_obj, S_STRICT)?
+    defer decref(w, mut t, st_v)
+
+    let d_src = if delim_kw.bits != 0 { delim_kw } else { delim_v }
+    let delim: u64 = if d_src.bits == 0 { 44u64 }
+        else { csv_char_opt(w, mut t, d_src, "delimiter", false)? }
+
+    let q_src = if quote_kw.bits != 0 { quote_kw } else { quote_v }
+    let has_explicit_q = q_src.bits != 0
+    let quote_ch: u64 = if !has_explicit_q { 34u64 }
+        else { csv_char_opt(w, mut t, q_src, "quotechar", true)? }
+
+    let e_src = if esc_kw.bits != 0 { esc_kw } else { esc_v }
+    let esc_ch: u64 = if e_src.bits == 0 { CSV_NO_CHAR }
+        else { csv_char_opt(w, mut t, e_src, "escapechar", true)? }
+
+    let dq_src = if dq_kw.bits != 0 { dq_kw } else { dq_v }
+    let doublequote = if dq_src.bits == 0 { true }
+        else { obj_truth(w, mut t, dq_src)? }
+
+    let sp_src = if skip_kw.bits != 0 { skip_kw } else { skip_v }
+    let skipspace = if sp_src.bits == 0 { false }
+        else { obj_truth(w, mut t, sp_src)? }
+
+    let lt_src = if lt_kw.bits != 0 { lt_kw } else { lt_v }
+    let lineterm = if lt_src.bits == 0 {
+        str_new(w, mut t, "\r\n")
+    } else if lt_src.bits == NONE.bits {
+        fail type_error(w, mut t, "lineterminator must be set")
+    } else if is_str(w, lt_src) {
+        newref(w, t, lt_src)
+    } else {
+        fail type_error(w, mut t, "\"lineterminator\" must be a string")
+    }
+    errdefer decref(w, mut t, lineterm)
+
+    let qt_src = if qt_kw.bits != 0 { qt_kw } else { qt_v }
+    let quoting: i64 = if qt_src.bits == 0 {
+        if has_explicit_q && quote_ch == CSV_NO_CHAR { CSV_QUOTE_NONE }
+        else { CSV_QUOTE_MINIMAL }
+    } else {
+        if !is_int(w, qt_src) || is_exact(w, qt_src, T_BOOL) {
+            fail type_error(w, mut t, "\"quoting\" must be an integer")
+        }
+        let qv = try { as_ssize(w, mut t, qt_src, T_OVERFLOW_ERROR)? } catch {
+            PyErr { .. } => {
+                if err_is(w, t, T_OVERFLOW_ERROR) {
+                    err_clear(w, mut t)
+                    fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
+                        "Python int too large to convert to C int")
+                }
+                fail PyErr {}
+            }
+        }
+        if qv < -2147483648 || qv > 2147483647 {
+            fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
+                "Python int too large to convert to C int")
+        }
+        if qv < CSV_QUOTE_MINIMAL || qv > CSV_QUOTE_NOTNULL {
+            fail type_error(w, mut t, "bad \"quoting\" value")
+        }
+        qv
+    }
+    if quoting != CSV_QUOTE_NONE && quote_ch == CSV_NO_CHAR {
+        fail type_error(w, mut t, "quotechar must be set if quoting enabled")
+    }
+
+    let st_src = if st_kw.bits != 0 { st_kw } else { st_v }
+    let strict = if st_src.bits == 0 { false }
+        else { obj_truth(w, mut t, st_src)? }
+
+    let a = type_alloc(w, mut t, tp_addr, 0)
+    st(w, a + CD_DELIM, delim)
+    st(w, a + CD_QUOTE, quote_ch)
+    st(w, a + CD_ESCAPE, esc_ch)
+    st(w, a + CD_DOUBLEQUOTE, if doublequote { 1 } else { 0 })
+    st(w, a + CD_SKIPSPACE, if skipspace { 1 } else { 0 })
+    stv(w, a + CD_LINETERM, lineterm)
+    st(w, a + CD_QUOTING, quoting.to_u64())
+    st(w, a + CD_STRICT, if strict { 1 } else { 0 })
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_CSV_DIALECT.tp_new
+pub fn csv_dialect_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let base = if args.n >= 1 { arg(w, args, 0) } else { NULL }
+    csv_build_dialect(w, mut t, tp.bits, base, args, 0, true)?
+}
+
+// @slot T_CSV_DIALECT.tp_traverse
+pub fn csv_dialect_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    zlib_gc_push(w, ldv(w, a + CD_LINETERM), mut out)
+}
+
+// @slot T_CSV_DIALECT.tp_clear
+pub fn csv_dialect_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + CD_LINETERM)
+}
+
+// @slot T_CSV_DIALECT.tp_dealloc
+pub fn csv_dialect_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    csv_dialect_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+fn csv_cp_or_none(w: World, mut t: Thread, cp: u64) -> Val needs { Sys } {
+    if cp == CSV_NO_CHAR { return NONE }
+    let one: Vec<u32> = [cp.to_u32()]
+    str_from_chars(w, mut t, one.view_of())
+}
+
+// @meth0 T_CSV_DIALECT.__reduce__
+pub fn csv_reduce_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    fail type_error(w, mut t, "cannot pickle '${tname(w, slf)}' object")
+}
+
+// @meth T_CSV_DIALECT.__reduce_ex__
+pub fn csv_reduce_ex_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    fail type_error(w, mut t, "cannot pickle '${tname(w, slf)}' object")
+}
+
+// @getter T_CSV_DIALECT.delimiter
+pub fn csv_d_delim_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    csv_cp_or_none(w, mut t, ld(w, slf.bits + CD_DELIM))
+}
+
+// @getter T_CSV_DIALECT.quotechar
+pub fn csv_d_quote_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    csv_cp_or_none(w, mut t, ld(w, slf.bits + CD_QUOTE))
+}
+
+// @getter T_CSV_DIALECT.escapechar
+pub fn csv_d_escape_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    csv_cp_or_none(w, mut t, ld(w, slf.bits + CD_ESCAPE))
+}
+
+// @getter T_CSV_DIALECT.doublequote
+pub fn csv_d_dq_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(ld(w, slf.bits + CD_DOUBLEQUOTE) != 0)
+}
+
+// @getter T_CSV_DIALECT.skipinitialspace
+pub fn csv_d_skip_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(ld(w, slf.bits + CD_SKIPSPACE) != 0)
+}
+
+// @getter T_CSV_DIALECT.lineterminator
+pub fn csv_d_lt_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + CD_LINETERM))
+}
+
+// @getter T_CSV_DIALECT.quoting
+pub fn csv_d_quoting_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(ld(w, slf.bits + CD_QUOTING).to_i64())
+}
+
+// @getter T_CSV_DIALECT.strict
+pub fn csv_d_strict_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(ld(w, slf.bits + CD_STRICT) != 0)
+}
+
+// ---- Dialect registry & field_size_limit -------------------------------
+
+// @func _csv.register_dialect
+pub fn csv_register_dialect_f(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    csv_ensure_globals(w, mut t)
+    if args.n < 1 {
+        fail type_error(w, mut t, " expected at least 1 argument, got 0")
+    }
+    if args.n > 2 {
+        fail type_error(w, mut t,
+            " expected at most 2 arguments, got ${args.n}")
+    }
+    let name_v = arg(w, args, 0)
+    if !is_str(w, name_v) {
+        fail type_error(w, mut t, "dialect name must be a string")
+    }
+    let base = if args.n == 2 { arg(w, args, 1) } else { NULL }
+    let dial = csv_build_dialect(w, mut t, T_CSV_DIALECT, base, args, 1, false)?
+    defer decref(w, mut t, dial)
+    let tbl = ld(w, G_CSV_DIALECTS)
+    dict_set(w, mut t, tbl, name_v, dial)?
+    NONE
+}
+
+// @func _csv.unregister_dialect
+pub fn csv_unregister_dialect_f(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    csv_ensure_globals(w, mut t)
+    let name_v = NULL
+    if args.n == 1 && args_nkw(w, args) == 0 {
+        name_v = arg(w, args, 0)
+    } else if args.n == 0 && args_nkw(w, args) == 1 {
+        let kn = tuple_get(w, args.kw.bits, 0)
+        if str_text(w, kn.bits) == "name" {
+            name_v = ldv(w, args.base)
+        } else {
+            fail type_error(w, mut t,
+                "'${str_text(w, kn.bits)}' is an invalid keyword argument for unregister_dialect()")
+        }
+    } else if args.n == 0 && args_nkw(w, args) == 0 {
+        fail type_error(w, mut t,
+            "unregister_dialect() missing required argument 'name' (pos 1)")
+    } else {
+        fail type_error(w, mut t,
+            "unregister_dialect() takes exactly one argument")
+    }
+    let tbl = ld(w, G_CSV_DIALECTS)
+    let removed = dict_del(w, mut t, tbl, name_v)?
+    if !removed { fail csv_err(w, mut t, "unknown dialect") }
+    NONE
+}
+
+// @func _csv.get_dialect
+pub fn csv_get_dialect_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let name_v = NULL
+    if args.n == 1 && args_nkw(w, args) == 0 {
+        name_v = arg(w, args, 0)
+    } else if args.n == 0 && args_nkw(w, args) == 1 {
+        let kn = tuple_get(w, args.kw.bits, 0)
+        if str_text(w, kn.bits) == "name" {
+            name_v = ldv(w, args.base)
+        } else {
+            fail type_error(w, mut t,
+                "'${str_text(w, kn.bits)}' is an invalid keyword argument for get_dialect()")
+        }
+    } else {
+        fail type_error(w, mut t,
+            "get_dialect() missing required argument 'name' (pos 1)")
+    }
+    csv_lookup_dialect(w, mut t, name_v)?
+}
+
+// @func0 _csv.list_dialects
+pub fn csv_list_dialects_f(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    csv_ensure_globals(w, mut t)
+    let tbl = ld(w, G_CSV_DIALECTS)
+    let lst = list_new(w, mut t)
+    let lk = obj_lock(w, mut t, tbl)
+    let p: u64 = 0
+    loop {
+        let (e, np) = dict_next(w, tbl, p)
+        if e == 0 { break }
+        list_append(w, mut t, lst.bits, ldv(w, e + E_KEY))
+        p = np
+    }
+    obj_unlock(w, mut t, tbl, lk)
+    lst
+}
+
+// @func _csv.field_size_limit
+pub fn csv_field_size_limit_f(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    csv_ensure_globals(w, mut t)
+    let nkw = args_nkw(w, args)
+    if args.n > 1 {
+        fail type_error(w, mut t,
+            "field_size_limit() takes at most 1 argument (${args.n} given)")
+    }
+    let lim_v = NULL
+    if args.n == 1 {
+        if nkw > 0 {
+            fail type_error(w, mut t,
+                "argument for field_size_limit() given by name ('new_limit') and position (1)")
+        }
+        lim_v = arg(w, args, 0)
+    } else if nkw == 1 {
+        let kn = tuple_get(w, args.kw.bits, 0)
+        if str_text(w, kn.bits) != "new_limit" {
+            fail type_error(w, mut t,
+                "'${str_text(w, kn.bits)}' is an invalid keyword argument for field_size_limit()")
+        }
+        lim_v = ldv(w, args.base)
+    } else if nkw > 1 {
+        fail type_error(w, mut t,
+            "field_size_limit() takes at most 1 argument ($nkw given)")
+    }
+    let has_new = lim_v.bits != 0
+    let nv: i64 = 0
+    if has_new {
+        if !is_int(w, lim_v) || is_exact(w, lim_v, T_BOOL) {
+            fail type_error(w, mut t, "limit must be an integer")
+        }
+        nv = try { as_ssize(w, mut t, lim_v, T_OVERFLOW_ERROR)? } catch {
+            PyErr { .. } => {
+                if err_is(w, t, T_OVERFLOW_ERROR) {
+                    err_clear(w, mut t)
+                    fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
+                        "Python int too large to convert to C long")
+                }
+                fail PyErr {}
+            }
+        }
+        if nv < 0 { fail value_error(w, mut t, "limit must be an integer") }
+    }
+    spin_lock(w, G_CSV_LOCK)
+    let old = ld(w, G_CSV_FIELD_LIMIT)
+    if has_new {
+        st(w, G_CSV_FIELD_LIMIT, nv.to_u64())
+    }
+    spin_unlock(w, G_CSV_LOCK)
+    int_from_u64(w, mut t, old)
+}
+
+// ---- CSV reader state machine ------------------------------------------
+
+const ST_START_RECORD: u64 = 0
+const ST_START_FIELD: u64 = 1
+const ST_ESCAPED_CHAR: u64 = 2
+const ST_IN_FIELD: u64 = 3
+const ST_IN_QUOTED_FIELD: u64 = 4
+const ST_ESCAPE_IN_QUOTED: u64 = 5
+const ST_QUOTE_IN_QUOTED: u64 = 6
+const ST_EAT_CRNL: u64 = 7
+const ST_AFTER_ESC_CRNL: u64 = 8
+
+// @func _csv.reader
+pub fn csv_reader_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n < 1 {
+        fail type_error(w, mut t, " expected at least 1 argument, got 0")
+    }
+    if args.n > 2 {
+        fail type_error(w, mut t,
+            " expected at most 2 arguments, got ${args.n}")
+    }
+    let it = obj_iter(w, mut t, arg(w, args, 0))?
+    errdefer decref(w, mut t, it)
+    let base = if args.n == 2 { arg(w, args, 1) } else { NULL }
+    let dial = csv_build_dialect(w, mut t, T_CSV_DIALECT, base, args, 1, false)?
+    let a = type_alloc(w, mut t, T_CSV_READER, 0)
+    stv(w, a + CR_ITER, it)
+    stv(w, a + CR_DIALECT, dial)
+    st(w, a + CR_LINE_NUM, 0)
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_CSV_READER.tp_traverse
+pub fn csv_reader_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    zlib_gc_push(w, ldv(w, a + CR_ITER), mut out)
+    zlib_gc_push(w, ldv(w, a + CR_DIALECT), mut out)
+}
+
+// @slot T_CSV_READER.tp_clear
+pub fn csv_reader_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + CR_ITER)
+    clear_slot(w, mut t, a + CR_DIALECT)
+}
+
+// @slot T_CSV_READER.tp_dealloc
+pub fn csv_reader_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    csv_reader_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_CSV_READER.tp_iter
+pub fn csv_reader_iter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, slf)
+}
+
+// @getter T_CSV_READER.dialect
+pub fn csv_reader_dialect_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + CR_DIALECT))
+}
+
+// @getter T_CSV_READER.line_num
+pub fn csv_reader_line_num_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_u64(w, mut t, ld(w, slf.bits + CR_LINE_NUM))
+}
+
+fn csv_save_field(w: World, mut t: Thread, row: u64, mut field: Vec<u32>,
+    numeric: bool, quoting: i64, was_quoted: bool) needs { Sys } fails { PyErr } {
+    let sv = str_from_chars(w, mut t, field.view_of())
+    field.clear()
+    if numeric && quoting == CSV_QUOTE_NONNUMERIC && str_len(w, sv.bits) > 0 {
+        defer decref(w, mut t, sv)
+        let fv = call1(w, mut t, ptr(T_FLOAT), sv)?
+        list_push(w, mut t, row, fv)
+        return
+    }
+    if !was_quoted && str_len(w, sv.bits) == 0
+        && (quoting == CSV_QUOTE_STRINGS || quoting == CSV_QUOTE_NOTNULL) {
+        decref(w, mut t, sv)
+        list_append(w, mut t, row, NONE)
+        return
+    }
+    list_push(w, mut t, row, sv)
+}
+
+// @slot T_CSV_READER.tp_iternext
+pub fn csv_reader_next(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    csv_ensure_globals(w, mut t)
+    let it = ldv(w, slf.bits + CR_ITER)
+    let d = ldv(w, slf.bits + CR_DIALECT).bits
+    let delim = ld(w, d + CD_DELIM)
+    let quote_ch = ld(w, d + CD_QUOTE)
+    let esc_ch = ld(w, d + CD_ESCAPE)
+    let dq = ld(w, d + CD_DOUBLEQUOTE) != 0
+    let skip = ld(w, d + CD_SKIPSPACE) != 0
+    let quoting = ld(w, d + CD_QUOTING).to_i64()
+    let strict = ld(w, d + CD_STRICT) != 0
+    let flimit = ld(w, G_CSV_FIELD_LIMIT)
+
+    let row = list_new(w, mut t)
+    errdefer decref(w, mut t, row)
+    let field: Vec<u32> = []
+    let state = ST_START_RECORD
+    let numeric = false
+    let was_quoted = false
+
+    loop {
+        let line = iter_next(w, mut t, it)?
+        if line.bits == 0 {
+            if state == ST_IN_QUOTED_FIELD || state == ST_ESCAPE_IN_QUOTED {
+                if strict {
+                    fail csv_err(w, mut t, "unexpected end of data")
+                }
+                csv_save_field(w, mut t, row.bits, mut field, numeric,
+                    quoting, was_quoted)?
+                return row
+            }
+            if state == ST_START_RECORD {
+                decref(w, mut t, row)
+                return NULL
+            }
+            if state == ST_START_FIELD || state == ST_IN_FIELD
+                || state == ST_QUOTE_IN_QUOTED || state == ST_ESCAPED_CHAR
+                || state == ST_AFTER_ESC_CRNL {
+                csv_save_field(w, mut t, row.bits, mut field, numeric,
+                    quoting, was_quoted)?
+            }
+            return row
+        }
+        defer decref(w, mut t, line)
+        if !is_str(w, line) {
+            fail csv_err(w, mut t,
+                "iterator should return strings, not ${tname(w, line)} (the file should be opened in text mode)")
+        }
+        let _ = mem_add(w, slf.bits + CR_LINE_NUM, 1)
+        let n = str_len(w, line.bits)
+        let kind = str_kind(w, line.bits)
+        let data = line.bits + STR_DATA
+
+        for i in 0..(n + 1) {
+            let eol = i == n
+            let c: u64 = if !eol { str_unit(w, data, kind, i).to_u64() }
+                else { CSV_NO_CHAR }
+            if state == ST_START_RECORD {
+                if eol { break }
+                if c == 10u64 || c == 13u64 {
+                    state = ST_EAT_CRNL
+                    continue
+                }
+                state = ST_START_FIELD
+            }
+            if state == ST_START_FIELD {
+                if eol || c == 10u64 || c == 13u64 {
+                    csv_save_field(w, mut t, row.bits, mut field, false,
+                        quoting, false)?
+                    state = if eol { ST_START_RECORD } else { ST_EAT_CRNL }
+                } else if c == 32u64 && skip {
+                    ()
+                } else if c == delim {
+                    csv_save_field(w, mut t, row.bits, mut field, false,
+                        quoting, false)?
+                } else if quoting != CSV_QUOTE_NONE && quote_ch != CSV_NO_CHAR
+                    && c == quote_ch {
+                    was_quoted = true
+                    numeric = false
+                    state = ST_IN_QUOTED_FIELD
+                } else if esc_ch != CSV_NO_CHAR && c == esc_ch {
+                    was_quoted = false
+                    numeric = false
+                    state = ST_ESCAPED_CHAR
+                } else {
+                    was_quoted = false
+                    numeric = true
+                    if field.len() >= flimit {
+                        fail csv_err(w, mut t,
+                            "field larger than field limit ($flimit)")
+                    }
+                    field.push(c.to_u32())
+                    state = ST_IN_FIELD
+                }
+            } else if state == ST_ESCAPED_CHAR {
+                if eol {
+                    if field.len() >= flimit {
+                        fail csv_err(w, mut t,
+                            "field larger than field limit ($flimit)")
+                    }
+                    field.push(10u32)
+                    csv_save_field(w, mut t, row.bits, mut field, numeric,
+                        quoting, was_quoted)?
+                    state = ST_START_RECORD
+                } else if c == 10u64 || c == 13u64 {
+                    if field.len() >= flimit {
+                        fail csv_err(w, mut t,
+                            "field larger than field limit ($flimit)")
+                    }
+                    field.push(c.to_u32())
+                    state = ST_AFTER_ESC_CRNL
+                } else {
+                    if field.len() >= flimit {
+                        fail csv_err(w, mut t,
+                            "field larger than field limit ($flimit)")
+                    }
+                    field.push(c.to_u32())
+                    state = ST_IN_FIELD
+                }
+            } else if state == ST_AFTER_ESC_CRNL {
+                if eol { break }
+                state = ST_IN_FIELD
+                if c == 10u64 || c == 13u64 {
+                    csv_save_field(w, mut t, row.bits, mut field, numeric,
+                        quoting, was_quoted)?
+                    state = ST_EAT_CRNL
+                } else if esc_ch != CSV_NO_CHAR && c == esc_ch {
+                    state = ST_ESCAPED_CHAR
+                } else if c == delim {
+                    csv_save_field(w, mut t, row.bits, mut field, numeric,
+                        quoting, was_quoted)?
+                    state = ST_START_FIELD
+                } else {
+                    if field.len() >= flimit {
+                        fail csv_err(w, mut t,
+                            "field larger than field limit ($flimit)")
+                    }
+                    field.push(c.to_u32())
+                }
+            } else if state == ST_IN_FIELD {
+                if eol || c == 10u64 || c == 13u64 {
+                    csv_save_field(w, mut t, row.bits, mut field, numeric,
+                        quoting, was_quoted)?
+                    state = if eol { ST_START_RECORD } else { ST_EAT_CRNL }
+                } else if esc_ch != CSV_NO_CHAR && c == esc_ch {
+                    state = ST_ESCAPED_CHAR
+                } else if c == delim {
+                    csv_save_field(w, mut t, row.bits, mut field, numeric,
+                        quoting, was_quoted)?
+                    state = ST_START_FIELD
+                } else {
+                    if field.len() >= flimit {
+                        fail csv_err(w, mut t,
+                            "field larger than field limit ($flimit)")
+                    }
+                    field.push(c.to_u32())
+                }
+            } else if state == ST_IN_QUOTED_FIELD {
+                if eol {
+                    break
+                } else if esc_ch != CSV_NO_CHAR && c == esc_ch {
+                    state = ST_ESCAPE_IN_QUOTED
+                } else if quote_ch != CSV_NO_CHAR && c == quote_ch {
+                    if dq { state = ST_QUOTE_IN_QUOTED }
+                    else { state = ST_IN_FIELD }
+                } else {
+                    if field.len() >= flimit {
+                        fail csv_err(w, mut t,
+                            "field larger than field limit ($flimit)")
+                    }
+                    field.push(c.to_u32())
+                }
+            } else if state == ST_ESCAPE_IN_QUOTED {
+                if eol {
+                    if field.len() >= flimit {
+                        fail csv_err(w, mut t,
+                            "field larger than field limit ($flimit)")
+                    }
+                    field.push(10u32)
+                    state = ST_IN_QUOTED_FIELD
+                    break
+                }
+                if field.len() >= flimit {
+                    fail csv_err(w, mut t,
+                        "field larger than field limit ($flimit)")
+                }
+                field.push(c.to_u32())
+                state = ST_IN_QUOTED_FIELD
+            } else if state == ST_QUOTE_IN_QUOTED {
+                if !eol && quote_ch != CSV_NO_CHAR && c == quote_ch {
+                    if field.len() >= flimit {
+                        fail csv_err(w, mut t,
+                            "field larger than field limit ($flimit)")
+                    }
+                    field.push(c.to_u32())
+                    state = ST_IN_QUOTED_FIELD
+                } else if !eol && c == delim {
+                    csv_save_field(w, mut t, row.bits, mut field, false,
+                        quoting, true)?
+                    state = ST_START_FIELD
+                } else if eol || c == 10u64 || c == 13u64 {
+                    csv_save_field(w, mut t, row.bits, mut field, false,
+                        quoting, true)?
+                    state = if eol { ST_START_RECORD } else { ST_EAT_CRNL }
+                } else if !strict {
+                    if field.len() >= flimit {
+                        fail csv_err(w, mut t,
+                            "field larger than field limit ($flimit)")
+                    }
+                    field.push(c.to_u32())
+                    state = ST_IN_FIELD
+                } else {
+                    let ds = csv_cp_or_none(w, mut t, delim)
+                    defer decref(w, mut t, ds)
+                    fail csv_err(w, mut t,
+                        "'${str_text(w, ds.bits)}' expected after quotechar")
+                }
+            } else if state == ST_EAT_CRNL {
+                if c == 10u64 || c == 13u64 { () }
+                else if eol { state = ST_START_RECORD }
+                else {
+                    fail csv_err(w, mut t,
+                        "new-line character seen in unquoted field - do you need to open the file with newline=''?")
+                }
+            }
+        }
+        if state == ST_START_RECORD || state == ST_EAT_CRNL {
+            return row
+        }
+    }
+}
+
+// ---- CSV writer --------------------------------------------------------
+
+// @func _csv.writer
+pub fn csv_writer_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n < 1 {
+        fail type_error(w, mut t, " expected at least 1 argument, got 0")
+    }
+    if args.n > 2 {
+        fail type_error(w, mut t,
+            " expected at most 2 arguments, got ${args.n}")
+    }
+    let out_obj = arg(w, args, 0)
+    let write_fn = try { getattr_id(w, mut t, out_obj, S_WRITE)? } catch {
+        PyErr { .. } => {
+            if err_is(w, t, T_ATTRIBUTE_ERROR) {
+                err_clear(w, mut t)
+                fail type_error(w, mut t,
+                    "argument 1 must have a \"write\" method")
+            }
+            fail PyErr {}
+        }
+    }
+    errdefer decref(w, mut t, write_fn)
+    if !is_callable(w, write_fn) {
+        fail type_error(w, mut t, "argument 1 must have a \"write\" method")
+    }
+    let base = if args.n == 2 { arg(w, args, 1) } else { NULL }
+    let dial = csv_build_dialect(w, mut t, T_CSV_DIALECT, base, args, 1, false)?
+    let a = type_alloc(w, mut t, T_CSV_WRITER, 0)
+    stv(w, a + CSVW_WRITE, write_fn)
+    stv(w, a + CSVW_DIALECT, dial)
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_CSV_WRITER.tp_traverse
+pub fn csv_writer_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    zlib_gc_push(w, ldv(w, a + CSVW_WRITE), mut out)
+    zlib_gc_push(w, ldv(w, a + CSVW_DIALECT), mut out)
+}
+
+// @slot T_CSV_WRITER.tp_clear
+pub fn csv_writer_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + CSVW_WRITE)
+    clear_slot(w, mut t, a + CSVW_DIALECT)
+}
+
+// @slot T_CSV_WRITER.tp_dealloc
+pub fn csv_writer_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    csv_writer_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @getter T_CSV_WRITER.dialect
+pub fn csv_writer_dialect_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + CSVW_DIALECT))
+}
+
+fn csv_format_row(w: World, mut t: Thread, d: u64, row_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let it = try { obj_iter(w, mut t, row_v)? } catch {
+        PyErr { .. } => {
+            if err_is(w, t, T_TYPE_ERROR) {
+                err_clear(w, mut t)
+                fail csv_err(w, mut t,
+                    "iterable expected, not ${tname(w, row_v)}")
+            }
+            fail PyErr {}
+        }
+    }
+    defer decref(w, mut t, it)
+    let items = list_new(w, mut t)
+    defer decref(w, mut t, items)
+    loop {
+        let el = iter_next(w, mut t, it)?
+        if el.bits == 0 { break }
+        list_push(w, mut t, items.bits, el)
+    }
+
+    let delim = ld(w, d + CD_DELIM)
+    let quote_ch = ld(w, d + CD_QUOTE)
+    let esc_ch = ld(w, d + CD_ESCAPE)
+    let dq = ld(w, d + CD_DOUBLEQUOTE) != 0
+    let skip = ld(w, d + CD_SKIPSPACE) != 0
+    let quoting = ld(w, d + CD_QUOTING).to_i64()
+    let lineterm = ldv(w, d + CD_LINETERM)
+    let lt_len = str_len(w, lineterm.bits)
+    let lt_kind = str_kind(w, lineterm.bits)
+    let lt_data = lineterm.bits + STR_DATA
+
+    let out: Vec<u32> = []
+    let nfields = list_len(w, items.bits)
+    for fi in 0..nfields {
+        if fi > 0 { out.push(delim.to_u32()) }
+        let fv = list_get(w, items.bits, fi)
+        let is_none = fv.bits == NONE.bits
+        let is_num = !is_none && (is_int(w, fv) || has_flag(w, fv, TPF_FLOAT))
+        let sv = if is_none { str_empty(w) } else { obj_str(w, mut t, fv)? }
+        defer decref(w, mut t, sv)
+        let flen = str_len(w, sv.bits)
+        let fkind = str_kind(w, sv.bits)
+        let fdata = sv.bits + STR_DATA
+
+        let quote = false
+        if quoting == CSV_QUOTE_ALL {
+            quote = true
+        } else if quoting == CSV_QUOTE_NONNUMERIC {
+            quote = !is_num
+        } else if quoting == CSV_QUOTE_STRINGS {
+            quote = is_str(w, fv)
+        } else if quoting == CSV_QUOTE_NOTNULL {
+            quote = !is_none
+        } else if quoting == CSV_QUOTE_MINIMAL {
+            if flen == 0 && (nfields == 1 || (delim == 32u64 && skip)) {
+                quote = true
+            }
+        }
+        if quoting != CSV_QUOTE_NONE && !quote {
+            for k in 0..flen {
+                let c = str_unit(w, fdata, fkind, k).to_u64()
+                let in_lt = false
+                for j in 0..lt_len {
+                    if str_unit(w, lt_data, lt_kind, j).to_u64() == c {
+                        in_lt = true
+                        break
+                    }
+                }
+                if c == delim || in_lt || c == 13u64 || c == 10u64 {
+                    quote = true
+                    break
+                }
+                if quote_ch != CSV_NO_CHAR && c == quote_ch && dq {
+                    quote = true
+                    break
+                }
+            }
+        }
+        if quoting == CSV_QUOTE_NONE { quote = false }
+
+        if flen == 0 && !quote {
+            if nfields == 1 {
+                fail csv_err(w, mut t,
+                    "single empty field record must be quoted")
+            }
+            if delim == 32u64 && skip {
+                fail csv_err(w, mut t,
+                    "empty field must be quoted if delimiter is a space and skipinitialspace is true")
+            }
+        }
+
+        if quote { out.push(quote_ch.to_u32()) }
+        for k in 0..flen {
+            let cu = str_unit(w, fdata, fkind, k)
+            let c = cu.to_u64()
+            let in_lt = false
+            for j in 0..lt_len {
+                if str_unit(w, lt_data, lt_kind, j).to_u64() == c {
+                    in_lt = true
+                    break
+                }
+            }
+            let is_special = c == delim || in_lt || c == 13u64 || c == 10u64
+                || (esc_ch != CSV_NO_CHAR && c == esc_ch)
+            if quote {
+                if quote_ch != CSV_NO_CHAR && c == quote_ch {
+                    if dq {
+                        out.push(quote_ch.to_u32())
+                        out.push(quote_ch.to_u32())
+                    } else if esc_ch != CSV_NO_CHAR {
+                        out.push(esc_ch.to_u32())
+                        out.push(cu)
+                    } else {
+                        fail csv_err(w, mut t,
+                            "need to escape, but no escapechar set")
+                    }
+                } else if esc_ch != CSV_NO_CHAR && c == esc_ch {
+                    out.push(esc_ch.to_u32())
+                    out.push(cu)
+                } else {
+                    out.push(cu)
+                }
+            } else {
+                if is_special || (quote_ch != CSV_NO_CHAR && c == quote_ch) {
+                    if esc_ch != CSV_NO_CHAR {
+                        out.push(esc_ch.to_u32())
+                        out.push(cu)
+                    } else {
+                        fail csv_err(w, mut t,
+                            "need to escape, but no escapechar set")
+                    }
+                } else {
+                    out.push(cu)
+                }
+            }
+        }
+        if quote { out.push(quote_ch.to_u32()) }
+    }
+    for k in 0..lt_len { out.push(str_unit(w, lt_data, lt_kind, k)) }
+    str_from_chars(w, mut t, out.view_of())
+}
+
+// @meth1 T_CSV_WRITER.writerow
+pub fn csv_writer_writerow_m(w: World, mut t: Thread, slf: Val, row_v: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let line = csv_format_row(w, mut t, ldv(w, slf.bits + CSVW_DIALECT).bits,
+        row_v)?
+    defer decref(w, mut t, line)
+    call1(w, mut t, ldv(w, slf.bits + CSVW_WRITE), line)?
+}
+
+// @meth1 T_CSV_WRITER.writerows
+pub fn csv_writer_writerows_m(w: World, mut t: Thread, slf: Val, rows_v: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let it = obj_iter(w, mut t, rows_v)?
+    defer decref(w, mut t, it)
+    let d = ldv(w, slf.bits + CSVW_DIALECT).bits
+    let write_fn = ldv(w, slf.bits + CSVW_WRITE)
+    loop {
+        let row = iter_next(w, mut t, it)?
+        if row.bits == 0 { break }
+        let ok = try {
+            let line = csv_format_row(w, mut t, d, row)?
+            defer decref(w, mut t, line)
+            let r = call1(w, mut t, write_fn, line)?
+            decref(w, mut t, r)
+            true
+        } catch {
+            PyErr { .. } => false
+        }
+        decref(w, mut t, row)
+        if !ok { fail PyErr {} }
+    }
+    NONE
+}

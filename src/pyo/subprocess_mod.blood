@@ -1,0 +1,741 @@
+/// Native `_posixsubprocess` module (`Modules/_posixsubprocess.c`):
+/// `fork_exec()` and `waitpid()` implemented in 100% pure safe Blood over
+/// `std.sys.spawn_io` (`IoChild`) and a `PoolTasks` supervisor task.
+///
+/// Fork-only options (`preexec_fn`, `uid`, `gid`, `extra_groups`, `umask`)
+/// are cleanly rejected with `NotImplementedError`.
+namespace bpython
+
+// ---- SubpJob layout in World.mem ---------------------------------------
+
+const SJ_NEXT: u64 = 0        // queue next ptr
+const SJ_LIST_NEXT: u64 = 1   // active child list next ptr
+const SJ_EXEC: u64 = 2        // str Val (executable path)
+const SJ_ARGV: u64 = 3        // tuple of str Val
+const SJ_CWD: u64 = 4         // str Val or NULL
+const SJ_ENV: u64 = 5         // tuple of str Val or NULL
+const SJ_P2C_READ: u64 = 6    // i64 fd (-1 if none)
+const SJ_C2P_WRITE: u64 = 7   // i64 fd (-1 if inherit stdout)
+const SJ_ERR_WRITE: u64 = 8   // i64 fd (-1 if inherit stderr)
+const SJ_OWN_P2C: u64 = 9     // handoff state: 0=not owned, 1=claimed, 2=parent closed, 3=worker done, 4=closed
+const SJ_OWN_C2P: u64 = 10
+const SJ_OWN_ERR: u64 = 11
+const SJ_READY: u64 = 12      // atomic 0 -> 1 once spawn attempted
+const SJ_PID: u64 = 13        // i64 child pid (>0 on success)
+const SJ_ERRNO: u64 = 14      // i64 errno on spawn failure
+const SJ_DONE: u64 = 15       // atomic 0 -> 1 once child exited & drained
+const SJ_STATUS: u64 = 16     // i64 POSIX wait status
+const SJ_REAPED: u64 = 17     // atomic 0 -> 1 once waitpid reaped
+const SJ_WORDS: u64 = 18
+
+const SUBP_FD_DEVNULL: i32 = -2
+const SFH_NONE: u64 = 0
+const SFH_CLAIMED: u64 = 1
+const SFH_PARENT_CLOSED: u64 = 2
+const SFH_WORKER_DONE: u64 = 3
+const SFH_CLOSED: u64 = 4
+
+// @modinit _posixsubprocess
+pub fn posixsubprocess_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    let doc = str_new(w, mut t,
+        "A POSIX helper for the subprocess module.")
+    dict_put_text(w, mut t, d, "__doc__", doc)
+}
+
+// ---- Per-job claimed pipe-fd handoff (race-free, unbounded) ------------
+
+/// Called by `posix.close(fd)`: checks active subprocess jobs for a claimed
+/// pipe fd. If the worker still holds it (`SFH_CLAIMED`), marks it
+/// `SFH_PARENT_CLOSED` and returns `true` (skipping OS close so the worker
+/// closes it once at EOF). If the worker already finished and deferred OS
+/// close (`SFH_WORKER_DONE`), marks it `SFH_CLOSED` and returns `false` so
+/// `posix.close` performs the single OS close.
+pub fn subp_consume_claimed_fd(w: World, raw: i32) -> bool {
+    if raw < 0 { return false }
+    let raw64 = raw.to_i64()
+    spin_lock(w, G_SUBP_LOCK)
+    let cur = ld(w, G_SUBP_ACTIVE)
+    let skip_close = false
+    while cur != 0 {
+        let fd_offs: [u64; 3] = [SJ_P2C_READ, SJ_C2P_WRITE, SJ_ERR_WRITE]
+        let st_offs: [u64; 3] = [SJ_OWN_P2C, SJ_OWN_C2P, SJ_OWN_ERR]
+        let matched = false
+        for i in 0..3 {
+            let st_v = ld(w, cur + st_offs[i])
+            if (st_v == SFH_CLAIMED || st_v == SFH_WORKER_DONE)
+                && ld(w, cur + fd_offs[i]).to_i64() == raw64 {
+                if st_v == SFH_CLAIMED {
+                    st(w, cur + st_offs[i], SFH_PARENT_CLOSED)
+                    skip_close = true
+                } else {
+                    st(w, cur + st_offs[i], SFH_CLOSED)
+                    skip_close = false
+                }
+                matched = true
+                break
+            }
+        }
+        if matched { break }
+        cur = ld(w, cur + SJ_LIST_NEXT)
+    }
+    spin_unlock(w, G_SUBP_LOCK)
+    skip_close
+}
+
+fn subp_worker_release_fd(w: World, job: u64, st_off: u64, raw: i32)
+    needs { Sys } {
+    if raw < 0 { return }
+    let do_close = false
+    spin_lock(w, G_SUBP_LOCK)
+    let st_v = ld(w, job + st_off)
+    if st_v == SFH_CLAIMED {
+        st(w, job + st_off, SFH_WORKER_DONE)
+    } else if st_v == SFH_PARENT_CLOSED {
+        st(w, job + st_off, SFH_CLOSED)
+        do_close = true
+    }
+    spin_unlock(w, G_SUBP_LOCK)
+    if do_close { subp_close_fd_quiet(raw) }
+}
+
+fn subp_job_fds_settled(w: World, job: u64) -> bool {
+    let s0 = ld(w, job + SJ_OWN_P2C)
+    let s1 = ld(w, job + SJ_OWN_C2P)
+    let s2 = ld(w, job + SJ_OWN_ERR)
+    (s0 == SFH_NONE || s0 == SFH_CLOSED)
+        && (s1 == SFH_NONE || s1 == SFH_CLOSED)
+        && (s2 == SFH_NONE || s2 == SFH_CLOSED)
+}
+
+fn subp_unlink_and_free_job(w: World, mut t: Thread, job: u64) needs { Sys } {
+    let unlinked = false
+    spin_lock(w, G_SUBP_LOCK)
+    if subp_job_fds_settled(w, job) {
+        let prev: u64 = 0
+        let cur = ld(w, G_SUBP_ACTIVE)
+        while cur != 0 {
+            let nxt = ld(w, cur + SJ_LIST_NEXT)
+            if cur == job {
+                if prev == 0 { st(w, G_SUBP_ACTIVE, nxt) }
+                else { st(w, prev + SJ_LIST_NEXT, nxt) }
+                unlinked = true
+                break
+            }
+            prev = cur
+            cur = nxt
+        }
+    }
+    spin_unlock(w, G_SUBP_LOCK)
+    if unlinked {
+        decref(w, mut t, ldv(w, job + SJ_EXEC))
+        decref(w, mut t, ldv(w, job + SJ_ARGV))
+        decref(w, mut t, ldv(w, job + SJ_CWD))
+        decref(w, mut t, ldv(w, job + SJ_ENV))
+        free_words(w, mut t, job)
+    }
+}
+
+fn subp_is_devnull(raw: i32) -> bool needs { Sys } {
+    if raw < 0 { return false }
+    let dn: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat("/dev/null")?)
+    } catch { std.sys.IoError { .. } => .None }
+    let dn_st = match dn { .Some(s) => s, .None => return false }
+    let f = std.os.from_raw(raw)
+    let fs: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat_fd(f)?)
+    } catch { std.sys.IoError { .. } => .None }
+    let _ = std.os.into_raw(move f)
+    match fs {
+        .Some(s) => s.dev == dn_st.dev && s.inode == dn_st.inode,
+        .None => false,
+    }
+}
+
+// ---- Supervisor & IoChild pump worker ----------------------------------
+
+fn subp_enqueue(w: World, job: u64) {
+    spin_lock(w, G_SUBP_LOCK)
+    st(w, job + SJ_NEXT, 0)
+    let tail = ld(w, G_SUBP_TAIL)
+    if tail == 0 {
+        st(w, G_SUBP_HEAD, job)
+        st(w, G_SUBP_TAIL, job)
+    } else {
+        st(w, tail + SJ_NEXT, job)
+        st(w, G_SUBP_TAIL, job)
+    }
+    // Also prepend to active child list
+    st(w, job + SJ_LIST_NEXT, ld(w, G_SUBP_ACTIVE))
+    st(w, G_SUBP_ACTIVE, job)
+    spin_unlock(w, G_SUBP_LOCK)
+    w.subp_sem.release(1)
+}
+
+fn subp_dequeue(w: World) -> u64 {
+    spin_lock(w, G_SUBP_LOCK)
+    let head = ld(w, G_SUBP_HEAD)
+    if head != 0 {
+        let nxt = ld(w, head + SJ_NEXT)
+        st(w, G_SUBP_HEAD, nxt)
+        if nxt == 0 { st(w, G_SUBP_TAIL, 0) }
+    }
+    spin_unlock(w, G_SUBP_LOCK)
+    head
+}
+
+fn subp_close_fd_quiet(raw: i32) needs { Sys } {
+    if raw < 0 { return }
+    let _ = try { std.sys.Fs.close(move std.os.from_raw(raw))? } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+/// Writes `data` to child output destination; uses `Net.send_from`
+/// (`MSG_NOSIGNAL`) on socketpair pipes so closing the reader end never
+/// kills `bpython` with `SIGPIPE`. Returns `false` if destination broke.
+fn subp_write_dest(fd: i32, is_stderr: bool, is_pipe: bool, data: [u8]) -> bool
+    needs { Sys } {
+    if data.len() == 0 { return true }
+    if fd == SUBP_FD_DEVNULL { return true }
+    if fd < 0 {
+        let target: i32 = if is_stderr { 2 } else { 1 }
+        let _ = posix_fd_write(target, data)
+        return true
+    }
+    if is_pipe {
+        let copy: Vec<u8> = Vec.with_capacity(data.len())
+        for b in data { copy.push(b) }
+        let tx = std.bytes.Bytes.from_vec(move copy)
+        let sent: u64 = 0
+        while sent < data.len() {
+            let f = std.os.from_raw(fd)
+            let res: (u64, i64) = try {
+                (std.sys.Net.send_from(f, tx, sent)?, 0)
+            } catch {
+                std.sys.IoError { kind, .. } => (0, io_kind_errno(kind))
+            }
+            let _ = std.os.into_raw(move f)
+            let (n, en) = res
+            if en == 0 {
+                if n == 0 { return false }
+                sent += n
+            } else if en == 4 {
+                continue // EINTR
+            } else if en == 11 {
+                std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+            } else if en == 88 {
+                // ENOTSOCK: plain file fd fallback
+                let _ = posix_fd_write(fd, data[sent..data.len()])
+                return true
+            } else {
+                // EPIPE / ECONNRESET / EBADF: stop writing
+                return false
+            }
+        }
+        return true
+    }
+    match posix_fd_write(fd, data) {
+        Result.Ok(_) => true,
+        Result.Err(ioe) => {
+            let en = io_kind_errno(ioe.kind)
+            en != 32 && en != 9
+        },
+    }
+}
+
+fn subp_exit_to_status(ex: std.sys.Exit) -> i64 {
+    match ex {
+        .Code { code } => (code.to_i64() & 0xff) << 8,
+        .Signal { number } => number.to_i64() & 0x7f,
+        .Unknown => 0,
+    }
+}
+
+fn subp_worker(w: World, job: u64) needs { Sys } {
+    let exec_s = str_text(w, ld(w, job + SJ_EXEC))
+    let argv_a = ld(w, job + SJ_ARGV)
+    let argc = tuple_len(w, argv_a)
+    let cmd = std.sys.command(exec_s)
+    for i in 1..argc {
+        let av = tuple_get(w, argv_a, i)
+        std.sys.arg(mut cmd, str_text(w, av.bits))
+    }
+    let cwd_a = ld(w, job + SJ_CWD)
+    if cwd_a != 0 {
+        std.sys.in_dir(mut cmd, str_text(w, cwd_a))
+    }
+    let env_a = ld(w, job + SJ_ENV)
+    if env_a != 0 {
+        let en = tuple_len(w, env_a)
+        let evs: Vec<str> = Vec.with_capacity(en)
+        for i in 0..en {
+            let ev = tuple_get(w, env_a, i)
+            evs.push(str_text(w, ev.bits))
+        }
+        cmd.env = .Some(evs)
+    }
+
+    let p2c = ld(w, job + SJ_P2C_READ).to_i64().to_i32()
+    let c2p = ld(w, job + SJ_C2P_WRITE).to_i64().to_i32()
+    let errw = ld(w, job + SJ_ERR_WRITE).to_i64().to_i32()
+    let own_p2c = ld(w, job + SJ_OWN_P2C) != SFH_NONE
+    let own_c2p = ld(w, job + SJ_OWN_C2P) != SFH_NONE
+    let own_err = ld(w, job + SJ_OWN_ERR) != SFH_NONE
+
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let en = io_kind_errno(kind)
+            st(w, job + SJ_ERRNO, (if en > 0 { en } else { 2 }).to_u64())
+            st(w, job + SJ_PID, (-1i64).to_u64())
+            st_rel(w, job + SJ_DONE, 1)
+            st_rel(w, job + SJ_READY, 1)
+            .None
+        }
+    }
+    let child = match spawned {
+        .Some(c) => c,
+        .None => return,
+    }
+
+    let pid = std.sys.IoChild.pid(child).to_i64()
+    st(w, job + SJ_PID, pid.to_u64())
+    st(w, job + SJ_ERRNO, 0)
+    st_rel(w, job + SJ_READY, 1)
+
+    // Configure non-blocking on p2c if reading from a pipe
+    let stdin_open = p2c >= 0
+    if stdin_open {
+        sock_set_nb_raw(p2c, true)
+    } else {
+        std.sys.IoChild.close_stdin(mut child)
+    }
+
+    let out_eof = false
+    let err_eof = false
+    let out_open = true
+    let err_open = true
+    let exit_opt: Option<std.sys.Exit> = .None
+    let buf = std.bytes.Bytes.new()
+
+    loop {
+        let did_work = false
+        // 1. Pump parent -> child stdin
+        if stdin_open {
+            buf.clear()
+            match posix_fd_read(p2c, 8192, mut buf) {
+                Result.Ok(_) => {
+                    if buf.len() == 0 {
+                        stdin_open = false
+                        std.sys.IoChild.close_stdin(mut child)
+                        if own_p2c { subp_worker_release_fd(w, job, SJ_OWN_P2C, p2c) }
+                    } else {
+                        did_work = true
+                        let _ = try {
+                            std.sys.IoChild.write_all(mut child,
+                                buf.view_of())?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                stdin_open = false
+                                std.sys.IoChild.close_stdin(mut child)
+                                if own_p2c {
+                                    subp_worker_release_fd(w, job, SJ_OWN_P2C, p2c)
+                                }
+                            }
+                        }
+                    }
+                },
+                Result.Err(ioe) => {
+                    let en = io_kind_errno(ioe.kind)
+                    if en != 11 && en != 4 { // Not EAGAIN/EWOULDBLOCK/EINTR
+                        stdin_open = false
+                        std.sys.IoChild.close_stdin(mut child)
+                        if own_p2c { subp_worker_release_fd(w, job, SJ_OWN_P2C, p2c) }
+                    }
+                },
+            }
+        }
+
+        // 2. Pump child stdout -> c2pwrite (or fd 1)
+        if !out_eof {
+            buf.clear()
+            let got: i64 = try {
+                std.sys.IoChild.read_stdout_within(mut child, mut buf,
+                    2_000_000)?.to_i64()
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    let en = io_kind_errno(kind)
+                    if en == 110 || en == 11 || en == 4 { -1 } else { 0 }
+                }
+            }
+            if got > 0 {
+                did_work = true
+                if out_open {
+                    out_open = subp_write_dest(c2p, false, own_c2p,
+                        buf.view_of())
+                }
+            } else if got == 0 {
+                out_eof = true
+            }
+        }
+
+        // 3. Pump child stderr -> errwrite (or fd 2)
+        if !err_eof {
+            buf.clear()
+            let got: i64 = try {
+                std.sys.IoChild.read_stderr_within(mut child, mut buf,
+                    2_000_000)?.to_i64()
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    let en = io_kind_errno(kind)
+                    if en == 110 || en == 11 || en == 4 { -1 } else { 0 }
+                }
+            }
+            if got > 0 {
+                did_work = true
+                if err_open {
+                    err_open = subp_write_dest(errw, true, own_err,
+                        buf.view_of())
+                }
+            } else if got == 0 {
+                err_eof = true
+            }
+        }
+
+        // 4. Check child exit
+        if exit_opt is .None {
+            let tw: Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut child)?
+            } catch { std.sys.IoError { .. } => .None }
+            if tw is .Some(ex) { exit_opt = .Some(ex) }
+        }
+
+        if (exit_opt is .Some(_)) && out_eof && err_eof {
+            break
+        }
+        if !did_work {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        }
+    }
+
+    if stdin_open {
+        std.sys.IoChild.close_stdin(mut child)
+        if own_p2c { subp_worker_release_fd(w, job, SJ_OWN_P2C, p2c) }
+    }
+    if own_c2p { subp_worker_release_fd(w, job, SJ_OWN_C2P, c2p) }
+    if own_err { subp_worker_release_fd(w, job, SJ_OWN_ERR, errw) }
+
+    let final_exit = match exit_opt {
+        .Some(ex) => {
+            let _ = try { std.sys.IoChild.wait(move child)? } catch {
+                std.sys.IoError { .. } => ex
+            }
+            ex
+        },
+        .None => {
+            try { std.sys.IoChild.wait(move child)? } catch {
+                std.sys.IoError { .. } => std.sys.Exit.Unknown
+            }
+        },
+    }
+    st(w, job + SJ_STATUS, subp_exit_to_status(final_exit).to_u64())
+    st_rel(w, job + SJ_DONE, 1)
+}
+
+/// Long-lived PoolTasks supervisor spawning an `IoChild` pump task per
+/// `_posixsubprocess.fork_exec()` call.
+pub fn subp_supervisor(w: World) needs { Sys, std.tasks.Tasks } {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        loop {
+            w.subp_sem.acquire(1)
+            loop {
+                let job = subp_dequeue(w)
+                if job == 0 { break }
+                let task = fork { subp_worker(w, job) }
+                tasks.push_linear(move task)
+            }
+            if ld_acq(w, G_SPAWN_STOP) != 0 { break }
+        }
+        for task in move tasks {
+            let _ = std.tasks.Task.join(move task)
+        }
+    }
+}
+
+// ---- waitpid() over active child jobs ----------------------------------
+
+pub fn subp_waitpid(w: World, mut t: Thread, want_pid: i64, opts: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let nohang = (opts & 1) != 0
+    loop {
+        spin_lock(w, G_SUBP_LOCK)
+        let cur = ld(w, G_SUBP_ACTIVE)
+        let matched: u64 = 0
+        let found_any = false
+        while cur != 0 {
+            let reaped = ld_acq(w, cur + SJ_REAPED) != 0
+            let cpid = ld(w, cur + SJ_PID).to_i64()
+            if !reaped && cpid > 0
+                && (want_pid == -1 || want_pid == 0 || want_pid == cpid) {
+                found_any = true
+                if ld_acq(w, cur + SJ_DONE) != 0 {
+                    st_rel(w, cur + SJ_REAPED, 1)
+                    matched = cur
+                    break
+                }
+            }
+            cur = ld(w, cur + SJ_LIST_NEXT)
+        }
+        spin_unlock(w, G_SUBP_LOCK)
+
+        if matched != 0 {
+            let rpid = ld(w, matched + SJ_PID).to_i64()
+            let st_v = ld(w, matched + SJ_STATUS).to_i64()
+            subp_unlink_and_free_job(w, mut t, matched)
+            let tup = tuple_alloc(w, mut t, 2)
+            tuple_put(w, tup, 0, int_from_i64(w, mut t, rpid))
+            tuple_put(w, tup, 1, int_from_i64(w, mut t, st_v))
+            return ptr(tup)
+        }
+        if !found_any {
+            fail io_os_error_errno(w, mut t, 10, "No child processes", NULL)
+        }
+        if nohang {
+            let tup = tuple_alloc(w, mut t, 2)
+            tuple_put(w, tup, 0, imm(0))
+            tuple_put(w, tup, 1, imm(0))
+            return ptr(tup)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+}
+
+// ---- _posixsubprocess.fork_exec ----------------------------------------
+
+fn subp_to_str(w: World, mut t: Thread, v: Val) -> str
+    needs { Sys } fails { PyErr } {
+    if is_str(w, v) { return str_text(w, v.bits) }
+    if is_bytes(w, v) {
+        let bs = buf_to_bytes_simple(w, mut t, v)?
+        return std.text.from_utf8_lossy(bs.view_of())
+    }
+    let p = io_fspath(w, mut t, v)?
+    defer decref(w, mut t, p)
+    if is_str(w, p) { str_text(w, p.bits) }
+    else {
+        let bs = buf_to_bytes_simple(w, mut t, p)?
+        std.text.from_utf8_lossy(bs.view_of())
+    }
+}
+
+fn subp_write_errpipe(errpipe_write: i32, errno_code: i64, msg: str)
+    needs { Sys } {
+    if errpipe_write < 0 { return }
+    let hd = std.bytes.of_str("0123456789abcdef")
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str("OSError:") { out.push(b) }
+    let v = errno_code.to_u64()
+    if v == 0 {
+        out.push('0')
+    } else {
+        let tmp: Vec<u8> = []
+        while v > 0 {
+            tmp.push(hd[v & 15])
+            v >>= 4
+        }
+        let k = tmp.len()
+        while k > 0 { k -= 1; out.push(tmp[k]) }
+    }
+    out.push(':')
+    for b in std.bytes.of_str(msg) { out.push(b) }
+    let _ = posix_fd_write(errpipe_write, out.view_of())
+}
+
+fn subp_exec_exists(path: str) -> bool needs { Sys } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match st {
+        .Some(s) => !(s.kind is .Dir) && (s.mode & 0o111) != 0,
+        .None => false,
+    }
+}
+
+// @func _posixsubprocess.fork_exec
+pub fn subp_fork_exec_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n < 22 || args.n > 23 {
+        fail type_error(w, mut t,
+            "fork_exec() takes 22 or 23 arguments (${args.n} given)")
+    }
+    let py_args = arg(w, args, 0)
+    let exec_list = arg(w, args, 1)
+    let _close_fds = obj_truth(w, mut t, arg(w, args, 2))?
+    let _fds_to_keep = arg(w, args, 3)
+    let cwd_v = arg(w, args, 4)
+    let env_v = arg(w, args, 5)
+    let p2cread = as_ssize(w, mut t, arg(w, args, 6), T_OVERFLOW_ERROR)?.to_i32()
+    let p2cwrite = as_ssize(w, mut t, arg(w, args, 7), T_OVERFLOW_ERROR)?.to_i32()
+    let c2pread = as_ssize(w, mut t, arg(w, args, 8), T_OVERFLOW_ERROR)?.to_i32()
+    let c2pwrite = as_ssize(w, mut t, arg(w, args, 9), T_OVERFLOW_ERROR)?.to_i32()
+    let errread = as_ssize(w, mut t, arg(w, args, 10), T_OVERFLOW_ERROR)?.to_i32()
+    let errwrite = as_ssize(w, mut t, arg(w, args, 11), T_OVERFLOW_ERROR)?.to_i32()
+    let _errpipe_read = as_ssize(w, mut t, arg(w, args, 12), T_OVERFLOW_ERROR)?.to_i32()
+    let errpipe_write = as_ssize(w, mut t, arg(w, args, 13), T_OVERFLOW_ERROR)?.to_i32()
+    let _restore_signals = obj_truth(w, mut t, arg(w, args, 14))?
+    let _start_new_session = obj_truth(w, mut t, arg(w, args, 15))?
+    let _process_group = as_ssize(w, mut t, arg(w, args, 16), T_OVERFLOW_ERROR)?
+    let gid_v = arg(w, args, 17)
+    let gids_v = arg(w, args, 18)
+    let uid_v = arg(w, args, 19)
+    let umask = as_ssize(w, mut t, arg(w, args, 20), T_OVERFLOW_ERROR)?
+    let preexec_fn = arg(w, args, 21)
+
+    if preexec_fn.bits != NONE.bits {
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "preexec_fn is not supported in safe-Blood bpython")
+    }
+    if uid_v.bits != NONE.bits || gid_v.bits != NONE.bits
+        || gids_v.bits != NONE.bits {
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "uid/gid/extra_groups are not supported in safe-Blood bpython")
+    }
+    if umask != -1 {
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "umask is not supported in safe-Blood bpython")
+    }
+
+    // Collect argv into an immortal-safe tuple of str
+    let argv_list = list_new(w, mut t)
+    defer decref(w, mut t, argv_list)
+    let ait = obj_iter(w, mut t, py_args)?
+    defer decref(w, mut t, ait)
+    loop {
+        let el = iter_next(w, mut t, ait)?
+        if el.bits == 0 { break }
+        let s = try { subp_to_str(w, mut t, el)? } catch {
+            PyErr { .. } => { decref(w, mut t, el); fail PyErr {} }
+        }
+        decref(w, mut t, el)
+        let sv = str_new(w, mut t, s)
+        list_push(w, mut t, argv_list.bits, sv)
+    }
+    let argc = list_len(w, argv_list.bits)
+    let argv_tup = tuple_alloc(w, mut t, argc)
+    defer decref(w, mut t, ptr(argv_tup))
+    for i in 0..argc {
+        tuple_put(w, argv_tup, i, newref(w, t, list_get(w, argv_list.bits, i)))
+    }
+
+    // Collect candidate executables
+    let execs: Vec<str> = []
+    let eit = obj_iter(w, mut t, exec_list)?
+    defer decref(w, mut t, eit)
+    loop {
+        let el = iter_next(w, mut t, eit)?
+        if el.bits == 0 { break }
+        let s = try { subp_to_str(w, mut t, el)? } catch {
+            PyErr { .. } => { decref(w, mut t, el); fail PyErr {} }
+        }
+        decref(w, mut t, el)
+        execs.push(s)
+    }
+    if execs.len() == 0 {
+        subp_write_errpipe(errpipe_write, 2, "No such file or directory")
+        return imm(-2)
+    }
+    let chosen = execs[0].clone()
+    for cand in execs {
+        if subp_exec_exists(cand) {
+            chosen = cand.clone()
+            break
+        }
+    }
+    let exec_sv = str_new(w, mut t, chosen)
+    defer decref(w, mut t, exec_sv)
+
+    let cwd_sv = if cwd_v.bits == NONE.bits { NULL } else {
+        let cs = subp_to_str(w, mut t, cwd_v)?
+        str_new(w, mut t, cs)
+    }
+    defer decref(w, mut t, cwd_sv)
+
+    let env_tup: u64 = 0
+    if env_v.bits != NONE.bits {
+        let elist = list_new(w, mut t)
+        defer decref(w, mut t, elist)
+        let enit = obj_iter(w, mut t, env_v)?
+        defer decref(w, mut t, enit)
+        loop {
+            let el = iter_next(w, mut t, enit)?
+            if el.bits == 0 { break }
+            let s = try { subp_to_str(w, mut t, el)? } catch {
+                PyErr { .. } => { decref(w, mut t, el); fail PyErr {} }
+            }
+            decref(w, mut t, el)
+            let sv = str_new(w, mut t, s)
+            list_push(w, mut t, elist.bits, sv)
+        }
+        let en = list_len(w, elist.bits)
+        env_tup = tuple_alloc(w, mut t, en)
+        for i in 0..en {
+            tuple_put(w, env_tup, i, newref(w, t, list_get(w, elist.bits, i)))
+        }
+    }
+    defer decref(w, mut t, if env_tup != 0 { ptr(env_tup) } else { NULL })
+
+    let own_p2c = p2cread != -1 && p2cwrite != -1
+    let own_c2p = c2pwrite != -1 && c2pread != -1
+    let own_err = errwrite != -1 && errread != -1 && errwrite != c2pwrite
+
+    let eff_p2c = if !own_p2c && subp_is_devnull(p2cread) { SUBP_FD_DEVNULL } else { p2cread }
+    let eff_c2p = if !own_c2p && subp_is_devnull(c2pwrite) { SUBP_FD_DEVNULL } else { c2pwrite }
+    let eff_err = if !own_err && subp_is_devnull(errwrite) { SUBP_FD_DEVNULL } else { errwrite }
+
+    let job = alloc_words(w, mut t, PRE_PLAIN, SJ_WORDS)
+    st(w, job + SJ_NEXT, 0)
+    st(w, job + SJ_LIST_NEXT, 0)
+    st(w, job + SJ_EXEC, newref(w, t, exec_sv).bits)
+    st(w, job + SJ_ARGV, newref(w, t, ptr(argv_tup)).bits)
+    st(w, job + SJ_CWD, newref(w, t, cwd_sv).bits)
+    st(w, job + SJ_ENV,
+        if env_tup != 0 { newref(w, t, ptr(env_tup)).bits } else { 0 })
+    st(w, job + SJ_P2C_READ, eff_p2c.to_i64().to_u64())
+    st(w, job + SJ_C2P_WRITE, eff_c2p.to_i64().to_u64())
+    st(w, job + SJ_ERR_WRITE, eff_err.to_i64().to_u64())
+    st(w, job + SJ_OWN_P2C, if own_p2c { SFH_CLAIMED } else { SFH_NONE })
+    st(w, job + SJ_OWN_C2P, if own_c2p { SFH_CLAIMED } else { SFH_NONE })
+    st(w, job + SJ_OWN_ERR, if own_err { SFH_CLAIMED } else { SFH_NONE })
+    st(w, job + SJ_READY, 0)
+    st(w, job + SJ_PID, (-1i64).to_u64())
+    st(w, job + SJ_ERRNO, 0)
+    st(w, job + SJ_DONE, 0)
+    st(w, job + SJ_STATUS, 0)
+    st(w, job + SJ_REAPED, 0)
+
+    subp_enqueue(w, job)
+
+    // Wait for supervisor task to spawn child and report pid or errno
+    while ld_acq(w, job + SJ_READY) == 0 {
+        std.sys.Clock.sleep(std.time.Duration { ns: 500_000 })
+    }
+
+    let spawn_err = ld(w, job + SJ_ERRNO).to_i64()
+    if spawn_err != 0 {
+        // Release claims so subprocess._close_pipe_fds closes pipes, then free job
+        spin_lock(w, G_SUBP_LOCK)
+        st(w, job + SJ_OWN_P2C, SFH_CLOSED)
+        st(w, job + SJ_OWN_C2P, SFH_CLOSED)
+        st(w, job + SJ_OWN_ERR, SFH_CLOSED)
+        spin_unlock(w, G_SUBP_LOCK)
+        subp_unlink_and_free_job(w, mut t, job)
+        subp_write_errpipe(errpipe_write, spawn_err, "")
+        return imm(-2)
+    }
+
+    int_from_i64(w, mut t, ld(w, job + SJ_PID).to_i64())
+}

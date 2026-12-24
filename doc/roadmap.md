@@ -28,18 +28,33 @@ Completed in Milestones 1-3:
   `_struct`, `array`, `_imp`, `marshal`, `_warnings`, `_contextvars`,
   `_stat`, `_signal`, `atexit`.
 
-Remaining (Milestone 4+):
-- Next high-leverage native modules within what `std.sys` / Blood stdlib
-  exposes: `_random` (unblocks `random`, `tempfile`, `statistics`),
-  `_json`, `binascii`, `zlib` (`std.compress`), `_hashlib`/`_sha256`/
-  `_md5`/`_blake2` (`std.crypto`), `_datetime`, `_bisect`, `_heapq`,
-  `_pickle`, `_csv`, `_socket`/`_ssl`, `select`/`fcntl`.
-- Import: finders on `sys.meta_path` and `sys.path_hooks`, loaders in
-  `__loader__` and `__spec__.loader`, `importlib` bootstrap integration,
-  hash-checked `.pyc` files.
-- Rewire `sys.stdin`, `sys.stdout`, and `sys.stderr` from `stdprinter` to
-  `_io.TextIOWrapper` after startup.
-- CPython's own `Lib/test/` suite as the conformance gate.
+Completed in Milestone 4:
+- Pure-compute & data native modules: `_random` (exact MT19937),
+  `_bisect`, `_heapq`, `binascii`, `zlib` (over `std.compress.deflate`),
+  `_hashlib`/`_md5`/`_sha1`/`_sha2`/`_sha3`/`_blake2` (over `std.crypto`
+  plus pure safe-Blood MD5, SHA-224, RFC 7693 BLAKE2b/s, HMAC, PBKDF2,
+  scrypt), `_json`, `_csv`, `_datetime`, and `_pickle` (protocols 0-5,
+  framing, `PickleBuffer`).
+- Stdio rewire: `sys.stdin`, `sys.stdout`, `sys.stderr` (and `__*__`)
+  rewired at startup to `_io.TextIOWrapper(BufferedReader/Writer(FileIO))`
+  with `-u`/`PYTHONUNBUFFERED`, `PYTHONIOENCODING`, `PYTHONOPTIMIZE`,
+  `backslashreplace` on stderr, and closed-fd `None` fallback.
+- OS/networking & subprocess modules: `select` (`select`, `poll`, `epoll`
+  over `std.sys.Poll`), `_socket` (`AF_INET`, `AF_INET6`, `AF_UNIX`,
+  `SOCK_STREAM`, `SOCK_DGRAM`, `socketpair`, DNS, `if_nameindex` over
+  `std.sys.Net`/`Unix`/`Dns`/`Poll`), `posix.pipe`/`pipe2`/`waitpid`/
+  `WIF*`/`get_inheritable`/`set_inheritable`, `sys.executable`, and
+  `_posixsubprocess.fork_exec` (over `std.sys.spawn_io` + `PoolTasks`
+  pump supervisor, unlocking `subprocess` and the full `asyncio` stack).
+- Full CPython `importlib._bootstrap` and `_bootstrap_external` execution
+  at startup (`_frozen_importlib`, `_frozen_importlib_external`,
+  `sys.meta_path`, `sys.path_hooks`, `ModuleSpec`, `_module_repr`).
+
+Remaining (Milestone 5+):
+- Remaining stdlib native modules: `_ssl` (over `std.tls`), `unicodedata`,
+  `fcntl`, `mmap`, `_bz2`/`_lzma`, `_sqlite3`, `_decimal`,
+  `_sysconfigdata` shim.
+- CPython's own `Lib/test/` suite as the primary conformance gate.
 
 ## 2. Final work
 
@@ -55,17 +70,15 @@ Remaining (Milestone 4+):
   cache flushing to the global freelist is implemented).
 - `posix` omits OS syscalls unavailable in safe Blood (`std.sys`) so
   `os.py` capability checks succeed:
-  - Process lifecycle & IPC: `fork`, `forkpty`, `exec*`, `wait*`,
-    `system`, `posix_spawn*`, `killpg`, `abort`, `nice`,
-    `get/setpriority`, `sched_*`, `times`, `getloadavg`,
-    `register_at_fork`.
+  - Process lifecycle & IPC: `fork`, `forkpty`, `exec*`, `system`,
+    `posix_spawn*`, `killpg`, `abort`, `nice`, `get/setpriority`,
+    `sched_*`, `times`, `getloadavg`, `register_at_fork`.
   - Identity & credentials: `getppid`, `get/setuid`, `get/setgid`,
     `seteuid`/`setegid` setters, `get/setgroups`, `get/setpgrp`,
     `get/setpgid`, `get/setsid`, `getlogin`, `ctermid`.
   - Working directory & env mutation: `chdir`, `fchdir`, `chroot`,
     `umask`, `putenv`, `unsetenv`.
-  - FD duplication, seeking, pipes & flags: `lseek`, `dup`, `dup2`,
-    `pipe`, `pipe2`, `closerange`, `get/set_inheritable`,
+  - FD duplication, seeking & flags: `lseek`, `dup`, `dup2`, `closerange`,
     `get/set_blocking`, `device_encoding`, `ttyname`, `tc*`, `openpty`,
     `sendfile`, `copy_file_range`, `splice`, `readv`/`writev`,
     `preadv`/`pwritev`, `posix_fadvise`/`fallocate`, `lockf`,
@@ -76,6 +89,15 @@ Remaining (Milestone 4+):
   - `std.sys.Stat` does not expose `uid`, `gid`, `nlink`, or separate
     `atime` (`st_uid`/`st_gid` report `0`, `st_nlink` reports `2` for
     directories and `1` otherwise, `st_atime` falls back to `modified`).
+- `_socket` safe-Blood limits: Linux abstract `AF_UNIX` namespace names
+  (`\x00...` / autobind `b""`), `AF_ALG`, `AF_CAN`, raw sockets
+  (`SOCK_RAW`), and ancillary SCM_RIGHTS fd-passing (`sendmsg`/`recvmsg`)
+  are not exposed by `std.sys.Net`/`std.sys.Unix`.
+- `_posixsubprocess` safe-Blood limits: implemented over
+  `std.sys.spawn_io` (`IoChild`) and pipe-pump tasks rather than raw
+  `fork()`. Fork-only options (`preexec_fn`, `uid`, `gid`,
+  `extra_groups`, `umask`) are rejected with `NotImplementedError`; extra
+  arbitrary `pass_fds` beyond stdin/stdout/stderr are not forwarded.
 - `time` safe-Blood limits: `process_time*` and `thread_time*` fall back
   to the monotonic clock (`CLOCK_PROCESS_CPUTIME_ID` /
   `CLOCK_THREAD_CPUTIME_ID` and `clock_gettime(clk_id)` are not exposed

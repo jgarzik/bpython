@@ -1,0 +1,2441 @@
+/// Native `_datetime` module: `date`, `time`, `datetime`, `IsoCalendarDate`,
+/// `strftime`, `fromisoformat`, and module initialization.
+namespace bpython
+
+// ---- IsoCalendarDate structseq -----------------------------------------
+
+fn dt_isocal_type(w: World, mut t: Thread) -> Val needs { Sys } {
+    let cached = ld_acq(w, G_DT_ISOCAL)
+    if cached != 0 { return newref(w, t, ptr(cached)) }
+    let fields: Vec<str> = ["year", "week", "weekday"]
+    let tp = structseq_new_type(w, mut t, "datetime.IsoCalendarDate",
+        fields, 3)
+    spin_lock(w, G_DT_LOCK)
+    let cur = ld(w, G_DT_ISOCAL)
+    if cur == 0 {
+        obj_immortalize(w, tp.bits)
+        st_rel(w, G_DT_ISOCAL, tp.bits)
+        spin_unlock(w, G_DT_LOCK)
+        return tp
+    }
+    spin_unlock(w, G_DT_LOCK)
+    decref(w, mut t, tp)
+    newref(w, t, ptr(cur))
+}
+
+fn dt_make_isocal(w: World, mut t: Thread, y: i64, wk: i64, wd: i64) -> Val
+    needs { Sys } {
+    let tp = dt_isocal_type(w, mut t)
+    let a = structseq_alloc(w, mut t, tp.bits)
+    decref(w, mut t, tp)
+    tuple_put(w, a, 0, int_from_i64(w, mut t, y))
+    tuple_put(w, a, 1, int_from_i64(w, mut t, wk))
+    tuple_put(w, a, 2, int_from_i64(w, mut t, wd))
+    ptr(a)
+}
+
+// ---- Time module bridge helpers ----------------------------------------
+
+fn dt_make_struct_time(w: World, mut t: Thread, y: i64, mo: i64, d: i64,
+    h: i64, mi: i64, s: i64, isdst: i64) -> Val needs { Sys } fails { PyErr } {
+    let wday = dt_weekday(y, mo, d)
+    let yday = dt_days_before_month(y, mo) + d
+    let tup = tuple_alloc(w, mut t, 9)
+    tuple_put(w, tup, 0, int_from_i64(w, mut t, y))
+    tuple_put(w, tup, 1, int_from_i64(w, mut t, mo))
+    tuple_put(w, tup, 2, int_from_i64(w, mut t, d))
+    tuple_put(w, tup, 3, int_from_i64(w, mut t, h))
+    tuple_put(w, tup, 4, int_from_i64(w, mut t, mi))
+    tuple_put(w, tup, 5, int_from_i64(w, mut t, s))
+    tuple_put(w, tup, 6, int_from_i64(w, mut t, wday))
+    tuple_put(w, tup, 7, int_from_i64(w, mut t, yday))
+    tuple_put(w, tup, 8, int_from_i64(w, mut t, isdst))
+    defer decref(w, mut t, ptr(tup))
+    let tmod = import_module(w, mut t, "time")?
+    defer decref(w, mut t, tmod)
+    let st_cls = getattr_id(w, mut t, tmod, S_STRUCT_TIME)?
+    defer decref(w, mut t, st_cls)
+    call1(w, mut t, st_cls, ptr(tup))?
+}
+
+fn dt_time_call1(w: World, mut t: Thread, fn_name: str, a: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tmod = import_module(w, mut t, "time")?
+    defer decref(w, mut t, tmod)
+    let kn = str_new(w, mut t, fn_name)
+    defer decref(w, mut t, kn)
+    let f = obj_getattr(w, mut t, tmod, kn)?
+    defer decref(w, mut t, f)
+    if a.bits == 0 { return call0(w, mut t, f)? }
+    call1(w, mut t, f, a)?
+}
+
+fn dt_time_strftime(w: World, mut t: Thread, fmt: str, tt: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tmod = import_module(w, mut t, "time")?
+    defer decref(w, mut t, tmod)
+    let kn = str_new(w, mut t, "strftime")
+    defer decref(w, mut t, kn)
+    let f = obj_getattr(w, mut t, tmod, kn)?
+    defer decref(w, mut t, f)
+    let fv = str_new(w, mut t, fmt)
+    defer decref(w, mut t, fv)
+    call2(w, mut t, f, fv, tt)?
+}
+
+/// Preprocesses `%f`, `%z`, `%:z`, `%Z` in `fmt` and delegates the rest to
+/// `time.strftime`.
+fn dt_wrap_strftime(w: World, mut t: Thread, obj: Val, fmt_v: Val, tt: Val,
+    usec: i64, has_tz: bool) -> Val needs { Sys } fails { PyErr } {
+    if !is_str(w, fmt_v) {
+        fail type_error(w, mut t,
+            "strftime() argument 1 must be str, not ${tname(w, fmt_v)}")
+    }
+    let fs = str_text(w, fmt_v.bits)
+    let bs = std.bytes.of_str(fs)
+    let n = bs.len()
+    let out: Vec<u8> = Vec.with_capacity(n + 16)
+    let i: u64 = 0
+    let z_repl: Option<str> = .None
+    let zc_repl: Option<str> = .None
+    let zn_repl: Option<str> = .None
+    let f_repl: Option<str> = .None
+
+    while i < n {
+        if bs[i] == '%' && i + 1 < n {
+            let ch = bs[i + 1]
+            if ch == '%' {
+                out.push('%')
+                out.push('%')
+                i += 2
+                continue
+            }
+            if ch == 'f' {
+                let s = match f_repl {
+                    .Some(v) => v,
+                    .None => {
+                        let v = dt_pad(usec, 6)
+                        f_repl = .Some(v.clone())
+                        v
+                    },
+                }
+                for b in std.bytes.of_str(s) { out.push(b) }
+                i += 2
+                continue
+            }
+            if ch == 'z' {
+                let s = match z_repl {
+                    .Some(v) => v,
+                    .None => {
+                        let v = if !has_tz { "" } else {
+                            let off = call_method0(w, mut t, obj, S_UTCOFFSET)?
+                            defer decref(w, mut t, off)
+                            dt_check_offset_result(w, mut t, off, "utcoffset")?
+                            if off.bits == NONE.bits { "" }
+                            else { dt_format_offset(w, off.bits, false) }
+                        }
+                        z_repl = .Some(v.clone())
+                        v
+                    },
+                }
+                for b in std.bytes.of_str(s) {
+                    if b == '%' { out.push('%') }
+                    out.push(b)
+                }
+                i += 2
+                continue
+            }
+            if ch == ':' && i + 2 < n && bs[i + 2] == 'z' {
+                let s = match zc_repl {
+                    .Some(v) => v,
+                    .None => {
+                        let v = if !has_tz { "" } else {
+                            let off = call_method0(w, mut t, obj, S_UTCOFFSET)?
+                            defer decref(w, mut t, off)
+                            dt_check_offset_result(w, mut t, off, "utcoffset")?
+                            if off.bits == NONE.bits { "" }
+                            else { dt_format_offset(w, off.bits, true) }
+                        }
+                        zc_repl = .Some(v.clone())
+                        v
+                    },
+                }
+                for b in std.bytes.of_str(s) {
+                    if b == '%' { out.push('%') }
+                    out.push(b)
+                }
+                i += 3
+                continue
+            }
+            if ch == 'Z' {
+                let s = match zn_repl {
+                    .Some(v) => v,
+                    .None => {
+                        let v = if !has_tz { "" } else {
+                            let nm = call_method0(w, mut t, obj, S_TZNAME)?
+                            defer decref(w, mut t, nm)
+                            if nm.bits == NONE.bits { "" }
+                            else if !is_str(w, nm) {
+                                fail type_error(w, mut t,
+                                    "tzinfo.tzname() must return None or a string, not '${tname(w, nm)}'")
+                            } else { str_text(w, nm.bits) }
+                        }
+                        zn_repl = .Some(v.clone())
+                        v
+                    },
+                }
+                for b in std.bytes.of_str(s) {
+                    if b == '%' { out.push('%') }
+                    out.push(b)
+                }
+                i += 2
+                continue
+            }
+            out.push('%')
+            out.push(ch)
+            i += 2
+        } else {
+            out.push(bs[i])
+            i += 1
+        }
+    }
+    let pre = std.text.from_utf8_lossy(out.view_of())
+    dt_time_strftime(w, mut t, pre, tt)?
+}
+
+fn dt_ctime_str(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> str {
+    let wdays: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let mons: [str; 13] = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let wd = dt_weekday(y, mo, d)
+    let ds = if d < 10 { " $d" } else { "$d" }
+    "${wdays[wd.to_u64()]} ${mons[mo.to_u64()]} $ds ${dt_pad(h, 2)}:${dt_pad(mi, 2)}:${dt_pad(s, 2)} ${dt_pad(y, 4)}"
+}
+
+fn dt_format_time_iso(w: World, mut t: Thread, h: i64, mi: i64, s: i64,
+    us: i64, timespec: str) -> str needs { Sys } fails { PyErr } {
+    if timespec == "auto" {
+        if us != 0 {
+            return "${dt_pad(h, 2)}:${dt_pad(mi, 2)}:${dt_pad(s, 2)}.${dt_pad(us, 6)}"
+        }
+        return "${dt_pad(h, 2)}:${dt_pad(mi, 2)}:${dt_pad(s, 2)}"
+    }
+    if timespec == "hours" { return dt_pad(h, 2) }
+    if timespec == "minutes" { return "${dt_pad(h, 2)}:${dt_pad(mi, 2)}" }
+    if timespec == "seconds" {
+        return "${dt_pad(h, 2)}:${dt_pad(mi, 2)}:${dt_pad(s, 2)}"
+    }
+    if timespec == "milliseconds" {
+        return "${dt_pad(h, 2)}:${dt_pad(mi, 2)}:${dt_pad(s, 2)}.${dt_pad(us / 1000, 3)}"
+    }
+    if timespec == "microseconds" {
+        return "${dt_pad(h, 2)}:${dt_pad(mi, 2)}:${dt_pad(s, 2)}.${dt_pad(us, 6)}"
+    }
+    fail value_error(w, mut t, "Unknown timespec value")
+}
+
+// ---- Pickle bytes helper -----------------------------------------------
+
+fn dt_pickle_bytes(w: World, mut t: Thread, v: Val, expected_len: u64)
+    -> (bool, Vec<u8>) needs { Sys } fails { PyErr } {
+    if is_bytes(w, v) {
+        let n = bytes_len(w, v.bits)
+        if n == expected_len {
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0..n { out.push(bytes_get(w, v.bits, i)) }
+            return (true, out)
+        }
+        return (false, [])
+    }
+    if is_str(w, v) && str_len(w, v.bits) == expected_len {
+        let kind = str_kind(w, v.bits)
+        let data = v.bits + STR_DATA
+        let out: Vec<u8> = Vec.with_capacity(expected_len)
+        for i in 0..expected_len {
+            let cp = str_unit(w, data, kind, i)
+            if cp >= 256 {
+                fail value_error(w, mut t,
+                    "Failed to encode latin1 string when unpickling a datetime object. pickle.load(data, encoding='latin1') is assumed.")
+            }
+            out.push(cp.to_u8())
+        }
+        return (true, out)
+    }
+    (false, [])
+}
+
+// ---- ISO-8601 parser helpers -------------------------------------------
+
+fn dt_parse_digits(bs: [u8], pos: u64, count: u64) -> i64 {
+    if pos + count > bs.len() { return -1 }
+    let v: i64 = 0
+    for i in 0..count {
+        let b = bs[pos + i]
+        if b < '0' || b > '9' { return -1 }
+        v = v * 10 + (b - '0').to_i64()
+    }
+    v
+}
+
+/// Parses an ISO-8601 date from `bs` starting at `0`, returning `(y, m, d, consumed)`.
+fn dt_parse_iso_date(bs: [u8]) -> (bool, i64, i64, i64, u64) {
+    let n = bs.len()
+    if n < 7 { return (false, 0, 0, 0, 0) }
+    let y = dt_parse_digits(bs, 0, 4)
+    if y < DT_MINYEAR || y > DT_MAXYEAR { return (false, 0, 0, 0, 0) }
+    // Extended: YYYY-MM-DD or YYYY-Www-D
+    if n >= 7 && bs[4] == '-' {
+        if bs[5] == 'W' {
+            if n < 10 || bs[8] != '-' { return (false, 0, 0, 0, 0) }
+            let wk = dt_parse_digits(bs, 6, 2)
+            let wd = dt_parse_digits(bs, 9, 1)
+            if wk < 1 || wk > 53 || wd < 1 || wd > 7 {
+                return (false, 0, 0, 0, 0)
+            }
+            let ord = dt_isoweek1monday(y) + (wk - 1) * 7 + (wd - 1)
+            if ord < 1 || ord > DT_MAXORDINAL { return (false, 0, 0, 0, 0) }
+            let (ry, rm, rd) = dt_ord_to_ymd(ord)
+            let (cy, cw, _) = dt_isocalendar(ry, rm, rd)
+            if cy != y || cw != wk { return (false, 0, 0, 0, 0) }
+            return (true, ry, rm, rd, 10)
+        }
+        if n < 10 || bs[7] != '-' { return (false, 0, 0, 0, 0) }
+        let mo = dt_parse_digits(bs, 5, 2)
+        let d = dt_parse_digits(bs, 8, 2)
+        if mo < 1 || mo > 12 || d < 1 || d > dt_days_in_month(y, mo) {
+            return (false, 0, 0, 0, 0)
+        }
+        return (true, y, mo, d, 10)
+    }
+    // Compact week: YYYYWwwD
+    if n >= 8 && bs[4] == 'W' {
+        let wk = dt_parse_digits(bs, 5, 2)
+        let wd = dt_parse_digits(bs, 7, 1)
+        if wk < 1 || wk > 53 || wd < 1 || wd > 7 {
+            return (false, 0, 0, 0, 0)
+        }
+        let ord = dt_isoweek1monday(y) + (wk - 1) * 7 + (wd - 1)
+        if ord < 1 || ord > DT_MAXORDINAL { return (false, 0, 0, 0, 0) }
+        let (ry, rm, rd) = dt_ord_to_ymd(ord)
+        let (cy, cw, _) = dt_isocalendar(ry, rm, rd)
+        if cy != y || cw != wk { return (false, 0, 0, 0, 0) }
+        return (true, ry, rm, rd, 8)
+    }
+    // Compact: YYYYMMDD
+    if n >= 8 {
+        let mo = dt_parse_digits(bs, 4, 2)
+        let d = dt_parse_digits(bs, 6, 2)
+        if mo < 1 || mo > 12 || d < 1 || d > dt_days_in_month(y, mo) {
+            return (false, 0, 0, 0, 0)
+        }
+        return (true, y, mo, d, 8)
+    }
+    (false, 0, 0, 0, 0)
+}
+
+/// Parses an ISO-8601 time + optional timezone from `bs[pos..]`.
+fn dt_parse_iso_time(w: World, mut t: Thread, bs: [u8], pos0: u64)
+    -> (bool, i64, i64, i64, i64, Val) needs { Sys } fails { PyErr } {
+    let n = bs.len()
+    let pos = pos0
+    if pos + 2 > n { return (false, 0, 0, 0, 0, NONE) }
+    let h = dt_parse_digits(bs, pos, 2)
+    if h < 0 || h > 23 { return (false, 0, 0, 0, 0, NONE) }
+    pos += 2
+    let mi: i64 = 0
+    let s: i64 = 0
+    let us: i64 = 0
+    let extended = pos < n && bs[pos] == ':'
+    if extended {
+        pos += 1
+        if pos >= n || bs[pos] < '0' || bs[pos] > '9' {
+            return (false, 0, 0, 0, 0, NONE)
+        }
+    }
+    if pos < n && bs[pos] >= '0' && bs[pos] <= '9' {
+        mi = dt_parse_digits(bs, pos, 2)
+        if mi < 0 || mi > 59 { return (false, 0, 0, 0, 0, NONE) }
+        pos += 2
+        if extended {
+            if pos < n && bs[pos] == ':' {
+                pos += 1
+                s = dt_parse_digits(bs, pos, 2)
+                if s < 0 || s > 59 { return (false, 0, 0, 0, 0, NONE) }
+                pos += 2
+            }
+        } else if pos < n && bs[pos] >= '0' && bs[pos] <= '9' {
+            s = dt_parse_digits(bs, pos, 2)
+            if s < 0 || s > 59 { return (false, 0, 0, 0, 0, NONE) }
+            pos += 2
+        }
+    }
+    if pos < n && (bs[pos] == '.' || bs[pos] == ',') {
+        pos += 1
+        let start = pos
+        while pos < n && bs[pos] >= '0' && bs[pos] <= '9' { pos += 1 }
+        let flen = pos - start
+        if flen == 0 { return (false, 0, 0, 0, 0, NONE) }
+        let val: i64 = 0
+        let k: u64 = 0
+        while k < 6 {
+            let dig: i64 = if k < flen { (bs[start + k] - '0').to_i64() } else { 0 }
+            val = val * 10 + dig
+            k += 1
+        }
+        us = val
+    }
+    let tz = NONE
+    if pos < n {
+        let c = bs[pos]
+        if c == 'Z' || c == 'z' {
+            pos += 1
+            if pos != n { return (false, 0, 0, 0, 0, NONE) }
+            tz = dt_get_utc(w, mut t)?
+        } else if c == '+' || c == '-' {
+            let neg = c == '-'
+            pos += 1
+            let th = dt_parse_digits(bs, pos, 2)
+            if th < 0 || th > 23 { return (false, 0, 0, 0, 0, NONE) }
+            pos += 2
+            let tmi: i64 = 0
+            let ts: i64 = 0
+            let tus: i64 = 0
+            let tz_ext = pos < n && bs[pos] == ':'
+            if tz_ext {
+                pos += 1
+                if pos >= n || bs[pos] < '0' || bs[pos] > '9' {
+                    return (false, 0, 0, 0, 0, NONE)
+                }
+            }
+            if pos < n && bs[pos] >= '0' && bs[pos] <= '9' {
+                tmi = dt_parse_digits(bs, pos, 2)
+                if tmi < 0 || tmi > 59 { return (false, 0, 0, 0, 0, NONE) }
+                pos += 2
+                if tz_ext {
+                    if pos < n && bs[pos] == ':' {
+                        pos += 1
+                        ts = dt_parse_digits(bs, pos, 2)
+                        if ts < 0 || ts > 59 { return (false, 0, 0, 0, 0, NONE) }
+                        pos += 2
+                    }
+                } else if pos < n && bs[pos] >= '0' && bs[pos] <= '9' {
+                    ts = dt_parse_digits(bs, pos, 2)
+                    if ts < 0 || ts > 59 { return (false, 0, 0, 0, 0, NONE) }
+                    pos += 2
+                }
+            }
+            if pos < n && (bs[pos] == '.' || bs[pos] == ',') {
+                pos += 1
+                let start = pos
+                while pos < n && bs[pos] >= '0' && bs[pos] <= '9' { pos += 1 }
+                let flen = pos - start
+                if flen == 0 { return (false, 0, 0, 0, 0, NONE) }
+                let val: i64 = 0
+                for k in 0..6 {
+                    let dig: i64 = if k < flen { (bs[start + k] - '0').to_i64() } else { 0 }
+                    val = val * 10 + dig
+                }
+                tus = val
+            }
+            if pos != n { return (false, 0, 0, 0, 0, NONE) }
+            let total_us = ((th * 3600 + tmi * 60 + ts) * US_PER_SEC) + tus
+            if neg { total_us = -total_us }
+            if total_us == 0 {
+                tz = dt_get_utc(w, mut t)?
+            } else {
+                let off = td_from_big_us(w, mut t, T_TIMEDELTA,
+                    big_from_i64(total_us))?
+                defer decref(w, mut t, off)
+                tz = tz_alloc_raw(w, mut t, off, NULL)
+            }
+        } else {
+            return (false, 0, 0, 0, 0, NONE)
+        }
+    }
+    (true, h, mi, s, us, tz)
+}
+
+// ---- date --------------------------------------------------------------
+
+pub fn date_alloc(w: World, mut t: Thread, tp: u64, y: i64, mo: i64, d: i64)
+    -> Val needs { Sys } fails { PyErr } {
+    dt_check_ymd(w, mut t, y, mo, d)?
+    let a = type_alloc(w, mut t, tp, 0)
+    st(w, a + DATE_YEAR, y.to_u64())
+    st(w, a + DATE_MONTH, mo.to_u64())
+    st(w, a + DATE_DAY, d.to_u64())
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_DATE.tp_new
+pub fn date_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let nkw = args_nkw(w, args)
+    if args.n == 1 && nkw == 0 {
+        let (is_pk, bs) = dt_pickle_bytes(w, mut t, arg(w, args, 0), 4)?
+        if is_pk {
+            let y = (bs[0].to_i64() << 8) | bs[1].to_i64()
+            let mo = bs[2].to_i64()
+            let d = bs[3].to_i64()
+            return date_alloc(w, mut t, tp.bits, y, mo, d)?
+        }
+    }
+    if args.n > 3 {
+        fail type_error(w, mut t,
+            "function takes at most 3 arguments (${args.n} given)")
+    }
+    let vals: [Val; 3] = [NULL, NULL, NULL]
+    for i in 0..args.n { vals[i] = arg(w, args, i) }
+    let names: [str; 3] = ["year", "month", "day"]
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        let idx: i64 = -1
+        for k in 0..3 { if names[k] == ks { idx = k.to_i64(); break } }
+        if idx < 0 {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for this function")
+        }
+        let u = idx.to_u64()
+        if u < args.n {
+            fail type_error(w, mut t,
+                "argument for function given by name ('$ks') and position (${u + 1})")
+        }
+        vals[u] = kv
+    }
+    for k in 0..3 {
+        if vals[k].bits == 0 {
+            fail type_error(w, mut t,
+                "function missing required argument '${names[k]}' (pos ${k + 1})")
+        }
+    }
+    let y = dt_as_cint(w, mut t, vals[0])?
+    let mo = dt_as_cint(w, mut t, vals[1])?
+    let d = dt_as_cint(w, mut t, vals[2])?
+    date_alloc(w, mut t, tp.bits, y, mo, d)?
+}
+
+// @slot T_DATE.tp_dealloc
+pub fn date_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    obj_free(w, mut t, a)
+}
+
+// @getter T_DATE.year
+pub fn date_year_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ld(w, slf.bits + DATE_YEAR).to_i64())
+}
+
+// @getter T_DATE.month
+pub fn date_month_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ld(w, slf.bits + DATE_MONTH).to_i64())
+}
+
+// @getter T_DATE.day
+pub fn date_day_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ld(w, slf.bits + DATE_DAY).to_i64())
+}
+
+// @meth0 T_DATE.toordinal
+pub fn date_toordinal_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let y = ld(w, slf.bits + DATE_YEAR).to_i64()
+    let mo = ld(w, slf.bits + DATE_MONTH).to_i64()
+    let d = ld(w, slf.bits + DATE_DAY).to_i64()
+    int_from_i64(w, mut t, dt_ymd_to_ord(y, mo, d))
+}
+
+// @meth0 T_DATE.weekday
+pub fn date_weekday_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, dt_weekday(ld(w, slf.bits + DATE_YEAR).to_i64(),
+        ld(w, slf.bits + DATE_MONTH).to_i64(),
+        ld(w, slf.bits + DATE_DAY).to_i64()))
+}
+
+// @meth0 T_DATE.isoweekday
+pub fn date_isoweekday_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, dt_weekday(ld(w, slf.bits + DATE_YEAR).to_i64(),
+        ld(w, slf.bits + DATE_MONTH).to_i64(),
+        ld(w, slf.bits + DATE_DAY).to_i64()) + 1)
+}
+
+// @meth0 T_DATE.isocalendar
+pub fn date_isocalendar_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let (y, wk, wd) = dt_isocalendar(ld(w, slf.bits + DATE_YEAR).to_i64(),
+        ld(w, slf.bits + DATE_MONTH).to_i64(),
+        ld(w, slf.bits + DATE_DAY).to_i64())
+    dt_make_isocal(w, mut t, y, wk, wd)
+}
+
+// @meth0 T_DATE.isoformat
+pub fn date_isoformat_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let y = ld(w, slf.bits + DATE_YEAR).to_i64()
+    let mo = ld(w, slf.bits + DATE_MONTH).to_i64()
+    let d = ld(w, slf.bits + DATE_DAY).to_i64()
+    str_new(w, mut t, "${dt_pad(y, 4)}-${dt_pad(mo, 2)}-${dt_pad(d, 2)}")
+}
+
+// @slot T_DATE.tp_str
+pub fn date_str(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    date_isoformat_m(w, mut t, slf)?
+}
+
+// @slot T_DATE.tp_repr
+pub fn date_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let prefix = dt_type_prefix(w, obj_type(w, slf.bits))
+    let y = ld(w, slf.bits + DATE_YEAR).to_i64()
+    let mo = ld(w, slf.bits + DATE_MONTH).to_i64()
+    let d = ld(w, slf.bits + DATE_DAY).to_i64()
+    str_new(w, mut t, "$prefix($y, $mo, $d)")
+}
+
+// @meth0 T_DATE.ctime
+pub fn date_ctime_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    str_new(w, mut t, dt_ctime_str(ld(w, slf.bits + DATE_YEAR).to_i64(),
+        ld(w, slf.bits + DATE_MONTH).to_i64(),
+        ld(w, slf.bits + DATE_DAY).to_i64(), 0, 0, 0))
+}
+
+// @meth0 T_DATE.timetuple
+pub fn date_timetuple_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dt_make_struct_time(w, mut t, ld(w, slf.bits + DATE_YEAR).to_i64(),
+        ld(w, slf.bits + DATE_MONTH).to_i64(),
+        ld(w, slf.bits + DATE_DAY).to_i64(), 0, 0, 0, -1)?
+}
+
+// @meth T_DATE.strftime
+pub fn date_strftime_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let fmt = NULL
+    let nkw = args_nkw(w, args)
+    if args.n == 1 && nkw == 0 { fmt = arg(w, args, 0) }
+    else if args.n == 0 && nkw == 1 {
+        let kn = tuple_get(w, args.kw.bits, 0)
+        if str_text(w, kn.bits) == "format" { fmt = ldv(w, args.base) }
+        else {
+            fail type_error(w, mut t,
+                "'${str_text(w, kn.bits)}' is an invalid keyword argument for strftime()")
+        }
+    } else if args.n == 0 && nkw == 0 {
+        fail type_error(w, mut t,
+            "strftime() missing required argument 'format' (pos 1)")
+    } else {
+        fail type_error(w, mut t,
+            "strftime() takes at most 1 argument (${args.n + nkw} given)")
+    }
+    let tt = call_method0(w, mut t, slf, S_TIMETUPLE)?
+    defer decref(w, mut t, tt)
+    let is_dt = is_instance_plain(w, slf, T_DATETIME)
+    let us = if is_dt { ld(w, slf.bits + DT_USEC).to_i64() } else { 0 }
+    dt_wrap_strftime(w, mut t, slf, fmt, tt, us, is_dt)?
+}
+
+// @meth1 T_DATE.__format__
+pub fn date_format_m(w: World, mut t: Thread, slf: Val, spec: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, spec) {
+        fail type_error(w, mut t,
+            "__format__() argument must be str, not ${tname(w, spec)}")
+    }
+    if str_len(w, spec.bits) == 0 {
+        return obj_str(w, mut t, slf)?
+    }
+    call_method1(w, mut t, slf, S_STRFTIME, spec)?
+}
+
+// @meth T_DATE.replace
+pub fn date_replace_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n > 3 {
+        fail type_error(w, mut t,
+            "replace() takes at most 3 arguments (${args.n} given)")
+    }
+    let y = ld(w, slf.bits + DATE_YEAR).to_i64()
+    let mo = ld(w, slf.bits + DATE_MONTH).to_i64()
+    let d = ld(w, slf.bits + DATE_DAY).to_i64()
+    let vals: [Val; 3] = [NULL, NULL, NULL]
+    for i in 0..args.n { vals[i] = arg(w, args, i) }
+    let names: [str; 3] = ["year", "month", "day"]
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        let idx: i64 = -1
+        for k in 0..3 { if names[k] == ks { idx = k.to_i64(); break } }
+        if idx < 0 {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for replace()")
+        }
+        let u = idx.to_u64()
+        if u < args.n {
+            fail type_error(w, mut t,
+                "argument for replace() given by name ('$ks') and position (${u + 1})")
+        }
+        vals[u] = kv
+    }
+    if vals[0].bits != 0 { y = dt_as_cint(w, mut t, vals[0])? }
+    if vals[1].bits != 0 { mo = dt_as_cint(w, mut t, vals[1])? }
+    if vals[2].bits != 0 { d = dt_as_cint(w, mut t, vals[2])? }
+    let tp = obj_type(w, slf.bits)
+    let yv = int_from_i64(w, mut t, y); defer decref(w, mut t, yv)
+    let mv = int_from_i64(w, mut t, mo); defer decref(w, mut t, mv)
+    let dv = int_from_i64(w, mut t, d); defer decref(w, mut t, dv)
+    call3(w, mut t, ptr(tp), yv, mv, dv)?
+}
+
+// @meth0 T_DATE.today class
+pub fn date_today_m(w: World, mut t: Thread, cls: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let ts = dt_time_call1(w, mut t, "time", NULL)?
+    defer decref(w, mut t, ts)
+    call_method1(w, mut t, cls, S_FROMTIMESTAMP, ts)?
+}
+
+// @meth T_DATE.fromtimestamp class
+pub fn date_fromtimestamp_m(w: World, mut t: Thread, cls: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "fromtimestamp", 1, 1)?
+    let ts = arg(w, args, 0)
+    let lt = dt_time_call1(w, mut t, "localtime", ts)?
+    defer decref(w, mut t, lt)
+    let yv = tuple_get(w, lt.bits, 0)
+    let mv = tuple_get(w, lt.bits, 1)
+    let dv = tuple_get(w, lt.bits, 2)
+    call3(w, mut t, cls, yv, mv, dv)?
+}
+
+// @meth T_DATE.fromordinal class
+pub fn date_fromordinal_m(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "fromordinal", 1, 1)?
+    let n = dt_as_cint(w, mut t, arg(w, args, 0))?
+    if n < 1 || n > DT_MAXORDINAL {
+        fail value_error(w, mut t, "ordinal must be >= 1")
+    }
+    let (y, mo, d) = dt_ord_to_ymd(n)
+    let yv = int_from_i64(w, mut t, y); defer decref(w, mut t, yv)
+    let mv = int_from_i64(w, mut t, mo); defer decref(w, mut t, mv)
+    let dv = int_from_i64(w, mut t, d); defer decref(w, mut t, dv)
+    call3(w, mut t, cls, yv, mv, dv)?
+}
+
+// @meth T_DATE.fromisocalendar class
+pub fn date_fromisocalendar_m(w: World, mut t: Thread, cls: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    if args.n > 3 {
+        fail type_error(w, mut t,
+            "fromisocalendar() takes at most 3 arguments (${args.n} given)")
+    }
+    let vals: [Val; 3] = [NULL, NULL, NULL]
+    for i in 0..args.n { vals[i] = arg(w, args, i) }
+    let names: [str; 3] = ["year", "week", "day"]
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        let idx: i64 = -1
+        for k in 0..3 { if names[k] == ks { idx = k.to_i64(); break } }
+        if idx < 0 {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for fromisocalendar()")
+        }
+        let u = idx.to_u64()
+        if u < args.n {
+            fail type_error(w, mut t,
+                "argument for fromisocalendar() given by name ('$ks') and position (${u + 1})")
+        }
+        vals[u] = kv
+    }
+    for k in 0..3 {
+        if vals[k].bits == 0 {
+            fail type_error(w, mut t,
+                "fromisocalendar() missing required argument '${names[k]}' (pos ${k + 1})")
+        }
+    }
+    let y = dt_as_cint(w, mut t, vals[0])?
+    let wk = dt_as_cint(w, mut t, vals[1])?
+    let wd = dt_as_cint(w, mut t, vals[2])?
+    if y < DT_MINYEAR || y > DT_MAXYEAR {
+        fail value_error(w, mut t, "Year is out of range: $y")
+    }
+    if wk < 1 || wk > 53 {
+        fail value_error(w, mut t, "Invalid week: $wk")
+    }
+    if wd < 1 || wd > 7 {
+        fail value_error(w, mut t, "Invalid weekday: $wd (range is [1, 7])")
+    }
+    let ord = dt_isoweek1monday(y) + (wk - 1) * 7 + (wd - 1)
+    if ord < 1 || ord > DT_MAXORDINAL {
+        fail value_error(w, mut t, "Year is out of range: $y")
+    }
+    let (ry, rm, rd) = dt_ord_to_ymd(ord)
+    let (cy, cw, _) = dt_isocalendar(ry, rm, rd)
+    if cy != y || cw != wk {
+        fail value_error(w, mut t, "Invalid week: $wk")
+    }
+    let yv = int_from_i64(w, mut t, ry); defer decref(w, mut t, yv)
+    let mv = int_from_i64(w, mut t, rm); defer decref(w, mut t, mv)
+    let dv = int_from_i64(w, mut t, rd); defer decref(w, mut t, dv)
+    call3(w, mut t, cls, yv, mv, dv)?
+}
+
+// @meth T_DATE.fromisoformat class
+pub fn date_fromisoformat_m(w: World, mut t: Thread, cls: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "fromisoformat", 1, 1)?
+    let sv = arg(w, args, 0)
+    if !is_str(w, sv) {
+        fail type_error(w, mut t, "fromisoformat: argument must be str")
+    }
+    let s = str_text(w, sv.bits)
+    let bs = std.bytes.of_str(s)
+    let (ok, y, mo, d, consumed) = dt_parse_iso_date(bs.view_of())
+    if !ok || consumed != bs.len() {
+        fail value_error(w, mut t, "Invalid isoformat string: '$s'")
+    }
+    let yv = int_from_i64(w, mut t, y); defer decref(w, mut t, yv)
+    let mv = int_from_i64(w, mut t, mo); defer decref(w, mut t, mv)
+    let dv = int_from_i64(w, mut t, d); defer decref(w, mut t, dv)
+    call3(w, mut t, cls, yv, mv, dv)?
+}
+
+// @slot T_DATE.nb_add
+pub fn date_add(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let (dv, tdv) = if is_instance_plain(w, a, T_DATE)
+        && !is_instance_plain(w, a, T_DATETIME)
+        && is_instance_plain(w, b, T_TIMEDELTA) { (a, b) }
+        else if is_instance_plain(w, b, T_DATE)
+        && !is_instance_plain(w, b, T_DATETIME)
+        && is_instance_plain(w, a, T_TIMEDELTA) { (b, a) }
+        else { return NOTIMPL }
+    let ord = dt_ymd_to_ord(ld(w, dv.bits + DATE_YEAR).to_i64(),
+        ld(w, dv.bits + DATE_MONTH).to_i64(),
+        ld(w, dv.bits + DATE_DAY).to_i64()) + ld(w, tdv.bits + TD_DAYS).to_i64()
+    if ord < 1 || ord > DT_MAXORDINAL {
+        fail overflow_error(w, mut t, "date value out of range")
+    }
+    let (y, mo, d) = dt_ord_to_ymd(ord)
+    date_alloc(w, mut t, T_DATE, y, mo, d)?
+}
+
+// @slot T_DATE.nb_subtract
+pub fn date_sub(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_instance_plain(w, a, T_DATE) || is_instance_plain(w, a, T_DATETIME) {
+        return NOTIMPL
+    }
+    let oa = dt_ymd_to_ord(ld(w, a.bits + DATE_YEAR).to_i64(),
+        ld(w, a.bits + DATE_MONTH).to_i64(),
+        ld(w, a.bits + DATE_DAY).to_i64())
+    if is_instance_plain(w, b, T_TIMEDELTA) {
+        let ord = oa - ld(w, b.bits + TD_DAYS).to_i64()
+        if ord < 1 || ord > DT_MAXORDINAL {
+            fail overflow_error(w, mut t, "date value out of range")
+        }
+        let (y, mo, d) = dt_ord_to_ymd(ord)
+        return date_alloc(w, mut t, T_DATE, y, mo, d)?
+    }
+    if is_instance_plain(w, b, T_DATE) && !is_instance_plain(w, b, T_DATETIME) {
+        let ob = dt_ymd_to_ord(ld(w, b.bits + DATE_YEAR).to_i64(),
+            ld(w, b.bits + DATE_MONTH).to_i64(),
+            ld(w, b.bits + DATE_DAY).to_i64())
+        return td_alloc(w, mut t, T_TIMEDELTA, oa - ob, 0, 0)?
+    }
+    NOTIMPL
+}
+
+// @slot T_DATE.tp_richcompare
+pub fn date_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_instance_plain(w, a, T_DATE) || !is_instance_plain(w, b, T_DATE) {
+        return NOTIMPL
+    }
+    // date vs datetime is always NotImplemented
+    if is_instance_plain(w, a, T_DATETIME) != is_instance_plain(w, b, T_DATETIME) {
+        return NOTIMPL
+    }
+    let oa = dt_ymd_to_ord(ld(w, a.bits + DATE_YEAR).to_i64(),
+        ld(w, a.bits + DATE_MONTH).to_i64(),
+        ld(w, a.bits + DATE_DAY).to_i64())
+    let ob = dt_ymd_to_ord(ld(w, b.bits + DATE_YEAR).to_i64(),
+        ld(w, b.bits + DATE_MONTH).to_i64(),
+        ld(w, b.bits + DATE_DAY).to_i64())
+    let c: i64 = if oa < ob { -1 } else if oa > ob { 1 } else { 0 }
+    dt_cmp_result(c, op)
+}
+
+// @slot T_DATE.tp_hash
+pub fn date_hash(w: World, mut t: Thread, slf: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let y = ld(w, slf.bits + DATE_YEAR)
+    let mo = ld(w, slf.bits + DATE_MONTH)
+    let d = ld(w, slf.bits + DATE_DAY)
+    let pk: [u8; 4] = [((y >> 8) & 0xff).to_u8(), (y & 0xff).to_u8(),
+        mo.to_u8(), d.to_u8()]
+    let bv = bytes_new(w, mut t, pk)
+    defer decref(w, mut t, bv)
+    obj_hash(w, mut t, bv)?
+}
+
+// @meth0 T_DATE.__reduce__
+pub fn date_reduce_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let y = ld(w, slf.bits + DATE_YEAR)
+    let mo = ld(w, slf.bits + DATE_MONTH)
+    let d = ld(w, slf.bits + DATE_DAY)
+    let pk: [u8; 4] = [((y >> 8) & 0xff).to_u8(), (y & 0xff).to_u8(),
+        mo.to_u8(), d.to_u8()]
+    let args = tuple_alloc(w, mut t, 1)
+    tuple_put(w, args, 0, bytes_new(w, mut t, pk))
+    let res = tuple_alloc(w, mut t, 2)
+    tuple_put(w, res, 0, newref(w, t, ptr(obj_type(w, slf.bits))))
+    tuple_put(w, res, 1, ptr(args))
+    ptr(res)
+}
+
+// ---- time --------------------------------------------------------------
+
+pub fn time_alloc(w: World, mut t: Thread, tp: u64, h: i64, mi: i64, s: i64,
+    us: i64, tz: Val, fold: i64) -> Val needs { Sys } fails { PyErr } {
+    dt_check_hmsuf(w, mut t, h, mi, s, us, fold)?
+    dt_check_tz(w, mut t, tz)?
+    let a = type_alloc(w, mut t, tp, 0)
+    st(w, a + TIME_HOUR, h.to_u64())
+    st(w, a + TIME_MIN, mi.to_u64())
+    st(w, a + TIME_SEC, s.to_u64())
+    st(w, a + TIME_USEC, us.to_u64())
+    st(w, a + TIME_FOLD, fold.to_u64())
+    stv(w, a + TIME_TZ, newref(w, t, tz))
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_TIME.tp_new
+pub fn time_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let nkw = args_nkw(w, args)
+    if (args.n == 1 || args.n == 2) && nkw == 0 {
+        let (is_pk, bs) = dt_pickle_bytes(w, mut t, arg(w, args, 0), 6)?
+        if is_pk {
+            let h_raw = bs[0].to_i64()
+            let fold: i64 = if (h_raw & 0x80) != 0 { 1 } else { 0 }
+            let h = h_raw & 0x7f
+            let mi = bs[1].to_i64()
+            let s = bs[2].to_i64()
+            let us = (bs[3].to_i64() << 16) | (bs[4].to_i64() << 8)
+                | bs[5].to_i64()
+            let tz = if args.n == 2 { arg(w, args, 1) } else { NONE }
+            return time_alloc(w, mut t, tp.bits, h, mi, s, us, tz, fold)?
+        }
+    }
+    if args.n > 5 {
+        fail type_error(w, mut t,
+            "function takes at most 5 arguments (${args.n} given)")
+    }
+    let vals: [Val; 6] = [NULL, NULL, NULL, NULL, NULL, NULL]
+    for i in 0..args.n { vals[i] = arg(w, args, i) }
+    let names: [str; 6] = ["hour", "minute", "second", "microsecond",
+        "tzinfo", "fold"]
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        let idx: i64 = -1
+        for k in 0..6 { if names[k] == ks { idx = k.to_i64(); break } }
+        if idx < 0 {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for this function")
+        }
+        let u = idx.to_u64()
+        if u < args.n {
+            fail type_error(w, mut t,
+                "argument for function given by name ('$ks') and position (${u + 1})")
+        }
+        vals[u] = kv
+    }
+    let h: i64 = if vals[0].bits != 0 { dt_as_cint(w, mut t, vals[0])? } else { 0 }
+    let mi: i64 = if vals[1].bits != 0 { dt_as_cint(w, mut t, vals[1])? } else { 0 }
+    let s: i64 = if vals[2].bits != 0 { dt_as_cint(w, mut t, vals[2])? } else { 0 }
+    let us: i64 = if vals[3].bits != 0 { dt_as_cint(w, mut t, vals[3])? } else { 0 }
+    let tz = if vals[4].bits != 0 { vals[4] } else { NONE }
+    let fold: i64 = if vals[5].bits != 0 { dt_as_cint(w, mut t, vals[5])? } else { 0 }
+    time_alloc(w, mut t, tp.bits, h, mi, s, us, tz, fold)?
+}
+
+// @slot T_TIME.tp_traverse
+pub fn time_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    zlib_gc_push(w, ldv(w, a + TIME_TZ), mut out)
+}
+
+// @slot T_TIME.tp_clear
+pub fn time_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + TIME_TZ)
+}
+
+// @slot T_TIME.tp_dealloc
+pub fn time_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    time_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @getter T_TIME.hour
+pub fn time_hour_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ld(w, slf.bits + TIME_HOUR).to_i64())
+}
+
+// @getter T_TIME.minute
+pub fn time_min_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ld(w, slf.bits + TIME_MIN).to_i64())
+}
+
+// @getter T_TIME.second
+pub fn time_sec_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ld(w, slf.bits + TIME_SEC).to_i64())
+}
+
+// @getter T_TIME.microsecond
+pub fn time_usec_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ld(w, slf.bits + TIME_USEC).to_i64())
+}
+
+// @getter T_TIME.fold
+pub fn time_fold_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ld(w, slf.bits + TIME_FOLD).to_i64())
+}
+
+// @getter T_TIME.tzinfo
+pub fn time_tz_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + TIME_TZ))
+}
+
+fn dt_check_offset_result(w: World, mut t: Thread, off: Val, name: str)
+    needs { Sys } fails { PyErr } {
+    if off.bits == NONE.bits { return }
+    if !is_instance_plain(w, off, T_TIMEDELTA) {
+        fail type_error(w, mut t,
+            "tzinfo.$name() must return None or timedelta, not '${tname(w, off)}'")
+    }
+    let d = ld(w, off.bits + TD_DAYS).to_i64()
+    let s = ld(w, off.bits + TD_SECS).to_i64()
+    let u = ld(w, off.bits + TD_USECS).to_i64()
+    let ok = (d == 0) || (d == -1 && (s > 0 || u > 0))
+    if !ok {
+        fail value_error(w, mut t,
+            "offset must be a timedelta strictly between -timedelta(hours=24) and timedelta(hours=24).")
+    }
+}
+
+// @meth0 T_TIME.utcoffset
+pub fn time_utcoffset_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tz = ldv(w, slf.bits + TIME_TZ)
+    if tz.bits == NONE.bits { return NONE }
+    let off = call_method1(w, mut t, tz, S_UTCOFFSET, NONE)?
+    errdefer decref(w, mut t, off)
+    dt_check_offset_result(w, mut t, off, "utcoffset")?
+    off
+}
+
+// @meth0 T_TIME.dst
+pub fn time_dst_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tz = ldv(w, slf.bits + TIME_TZ)
+    if tz.bits == NONE.bits { return NONE }
+    let off = call_method1(w, mut t, tz, S_DST, NONE)?
+    errdefer decref(w, mut t, off)
+    dt_check_offset_result(w, mut t, off, "dst")?
+    off
+}
+
+// @meth0 T_TIME.tzname
+pub fn time_tzname_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tz = ldv(w, slf.bits + TIME_TZ)
+    if tz.bits == NONE.bits { return NONE }
+    let nm = call_method1(w, mut t, tz, S_TZNAME, NONE)?
+    errdefer decref(w, mut t, nm)
+    if nm.bits != NONE.bits && !is_str(w, nm) {
+        fail type_error(w, mut t,
+            "tzinfo.tzname() must return None or string, not '${tname(w, nm)}'")
+    }
+    nm
+}
+
+// @meth T_TIME.isoformat
+pub fn time_isoformat_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let ts_v = NULL
+    let nkw = args_nkw(w, args)
+    if args.n == 1 && nkw == 0 { ts_v = arg(w, args, 0) }
+    else if args.n == 0 && nkw == 1 {
+        let kn = tuple_get(w, args.kw.bits, 0)
+        if str_text(w, kn.bits) == "timespec" { ts_v = ldv(w, args.base) }
+        else {
+            fail type_error(w, mut t,
+                "'${str_text(w, kn.bits)}' is an invalid keyword argument for isoformat()")
+        }
+    } else if args.n + nkw > 1 {
+        fail type_error(w, mut t,
+            "isoformat() takes at most 1 argument (${args.n + nkw} given)")
+    }
+    let spec = if ts_v.bits == 0 { "auto" } else {
+        if !is_str(w, ts_v) {
+            fail type_error(w, mut t,
+                "isoformat() argument 1 must be str, not ${tname(w, ts_v)}")
+        }
+        str_text(w, ts_v.bits)
+    }
+    let base = dt_format_time_iso(w, mut t,
+        ld(w, slf.bits + TIME_HOUR).to_i64(),
+        ld(w, slf.bits + TIME_MIN).to_i64(),
+        ld(w, slf.bits + TIME_SEC).to_i64(),
+        ld(w, slf.bits + TIME_USEC).to_i64(), spec)?
+    let off = time_utcoffset_m(w, mut t, slf)?
+    defer decref(w, mut t, off)
+    if off.bits != NONE.bits {
+        base = "$base${dt_format_offset(w, off.bits, true)}"
+    }
+    str_new(w, mut t, base)
+}
+
+// @slot T_TIME.tp_str
+pub fn time_str(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let base = dt_format_time_iso(w, mut t,
+        ld(w, slf.bits + TIME_HOUR).to_i64(),
+        ld(w, slf.bits + TIME_MIN).to_i64(),
+        ld(w, slf.bits + TIME_SEC).to_i64(),
+        ld(w, slf.bits + TIME_USEC).to_i64(), "auto")?
+    let off = time_utcoffset_m(w, mut t, slf)?
+    defer decref(w, mut t, off)
+    if off.bits != NONE.bits {
+        base = "$base${dt_format_offset(w, off.bits, true)}"
+    }
+    str_new(w, mut t, base)
+}
+
+// @slot T_TIME.tp_repr
+pub fn time_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let prefix = dt_type_prefix(w, obj_type(w, slf.bits))
+    let h = ld(w, slf.bits + TIME_HOUR).to_i64()
+    let mi = ld(w, slf.bits + TIME_MIN).to_i64()
+    let s = ld(w, slf.bits + TIME_SEC).to_i64()
+    let us = ld(w, slf.bits + TIME_USEC).to_i64()
+    let fold = ld(w, slf.bits + TIME_FOLD).to_i64()
+    let tz = ldv(w, slf.bits + TIME_TZ)
+    let inner = if us != 0 { "$h, $mi, $s, $us" }
+        else if s != 0 { "$h, $mi, $s" }
+        else { "$h, $mi" }
+    if tz.bits != NONE.bits {
+        let tzr = obj_repr(w, mut t, tz)?
+        defer decref(w, mut t, tzr)
+        inner = "$inner, tzinfo=${str_text(w, tzr.bits)}"
+    }
+    if fold != 0 { inner = "$inner, fold=$fold" }
+    str_new(w, mut t, "$prefix($inner)")
+}
+
+// @meth T_TIME.strftime
+pub fn time_strftime_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let fmt = NULL
+    let nkw = args_nkw(w, args)
+    if args.n == 1 && nkw == 0 { fmt = arg(w, args, 0) }
+    else if args.n == 0 && nkw == 1 {
+        let kn = tuple_get(w, args.kw.bits, 0)
+        if str_text(w, kn.bits) == "format" { fmt = ldv(w, args.base) }
+        else {
+            fail type_error(w, mut t,
+                "'${str_text(w, kn.bits)}' is an invalid keyword argument for strftime()")
+        }
+    } else if args.n == 0 && nkw == 0 {
+        fail type_error(w, mut t,
+            "strftime() missing required argument 'format' (pos 1)")
+    } else {
+        fail type_error(w, mut t,
+            "strftime() takes at most 1 argument (${args.n + nkw} given)")
+    }
+    let tt = dt_make_struct_time(w, mut t, 1900, 1, 1,
+        ld(w, slf.bits + TIME_HOUR).to_i64(),
+        ld(w, slf.bits + TIME_MIN).to_i64(),
+        ld(w, slf.bits + TIME_SEC).to_i64(), -1)?
+    defer decref(w, mut t, tt)
+    dt_wrap_strftime(w, mut t, slf, fmt, tt,
+        ld(w, slf.bits + TIME_USEC).to_i64(), true)?
+}
+
+// @meth1 T_TIME.__format__
+pub fn time_format_m(w: World, mut t: Thread, slf: Val, spec: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, spec) {
+        fail type_error(w, mut t,
+            "__format__() argument must be str, not ${tname(w, spec)}")
+    }
+    if str_len(w, spec.bits) == 0 { return obj_str(w, mut t, slf)? }
+    call_method1(w, mut t, slf, S_STRFTIME, spec)?
+}
+
+// @meth T_TIME.replace
+pub fn time_replace_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n > 5 {
+        fail type_error(w, mut t,
+            "replace() takes at most 5 arguments (${args.n} given)")
+    }
+    let vals: [Val; 6] = [NULL, NULL, NULL, NULL, NULL, NULL]
+    for i in 0..args.n { vals[i] = arg(w, args, i) }
+    let names: [str; 6] = ["hour", "minute", "second", "microsecond",
+        "tzinfo", "fold"]
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        let idx: i64 = -1
+        for k in 0..6 { if names[k] == ks { idx = k.to_i64(); break } }
+        if idx < 0 {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for replace()")
+        }
+        let u = idx.to_u64()
+        if u < args.n {
+            fail type_error(w, mut t,
+                "argument for replace() given by name ('$ks') and position (${u + 1})")
+        }
+        vals[u] = kv
+    }
+    let h = if vals[0].bits != 0 { dt_as_cint(w, mut t, vals[0])? }
+        else { ld(w, slf.bits + TIME_HOUR).to_i64() }
+    let mi = if vals[1].bits != 0 { dt_as_cint(w, mut t, vals[1])? }
+        else { ld(w, slf.bits + TIME_MIN).to_i64() }
+    let s = if vals[2].bits != 0 { dt_as_cint(w, mut t, vals[2])? }
+        else { ld(w, slf.bits + TIME_SEC).to_i64() }
+    let us = if vals[3].bits != 0 { dt_as_cint(w, mut t, vals[3])? }
+        else { ld(w, slf.bits + TIME_USEC).to_i64() }
+    let tz = if vals[4].bits != 0 { vals[4] } else { ldv(w, slf.bits + TIME_TZ) }
+    let fold = if vals[5].bits != 0 { dt_as_cint(w, mut t, vals[5])? }
+        else { ld(w, slf.bits + TIME_FOLD).to_i64() }
+    time_alloc(w, mut t, obj_type(w, slf.bits), h, mi, s, us, tz, fold)?
+}
+
+// @meth T_TIME.fromisoformat class
+pub fn time_fromisoformat_m(w: World, mut t: Thread, cls: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "fromisoformat", 1, 1)?
+    let sv = arg(w, args, 0)
+    if !is_str(w, sv) {
+        fail type_error(w, mut t, "fromisoformat: argument must be str")
+    }
+    let s = str_text(w, sv.bits)
+    let bs = std.bytes.of_str(s)
+    let start: u64 = if bs.len() > 0 && bs[0] == 'T' { 1 } else { 0 }
+    let (ok, h, mi, s0, us, tz) = dt_parse_iso_time(w, mut t, bs.view_of(),
+        start)?
+    defer decref(w, mut t, tz)
+    if !ok {
+        fail value_error(w, mut t, "Invalid isoformat string: '$s'")
+    }
+    if cls.bits == T_TIME {
+        return time_alloc(w, mut t, cls.bits, h, mi, s0, us, tz, 0)?
+    }
+    let call_a = tuple_alloc(w, mut t, 5)
+    tuple_put(w, call_a, 0, int_from_i64(w, mut t, h))
+    tuple_put(w, call_a, 1, int_from_i64(w, mut t, mi))
+    tuple_put(w, call_a, 2, int_from_i64(w, mut t, s0))
+    tuple_put(w, call_a, 3, int_from_i64(w, mut t, us))
+    tuple_put(w, call_a, 4, newref(w, t, tz))
+    defer decref(w, mut t, ptr(call_a))
+    call_tuple_dict(w, mut t, cls, ptr(call_a), NULL)?
+}
+
+fn time_total_us(w: World, a: u64) -> i64 {
+    let h = ld(w, a + TIME_HOUR).to_i64()
+    let mi = ld(w, a + TIME_MIN).to_i64()
+    let s = ld(w, a + TIME_SEC).to_i64()
+    let us = ld(w, a + TIME_USEC).to_i64()
+    (h * 3600 + mi * 60 + s) * US_PER_SEC + us
+}
+
+// @slot T_TIME.tp_richcompare
+pub fn time_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_instance_plain(w, a, T_TIME) || !is_instance_plain(w, b, T_TIME) {
+        return NOTIMPL
+    }
+    let tza = ldv(w, a.bits + TIME_TZ)
+    let tzb = ldv(w, b.bits + TIME_TZ)
+    let ua = time_total_us(w, a.bits)
+    let ub = time_total_us(w, b.bits)
+    if tza.bits == tzb.bits {
+        let c: i64 = if ua < ub { -1 } else if ua > ub { 1 } else { 0 }
+        return dt_cmp_result(c, op)
+    }
+    let offa = time_utcoffset_m(w, mut t, a)?
+    defer decref(w, mut t, offa)
+    let offb = time_utcoffset_m(w, mut t, b)?
+    defer decref(w, mut t, offb)
+    if (offa.bits == NONE.bits) != (offb.bits == NONE.bits) {
+        if op == CMP_EQ { return FALSE }
+        if op == CMP_NE { return TRUE }
+        fail type_error(w, mut t,
+            "can't compare offset-naive and offset-aware times")
+    }
+    let oa_us: i64 = if offa.bits == NONE.bits { 0 } else {
+        ld(w, offa.bits + TD_DAYS).to_i64() * US_PER_DAY
+            + ld(w, offa.bits + TD_SECS).to_i64() * US_PER_SEC
+            + ld(w, offa.bits + TD_USECS).to_i64()
+    }
+    let ob_us: i64 = if offb.bits == NONE.bits { 0 } else {
+        ld(w, offb.bits + TD_DAYS).to_i64() * US_PER_DAY
+            + ld(w, offb.bits + TD_SECS).to_i64() * US_PER_SEC
+            + ld(w, offb.bits + TD_USECS).to_i64()
+    }
+    let da = ua - oa_us
+    let db = ub - ob_us
+    let c: i64 = if da < db { -1 } else if da > db { 1 } else { 0 }
+    dt_cmp_result(c, op)
+}
+
+// @slot T_TIME.tp_hash
+pub fn time_hash(w: World, mut t: Thread, slf: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let off = time_utcoffset_m(w, mut t, slf)?
+    defer decref(w, mut t, off)
+    let us = time_total_us(w, slf.bits)
+    if off.bits != NONE.bits {
+        let ous = ld(w, off.bits + TD_DAYS).to_i64() * US_PER_DAY
+            + ld(w, off.bits + TD_SECS).to_i64() * US_PER_SEC
+            + ld(w, off.bits + TD_USECS).to_i64()
+        let adj = td_from_big_us(w, mut t, T_TIMEDELTA, big_from_i64(us - ous))?
+        defer decref(w, mut t, adj)
+        return td_hash(w, mut t, adj)?
+    }
+    let pk = time_pack_bytes(w, slf.bits, false)
+    let bv = bytes_new(w, mut t, pk)
+    defer decref(w, mut t, bv)
+    obj_hash(w, mut t, bv)?
+}
+
+fn time_pack_bytes(w: World, a: u64, include_fold: bool) -> [u8; 6] {
+    let h = ld(w, a + TIME_HOUR)
+    let fold = ld(w, a + TIME_FOLD)
+    let hb = if include_fold && fold != 0 { h | 0x80 } else { h }
+    let mi = ld(w, a + TIME_MIN)
+    let s = ld(w, a + TIME_SEC)
+    let us = ld(w, a + TIME_USEC)
+    [hb.to_u8(), mi.to_u8(), s.to_u8(), ((us >> 16) & 0xff).to_u8(),
+        ((us >> 8) & 0xff).to_u8(), (us & 0xff).to_u8()]
+}
+
+fn time_reduce_impl(w: World, mut t: Thread, slf: Val, include_fold: bool)
+    -> Val needs { Sys } {
+    let pk = time_pack_bytes(w, slf.bits, include_fold)
+    let tz = ldv(w, slf.bits + TIME_TZ)
+    let args = if tz.bits == NONE.bits {
+        let a = tuple_alloc(w, mut t, 1)
+        tuple_put(w, a, 0, bytes_new(w, mut t, pk))
+        a
+    } else {
+        let a = tuple_alloc(w, mut t, 2)
+        tuple_put(w, a, 0, bytes_new(w, mut t, pk))
+        tuple_put(w, a, 1, newref(w, t, tz))
+        a
+    }
+    let res = tuple_alloc(w, mut t, 2)
+    tuple_put(w, res, 0, newref(w, t, ptr(obj_type(w, slf.bits))))
+    tuple_put(w, res, 1, ptr(args))
+    ptr(res)
+}
+
+// @meth0 T_TIME.__reduce__
+pub fn time_reduce_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    time_reduce_impl(w, mut t, slf, false)
+}
+
+// @meth1 T_TIME.__reduce_ex__
+pub fn time_reduce_ex_m(w: World, mut t: Thread, slf: Val, proto_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let proto = dt_as_cint(w, mut t, proto_v)?
+    time_reduce_impl(w, mut t, slf, proto >= 4)
+}
+
+// ---- datetime ----------------------------------------------------------
+
+pub fn dt_alloc(w: World, mut t: Thread, tp: u64, y: i64, mo: i64, d: i64,
+    h: i64, mi: i64, s: i64, us: i64, tz: Val, fold: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    dt_check_ymd(w, mut t, y, mo, d)?
+    dt_check_hmsuf(w, mut t, h, mi, s, us, fold)?
+    dt_check_tz(w, mut t, tz)?
+    let a = type_alloc(w, mut t, tp, 0)
+    st(w, a + DATE_YEAR, y.to_u64())
+    st(w, a + DATE_MONTH, mo.to_u64())
+    st(w, a + DATE_DAY, d.to_u64())
+    st(w, a + DT_HOUR, h.to_u64())
+    st(w, a + DT_MIN, mi.to_u64())
+    st(w, a + DT_SEC, s.to_u64())
+    st(w, a + DT_USEC, us.to_u64())
+    st(w, a + DT_FOLD, fold.to_u64())
+    stv(w, a + DT_TZ, newref(w, t, tz))
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_DATETIME.tp_new
+pub fn dt_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let nkw = args_nkw(w, args)
+    if (args.n == 1 || args.n == 2) && nkw == 0 {
+        let (is_pk, bs) = dt_pickle_bytes(w, mut t, arg(w, args, 0), 10)?
+        if is_pk {
+            let y = (bs[0].to_i64() << 8) | bs[1].to_i64()
+            let m_raw = bs[2].to_i64()
+            let fold: i64 = if (m_raw & 0x80) != 0 { 1 } else { 0 }
+            let mo = m_raw & 0x7f
+            let d = bs[3].to_i64()
+            let h = bs[4].to_i64()
+            let mi = bs[5].to_i64()
+            let s = bs[6].to_i64()
+            let us = (bs[7].to_i64() << 16) | (bs[8].to_i64() << 8)
+                | bs[9].to_i64()
+            let tz = if args.n == 2 { arg(w, args, 1) } else { NONE }
+            return dt_alloc(w, mut t, tp.bits, y, mo, d, h, mi, s, us, tz,
+                fold)?
+        }
+    }
+    if args.n > 8 {
+        fail type_error(w, mut t,
+            "function takes at most 8 arguments (${args.n} given)")
+    }
+    let vals: [Val; 9] = [NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL]
+    for i in 0..args.n { vals[i] = arg(w, args, i) }
+    let names: [str; 9] = ["year", "month", "day", "hour", "minute", "second",
+        "microsecond", "tzinfo", "fold"]
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        let idx: i64 = -1
+        for k in 0..9 { if names[k] == ks { idx = k.to_i64(); break } }
+        if idx < 0 {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for this function")
+        }
+        let u = idx.to_u64()
+        if u < args.n {
+            fail type_error(w, mut t,
+                "argument for function given by name ('$ks') and position (${u + 1})")
+        }
+        vals[u] = kv
+    }
+    for k in 0..3 {
+        if vals[k].bits == 0 {
+            fail type_error(w, mut t,
+                "function missing required argument '${names[k]}' (pos ${k + 1})")
+        }
+    }
+    let y = dt_as_cint(w, mut t, vals[0])?
+    let mo = dt_as_cint(w, mut t, vals[1])?
+    let d = dt_as_cint(w, mut t, vals[2])?
+    let h: i64 = if vals[3].bits != 0 { dt_as_cint(w, mut t, vals[3])? } else { 0 }
+    let mi: i64 = if vals[4].bits != 0 { dt_as_cint(w, mut t, vals[4])? } else { 0 }
+    let s: i64 = if vals[5].bits != 0 { dt_as_cint(w, mut t, vals[5])? } else { 0 }
+    let us: i64 = if vals[6].bits != 0 { dt_as_cint(w, mut t, vals[6])? } else { 0 }
+    let tz = if vals[7].bits != 0 { vals[7] } else { NONE }
+    let fold: i64 = if vals[8].bits != 0 { dt_as_cint(w, mut t, vals[8])? } else { 0 }
+    dt_alloc(w, mut t, tp.bits, y, mo, d, h, mi, s, us, tz, fold)?
+}
+
+// @slot T_DATETIME.tp_traverse
+pub fn dt_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    zlib_gc_push(w, ldv(w, a + DT_TZ), mut out)
+}
+
+// @slot T_DATETIME.tp_clear
+pub fn dt_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + DT_TZ)
+}
+
+// @slot T_DATETIME.tp_dealloc
+pub fn dt_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    dt_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @getter T_DATETIME.hour
+pub fn dt_hour_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ld(w, slf.bits + DT_HOUR).to_i64())
+}
+
+// @getter T_DATETIME.minute
+pub fn dt_min_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ld(w, slf.bits + DT_MIN).to_i64())
+}
+
+// @getter T_DATETIME.second
+pub fn dt_sec_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ld(w, slf.bits + DT_SEC).to_i64())
+}
+
+// @getter T_DATETIME.microsecond
+pub fn dt_usec_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ld(w, slf.bits + DT_USEC).to_i64())
+}
+
+// @getter T_DATETIME.fold
+pub fn dt_fold_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ld(w, slf.bits + DT_FOLD).to_i64())
+}
+
+// @getter T_DATETIME.tzinfo
+pub fn dt_tz_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + DT_TZ))
+}
+
+// @meth0 T_DATETIME.date
+pub fn dt_date_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    date_alloc(w, mut t, T_DATE, ld(w, slf.bits + DATE_YEAR).to_i64(),
+        ld(w, slf.bits + DATE_MONTH).to_i64(),
+        ld(w, slf.bits + DATE_DAY).to_i64())?
+}
+
+// @meth0 T_DATETIME.time
+pub fn dt_time_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    time_alloc(w, mut t, T_TIME, ld(w, slf.bits + DT_HOUR).to_i64(),
+        ld(w, slf.bits + DT_MIN).to_i64(),
+        ld(w, slf.bits + DT_SEC).to_i64(),
+        ld(w, slf.bits + DT_USEC).to_i64(), NONE,
+        ld(w, slf.bits + DT_FOLD).to_i64())?
+}
+
+// @meth0 T_DATETIME.timetz
+pub fn dt_timetz_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    time_alloc(w, mut t, T_TIME, ld(w, slf.bits + DT_HOUR).to_i64(),
+        ld(w, slf.bits + DT_MIN).to_i64(),
+        ld(w, slf.bits + DT_SEC).to_i64(),
+        ld(w, slf.bits + DT_USEC).to_i64(), ldv(w, slf.bits + DT_TZ),
+        ld(w, slf.bits + DT_FOLD).to_i64())?
+}
+
+// @meth0 T_DATETIME.utcoffset
+pub fn dt_utcoffset_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tz = ldv(w, slf.bits + DT_TZ)
+    if tz.bits == NONE.bits { return NONE }
+    let off = call_method1(w, mut t, tz, S_UTCOFFSET, slf)?
+    errdefer decref(w, mut t, off)
+    dt_check_offset_result(w, mut t, off, "utcoffset")?
+    off
+}
+
+// @meth0 T_DATETIME.dst
+pub fn dt_dst_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tz = ldv(w, slf.bits + DT_TZ)
+    if tz.bits == NONE.bits { return NONE }
+    let off = call_method1(w, mut t, tz, S_DST, slf)?
+    errdefer decref(w, mut t, off)
+    dt_check_offset_result(w, mut t, off, "dst")?
+    off
+}
+
+// @meth0 T_DATETIME.tzname
+pub fn dt_tzname_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tz = ldv(w, slf.bits + DT_TZ)
+    if tz.bits == NONE.bits { return NONE }
+    let nm = call_method1(w, mut t, tz, S_TZNAME, slf)?
+    errdefer decref(w, mut t, nm)
+    if nm.bits != NONE.bits && !is_str(w, nm) {
+        fail type_error(w, mut t,
+            "tzinfo.tzname() must return None or string, not '${tname(w, nm)}'")
+    }
+    nm
+}
+
+// @meth0 T_DATETIME.ctime
+pub fn dt_ctime_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    str_new(w, mut t, dt_ctime_str(ld(w, slf.bits + DATE_YEAR).to_i64(),
+        ld(w, slf.bits + DATE_MONTH).to_i64(),
+        ld(w, slf.bits + DATE_DAY).to_i64(),
+        ld(w, slf.bits + DT_HOUR).to_i64(),
+        ld(w, slf.bits + DT_MIN).to_i64(),
+        ld(w, slf.bits + DT_SEC).to_i64()))
+}
+
+// @meth0 T_DATETIME.timetuple
+pub fn dt_timetuple_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let dst_v = dt_dst_m(w, mut t, slf)?
+    defer decref(w, mut t, dst_v)
+    let isdst: i64 = if dst_v.bits == NONE.bits { -1 }
+        else if ld(w, dst_v.bits + TD_DAYS) == 0
+            && ld(w, dst_v.bits + TD_SECS) == 0
+            && ld(w, dst_v.bits + TD_USECS) == 0 { 0 }
+        else { 1 }
+    dt_make_struct_time(w, mut t, ld(w, slf.bits + DATE_YEAR).to_i64(),
+        ld(w, slf.bits + DATE_MONTH).to_i64(),
+        ld(w, slf.bits + DATE_DAY).to_i64(),
+        ld(w, slf.bits + DT_HOUR).to_i64(),
+        ld(w, slf.bits + DT_MIN).to_i64(),
+        ld(w, slf.bits + DT_SEC).to_i64(), isdst)?
+}
+
+// @meth0 T_DATETIME.utctimetuple
+pub fn dt_utctimetuple_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let off = dt_utcoffset_m(w, mut t, slf)?
+    defer decref(w, mut t, off)
+    let target = if off.bits == NONE.bits {
+        newref(w, t, slf)
+    } else {
+        dt_add_td(w, mut t, T_DATETIME, slf, off, true, NONE)?
+    }
+    defer decref(w, mut t, target)
+    dt_make_struct_time(w, mut t, ld(w, target.bits + DATE_YEAR).to_i64(),
+        ld(w, target.bits + DATE_MONTH).to_i64(),
+        ld(w, target.bits + DATE_DAY).to_i64(),
+        ld(w, target.bits + DT_HOUR).to_i64(),
+        ld(w, target.bits + DT_MIN).to_i64(),
+        ld(w, target.bits + DT_SEC).to_i64(), 0)?
+}
+
+fn dt_isoformat_impl(w: World, mut t: Thread, slf: Val, sep: str, spec: str)
+    -> Val needs { Sys } fails { PyErr } {
+    let y = ld(w, slf.bits + DATE_YEAR).to_i64()
+    let mo = ld(w, slf.bits + DATE_MONTH).to_i64()
+    let d = ld(w, slf.bits + DATE_DAY).to_i64()
+    let tpart = dt_format_time_iso(w, mut t,
+        ld(w, slf.bits + DT_HOUR).to_i64(),
+        ld(w, slf.bits + DT_MIN).to_i64(),
+        ld(w, slf.bits + DT_SEC).to_i64(),
+        ld(w, slf.bits + DT_USEC).to_i64(), spec)?
+    let out = "${dt_pad(y, 4)}-${dt_pad(mo, 2)}-${dt_pad(d, 2)}$sep$tpart"
+    let off = dt_utcoffset_m(w, mut t, slf)?
+    defer decref(w, mut t, off)
+    if off.bits != NONE.bits {
+        out = "$out${dt_format_offset(w, off.bits, true)}"
+    }
+    str_new(w, mut t, out)
+}
+
+// @meth T_DATETIME.isoformat
+pub fn dt_isoformat_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n > 2 {
+        fail type_error(w, mut t,
+            "isoformat() takes at most 2 arguments (${args.n} given)")
+    }
+    let sep_v = if args.n >= 1 { arg(w, args, 0) } else { NULL }
+    let ts_v = if args.n >= 2 { arg(w, args, 1) } else { NULL }
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        if ks == "sep" {
+            if args.n >= 1 {
+                fail type_error(w, mut t,
+                    "argument for isoformat() given by name ('sep') and position (1)")
+            }
+            sep_v = kv
+        } else if ks == "timespec" {
+            if args.n >= 2 {
+                fail type_error(w, mut t,
+                    "argument for isoformat() given by name ('timespec') and position (2)")
+            }
+            ts_v = kv
+        } else {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for isoformat()")
+        }
+    }
+    let sep = if sep_v.bits == 0 { "T" } else {
+        if !is_str(w, sep_v) || str_len(w, sep_v.bits) != 1 {
+            fail type_error(w, mut t,
+                "isoformat() argument 1 must be a unicode character, not ${tname(w, sep_v)}")
+        }
+        str_text(w, sep_v.bits)
+    }
+    let spec = if ts_v.bits == 0 { "auto" } else {
+        if !is_str(w, ts_v) {
+            fail type_error(w, mut t,
+                "isoformat() argument 2 must be str, not ${tname(w, ts_v)}")
+        }
+        str_text(w, ts_v.bits)
+    }
+    dt_isoformat_impl(w, mut t, slf, sep, spec)?
+}
+
+// @slot T_DATETIME.tp_str
+pub fn dt_str(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dt_isoformat_impl(w, mut t, slf, " ", "auto")?
+}
+
+// @slot T_DATETIME.tp_repr
+pub fn dt_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let prefix = dt_type_prefix(w, obj_type(w, slf.bits))
+    let y = ld(w, slf.bits + DATE_YEAR).to_i64()
+    let mo = ld(w, slf.bits + DATE_MONTH).to_i64()
+    let d = ld(w, slf.bits + DATE_DAY).to_i64()
+    let h = ld(w, slf.bits + DT_HOUR).to_i64()
+    let mi = ld(w, slf.bits + DT_MIN).to_i64()
+    let s = ld(w, slf.bits + DT_SEC).to_i64()
+    let us = ld(w, slf.bits + DT_USEC).to_i64()
+    let fold = ld(w, slf.bits + DT_FOLD).to_i64()
+    let tz = ldv(w, slf.bits + DT_TZ)
+    let inner = if us != 0 { "$y, $mo, $d, $h, $mi, $s, $us" }
+        else if s != 0 { "$y, $mo, $d, $h, $mi, $s" }
+        else { "$y, $mo, $d, $h, $mi" }
+    if tz.bits != NONE.bits {
+        let tzr = obj_repr(w, mut t, tz)?
+        defer decref(w, mut t, tzr)
+        inner = "$inner, tzinfo=${str_text(w, tzr.bits)}"
+    }
+    if fold != 0 { inner = "$inner, fold=$fold" }
+    str_new(w, mut t, "$prefix($inner)")
+}
+
+// @meth T_DATETIME.replace
+pub fn dt_replace_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n > 8 {
+        fail type_error(w, mut t,
+            "replace() takes at most 8 arguments (${args.n} given)")
+    }
+    let vals: [Val; 9] = [NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL]
+    for i in 0..args.n { vals[i] = arg(w, args, i) }
+    let names: [str; 9] = ["year", "month", "day", "hour", "minute", "second",
+        "microsecond", "tzinfo", "fold"]
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        let idx: i64 = -1
+        for k in 0..9 { if names[k] == ks { idx = k.to_i64(); break } }
+        if idx < 0 {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for replace()")
+        }
+        let u = idx.to_u64()
+        if u < args.n {
+            fail type_error(w, mut t,
+                "argument for replace() given by name ('$ks') and position (${u + 1})")
+        }
+        vals[u] = kv
+    }
+    let y = if vals[0].bits != 0 { dt_as_cint(w, mut t, vals[0])? }
+        else { ld(w, slf.bits + DATE_YEAR).to_i64() }
+    let mo = if vals[1].bits != 0 { dt_as_cint(w, mut t, vals[1])? }
+        else { ld(w, slf.bits + DATE_MONTH).to_i64() }
+    let d = if vals[2].bits != 0 { dt_as_cint(w, mut t, vals[2])? }
+        else { ld(w, slf.bits + DATE_DAY).to_i64() }
+    let h = if vals[3].bits != 0 { dt_as_cint(w, mut t, vals[3])? }
+        else { ld(w, slf.bits + DT_HOUR).to_i64() }
+    let mi = if vals[4].bits != 0 { dt_as_cint(w, mut t, vals[4])? }
+        else { ld(w, slf.bits + DT_MIN).to_i64() }
+    let s = if vals[5].bits != 0 { dt_as_cint(w, mut t, vals[5])? }
+        else { ld(w, slf.bits + DT_SEC).to_i64() }
+    let us = if vals[6].bits != 0 { dt_as_cint(w, mut t, vals[6])? }
+        else { ld(w, slf.bits + DT_USEC).to_i64() }
+    let tz = if vals[7].bits != 0 { vals[7] } else { ldv(w, slf.bits + DT_TZ) }
+    let fold = if vals[8].bits != 0 { dt_as_cint(w, mut t, vals[8])? }
+        else { ld(w, slf.bits + DT_FOLD).to_i64() }
+    dt_alloc(w, mut t, obj_type(w, slf.bits), y, mo, d, h, mi, s, us, tz, fold)?
+}
+
+fn dt_from_timestamp_impl(w: World, mut t: Thread, cls: Val, ts_v: Val,
+    utc: bool, tz: Val) -> Val needs { Sys } fails { PyErr } {
+    let f = if is_int(w, ts_v) { int_to_f64(w, mut t, ts_v)? }
+        else if has_flag(w, ts_v, TPF_FLOAT) { float_val(w, ts_v) }
+        else {
+            fail type_error(w, mut t,
+                "'${tname(w, ts_v)}' object cannot be interpreted as an integer")
+        }
+    if f.is_nan() || f.is_infinite() {
+        fail value_error(w, mut t,
+            "year is out of range")
+    }
+    let whole_f = std.f64.floor(f)
+    let frac = f - whole_f
+    let us = std.f64.round(frac * 1000000.0).to_i64()
+    let secs_f = whole_f
+    if us >= 1000000 { us -= 1000000; secs_f += 1.0 }
+    if us < 0 { us += 1000000; secs_f -= 1.0 }
+    let sv = int_from_f64(w, mut t, secs_f)?
+    defer decref(w, mut t, sv)
+    let tm = dt_time_call1(w, mut t, if utc { "gmtime" } else { "localtime" },
+        sv)?
+    defer decref(w, mut t, tm)
+    let y = dt_as_cint(w, mut t, tuple_get(w, tm.bits, 0))?
+    let mo = dt_as_cint(w, mut t, tuple_get(w, tm.bits, 1))?
+    let d = dt_as_cint(w, mut t, tuple_get(w, tm.bits, 2))?
+    let h = dt_as_cint(w, mut t, tuple_get(w, tm.bits, 3))?
+    let mi = dt_as_cint(w, mut t, tuple_get(w, tm.bits, 4))?
+    let s = dt_as_cint(w, mut t, tuple_get(w, tm.bits, 5))?
+    if s > 59 { s = 59 }
+    let res = dt_construct_cls(w, mut t, cls, y, mo, d, h, mi, s, us, tz, 0)?
+    errdefer decref(w, mut t, res)
+    if tz.bits != NONE.bits && utc {
+        let converted = call_method1(w, mut t, tz, S_FROMUTC, res)?
+        decref(w, mut t, res)
+        return converted
+    }
+    res
+}
+
+fn dt_construct_cls(w: World, mut t: Thread, cls: Val, y: i64, mo: i64, d: i64,
+    h: i64, mi: i64, s: i64, us: i64, tz: Val, fold: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    if cls.bits == T_DATETIME {
+        return dt_alloc(w, mut t, cls.bits, y, mo, d, h, mi, s, us, tz, fold)?
+    }
+    let call_a = tuple_alloc(w, mut t, 8)
+    tuple_put(w, call_a, 0, int_from_i64(w, mut t, y))
+    tuple_put(w, call_a, 1, int_from_i64(w, mut t, mo))
+    tuple_put(w, call_a, 2, int_from_i64(w, mut t, d))
+    tuple_put(w, call_a, 3, int_from_i64(w, mut t, h))
+    tuple_put(w, call_a, 4, int_from_i64(w, mut t, mi))
+    tuple_put(w, call_a, 5, int_from_i64(w, mut t, s))
+    tuple_put(w, call_a, 6, int_from_i64(w, mut t, us))
+    tuple_put(w, call_a, 7, newref(w, t, tz))
+    defer decref(w, mut t, ptr(call_a))
+    if fold == 0 {
+        return call_tuple_dict(w, mut t, cls, ptr(call_a), NULL)?
+    }
+    let kw = dict_new(w, mut t)
+    defer decref(w, mut t, kw)
+    dict_put_text(w, mut t, kw.bits, "fold", imm(fold))
+    call_tuple_dict(w, mut t, cls, ptr(call_a), kw)?
+}
+
+// @meth T_DATETIME.fromtimestamp class
+pub fn dt_fromtimestamp_m(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n > 2 {
+        fail type_error(w, mut t,
+            "fromtimestamp() takes at most 2 arguments (${args.n} given)")
+    }
+    let ts_v = if args.n >= 1 { arg(w, args, 0) } else { NULL }
+    let tz_v = if args.n >= 2 { arg(w, args, 1) } else { NONE }
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        if ks == "timestamp" {
+            if args.n >= 1 {
+                fail type_error(w, mut t,
+                    "argument for fromtimestamp() given by name ('timestamp') and position (1)")
+            }
+            ts_v = kv
+        } else if ks == "tz" {
+            if args.n >= 2 {
+                fail type_error(w, mut t,
+                    "argument for fromtimestamp() given by name ('tz') and position (2)")
+            }
+            tz_v = kv
+        } else {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for fromtimestamp()")
+        }
+    }
+    if ts_v.bits == 0 {
+        fail type_error(w, mut t,
+            "fromtimestamp() missing required argument 'timestamp' (pos 1)")
+    }
+    dt_check_tz(w, mut t, tz_v)?
+    dt_from_timestamp_impl(w, mut t, cls, ts_v, tz_v.bits != NONE.bits, tz_v)?
+}
+
+// @meth T_DATETIME.utcfromtimestamp class
+pub fn dt_utcfromtimestamp_m(w: World, mut t: Thread, cls: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "utcfromtimestamp", 1, 1)?
+    dt_from_timestamp_impl(w, mut t, cls, arg(w, args, 0), true, NONE)?
+}
+
+// @meth0 T_DATETIME.today class
+pub fn dt_today_m(w: World, mut t: Thread, cls: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let ts = dt_time_call1(w, mut t, "time", NULL)?
+    defer decref(w, mut t, ts)
+    dt_from_timestamp_impl(w, mut t, cls, ts, false, NONE)?
+}
+
+// @meth T_DATETIME.now class
+pub fn dt_now_m(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n > 1 {
+        fail type_error(w, mut t,
+            "now() takes at most 1 argument (${args.n} given)")
+    }
+    let tz_v = if args.n == 1 { arg(w, args, 0) } else { NONE }
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        if ks == "tz" {
+            if args.n >= 1 {
+                fail type_error(w, mut t,
+                    "argument for now() given by name ('tz') and position (1)")
+            }
+            tz_v = kv
+        } else {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for now()")
+        }
+    }
+    dt_check_tz(w, mut t, tz_v)?
+    let ts = dt_time_call1(w, mut t, "time", NULL)?
+    defer decref(w, mut t, ts)
+    dt_from_timestamp_impl(w, mut t, cls, ts, tz_v.bits != NONE.bits, tz_v)?
+}
+
+// @meth0 T_DATETIME.utcnow class
+pub fn dt_utcnow_m(w: World, mut t: Thread, cls: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let ts = dt_time_call1(w, mut t, "time", NULL)?
+    defer decref(w, mut t, ts)
+    dt_from_timestamp_impl(w, mut t, cls, ts, true, NONE)?
+}
+
+// @meth T_DATETIME.combine class
+pub fn dt_combine_m(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n > 3 {
+        fail type_error(w, mut t,
+            "combine() takes at most 3 arguments (${args.n} given)")
+    }
+    let dv = if args.n >= 1 { arg(w, args, 0) } else { NULL }
+    let tv = if args.n >= 2 { arg(w, args, 1) } else { NULL }
+    let tzv = if args.n >= 3 { arg(w, args, 2) } else { NULL }
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        if ks == "date" {
+            if args.n >= 1 {
+                fail type_error(w, mut t,
+                    "argument for combine() given by name ('date') and position (1)")
+            }
+            dv = kv
+        } else if ks == "time" {
+            if args.n >= 2 {
+                fail type_error(w, mut t,
+                    "argument for combine() given by name ('time') and position (2)")
+            }
+            tv = kv
+        } else if ks == "tzinfo" {
+            if args.n >= 3 {
+                fail type_error(w, mut t,
+                    "argument for combine() given by name ('tzinfo') and position (3)")
+            }
+            tzv = kv
+        } else {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for combine()")
+        }
+    }
+    if dv.bits == 0 {
+        fail type_error(w, mut t,
+            "combine() missing required argument 'date' (pos 1)")
+    }
+    if tv.bits == 0 {
+        fail type_error(w, mut t,
+            "combine() missing required argument 'time' (pos 2)")
+    }
+    if !is_instance_plain(w, dv, T_DATE) {
+        fail type_error(w, mut t,
+            "combine() argument 1 must be datetime.date, not ${tname(w, dv)}")
+    }
+    if !is_instance_plain(w, tv, T_TIME) {
+        fail type_error(w, mut t,
+            "combine() argument 2 must be datetime.time, not ${tname(w, tv)}")
+    }
+    let tz = if tzv.bits != 0 { tzv } else { ldv(w, tv.bits + TIME_TZ) }
+    dt_construct_cls(w, mut t, cls,
+        ld(w, dv.bits + DATE_YEAR).to_i64(),
+        ld(w, dv.bits + DATE_MONTH).to_i64(),
+        ld(w, dv.bits + DATE_DAY).to_i64(),
+        ld(w, tv.bits + TIME_HOUR).to_i64(),
+        ld(w, tv.bits + TIME_MIN).to_i64(),
+        ld(w, tv.bits + TIME_SEC).to_i64(),
+        ld(w, tv.bits + TIME_USEC).to_i64(),
+        tz, ld(w, tv.bits + TIME_FOLD).to_i64())?
+}
+
+// @meth T_DATETIME.fromisoformat class
+pub fn dt_fromisoformat_m(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "fromisoformat", 1, 1)?
+    let sv = arg(w, args, 0)
+    if !is_str(w, sv) {
+        fail type_error(w, mut t, "fromisoformat: argument must be str")
+    }
+    let s = str_text(w, sv.bits)
+    let bs = std.bytes.of_str(s)
+    let (ok, y, mo, d, consumed) = dt_parse_iso_date(bs.view_of())
+    if !ok {
+        fail value_error(w, mut t, "Invalid isoformat string: '$s'")
+    }
+    if consumed == bs.len() {
+        return dt_construct_cls(w, mut t, cls, y, mo, d, 0, 0, 0, 0, NONE, 0)?
+    }
+    // Single-character separator: advance by 1 full UTF-8 codepoint.
+    let b0 = bs[consumed]
+    let sep_w: u64 = if b0 < 0x80 { 1 }
+        else if (b0 & 0xe0) == 0xc0 { 2 }
+        else if (b0 & 0xf0) == 0xe0 { 3 }
+        else { 4 }
+    if consumed + sep_w > bs.len() {
+        fail value_error(w, mut t, "Invalid isoformat string: '$s'")
+    }
+    let (tok, h, mi, s0, us, tz) = dt_parse_iso_time(w, mut t, bs.view_of(),
+        consumed + sep_w)?
+    defer decref(w, mut t, tz)
+    if !tok {
+        fail value_error(w, mut t, "Invalid isoformat string: '$s'")
+    }
+    dt_construct_cls(w, mut t, cls, y, mo, d, h, mi, s0, us, tz, 0)?
+}
+
+// @meth T_DATETIME.strptime class
+pub fn dt_strptime_m(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "strptime", 2, 2)?
+    let m = import_module(w, mut t, "_strptime")?
+    defer decref(w, mut t, m)
+    let kn = str_new(w, mut t, "_strptime_datetime")
+    defer decref(w, mut t, kn)
+    let f = obj_getattr(w, mut t, m, kn)?
+    defer decref(w, mut t, f)
+    call3(w, mut t, f, cls, arg(w, args, 0), arg(w, args, 1))?
+}
+
+fn dt_epoch_us(w: World, a: u64) -> Big {
+    let ord = dt_ymd_to_ord(ld(w, a + DATE_YEAR).to_i64(),
+        ld(w, a + DATE_MONTH).to_i64(),
+        ld(w, a + DATE_DAY).to_i64())
+    let s = ld(w, a + DT_HOUR).to_i64() * 3600
+        + ld(w, a + DT_MIN).to_i64() * 60
+        + ld(w, a + DT_SEC).to_i64()
+    let us = ld(w, a + DT_USEC).to_i64()
+    let d_us = big_mul(big_from_i64(ord - 719163), big_from_i64(US_PER_DAY))
+    big_add(d_us, big_from_i64(s * US_PER_SEC + us))
+}
+
+// @meth0 T_DATETIME.timestamp
+pub fn dt_timestamp_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tz = ldv(w, slf.bits + DT_TZ)
+    let us = ld(w, slf.bits + DT_USEC).to_i64()
+    if tz.bits == NONE.bits {
+        let tt = dt_make_struct_time(w, mut t,
+            ld(w, slf.bits + DATE_YEAR).to_i64(),
+            ld(w, slf.bits + DATE_MONTH).to_i64(),
+            ld(w, slf.bits + DATE_DAY).to_i64(),
+            ld(w, slf.bits + DT_HOUR).to_i64(),
+            ld(w, slf.bits + DT_MIN).to_i64(),
+            ld(w, slf.bits + DT_SEC).to_i64(), -1)?
+        defer decref(w, mut t, tt)
+        let mk = dt_time_call1(w, mut t, "mktime", tt)?
+        defer decref(w, mut t, mk)
+        let base_s = float_val(w, mk)
+        return float_new(w, mut t, base_s + us.to_f64() / 1000000.0)
+    }
+    let off = dt_utcoffset_m(w, mut t, slf)?
+    defer decref(w, mut t, off)
+    let eu = dt_epoch_us(w, slf.bits)
+    let adj = if off.bits == NONE.bits { eu }
+        else { big_sub(eu, td_to_big_us(w, off.bits)) }
+    let (f, _) = big_true_div(adj, big_from_i64(US_PER_SEC))
+    float_new(w, mut t, f)
+}
+
+fn dt_local_tz_from_ts(w: World, mut t: Thread, ts_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let lt = dt_time_call1(w, mut t, "localtime", ts_v)?
+    defer decref(w, mut t, lt)
+    let gmtoff_v = tuple_get(w, lt.bits, 10)
+    let zone_v = tuple_get(w, lt.bits, 9)
+    let gmtoff = if gmtoff_v.bits == NONE.bits { 0 } else {
+        let (g, _) = int_as_i64(w, gmtoff_v)
+        g
+    }
+    let off = td_from_big_us(w, mut t, T_TIMEDELTA,
+        big_from_i64(gmtoff * US_PER_SEC))?
+    defer decref(w, mut t, off)
+    let zname = if is_str(w, zone_v) { zone_v } else { NULL }
+    tz_alloc_raw(w, mut t, off, zname)
+}
+
+fn dt_local_tz(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tt = dt_make_struct_time(w, mut t,
+        ld(w, slf.bits + DATE_YEAR).to_i64(),
+        ld(w, slf.bits + DATE_MONTH).to_i64(),
+        ld(w, slf.bits + DATE_DAY).to_i64(),
+        ld(w, slf.bits + DT_HOUR).to_i64(),
+        ld(w, slf.bits + DT_MIN).to_i64(),
+        ld(w, slf.bits + DT_SEC).to_i64(), -1)?
+    defer decref(w, mut t, tt)
+    let mk = dt_time_call1(w, mut t, "mktime", tt)?
+    defer decref(w, mut t, mk)
+    dt_local_tz_from_ts(w, mut t, mk)?
+}
+
+// @meth T_DATETIME.astimezone
+pub fn dt_astimezone_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n > 1 {
+        fail type_error(w, mut t,
+            "astimezone() takes at most 1 argument (${args.n} given)")
+    }
+    let tz_arg = if args.n == 1 { arg(w, args, 0) } else { NONE }
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        if ks == "tz" {
+            if args.n >= 1 {
+                fail type_error(w, mut t,
+                    "argument for astimezone() given by name ('tz') and position (1)")
+            }
+            tz_arg = kv
+        } else {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for astimezone()")
+        }
+    }
+    dt_check_tz(w, mut t, tz_arg)?
+    let my_tz = ldv(w, slf.bits + DT_TZ)
+    let naive_ltz = NULL
+    defer decref(w, mut t, naive_ltz)
+    let src_off = if my_tz.bits == NONE.bits {
+        naive_ltz = dt_local_tz(w, mut t, slf)?
+        newref(w, t, ldv(w, naive_ltz.bits + TZ_OFFSET))
+    } else {
+        let o = dt_utcoffset_m(w, mut t, slf)?
+        if o.bits == NONE.bits {
+            naive_ltz = dt_local_tz(w, mut t, slf)?
+            newref(w, t, ldv(w, naive_ltz.bits + TZ_OFFSET))
+        } else { o }
+    }
+    defer decref(w, mut t, src_off)
+    let dst_tz = if tz_arg.bits == NONE.bits {
+        if naive_ltz.bits != 0 {
+            newref(w, t, naive_ltz)
+        } else {
+            let utc_us = big_sub(dt_epoch_us(w, slf.bits),
+                td_to_big_us(w, src_off.bits))
+            let (ts_f, _) = big_true_div(utc_us, big_from_i64(US_PER_SEC))
+            let ts_v = float_new(w, mut t, ts_f)
+            defer decref(w, mut t, ts_v)
+            dt_local_tz_from_ts(w, mut t, ts_v)?
+        }
+    } else {
+        newref(w, t, tz_arg)
+    }
+    defer decref(w, mut t, dst_tz)
+    if my_tz.bits == dst_tz.bits {
+        return newref(w, t, slf)
+    }
+    let utc_dt = dt_add_td(w, mut t, obj_type(w, slf.bits), slf, src_off,
+        true, dst_tz)?
+    defer decref(w, mut t, utc_dt)
+    call_method1(w, mut t, dst_tz, S_FROMUTC, utc_dt)?
+}
+
+fn dt_add_td(w: World, mut t: Thread, tp: u64, dtv: Val, tdv: Val, sub: bool,
+    tz: Val) -> Val needs { Sys } fails { PyErr } {
+    let ord = dt_ymd_to_ord(ld(w, dtv.bits + DATE_YEAR).to_i64(),
+        ld(w, dtv.bits + DATE_MONTH).to_i64(),
+        ld(w, dtv.bits + DATE_DAY).to_i64())
+    let base_us = big_add(
+        big_mul(big_from_i64(ord), big_from_i64(US_PER_DAY)),
+        big_from_i64(
+            (ld(w, dtv.bits + DT_HOUR).to_i64() * 3600
+                + ld(w, dtv.bits + DT_MIN).to_i64() * 60
+                + ld(w, dtv.bits + DT_SEC).to_i64()) * US_PER_SEC
+                + ld(w, dtv.bits + DT_USEC).to_i64()))
+    let delta_us = td_to_big_us(w, tdv.bits)
+    let res_us = if sub { big_sub(base_us, delta_us) }
+        else { big_add(base_us, delta_us) }
+    let (ord_b, rem_b) = big_divmod(res_us, big_from_i64(US_PER_DAY))
+    let nord = match big_to_i64(ord_b) {
+        .Some(n) => n,
+        .None => fail overflow_error(w, mut t, "date value out of range"),
+    }
+    if nord < 1 || nord > DT_MAXORDINAL {
+        fail overflow_error(w, mut t, "date value out of range")
+    }
+    let rem = match big_to_i64(rem_b) { .Some(r) => r, .None => 0 }
+    let secs = rem / US_PER_SEC
+    let us = rem % US_PER_SEC
+    let h = secs / 3600
+    let mi = (secs % 3600) / 60
+    let s = secs % 60
+    let (y, mo, d) = dt_ord_to_ymd(nord)
+    dt_alloc(w, mut t, tp, y, mo, d, h, mi, s, us, tz, 0)?
+}
+
+// @slot T_DATETIME.nb_add
+pub fn dt_add(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let (dtv, tdv) = if is_instance_plain(w, a, T_DATETIME)
+        && is_instance_plain(w, b, T_TIMEDELTA) { (a, b) }
+        else if is_instance_plain(w, b, T_DATETIME)
+        && is_instance_plain(w, a, T_TIMEDELTA) { (b, a) }
+        else { return NOTIMPL }
+    dt_add_td(w, mut t, T_DATETIME, dtv, tdv, false, ldv(w, dtv.bits + DT_TZ))?
+}
+
+// @slot T_DATETIME.nb_subtract
+pub fn dt_sub(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_instance_plain(w, a, T_DATETIME) { return NOTIMPL }
+    if is_instance_plain(w, b, T_TIMEDELTA) {
+        return dt_add_td(w, mut t, T_DATETIME, a, b, true,
+            ldv(w, a.bits + DT_TZ))?
+    }
+    if is_instance_plain(w, b, T_DATETIME) {
+        let ea = dt_epoch_us(w, a.bits)
+        let eb = dt_epoch_us(w, b.bits)
+        let tza = ldv(w, a.bits + DT_TZ)
+        let tzb = ldv(w, b.bits + DT_TZ)
+        if tza.bits == tzb.bits {
+            return td_from_big_us(w, mut t, T_TIMEDELTA, big_sub(ea, eb))?
+        }
+        let offa = dt_utcoffset_m(w, mut t, a)?
+        defer decref(w, mut t, offa)
+        let offb = dt_utcoffset_m(w, mut t, b)?
+        defer decref(w, mut t, offb)
+        if (offa.bits == NONE.bits) != (offb.bits == NONE.bits) {
+            fail type_error(w, mut t,
+                "can't subtract offset-naive and offset-aware datetimes")
+        }
+        let ua = if offa.bits == NONE.bits { ea }
+            else { big_sub(ea, td_to_big_us(w, offa.bits)) }
+        let ub = if offb.bits == NONE.bits { eb }
+            else { big_sub(eb, td_to_big_us(w, offb.bits)) }
+        return td_from_big_us(w, mut t, T_TIMEDELTA, big_sub(ua, ub))?
+    }
+    NOTIMPL
+}
+
+// @slot T_DATETIME.tp_richcompare
+pub fn dt_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_instance_plain(w, a, T_DATETIME)
+        || !is_instance_plain(w, b, T_DATETIME) {
+        return NOTIMPL
+    }
+    let ea = dt_epoch_us(w, a.bits)
+    let eb = dt_epoch_us(w, b.bits)
+    let tza = ldv(w, a.bits + DT_TZ)
+    let tzb = ldv(w, b.bits + DT_TZ)
+    if tza.bits == tzb.bits {
+        return dt_cmp_result(big_cmp(ea, eb), op)
+    }
+    let offa = dt_utcoffset_m(w, mut t, a)?
+    defer decref(w, mut t, offa)
+    let offb = dt_utcoffset_m(w, mut t, b)?
+    defer decref(w, mut t, offb)
+    if (offa.bits == NONE.bits) != (offb.bits == NONE.bits) {
+        if op == CMP_EQ { return FALSE }
+        if op == CMP_NE { return TRUE }
+        fail type_error(w, mut t,
+            "can't compare offset-naive and offset-aware datetimes")
+    }
+    let ua = if offa.bits == NONE.bits { ea }
+        else { big_sub(ea, td_to_big_us(w, offa.bits)) }
+    let ub = if offb.bits == NONE.bits { eb }
+        else { big_sub(eb, td_to_big_us(w, offb.bits)) }
+    dt_cmp_result(big_cmp(ua, ub), op)
+}
+
+fn dt_pack_bytes(w: World, a: u64, include_fold: bool) -> [u8; 10] {
+    let y = ld(w, a + DATE_YEAR)
+    let mo = ld(w, a + DATE_MONTH)
+    let fold = ld(w, a + DT_FOLD)
+    let mb = if include_fold && fold != 0 { mo | 0x80 } else { mo }
+    let d = ld(w, a + DATE_DAY)
+    let h = ld(w, a + DT_HOUR)
+    let mi = ld(w, a + DT_MIN)
+    let s = ld(w, a + DT_SEC)
+    let us = ld(w, a + DT_USEC)
+    [((y >> 8) & 0xff).to_u8(), (y & 0xff).to_u8(), mb.to_u8(), d.to_u8(),
+        h.to_u8(), mi.to_u8(), s.to_u8(), ((us >> 16) & 0xff).to_u8(),
+        ((us >> 8) & 0xff).to_u8(), (us & 0xff).to_u8()]
+}
+
+// @slot T_DATETIME.tp_hash
+pub fn dt_hash(w: World, mut t: Thread, slf: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let off = if ld(w, slf.bits + DT_FOLD) != 0
+        && ldv(w, slf.bits + DT_TZ).bits != NONE.bits {
+        let tmp = dt_alloc(w, mut t, T_DATETIME,
+            ld(w, slf.bits + DATE_YEAR).to_i64(),
+            ld(w, slf.bits + DATE_MONTH).to_i64(),
+            ld(w, slf.bits + DATE_DAY).to_i64(),
+            ld(w, slf.bits + DT_HOUR).to_i64(),
+            ld(w, slf.bits + DT_MIN).to_i64(),
+            ld(w, slf.bits + DT_SEC).to_i64(),
+            ld(w, slf.bits + DT_USEC).to_i64(),
+            ldv(w, slf.bits + DT_TZ), 0)?
+        defer decref(w, mut t, tmp)
+        dt_utcoffset_m(w, mut t, tmp)?
+    } else {
+        dt_utcoffset_m(w, mut t, slf)?
+    }
+    defer decref(w, mut t, off)
+    if off.bits != NONE.bits {
+        let eu = big_sub(dt_epoch_us(w, slf.bits), td_to_big_us(w, off.bits))
+        let adj = td_from_big_us(w, mut t, T_TIMEDELTA, eu)?
+        defer decref(w, mut t, adj)
+        return td_hash(w, mut t, adj)?
+    }
+    let pk = dt_pack_bytes(w, slf.bits, false)
+    let bv = bytes_new(w, mut t, pk)
+    defer decref(w, mut t, bv)
+    obj_hash(w, mut t, bv)?
+}
+
+fn dt_reduce_impl(w: World, mut t: Thread, slf: Val, include_fold: bool)
+    -> Val needs { Sys } {
+    let pk = dt_pack_bytes(w, slf.bits, include_fold)
+    let tz = ldv(w, slf.bits + DT_TZ)
+    let args = if tz.bits == NONE.bits {
+        let a = tuple_alloc(w, mut t, 1)
+        tuple_put(w, a, 0, bytes_new(w, mut t, pk))
+        a
+    } else {
+        let a = tuple_alloc(w, mut t, 2)
+        tuple_put(w, a, 0, bytes_new(w, mut t, pk))
+        tuple_put(w, a, 1, newref(w, t, tz))
+        a
+    }
+    let res = tuple_alloc(w, mut t, 2)
+    tuple_put(w, res, 0, newref(w, t, ptr(obj_type(w, slf.bits))))
+    tuple_put(w, res, 1, ptr(args))
+    ptr(res)
+}
+
+// @meth0 T_DATETIME.__reduce__
+pub fn dt_reduce_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dt_reduce_impl(w, mut t, slf, false)
+}
+
+// @meth1 T_DATETIME.__reduce_ex__
+pub fn dt_reduce_ex_m(w: World, mut t: Thread, slf: Val, proto_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let proto = dt_as_cint(w, mut t, proto_v)?
+    dt_reduce_impl(w, mut t, slf, proto >= 4)
+}
+
+// ---- Module init -------------------------------------------------------
+
+// @modinit _datetime
+pub fn datetime_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    let utc = dt_get_utc(w, mut t)?
+
+    // Populate class attributes once
+    let d_td = ld(w, T_TIMEDELTA + TP_DICT)
+    let td_min = td_alloc(w, mut t, T_TIMEDELTA, -TD_MAX_DAYS, 0, 0)?
+    let td_max = td_alloc(w, mut t, T_TIMEDELTA, TD_MAX_DAYS, 86399, 999999)?
+    let td_res = td_alloc(w, mut t, T_TIMEDELTA, 0, 0, 1)?
+    dict_put_text(w, mut t, d_td, "min", td_min)
+    dict_put_text(w, mut t, d_td, "max", td_max)
+    dict_put_text(w, mut t, d_td, "resolution", newref(w, t, td_res))
+
+    let d_date = ld(w, T_DATE + TP_DICT)
+    let date_min = date_alloc(w, mut t, T_DATE, 1, 1, 1)?
+    let date_max = date_alloc(w, mut t, T_DATE, 9999, 12, 31)?
+    let date_res = td_alloc(w, mut t, T_TIMEDELTA, 1, 0, 0)?
+    dict_put_text(w, mut t, d_date, "min", date_min)
+    dict_put_text(w, mut t, d_date, "max", date_max)
+    dict_put_text(w, mut t, d_date, "resolution", date_res)
+
+    let d_time = ld(w, T_TIME + TP_DICT)
+    let time_min = time_alloc(w, mut t, T_TIME, 0, 0, 0, 0, NONE, 0)?
+    let time_max = time_alloc(w, mut t, T_TIME, 23, 59, 59, 999999, NONE, 0)?
+    dict_put_text(w, mut t, d_time, "min", time_min)
+    dict_put_text(w, mut t, d_time, "max", time_max)
+    dict_put_text(w, mut t, d_time, "resolution", newref(w, t, td_res))
+
+    let d_dt = ld(w, T_DATETIME + TP_DICT)
+    let dt_min = dt_alloc(w, mut t, T_DATETIME, 1, 1, 1, 0, 0, 0, 0, NONE, 0)?
+    let dt_max = dt_alloc(w, mut t, T_DATETIME, 9999, 12, 31, 23, 59, 59,
+        999999, NONE, 0)?
+    dict_put_text(w, mut t, d_dt, "min", dt_min)
+    dict_put_text(w, mut t, d_dt, "max", dt_max)
+    dict_put_text(w, mut t, d_dt, "resolution", td_res)
+
+    let d_tz = ld(w, T_TIMEZONE + TP_DICT)
+    let tz_min_off = td_alloc(w, mut t, T_TIMEDELTA, -1, 60, 0)?
+    let tz_max_off = td_alloc(w, mut t, T_TIMEDELTA, 0, 86340, 0)?
+    let tz_min = tz_alloc_raw(w, mut t, tz_min_off, NULL)
+    let tz_max = tz_alloc_raw(w, mut t, tz_max_off, NULL)
+    decref(w, mut t, tz_min_off)
+    decref(w, mut t, tz_max_off)
+    dict_put_text(w, mut t, d_tz, "utc", newref(w, t, utc))
+    dict_put_text(w, mut t, d_tz, "min", tz_min)
+    dict_put_text(w, mut t, d_tz, "max", tz_max)
+
+    dict_put_text(w, mut t, d, "MINYEAR", imm(DT_MINYEAR))
+    dict_put_text(w, mut t, d, "MAXYEAR", imm(DT_MAXYEAR))
+    dict_put_text(w, mut t, d, "UTC", utc)
+    dict_put_text(w, mut t, d, "timedelta", ptr(T_TIMEDELTA))
+    dict_put_text(w, mut t, d, "date", ptr(T_DATE))
+    dict_put_text(w, mut t, d, "time", ptr(T_TIME))
+    dict_put_text(w, mut t, d, "datetime", ptr(T_DATETIME))
+    dict_put_text(w, mut t, d, "tzinfo", ptr(T_TZINFO))
+    dict_put_text(w, mut t, d, "timezone", ptr(T_TIMEZONE))
+    let doc = str_new(w, mut t, "Fast implementation of the datetime type.")
+    dict_put_text(w, mut t, d, "__doc__", doc)
+}
