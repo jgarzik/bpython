@@ -1,0 +1,1085 @@
+/// The `collections.deque` type and its forward and reverse iterators.
+///
+/// Storage is a power-of-two ring buffer in Word memory: O(1) amortized
+/// append/pop at both ends, O(1) indexing, and no allocation on clear.
+/// A state counter increments whenever indices move so iterators and
+/// searches detect mutation during iteration.
+namespace bpython
+
+pub const DQ_LEN: u64 = 3
+pub const DQ_BUF: u64 = 4
+pub const DQ_CAP: u64 = 5
+pub const DQ_HEAD: u64 = 6
+pub const DQ_STATE: u64 = 7
+/// Maximum length, or -1 for an unbounded deque.
+pub const DQ_MAXLEN: u64 = 8
+pub const DQ_WORDS: u64 = 9
+
+const DQ_MIN_CAP: u64 = 8
+
+// Deque iterator layout, shared by forward and reverse iterators.
+pub const DQI_DEQUE: u64 = 3
+pub const DQI_INDEX: u64 = 4
+pub const DQI_STATE: u64 = 5
+pub const DQI_COUNTER: u64 = 6
+pub const DQI_WORDS: u64 = 7
+
+// @setup
+pub fn deque_setup(w: World) {
+    type_spec(w, T_DEQUE, DQ_WORDS, PRE_GC,
+        TPF_BASETYPE | TPF_SEQUENCE | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_DEQUE_ITER, DQI_WORDS, PRE_GC, TPF_DOTTED)
+    type_spec(w, T_DEQUE_REVITER, DQI_WORDS, PRE_GC, TPF_DOTTED)
+    coll_unhashable(w, T_DEQUE)
+}
+
+// ---- ring buffer core --------------------------------------------------
+
+@inline(always)
+pub fn dq_len(w: World, d: u64) -> u64 { ld(w, d + DQ_LEN) }
+
+@inline(always)
+@overflow(wrap)
+fn dq_bump_state(w: World, d: u64) {
+    st(w, d + DQ_STATE, ld(w, d + DQ_STATE) + 1)
+}
+
+/// Slot address for logical index `i` (`0 <= i < len`).
+@inline(always)
+fn dq_slot(w: World, d: u64, i: u64) -> u64 {
+    let mask = ld(w, d + DQ_CAP) - 1
+    ld(w, d + DQ_BUF) + ((ld(w, d + DQ_HEAD) + i) & mask)
+}
+
+/// Item `i` of a deque, borrowed.
+@inline(always)
+fn dq_get(w: World, d: u64, i: u64) -> Val { ldv(w, dq_slot(w, d, i)) }
+
+/// Ensures the ring buffer has capacity for at least `need` elements.
+fn dq_grow(w: World, mut t: Thread, d: u64, need: u64)
+    needs { Sys } fails { PyErr } {
+    let cap = ld(w, d + DQ_CAP)
+    if cap >= need { return }
+    let want = if cap == 0 { DQ_MIN_CAP } else { cap }
+    while want < need {
+        if want > (std.i64.MAX.to_u64() >> 1) {
+            fail raise_bare(w, mut t, T_MEMORY_ERROR)
+        }
+        want = want << 1
+    }
+    seq_need_words(w, mut t, want)?
+    let nbuf = alloc_words(w, mut t, PRE_PLAIN, want)
+    let old = ld(w, d + DQ_BUF)
+    let len = ld(w, d + DQ_LEN)
+    if len > 0 {
+        let head = ld(w, d + DQ_HEAD)
+        let tail = cap - head
+        let first = if len < tail { len } else { tail }
+        mem_copy(w, nbuf, old + head, first)
+        if len > first { mem_copy(w, nbuf + first, old, len - first) }
+    }
+    st(w, d + DQ_BUF, nbuf)
+    st(w, d + DQ_CAP, want)
+    st(w, d + DQ_HEAD, 0)
+    if old != 0 { free_words(w, mut t, old) }
+}
+
+/// Gives back ring storage once less than a quarter is in use.
+fn dq_shrink(w: World, mut t: Thread, d: u64) needs { Sys } {
+    let cap = ld(w, d + DQ_CAP)
+    let len = ld(w, d + DQ_LEN)
+    if cap == 0 { return }
+    if len == 0 {
+        let old = ld(w, d + DQ_BUF)
+        st(w, d + DQ_BUF, 0)
+        st(w, d + DQ_CAP, 0)
+        st(w, d + DQ_HEAD, 0)
+        free_words(w, mut t, old)
+        return
+    }
+    if cap <= DQ_MIN_CAP || len >= (cap >> 2) { return }
+    let want = cap >> 1
+    let nbuf = alloc_words(w, mut t, PRE_PLAIN, want)
+    let old = ld(w, d + DQ_BUF)
+    let head = ld(w, d + DQ_HEAD)
+    let tail = cap - head
+    let first = if len < tail { len } else { tail }
+    mem_copy(w, nbuf, old + head, first)
+    if len > first { mem_copy(w, nbuf + first, old, len - first) }
+    st(w, d + DQ_BUF, nbuf)
+    st(w, d + DQ_CAP, want)
+    st(w, d + DQ_HEAD, 0)
+    free_words(w, mut t, old)
+}
+
+/// Appends an owned reference to the right end, respecting `maxlen`.
+fn dq_push_right(w: World, mut t: Thread, d: u64, item: Val)
+    needs { Sys } fails { PyErr } {
+    errdefer decref(w, mut t, item)
+    let maxlen = ldi(w, d + DQ_MAXLEN)
+    if maxlen == 0 {
+        dq_bump_state(w, d)
+        decref(w, mut t, item)
+        return
+    }
+    let len = ld(w, d + DQ_LEN)
+    if maxlen > 0 && len == maxlen.to_u64() {
+        let buf = ld(w, d + DQ_BUF)
+        let mask = ld(w, d + DQ_CAP) - 1
+        let head = ld(w, d + DQ_HEAD)
+        let old = ldv(w, buf + head)
+        let dst = (head + len) & mask
+        st(w, buf + head, 0)
+        stv(w, buf + dst, item)
+        st(w, d + DQ_HEAD, (head + 1) & mask)
+        dq_bump_state(w, d)
+        decref(w, mut t, old)
+        return
+    }
+    dq_grow(w, mut t, d, len + 1)?
+    let buf = ld(w, d + DQ_BUF)
+    let mask = ld(w, d + DQ_CAP) - 1
+    let dst = (ld(w, d + DQ_HEAD) + len) & mask
+    stv(w, buf + dst, item)
+    st(w, d + DQ_LEN, len + 1)
+    dq_bump_state(w, d)
+}
+
+/// Appends an owned reference to the left end, respecting `maxlen`.
+fn dq_push_left(w: World, mut t: Thread, d: u64, item: Val)
+    needs { Sys } fails { PyErr } {
+    errdefer decref(w, mut t, item)
+    let maxlen = ldi(w, d + DQ_MAXLEN)
+    if maxlen == 0 {
+        dq_bump_state(w, d)
+        decref(w, mut t, item)
+        return
+    }
+    let len = ld(w, d + DQ_LEN)
+    if maxlen > 0 && len == maxlen.to_u64() {
+        let buf = ld(w, d + DQ_BUF)
+        let cap = ld(w, d + DQ_CAP)
+        let mask = cap - 1
+        let head = ld(w, d + DQ_HEAD)
+        let last = (head + len - 1) & mask
+        let old = ldv(w, buf + last)
+        let nhead = (head + cap - 1) & mask
+        st(w, buf + last, 0)
+        stv(w, buf + nhead, item)
+        st(w, d + DQ_HEAD, nhead)
+        dq_bump_state(w, d)
+        decref(w, mut t, old)
+        return
+    }
+    dq_grow(w, mut t, d, len + 1)?
+    let buf = ld(w, d + DQ_BUF)
+    let cap = ld(w, d + DQ_CAP)
+    let nhead = (ld(w, d + DQ_HEAD) + cap - 1) & (cap - 1)
+    stv(w, buf + nhead, item)
+    st(w, d + DQ_HEAD, nhead)
+    st(w, d + DQ_LEN, len + 1)
+    dq_bump_state(w, d)
+}
+
+/// Removes and returns the rightmost item (owned).
+fn dq_pop_right(w: World, mut t: Thread, d: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let len = ld(w, d + DQ_LEN)
+    if len == 0 { fail index_error(w, mut t, "pop from an empty deque") }
+    let buf = ld(w, d + DQ_BUF)
+    let mask = ld(w, d + DQ_CAP) - 1
+    let pos = (ld(w, d + DQ_HEAD) + len - 1) & mask
+    let item = ldv(w, buf + pos)
+    st(w, buf + pos, 0)
+    st(w, d + DQ_LEN, len - 1)
+    dq_bump_state(w, d)
+    dq_shrink(w, mut t, d)
+    item
+}
+
+/// Removes and returns the leftmost item (owned).
+fn dq_pop_left(w: World, mut t: Thread, d: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let len = ld(w, d + DQ_LEN)
+    if len == 0 { fail index_error(w, mut t, "pop from an empty deque") }
+    let buf = ld(w, d + DQ_BUF)
+    let mask = ld(w, d + DQ_CAP) - 1
+    let head = ld(w, d + DQ_HEAD)
+    let item = ldv(w, buf + head)
+    st(w, buf + head, 0)
+    st(w, d + DQ_HEAD, (head + 1) & mask)
+    st(w, d + DQ_LEN, len - 1)
+    dq_bump_state(w, d)
+    dq_shrink(w, mut t, d)
+    item
+}
+
+/// Detaches and releases every item in the deque. Safe if releasing an
+/// item mutates the deque re-entrantly.
+fn dq_clear(w: World, mut t: Thread, d: u64) needs { Sys } {
+    let len = ld(w, d + DQ_LEN)
+    let buf = ld(w, d + DQ_BUF)
+    if len == 0 {
+        if buf != 0 {
+            st(w, d + DQ_BUF, 0)
+            st(w, d + DQ_CAP, 0)
+            st(w, d + DQ_HEAD, 0)
+            free_words(w, mut t, buf)
+        }
+        return
+    }
+    let head = ld(w, d + DQ_HEAD)
+    let mask = ld(w, d + DQ_CAP) - 1
+    st(w, d + DQ_BUF, 0)
+    st(w, d + DQ_CAP, 0)
+    st(w, d + DQ_HEAD, 0)
+    st(w, d + DQ_LEN, 0)
+    dq_bump_state(w, d)
+    for i in 0..len {
+        decref(w, mut t, ldv(w, buf + ((head + i) & mask)))
+    }
+    free_words(w, mut t, buf)
+}
+
+/// Rotates right by `n` steps (left when negative).
+fn dq_rotate(w: World, d: u64, n: i64) {
+    let len = ld(w, d + DQ_LEN)
+    if len <= 1 { return }
+    dq_bump_state(w, d)
+    let ilen = len.to_i64()
+    let rem = n % ilen
+    if rem < 0 { rem += ilen }
+    let r = rem.to_u64()
+    if r == 0 { return }
+    let buf = ld(w, d + DQ_BUF)
+    let cap = ld(w, d + DQ_CAP)
+    let mask = cap - 1
+    let head = ld(w, d + DQ_HEAD)
+    if r <= (len >> 1) {
+        if len == cap {
+            st(w, d + DQ_HEAD, (head + cap - r) & mask)
+            return
+        }
+        for _ in 0..r {
+            head = (head + cap - 1) & mask
+            let tail = (head + len) & mask
+            st(w, buf + head, ld(w, buf + tail))
+            st(w, buf + tail, 0)
+        }
+        st(w, d + DQ_HEAD, head)
+        return
+    }
+    let l = len - r
+    if len == cap {
+        st(w, d + DQ_HEAD, (head + l) & mask)
+        return
+    }
+    for _ in 0..l {
+        let tail = (head + len) & mask
+        st(w, buf + tail, ld(w, buf + head))
+        st(w, buf + head, 0)
+        head = (head + 1) & mask
+    }
+    st(w, d + DQ_HEAD, head)
+}
+
+/// Deletes the item at logical index `i` (`0 <= i < len`).
+fn dq_del_at(w: World, mut t: Thread, d: u64, i: u64) needs { Sys } {
+    let len = ld(w, d + DQ_LEN)
+    let buf = ld(w, d + DQ_BUF)
+    let mask = ld(w, d + DQ_CAP) - 1
+    let head = ld(w, d + DQ_HEAD)
+    let old = ldv(w, buf + ((head + i) & mask))
+    if i < (len >> 1) {
+        let j = i
+        while j > 0 {
+            let dst = (head + j) & mask
+            let src = (head + j - 1) & mask
+            st(w, buf + dst, ld(w, buf + src))
+            j -= 1
+        }
+        st(w, buf + head, 0)
+        st(w, d + DQ_HEAD, (head + 1) & mask)
+    } else {
+        for j in i..len - 1 {
+            let dst = (head + j) & mask
+            let src = (head + j + 1) & mask
+            st(w, buf + dst, ld(w, buf + src))
+        }
+        st(w, buf + ((head + len - 1) & mask), 0)
+    }
+    st(w, d + DQ_LEN, len - 1)
+    dq_bump_state(w, d)
+    dq_shrink(w, mut t, d)
+    decref(w, mut t, old)
+}
+
+/// Runs an iterator to exhaustion, dropping every yielded item.
+fn dq_consume_iter(w: World, mut t: Thread, it: Val)
+    needs { Sys } fails { PyErr } {
+    loop {
+        let item = iter_next(w, mut t, it)?
+        if item.bits == 0 { return }
+        decref(w, mut t, item)
+    }
+}
+
+/// Copies the current items of a deque into a fresh list.
+fn dq_snapshot_list(w: World, mut t: Thread, d: u64) -> Val needs { Sys } {
+    let len = ld(w, d + DQ_LEN)
+    let l = list_with_capacity(w, mut t, len)
+    let dst = list_buf(w, l.bits)
+    for i in 0..len { stv(w, dst + i, newref(w, t, dq_get(w, d, i))) }
+    st(w, l.bits + LIST_LEN, len)
+    l
+}
+
+/// Extends the right or left end of `d` with items from `iterable`.
+fn dq_extend(w: World, mut t: Thread, d: u64, iterable: Val, left: bool)
+    needs { Sys } fails { PyErr } {
+    if iterable.bits == d {
+        let snap = dq_snapshot_list(w, mut t, d)
+        defer decref(w, mut t, snap)
+        return dq_extend(w, mut t, d, snap, left)?
+    }
+    let it = obj_iter(w, mut t, iterable)?
+    defer decref(w, mut t, it)
+    if ldi(w, d + DQ_MAXLEN) == 0 {
+        return dq_consume_iter(w, mut t, it)?
+    }
+    loop {
+        let item = iter_next(w, mut t, it)?
+        if item.bits == 0 { return }
+        if left {
+            dq_push_left(w, mut t, d, item)?
+        } else {
+            dq_push_right(w, mut t, d, item)?
+        }
+    }
+}
+
+/// Positional argument count check matching CPython's `_PyArg_ParseStack`.
+fn dq_parse_argc(w: World, mut t: Thread, n: u64, label: str, min: u64,
+    max: u64) needs { Sys } fails { PyErr } {
+    if n >= min && n <= max { return }
+    let p_min = if min == 1 { "" } else { "s" }
+    let p_max = if max == 1 { "" } else { "s" }
+    if min == max {
+        fail type_error(w, mut t,
+            "$label takes exactly $min argument$p_min ($n given)")
+    }
+    if n < min {
+        fail type_error(w, mut t,
+            "$label takes at least $min argument$p_min ($n given)")
+    }
+    fail type_error(w, mut t,
+        "$label takes at most $max argument$p_max ($n given)")
+}
+
+// ---- construction and lifecycle ----------------------------------------
+
+// @slot T_DEQUE.tp_new
+pub fn deque_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, tv.bits, 0)
+    sti(w, a + DQ_MAXLEN, -1)
+    ptr(a)
+}
+
+// @slot T_DEQUE.tp_init
+pub fn deque_tp_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    let found: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "deque", [S_ITERABLE, S_MAXLEN], 0, 2, 0,
+        mut found)?
+    let maxlen: i64 = -1
+    if found[1].bits != 0 && found[1].bits != NONE.bits {
+        maxlen = seq_int_ssize(w, mut t, found[1])?
+        if maxlen < 0 {
+            fail value_error(w, mut t, "maxlen must be non-negative")
+        }
+    }
+    let d = slf.bits
+    sti(w, d + DQ_MAXLEN, maxlen)
+    if dq_len(w, d) > 0 { dq_clear(w, mut t, d) }
+    if found[0].bits != 0 { dq_extend(w, mut t, d, found[0], false)? }
+}
+
+// @slot T_DEQUE.tp_dealloc
+pub fn deque_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    dq_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_DEQUE.tp_traverse
+pub fn deque_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let len = ld(w, a + DQ_LEN)
+    if len == 0 { return }
+    let buf = ld(w, a + DQ_BUF)
+    let head = ld(w, a + DQ_HEAD)
+    let mask = ld(w, a + DQ_CAP) - 1
+    for i in 0..len { out.push(ld(w, buf + ((head + i) & mask))) }
+}
+
+// @slot T_DEQUE.tp_clear
+pub fn deque_tp_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    dq_clear(w, mut t, a)
+}
+
+// ---- repr and comparison -----------------------------------------------
+
+// @slot T_DEQUE.tp_repr
+pub fn deque_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = v.bits
+    if !repr_enter(mut t, d) { return str_new(w, mut t, "[...]") }
+    defer repr_leave(mut t, d)
+    let aslist = seq_to_list(w, mut t, v)?
+    defer decref(w, mut t, aslist)
+    let lr = obj_repr(w, mut t, aslist)?
+    defer decref(w, mut t, lr)
+    let out: Vec<u32> = []
+    coll_push(mut out, type_short_name(w, type_of(w, v)))
+    out.push('(')
+    str_chars(w, lr.bits, mut out)
+    let maxlen = ldi(w, d + DQ_MAXLEN)
+    if maxlen >= 0 { coll_push(mut out, ", maxlen=$maxlen") }
+    out.push(')')
+    str_from_chars(w, mut t, out)
+}
+
+// @slot T_DEQUE.tp_richcompare
+pub fn deque_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_instance_plain(w, a, T_DEQUE)
+        || !is_instance_plain(w, b, T_DEQUE) {
+        return NOTIMPL
+    }
+    let na = dq_len(w, a.bits)
+    let nb = dq_len(w, b.bits)
+    if op == CMP_EQ {
+        if a.bits == b.bits { return TRUE }
+        if na != nb { return FALSE }
+    }
+    if op == CMP_NE {
+        if a.bits == b.bits { return FALSE }
+        if na != nb { return TRUE }
+    }
+    let it1 = obj_iter(w, mut t, a)?
+    defer decref(w, mut t, it1)
+    let it2 = obj_iter(w, mut t, b)?
+    defer decref(w, mut t, it2)
+    loop {
+        let x = iter_next(w, mut t, it1)?
+        defer decref(w, mut t, x)
+        let y = iter_next(w, mut t, it2)?
+        defer decref(w, mut t, y)
+        if x.bits == 0 || y.bits == 0 {
+            let r = match op {
+                CMP_LT => y.bits != 0,
+                CMP_LE => x.bits == 0,
+                CMP_EQ => x.bits == y.bits,
+                CMP_NE => x.bits != y.bits,
+                CMP_GT => x.bits != 0,
+                _ => y.bits == 0,
+            }
+            return bool_val(r)
+        }
+        if !obj_eq(w, mut t, x, y)? {
+            return bool_val(obj_cmp(w, mut t, x, y, op)?)
+        }
+    }
+}
+
+// ---- sequence slots ----------------------------------------------------
+
+// @slot T_DEQUE.sq_length
+pub fn deque_length(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    dq_len(w, v.bits).to_i64()
+}
+
+// @slot T_DEQUE.sq_concat
+pub fn deque_concat(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !obj_is_instance(w, mut t, b, ptr(T_DEQUE))? {
+        fail type_error2(w, mut t, "can only concatenate deque ",
+            "(not \"${tname(w, b)}\") to deque")
+    }
+    let out = deque_copy_m(w, mut t, a)?
+    errdefer decref(w, mut t, out)
+    dq_extend(w, mut t, out.bits, b, false)?
+    out
+}
+
+// @slot T_DEQUE.sq_inplace_concat
+pub fn deque_inplace_concat(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dq_extend(w, mut t, a.bits, b, false)?
+    newref(w, t, a)
+}
+
+/// Repeats a single-element deque in place to `count` total elements.
+fn dq_repeat_one(w: World, mut t: Thread, d: u64, count: u64)
+    needs { Sys } fails { PyErr } {
+    if count <= 1 { return }
+    let item = dq_get(w, d, 0)
+    dq_grow(w, mut t, d, count)?
+    let buf = ld(w, d + DQ_BUF)
+    let head = ld(w, d + DQ_HEAD)
+    let mask = ld(w, d + DQ_CAP) - 1
+    for i in 1..count {
+        stv(w, buf + ((head + i) & mask), newref(w, t, item))
+    }
+    st(w, d + DQ_LEN, count)
+    dq_bump_state(w, d)
+}
+
+// @slot T_DEQUE.sq_inplace_repeat
+pub fn deque_inplace_repeat(w: World, mut t: Thread, a: Val, n: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = a.bits
+    let size = dq_len(w, d)
+    if size == 0 || n == 1 { return newref(w, t, a) }
+    if n <= 0 {
+        dq_clear(w, mut t, d)
+        return newref(w, t, a)
+    }
+    let maxlen = ldi(w, d + DQ_MAXLEN)
+    let reps = n.to_u64()
+    if size == 1 {
+        let count = if maxlen >= 0 && reps > maxlen.to_u64() {
+            maxlen.to_u64()
+        } else {
+            reps
+        }
+        dq_repeat_one(w, mut t, d, count)?
+        return newref(w, t, a)
+    }
+    if size > std.i64.MAX.to_u64() / reps {
+        fail raise_bare(w, mut t, T_MEMORY_ERROR)
+    }
+    let total = size * reps
+    let eff = reps
+    if maxlen >= 0 && total > maxlen.to_u64() {
+        let ml = maxlen.to_u64()
+        eff = (ml + size - 1) / size
+        seq_need_words(w, mut t, ml)?
+    } else {
+        seq_need_words(w, mut t, total)?
+    }
+    let snap = dq_snapshot_list(w, mut t, d)
+    defer decref(w, mut t, snap)
+    for _ in 1..eff { dq_extend(w, mut t, d, snap, false)? }
+    newref(w, t, a)
+}
+
+// @slot T_DEQUE.sq_repeat
+pub fn deque_repeat(w: World, mut t: Thread, a: Val, n: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let out = deque_copy_m(w, mut t, a)?
+    defer decref(w, mut t, out)
+    deque_inplace_repeat(w, mut t, out, n)?
+}
+
+// @slot T_DEQUE.sq_item
+pub fn deque_item(w: World, mut t: Thread, a: Val, i: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    if i < 0 || i.to_u64() >= dq_len(w, a.bits) {
+        fail index_error(w, mut t, "deque index out of range")
+    }
+    newref(w, t, dq_get(w, a.bits, i.to_u64()))
+}
+
+// @slot T_DEQUE.sq_ass_item
+pub fn deque_ass_item(w: World, mut t: Thread, a: Val, i: i64, v: Val)
+    needs { Sys } fails { PyErr } {
+    let d = a.bits
+    if i < 0 || i.to_u64() >= dq_len(w, d) {
+        fail index_error(w, mut t, "deque index out of range")
+    }
+    let at = i.to_u64()
+    if v.bits == 0 {
+        dq_del_at(w, mut t, d, at)
+        return
+    }
+    set_slot(w, mut t, dq_slot(w, d, at), newref(w, t, v))
+}
+
+// @slot T_DEQUE.sq_contains
+pub fn deque_contains(w: World, mut t: Thread, a: Val, x: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let d = a.bits
+    let n = dq_len(w, d)
+    let state = ld(w, d + DQ_STATE)
+    for i in 0..n {
+        let item = newref(w, t, dq_get(w, d, i))
+        defer decref(w, mut t, item)
+        if obj_eq(w, mut t, item, x)? { return true }
+        if ld(w, d + DQ_STATE) != state {
+            fail runtime_error(w, mut t, "deque mutated during iteration")
+        }
+    }
+    false
+}
+
+// ---- methods and properties --------------------------------------------
+
+// @getter T_DEQUE.maxlen
+pub fn deque_get_maxlen(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let m = ldi(w, slf.bits + DQ_MAXLEN)
+    if m < 0 { return NONE }
+    int_from_i64(w, mut t, m)
+}
+
+// @meth1 T_DEQUE.append
+pub fn deque_append_m(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dq_push_right(w, mut t, slf.bits, newref(w, t, x))?
+    NONE
+}
+
+// @meth1 T_DEQUE.appendleft
+pub fn deque_appendleft_m(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dq_push_left(w, mut t, slf.bits, newref(w, t, x))?
+    NONE
+}
+
+// @meth0 T_DEQUE.pop
+pub fn deque_pop_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dq_pop_right(w, mut t, slf.bits)?
+}
+
+// @meth0 T_DEQUE.popleft
+pub fn deque_popleft_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dq_pop_left(w, mut t, slf.bits)?
+}
+
+// @meth1 T_DEQUE.extend
+pub fn deque_extend_m(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dq_extend(w, mut t, slf.bits, x, false)?
+    NONE
+}
+
+// @meth1 T_DEQUE.extendleft
+pub fn deque_extendleft_m(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dq_extend(w, mut t, slf.bits, x, true)?
+    NONE
+}
+
+// @meth0 T_DEQUE.clear
+pub fn deque_clear_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dq_clear(w, mut t, slf.bits)
+    NONE
+}
+
+/// Fast shallow copy of an exact deque.
+fn dq_copy_exact(w: World, mut t: Thread, src: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, T_DEQUE, 0)
+    sti(w, a + DQ_MAXLEN, ldi(w, src + DQ_MAXLEN))
+    let out = ptr(a)
+    errdefer decref(w, mut t, out)
+    let len = dq_len(w, src)
+    if len > 0 {
+        dq_grow(w, mut t, a, len)?
+        let dst = ld(w, a + DQ_BUF)
+        for i in 0..len { stv(w, dst + i, newref(w, t, dq_get(w, src, i))) }
+        st(w, a + DQ_LEN, len)
+        dq_bump_state(w, a)
+    }
+    out
+}
+
+// @meth0 T_DEQUE.copy
+// @meth0 T_DEQUE.__copy__
+pub fn deque_copy_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if is_exact(w, slf, T_DEQUE) {
+        return dq_copy_exact(w, mut t, slf.bits)?
+    }
+    let tp = type_of(w, slf)
+    let maxlen = ldi(w, slf.bits + DQ_MAXLEN)
+    let res = if maxlen < 0 {
+        call1(w, mut t, ptr(tp), slf)?
+    } else {
+        let ml = int_from_i64(w, mut t, maxlen)
+        defer decref(w, mut t, ml)
+        call2(w, mut t, ptr(tp), slf, ml)?
+    }
+    if !is_instance_plain(w, res, T_DEQUE) {
+        let got = tname(w, res)
+        decref(w, mut t, res)
+        fail type_error2(w, mut t, "${type_name(w, tp)}() must return a ",
+            "deque, not $got")
+    }
+    res
+}
+
+// @meth1 T_DEQUE.count
+pub fn deque_count_m(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = slf.bits
+    let n = dq_len(w, d)
+    let state = ld(w, d + DQ_STATE)
+    let count: i64 = 0
+    for i in 0..n {
+        let item = newref(w, t, dq_get(w, d, i))
+        defer decref(w, mut t, item)
+        if obj_eq(w, mut t, item, x)? { count += 1 }
+        if ld(w, d + DQ_STATE) != state {
+            fail runtime_error(w, mut t, "deque mutated during iteration")
+        }
+    }
+    int_from_i64(w, mut t, count)
+}
+
+// @meth T_DEQUE.index
+pub fn deque_index_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "deque.index")?
+    dq_parse_argc(w, mut t, args.n, "index()", 1, 3)?
+    let d = slf.bits
+    let state = ld(w, d + DQ_STATE)
+    let v = arg(w, args, 0)
+    let start: i64 = 0
+    let stop = dq_len(w, d).to_i64()
+    if args.n > 1 { start = seq_arg_slice_index(w, mut t, arg(w, args, 1))? }
+    if args.n > 2 { stop = seq_arg_slice_index(w, mut t, arg(w, args, 2))? }
+    let len = dq_len(w, d).to_i64()
+    if start < 0 {
+        start += len
+        if start < 0 { start = 0 }
+    }
+    if stop < 0 {
+        stop += len
+        if stop < 0 { stop = 0 }
+    }
+    if stop > len { stop = len }
+    if start > stop { start = stop }
+    let i = start
+    while i < stop {
+        let item = newref(w, t, dq_get(w, d, i.to_u64()))
+        defer decref(w, mut t, item)
+        if obj_eq(w, mut t, item, v)? { return int_from_i64(w, mut t, i) }
+        if ld(w, d + DQ_STATE) != state {
+            fail runtime_error(w, mut t, "deque mutated during iteration")
+        }
+        i += 1
+    }
+    seq_fail_repr(w, mut t, v, " is not in deque")?
+    NULL
+}
+
+// @meth T_DEQUE.insert
+pub fn deque_insert_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "deque.insert")?
+    dq_parse_argc(w, mut t, args.n, "insert()", 2, 2)?
+    let index = seq_arg_ssize(w, mut t, arg(w, args, 0))?
+    let value = arg(w, args, 1)
+    let d = slf.bits
+    let len = dq_len(w, d)
+    let maxlen = ldi(w, d + DQ_MAXLEN)
+    if maxlen >= 0 && len == maxlen.to_u64() {
+        fail index_error(w, mut t, "deque already at its maximum size")
+    }
+    let n = len.to_i64()
+    if index >= n {
+        dq_push_right(w, mut t, d, newref(w, t, value))?
+        return NONE
+    }
+    if index <= -n || index == 0 {
+        dq_push_left(w, mut t, d, newref(w, t, value))?
+        return NONE
+    }
+    let at = if index < 0 { (index + n).to_u64() } else { index.to_u64() }
+    dq_grow(w, mut t, d, len + 1)?
+    let buf = ld(w, d + DQ_BUF)
+    let cap = ld(w, d + DQ_CAP)
+    let mask = cap - 1
+    let head = ld(w, d + DQ_HEAD)
+    if at < (len >> 1) {
+        head = (head + cap - 1) & mask
+        st(w, d + DQ_HEAD, head)
+        for j in 0..at {
+            let dst = (head + j) & mask
+            let src = (head + j + 1) & mask
+            st(w, buf + dst, ld(w, buf + src))
+        }
+    } else {
+        let j = len
+        while j > at {
+            let dst = (head + j) & mask
+            let src = (head + j - 1) & mask
+            st(w, buf + dst, ld(w, buf + src))
+            j -= 1
+        }
+    }
+    stv(w, buf + ((head + at) & mask), newref(w, t, value))
+    st(w, d + DQ_LEN, len + 1)
+    dq_bump_state(w, d)
+    NONE
+}
+
+// @meth1 T_DEQUE.remove
+pub fn deque_remove_m(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = slf.bits
+    let n = dq_len(w, d)
+    let state = ld(w, d + DQ_STATE)
+    let found: i64 = -1
+    for i in 0..n {
+        let item = newref(w, t, dq_get(w, d, i))
+        defer decref(w, mut t, item)
+        let eq = obj_eq(w, mut t, item, x)?
+        if ld(w, d + DQ_STATE) != state {
+            fail index_error(w, mut t, "deque mutated during iteration")
+        }
+        if eq {
+            found = i.to_i64()
+            break
+        }
+    }
+    if found < 0 { seq_fail_repr(w, mut t, x, " is not in deque")? }
+    dq_del_at(w, mut t, d, found.to_u64())
+    NONE
+}
+
+// @meth0 T_DEQUE.reverse
+pub fn deque_reverse_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = slf.bits
+    let len = dq_len(w, d)
+    if len <= 1 { return NONE }
+    let buf = ld(w, d + DQ_BUF)
+    let head = ld(w, d + DQ_HEAD)
+    let mask = ld(w, d + DQ_CAP) - 1
+    for i in 0..(len >> 1) {
+        let lo = buf + ((head + i) & mask)
+        let hi = buf + ((head + len - 1 - i) & mask)
+        let tmp = ld(w, lo)
+        st(w, lo, ld(w, hi))
+        st(w, hi, tmp)
+    }
+    NONE
+}
+
+// @meth T_DEQUE.rotate
+pub fn deque_rotate_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "deque.rotate")?
+    check_args(w, mut t, args, "deque.rotate", 0, 1)?
+    let n: i64 = 1
+    if args.n == 1 { n = seq_arg_ssize(w, mut t, arg(w, args, 0))? }
+    dq_rotate(w, slf.bits, n)
+    NONE
+}
+
+/// State dict for `deque.__reduce__`, matching `_PyObject_GetState`.
+fn dq_getstate(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let f = lookup_attr_id(w, mut t, slf, SD_GETSTATE)?
+    if f.bits != 0 {
+        defer decref(w, mut t, f)
+        return call0(w, mut t, f)?
+    }
+    let slot = dict_slot(w, slf)
+    if slot != 0 {
+        let d = ld(w, slot)
+        if d != 0 && dict_len(w, d) > 0 { return dict_copy(w, mut t, d) }
+    }
+    NONE
+}
+
+// @meth0 T_DEQUE.__reduce__
+pub fn deque_reduce_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let state = dq_getstate(w, mut t, slf)?
+    defer decref(w, mut t, state)
+    let it = obj_iter(w, mut t, slf)?
+    defer decref(w, mut t, it)
+    let maxlen = ldi(w, slf.bits + DQ_MAXLEN)
+    let rargs = if maxlen < 0 {
+        tuple_empty(w)
+    } else {
+        let ml = int_from_i64(w, mut t, maxlen)
+        defer decref(w, mut t, ml)
+        tuple2(w, mut t, tuple_empty(w), ml)
+    }
+    defer decref(w, mut t, rargs)
+    let res = tuple_alloc(w, mut t, 4)
+    tuple_put(w, res, 0, newref(w, t, ptr(type_of(w, slf))))
+    tuple_put(w, res, 1, newref(w, t, rargs))
+    tuple_put(w, res, 2, newref(w, t, state))
+    tuple_put(w, res, 3, newref(w, t, it))
+    ptr(res)
+}
+
+// @meth0 T_DEQUE.__sizeof__
+pub fn deque_sizeof_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let words = block_capacity(w, slf.bits) + ld(w, slf.bits + DQ_CAP)
+    int_from_u64(w, mut t, words * 8)
+}
+
+// @meth1 T_DEQUE.__class_getitem__ class
+pub fn deque_class_getitem(w: World, mut t: Thread, cls: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    type_subscript(w, mut t, cls, key)?
+}
+
+// ---- deque iterators ---------------------------------------------------
+
+fn dq_iter_alloc(w: World, mut t: Thread, tp: u64, dq: Val, index: i64) -> Val
+    needs { Sys } {
+    let a = type_alloc(w, mut t, tp, 0)
+    stv(w, a + DQI_DEQUE, newref(w, t, dq))
+    sti(w, a + DQI_INDEX, index)
+    st(w, a + DQI_STATE, ld(w, dq.bits + DQ_STATE))
+    st(w, a + DQI_COUNTER, dq_len(w, dq.bits))
+    ptr(a)
+}
+
+// @slot T_DEQUE.tp_iter
+pub fn deque_iter(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dq_iter_alloc(w, mut t, T_DEQUE_ITER, v, 0)
+}
+
+// @meth0 T_DEQUE.__reversed__
+pub fn deque_reversed(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let last = dq_len(w, slf.bits).to_i64() - 1
+    dq_iter_alloc(w, mut t, T_DEQUE_REVITER, slf, last)
+}
+
+// @slot T_DEQUE_ITER.tp_dealloc
+// @slot T_DEQUE_REVITER.tp_dealloc
+pub fn dequeiter_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + DQI_DEQUE)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_DEQUE_ITER.tp_traverse
+// @slot T_DEQUE_REVITER.tp_traverse
+pub fn dequeiter_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + DQI_DEQUE))
+}
+
+// @slot T_DEQUE_ITER.tp_clear
+// @slot T_DEQUE_REVITER.tp_clear
+pub fn dequeiter_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + DQI_DEQUE)
+}
+
+// @slot T_DEQUE_ITER.tp_iter
+// @slot T_DEQUE_REVITER.tp_iter
+pub fn dequeiter_self(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, it)
+}
+
+// @slot T_DEQUE_ITER.tp_iternext
+pub fn dequeiter_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = it.bits
+    let d = ld(w, a + DQI_DEQUE)
+    if d == 0 { return NULL }
+    if ld(w, d + DQ_STATE) != ld(w, a + DQI_STATE) {
+        st(w, a + DQI_COUNTER, 0)
+        fail runtime_error(w, mut t, "deque mutated during iteration")
+    }
+    let cnt = ld(w, a + DQI_COUNTER)
+    if cnt == 0 { return NULL }
+    let idx = ld(w, a + DQI_INDEX)
+    st(w, a + DQI_INDEX, idx + 1)
+    st(w, a + DQI_COUNTER, cnt - 1)
+    newref(w, t, dq_get(w, d, idx))
+}
+
+// @slot T_DEQUE_REVITER.tp_iternext
+pub fn dequereviter_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = it.bits
+    let d = ld(w, a + DQI_DEQUE)
+    if d == 0 { return NULL }
+    let cnt = ld(w, a + DQI_COUNTER)
+    if cnt == 0 { return NULL }
+    if ld(w, d + DQ_STATE) != ld(w, a + DQI_STATE) {
+        st(w, a + DQI_COUNTER, 0)
+        fail runtime_error(w, mut t, "deque mutated during iteration")
+    }
+    let idx = ldi(w, a + DQI_INDEX)
+    sti(w, a + DQI_INDEX, idx - 1)
+    st(w, a + DQI_COUNTER, cnt - 1)
+    newref(w, t, dq_get(w, d, idx.to_u64()))
+}
+
+fn dq_iter_new_common(w: World, mut t: Thread, tv: Val, args: Args, rev: bool)
+    -> Val needs { Sys } fails { PyErr } {
+    dq_parse_argc(w, mut t, args.n, "function", 1, 2)?
+    let dq = arg(w, args, 0)
+    if !is_instance_plain(w, dq, T_DEQUE) {
+        fail type_error2(w, mut t, "argument 1 must be collections.deque, ",
+            "not ${tname(w, dq)}")
+    }
+    let skip: i64 = 0
+    if args.n == 2 { skip = seq_arg_ssize(w, mut t, arg(w, args, 1))? }
+    let len = dq_len(w, dq.bits)
+    let start = if rev { len.to_i64() - 1 } else { 0 }
+    let it = dq_iter_alloc(w, mut t, tv.bits, dq, start)
+    if skip > 0 {
+        let adv = if skip.to_u64() > len { len } else { skip.to_u64() }
+        let idx = if rev { start - adv.to_i64() } else { adv.to_i64() }
+        sti(w, it.bits + DQI_INDEX, idx)
+        st(w, it.bits + DQI_COUNTER, len - adv)
+    }
+    it
+}
+
+// @slot T_DEQUE_ITER.tp_new
+pub fn dequeiter_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    dq_iter_new_common(w, mut t, tv, args, false)?
+}
+
+// @slot T_DEQUE_REVITER.tp_new
+pub fn dequereviter_tp_new(w: World, mut t: Thread, tv: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    dq_iter_new_common(w, mut t, tv, args, true)?
+}
+
+// @meth0 T_DEQUE_ITER.__length_hint__
+// @meth0 T_DEQUE_REVITER.__length_hint__
+pub fn dequeiter_length_hint(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_u64(w, mut t, ld(w, it.bits + DQI_COUNTER))
+}
+
+// @meth0 T_DEQUE_ITER.__reduce__
+// @meth0 T_DEQUE_REVITER.__reduce__
+pub fn dequeiter_reduce(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = it.bits
+    let d = ld(w, a + DQI_DEQUE)
+    let dq = if d == 0 { NONE } else { ptr(d) }
+    let pos = if d == 0 { 0 } else {
+        dq_len(w, d).to_i64() - ld(w, a + DQI_COUNTER).to_i64()
+    }
+    let idx = int_from_i64(w, mut t, pos)
+    defer decref(w, mut t, idx)
+    let rargs = tuple2(w, mut t, dq, idx)
+    defer decref(w, mut t, rargs)
+    tuple2(w, mut t, ptr(type_of(w, it)), rargs)
+}
