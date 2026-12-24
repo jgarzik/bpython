@@ -1,0 +1,417 @@
+/// `str.format` and `str.format_map`: literal text, replacement fields
+/// with attribute and index access, conversions and nested specs.
+///
+/// The specification is CPython's `Objects/stringlib/unicode_format.h`.
+/// Positions are code point indexes into the format str.
+namespace bpython
+
+/// Where replacement fields find their values.
+@derive(Copy)
+struct SfArgs {
+    /// The positional values of `str.format`, `n` words from `base`.
+    base: u64
+    n: u64
+    /// False for `format_map`, which has no positional values.
+    positional: bool
+    /// The keyword names of `str.format`, or NULL, and where their
+    /// values start.
+    kw: Val
+    kw_base: u64
+    /// The mapping of `format_map`, or NULL.
+    map: Val
+}
+
+const SF_NUMBERING_UNSET: u64 = 0
+const SF_NUMBERING_AUTO: u64 = 1
+const SF_NUMBERING_MANUAL: u64 = 2
+
+/// Whether fields are numbered automatically (`{}`) or by hand (`{0}`),
+/// and the next automatic number.
+struct SfNumbering {
+    state: u64
+    next: i64
+}
+
+/// A replacement field: the spans of its name and spec, its conversion
+/// character or 0, whether the spec holds fields of its own, and the
+/// position after the closing brace.
+@derive(Copy)
+struct SfField {
+    name_from: u64
+    name_to: u64
+    spec_from: u64
+    spec_to: u64
+    conversion: u32
+    nested: bool
+    after: u64
+}
+
+// ---- field names -------------------------------------------------------
+
+/// The span as a decimal number, or -1 when it is empty or is not all
+/// digits.
+fn sf_get_integer(w: World, mut t: Thread, s: u64, from: u64, to: u64) -> i64
+    needs { Sys } fails { PyErr } {
+    if from >= to { return -1 }
+    let (value, at) = fmt_get_integer(w, mut t, s, from, to)?
+    if at == to { value } else { -1 }
+}
+
+fn sf_keyword(w: World, mut t: Thread, a: SfArgs, s: u64, from: u64, to: u64)
+    -> Val needs { Sys } fails { PyErr } {
+    let key = str_slice(w, mut t, s, from, to)
+    defer decref(w, mut t, key)
+    if a.map.bits != 0 { return obj_getitem(w, mut t, a.map, key)? }
+    if a.kw.bits != 0 {
+        for j in 0..tuple_len(w, a.kw.bits) {
+            if str_eq(w, tuple_get(w, a.kw.bits, j).bits, key.bits) {
+                return newref(w, t, ldv(w, a.kw_base + j))
+            }
+        }
+    }
+    fail key_error(w, mut t, key)
+}
+
+fn sf_positional(w: World, mut t: Thread, a: SfArgs, index: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    if !a.positional {
+        fail value_error(w, mut t, "Format string contains positional fields")
+    }
+    if index.to_u64() >= a.n {
+        fail index_error(w, mut t,
+            "Replacement index $index out of range for positional args tuple")
+    }
+    newref(w, t, ldv(w, a.base + index.to_u64()))
+}
+
+/// Applies the numbering rules to a field whose first name part is
+/// empty or the number `index`, and returns the number to use.
+fn sf_number_field(w: World, mut t: Thread, mut numbering: SfNumbering,
+    empty: bool, index: i64) -> i64 needs { Sys } fails { PyErr } {
+    if numbering.state == SF_NUMBERING_UNSET {
+        numbering.state = if empty { SF_NUMBERING_AUTO } else {
+            SF_NUMBERING_MANUAL
+        }
+    }
+    if numbering.state == SF_NUMBERING_MANUAL && empty {
+        fail value_error2(w, mut t, "cannot switch from manual field ",
+            "specification to automatic field numbering")
+    }
+    if numbering.state == SF_NUMBERING_AUTO && !empty {
+        fail value_error2(w, mut t, "cannot switch from automatic field ",
+            "numbering to manual field specification")
+    }
+    if !empty { return index }
+    numbering.next += 1
+    numbering.next - 1
+}
+
+/// The value the first part of a field name selects, and the position
+/// after that part.
+fn sf_first(w: World, mut t: Thread, s: u64, from: u64, to: u64, a: SfArgs,
+    mut numbering: SfNumbering) -> (Val, u64)
+    needs { Sys } fails { PyErr } {
+    let i = from
+    while i < to {
+        let c = str_char(w, s, i)
+        if c == '[' || c == '.' { break }
+        i += 1
+    }
+    let index = sf_get_integer(w, mut t, s, from, i)?
+    let empty = i == from
+    if !empty && index == -1 {
+        return (sf_keyword(w, mut t, a, s, from, i)?, i)
+    }
+    let n = sf_number_field(w, mut t, mut numbering, empty, index)?
+    (sf_positional(w, mut t, a, n)?, i)
+}
+
+fn sf_is_sequence(w: World, v: Val) -> bool {
+    !has_flag(w, v, TPF_DICT) && ld(w, type_of(w, v) + SQ_ITEM) != 0
+}
+
+/// `obj[...]` for the name between brackets: an index when it is all
+/// digits, else a str key.
+fn sf_item(w: World, mut t: Thread, obj: Val, s: u64, from: u64, to: u64)
+    -> Val needs { Sys } fails { PyErr } {
+    let index = sf_get_integer(w, mut t, s, from, to)?
+    if from == to {
+        fail value_error(w, mut t, "Empty attribute in format string")
+    }
+    if index != -1 && sf_is_sequence(w, obj) {
+        let slot = ld(w, type_of(w, obj) + SQ_ITEM)
+        return call_ssizearg(w, mut t, slot, obj, index)?
+    }
+    let key = if index == -1 {
+        str_slice(w, mut t, s, from, to)
+    } else {
+        int_from_i64(w, mut t, index)
+    }
+    defer decref(w, mut t, key)
+    obj_getitem(w, mut t, obj, key)?
+}
+
+/// Applies the `.name` or `[key]` at `pos` to `obj`: the new value and
+/// the position after the part.
+fn sf_next(w: World, mut t: Thread, obj: Val, s: u64, pos: u64, to: u64)
+    -> (Val, u64) needs { Sys } fails { PyErr } {
+    let c = str_char(w, s, pos)
+    let from = pos + 1
+    let i = from
+    if c == '.' {
+        while i < to && str_char(w, s, i) != '.' && str_char(w, s, i) != '[' {
+            i += 1
+        }
+        if i == from {
+            fail value_error(w, mut t, "Empty attribute in format string")
+        }
+        let name = str_slice(w, mut t, s, from, i)
+        defer decref(w, mut t, name)
+        return (obj_getattr(w, mut t, obj, name)?, i)
+    }
+    if c != '[' {
+        fail value_error2(w, mut t, "Only '.' or '[' may follow ']' ",
+            "in format field specifier")
+    }
+    while i < to && str_char(w, s, i) != ']' { i += 1 }
+    if i == to {
+        fail value_error(w, mut t, "Missing ']' in format string")
+    }
+    (sf_item(w, mut t, obj, s, from, i)?, i + 1)
+}
+
+/// The object a field name selects, CPython's `get_field_object`.
+fn sf_field_object(w: World, mut t: Thread, s: u64, from: u64, to: u64,
+    a: SfArgs, mut numbering: SfNumbering) -> Val
+    needs { Sys } fails { PyErr } {
+    let (first, after) = sf_first(w, mut t, s, from, to, a, mut numbering)?
+    let obj = first
+    let pos = after
+    while pos < to {
+        let (next, then) = try { sf_next(w, mut t, obj, s, pos, to)? } catch {
+            PyErr { .. } => (NULL, pos)
+        }
+        decref(w, mut t, obj)
+        if next.bits == 0 { fail PyErr {} }
+        obj = next
+        pos = then
+    }
+    obj
+}
+
+// ---- parsing a field ---------------------------------------------------
+
+/// Reads a field's conversion and spec from just after the `!` or `:`
+/// that ended its name, as the second half of `parse_field` does.
+fn sf_parse_spec(w: World, mut t: Thread, s: u64, mut f: SfField, mark: u32,
+    start: u64, end: u64) needs { Sys } fails { PyErr } {
+    let pos = start
+    if mark == '!' {
+        if pos >= end {
+            fail value_error2(w, mut t, "end of string while looking for ",
+                "conversion specifier")
+        }
+        f.conversion = str_char(w, s, pos)
+        pos += 1
+        if pos < end {
+            let c = str_char(w, s, pos)
+            pos += 1
+            if c == '}' {
+                f.after = pos
+                return
+            }
+            if c != ':' {
+                fail value_error(w, mut t,
+                    "expected ':' after conversion specifier")
+            }
+        }
+    }
+    f.spec_from = pos
+    let depth: u64 = 1
+    while pos < end {
+        let c = str_char(w, s, pos)
+        pos += 1
+        if c == '{' {
+            f.nested = true
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 {
+                f.spec_to = pos - 1
+                f.after = pos
+                return
+            }
+        }
+    }
+    fail value_error(w, mut t, "unmatched '{' in format spec")
+}
+
+/// Parses the replacement field whose text starts at `start`, just
+/// after its opening brace. This is CPython's `parse_field`.
+fn sf_parse_field(w: World, mut t: Thread, s: u64, start: u64, end: u64)
+    -> SfField needs { Sys } fails { PyErr } {
+    let f = SfField {
+        name_from: start, name_to: start, spec_from: 0, spec_to: 0,
+        conversion: 0, nested: false, after: end
+    }
+    let pos = start
+    let c: u32 = 0
+    while pos < end {
+        c = str_char(w, s, pos)
+        pos += 1
+        if c == '{' {
+            fail value_error(w, mut t, "unexpected '{' in field name")
+        }
+        if c == '[' {
+            while pos < end && str_char(w, s, pos) != ']' { pos += 1 }
+            continue
+        }
+        if c == '}' || c == ':' || c == '!' { break }
+    }
+    if c == '!' || c == ':' {
+        f.name_to = pos - 1
+        sf_parse_spec(w, mut t, s, mut f, c, pos, end)?
+        return f
+    }
+    if c != '}' {
+        fail value_error(w, mut t, "expected '}' before end of string")
+    }
+    f.name_to = pos - 1
+    f.after = pos
+    f
+}
+
+// ---- rendering ---------------------------------------------------------
+
+fn sf_convert(w: World, mut t: Thread, obj: Val, conversion: u32) -> Val
+    needs { Sys } fails { PyErr } {
+    if conversion == 'r' { return obj_repr(w, mut t, obj)? }
+    if conversion == 's' { return obj_str(w, mut t, obj)? }
+    if conversion == 'a' { return obj_ascii(w, mut t, obj)? }
+    fail value_error(w, mut t,
+        "Unknown conversion specifier ${fmt_show_char(w, conversion, 127)}")
+}
+
+/// Appends `obj` formatted with the code points `from..to` of the str
+/// at `spec` as its format spec.
+fn sf_render(w: World, mut t: Thread, obj: Val, spec: u64, from: u64,
+    to: u64, mut out: Vec<u32>) needs { Sys } fails { PyErr } {
+    let text = fmt_builtin(w, mut t, obj, spec, from, to)?
+    if text.bits == 0 {
+        let spec_obj = str_slice(w, mut t, spec, from, to)
+        defer decref(w, mut t, spec_obj)
+        text = obj_format(w, mut t, obj, spec_obj)?
+    }
+    str_chars(w, text.bits, mut out)
+    decref(w, mut t, text)
+}
+
+/// Appends the value of one replacement field, as `output_markup` does.
+fn sf_output_field(w: World, mut t: Thread, s: u64, f: SfField, a: SfArgs,
+    depth: u64, mut numbering: SfNumbering, mut out: Vec<u32>)
+    needs { Sys } fails { PyErr } {
+    let obj = sf_field_object(w, mut t, s, f.name_from, f.name_to, a,
+        mut numbering)?
+    if f.conversion != 0 {
+        let converted = try { sf_convert(w, mut t, obj, f.conversion)? }
+            catch { PyErr { .. } => NULL }
+        decref(w, mut t, obj)
+        if converted.bits == 0 { fail PyErr {} }
+        obj = converted
+    }
+    defer decref(w, mut t, obj)
+    if !f.nested {
+        sf_render(w, mut t, obj, s, f.spec_from, f.spec_to, mut out)?
+        return
+    }
+    let spec = sf_build(w, mut t, s, f.spec_from, f.spec_to, a, depth - 1,
+        mut numbering)?
+    defer decref(w, mut t, spec)
+    sf_render(w, mut t, obj, spec.bits, 0, str_len(w, spec.bits), mut out)?
+}
+
+/// Appends the literal text that starts at `start` and returns the
+/// position after it and whether a replacement field starts there. A
+/// doubled brace is one literal brace. This is `MarkupIterator_next`
+/// up to the field.
+fn sf_literal(w: World, mut t: Thread, s: u64, start: u64, end: u64,
+    mut out: Vec<u32>) -> (u64, bool) needs { Sys } fails { PyErr } {
+    let pos = start
+    let c: u32 = 0
+    let brace = false
+    while pos < end {
+        c = str_char(w, s, pos)
+        pos += 1
+        if c == '{' || c == '}' {
+            brace = true
+            break
+        }
+    }
+    let at_end = pos >= end
+    let len = pos - start
+    if brace && c == '}' && (at_end || str_char(w, s, pos) != '}') {
+        fail value_error(w, mut t,
+            "Single '}' encountered in format string")
+    }
+    if brace && at_end {
+        fail value_error(w, mut t,
+            "Single '{' encountered in format string")
+    }
+    let field = false
+    if brace {
+        if str_char(w, s, pos) == c {
+            pos += 1
+        } else {
+            len -= 1
+            field = true
+        }
+    }
+    let stop = start + len
+    for i in start..stop { out.push(str_char(w, s, i)) }
+    (pos, field)
+}
+
+/// The code points `start..end` of the format str at `s` with every
+/// replacement field filled in, CPython's `build_string`. `depth` is
+/// how many more levels of fields may nest.
+fn sf_build(w: World, mut t: Thread, s: u64, start: u64, end: u64, a: SfArgs,
+    depth: u64, mut numbering: SfNumbering) -> Val
+    needs { Sys } fails { PyErr } {
+    if depth == 0 {
+        fail value_error(w, mut t, "Max string recursion exceeded")
+    }
+    let out: Vec<u32> = Vec.with_capacity(end - start)
+    let pos = start
+    while pos < end {
+        let (after, field) = sf_literal(w, mut t, s, pos, end, mut out)?
+        pos = after
+        if !field { continue }
+        let f = sf_parse_field(w, mut t, s, pos, end)?
+        pos = f.after
+        sf_output_field(w, mut t, s, f, a, depth, mut numbering, mut out)?
+    }
+    str_from_span(w, mut t, out, 0, out.len())
+}
+
+// @meth T_STR.format
+pub fn str_format(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = SfArgs {
+        base: args.base, n: args.n, positional: true, kw: args.kw,
+        kw_base: args.base + args.n, map: NULL
+    }
+    let numbering = SfNumbering { state: SF_NUMBERING_UNSET, next: 0 }
+    sf_build(w, mut t, slf.bits, 0, str_len(w, slf.bits), a, 2,
+        mut numbering)?
+}
+
+// @meth1 T_STR.format_map
+pub fn str_format_map(w: World, mut t: Thread, slf: Val, mapping: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = SfArgs {
+        base: 0, n: 0, positional: false, kw: NULL, kw_base: 0, map: mapping
+    }
+    let numbering = SfNumbering { state: SF_NUMBERING_UNSET, next: 0 }
+    sf_build(w, mut t, slf.bits, 0, str_len(w, slf.bits), a, 2,
+        mut numbering)?
+}

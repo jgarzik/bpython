@@ -1,0 +1,562 @@
+/// `str % args`, the printf-style formatting of CPython's
+/// `PyUnicode_Format` in `Objects/unicodeobject.c`.
+///
+/// The format is held as a vector of code units, so the parser of
+/// conversion specifiers (`pct_parse`) and the field writer
+/// (`pct_output`) do not care whether a unit is a code point or a byte;
+/// the text of numbers is ASCII either way.
+namespace bpython
+
+pub const PCT_LJUST: u64 = 1
+pub const PCT_SIGN: u64 = 2
+pub const PCT_BLANK: u64 = 4
+pub const PCT_ALT: u64 = 8
+pub const PCT_ZERO: u64 = 16
+
+/// The state of one `%` operation, CPython's `unicode_formatter_t`.
+pub struct PctCtx {
+    pub fmt: Vec<u32>
+    pub pos: u64
+    /// Units still to read; it runs to -1 once the format is used up.
+    pub cnt: i64
+    /// The right operand: a tuple of arguments, a single argument, or
+    /// the value a mapping key selected, which is then owned.
+    pub args: Val
+    pub owned: bool
+    /// The tuple's length and the next index, or -1 and -2 for a single
+    /// argument not yet used.
+    pub arglen: i64
+    pub argidx: i64
+    /// The right operand when it is a mapping, else NULL.
+    pub dict: Val
+}
+
+/// One conversion specifier, CPython's `unicode_format_arg_t`. `width`
+/// and `prec` are -1 when absent; `sign` is set for a numeric
+/// conversion, whose text may start with a sign.
+pub struct PctArg {
+    pub ch: u32
+    pub flags: u64
+    pub width: i64
+    pub prec: i64
+    pub sign: bool
+}
+
+/// The unit at the cursor, or 0 past the end.
+@inline
+fn pct_peek(c: PctCtx) -> u32 {
+    if c.pos < c.fmt.len() { c.fmt[c.pos] } else { 0 }
+}
+
+/// Reads the next unit into `arg.ch`; false when the format is used up.
+fn pct_advance(mut c: PctCtx, mut arg: PctArg) -> bool {
+    c.cnt -= 1
+    if c.cnt < 0 { return false }
+    arg.ch = pct_peek(c)
+    c.pos += 1
+    true
+}
+
+/// The next argument, borrowed.
+fn pct_next_arg(w: World, mut t: Thread, mut c: PctCtx) -> Val
+    needs { Sys } fails { PyErr } {
+    if c.argidx >= c.arglen {
+        fail type_error(w, mut t, "not enough arguments for format string")
+    }
+    let i = c.argidx
+    c.argidx += 1
+    if c.arglen < 0 { return c.args }
+    tuple_get(w, c.args.bits, i.to_u64())
+}
+
+// ---- parsing a conversion specifier ------------------------------------
+
+/// The key object for the units `from..to` of a `%(key)` specifier.
+fn pct_key(w: World, mut t: Thread, c: PctCtx, from: u64, to: u64) -> Val
+    needs { Sys } {
+    str_from_span(w, mut t, c.fmt, from, to)
+}
+
+/// Reads `(key)` and makes the mapping's value for it the argument.
+fn pct_parse_key(w: World, mut t: Thread, mut c: PctCtx, mut arg: PctArg)
+    needs { Sys } fails { PyErr } {
+    if c.dict.bits == 0 {
+        fail type_error(w, mut t, "format requires a mapping")
+    }
+    c.pos += 1
+    c.cnt -= 1
+    let start = c.pos
+    let open: u64 = 1
+    while open > 0 {
+        c.cnt -= 1
+        if c.cnt < 0 { break }
+        arg.ch = pct_peek(c)
+        if arg.ch == ')' {
+            open -= 1
+        } else if arg.ch == '(' {
+            open += 1
+        }
+        c.pos += 1
+    }
+    if c.cnt < 0 || open > 0 {
+        fail value_error(w, mut t, "incomplete format key")
+    }
+    let key = pct_key(w, mut t, c, start, c.pos - 1)
+    defer decref(w, mut t, key)
+    if c.owned {
+        c.owned = false
+        decref(w, mut t, c.args)
+    }
+    c.args = obj_getitem(w, mut t, c.dict, key)?
+    c.owned = true
+    c.arglen = -1
+    c.argidx = -2
+}
+
+fn pct_flag(ch: u32) -> u64 {
+    if ch == '-' {
+        PCT_LJUST
+    } else if ch == '+' {
+        PCT_SIGN
+    } else if ch == ' ' {
+        PCT_BLANK
+    } else if ch == '#' {
+        PCT_ALT
+    } else if ch == '0' {
+        PCT_ZERO
+    } else {
+        0
+    }
+}
+
+fn pct_is_digit(ch: u32) -> bool { ch >= '0' && ch <= '9' }
+
+/// A `*` width or precision: the next argument, which must be an int
+/// no larger than `most`.
+fn pct_star(w: World, mut t: Thread, mut c: PctCtx, most: i64, ctype: str)
+    -> i64 needs { Sys } fails { PyErr } {
+    let v = pct_next_arg(w, mut t, mut c)?
+    if !is_int(w, v) { fail type_error(w, mut t, "* wants int") }
+    let (x, fits) = int_as_i64(w, v)
+    if !fits || x > most || x < -most - 1 {
+        fail overflow_error(w, mut t,
+            "Python int too large to convert to C $ctype")
+    }
+    x
+}
+
+/// Reads a run of digits that starts with `arg.ch`, leaving the unit
+/// after them in `arg.ch`.
+fn pct_number(w: World, mut t: Thread, mut c: PctCtx, mut arg: PctArg,
+    most: i64, what: str) -> i64 needs { Sys } fails { PyErr } {
+    let n = (arg.ch - '0').to_i64()
+    while pct_advance(mut c, mut arg) {
+        if !pct_is_digit(arg.ch) { break }
+        let d = (arg.ch - '0').to_i64()
+        if n > (most - d) / 10 {
+            fail value_error(w, mut t, "$what too big")
+        }
+        n = n * 10 + d
+    }
+    n
+}
+
+fn pct_parse_width(w: World, mut t: Thread, mut c: PctCtx, mut arg: PctArg)
+    needs { Sys } fails { PyErr } {
+    if arg.ch == '*' {
+        let x = pct_star(w, mut t, mut c, std.i64.MAX, "ssize_t")?
+        arg.width = x
+        if x < 0 {
+            arg.flags |= PCT_LJUST
+            // C negates the most negative width to itself, and a
+            // negative width then pads nothing.
+            arg.width = if x == std.i64.MIN { x } else { -x }
+        }
+        let _ = pct_advance(mut c, mut arg)
+    } else if pct_is_digit(arg.ch) {
+        arg.width = pct_number(w, mut t, mut c, mut arg, std.i64.MAX,
+            "width")?
+    }
+}
+
+fn pct_parse_precision(w: World, mut t: Thread, mut c: PctCtx,
+    mut arg: PctArg) needs { Sys } fails { PyErr } {
+    if arg.ch != '.' { return }
+    arg.prec = 0
+    let _ = pct_advance(mut c, mut arg)
+    if arg.ch == '*' {
+        let x = pct_star(w, mut t, mut c, FMT_INT_MAX, "int")?
+        arg.prec = if x < 0 { 0 } else { x }
+        let _ = pct_advance(mut c, mut arg)
+    } else if pct_is_digit(arg.ch) {
+        arg.prec = pct_number(w, mut t, mut c, mut arg, FMT_INT_MAX,
+            "precision")?
+    }
+}
+
+/// Parses the mapping key, flags, width, precision and length modifier
+/// of a conversion specifier and leaves the conversion character in
+/// `arg.ch`. This is CPython's `unicode_format_arg_parse`.
+pub fn pct_parse(w: World, mut t: Thread, mut c: PctCtx, mut arg: PctArg)
+    needs { Sys } fails { PyErr } {
+    if arg.ch == '(' { pct_parse_key(w, mut t, mut c, mut arg)? }
+    while pct_advance(mut c, mut arg) {
+        let flag = pct_flag(arg.ch)
+        if flag == 0 { break }
+        arg.flags |= flag
+    }
+    pct_parse_width(w, mut t, mut c, mut arg)?
+    pct_parse_precision(w, mut t, mut c, mut arg)?
+    if c.cnt >= 0 && (arg.ch == 'h' || arg.ch == 'l' || arg.ch == 'L') {
+        let _ = pct_advance(mut c, mut arg)
+    }
+    if c.cnt < 0 { fail value_error(w, mut t, "incomplete format") }
+}
+
+// ---- converting an argument to text ------------------------------------
+
+/// The text of an int for the conversions `d i u o x X`, as
+/// `_PyUnicode_FormatLong` gives it: a sign, the `0o` or `0x` prefix of
+/// the alternate form, then at least `prec` digits.
+pub fn pct_long_text(w: World, mut t: Thread, v: Val, alt: bool, prec: i64,
+    ch: u32) -> str needs { Sys } fails { PyErr } {
+    if prec > FMT_INT_MAX - 3 {
+        fail overflow_error(w, mut t, "precision too large")
+    }
+    let radix: u64 = if ch == 'o' { 8 } else if ch == 'x' || ch == 'X' {
+        16
+    } else {
+        10
+    }
+    let text = if radix == 10 { int_to_decimal(w, mut t, v)? } else {
+        int_to_text(w, v, radix)
+    }
+    if radix == 10 && prec <= 0 { return text }
+
+    let b: [u8] = text
+    let from: u64 = if b[0] == '-' { 1 } else { 0 }
+    let digits = b.len() - from
+    let zeros = if prec > 0 && prec.to_u64() > digits {
+        prec.to_u64() - digits
+    } else {
+        0
+    }
+    str_check_room(w, mut t, zeros + b.len(), 0x7F)?
+    let out = std.bytes.Bytes.with_capacity(zeros + b.len() + 2)
+    if from == 1 { out.push_byte('-') }
+    if alt && radix != 10 {
+        out.push_byte('0')
+        out.push_byte(ch.to_u8())
+    }
+    for _ in 0..zeros { out.push_byte('0') }
+    for i in from..b.len() {
+        let d = b[i]
+        out.push_byte(if ch == 'X' && d >= 'a' { d - 32 } else { d })
+    }
+    out.to_str() ?? ""
+}
+
+/// CPython's `PyNumber_Check`.
+fn pct_is_number(w: World, v: Val) -> bool {
+    if is_int(w, v) || is_float(w, v) { return true }
+    let tp = type_of(w, v)
+    ld(w, tp + NB_INDEX) != 0 || ld(w, tp + NB_INT) != 0
+        || ld(w, tp + NB_FLOAT) != 0 || type_is_subtype(w, tp, T_COMPLEX)
+}
+
+fn pct_char_text(ch: u32) -> str {
+    let one: Vec<u8> = [ch.to_u8()]
+    one.to_str() ?? "?"
+}
+
+fn pct_not_integer(w: World, mut t: Thread, ch: u32, v: Val) -> PyErr
+    needs { Sys } {
+    let c = pct_char_text(ch)
+    if ch == 'o' || ch == 'x' || ch == 'X' {
+        return type_error2(w, mut t, "%$c format: an integer is required, ",
+            "not ${tname(w, v)}")
+    }
+    type_error2(w, mut t, "%$c format: a real number is required, ",
+        "not ${tname(w, v)}")
+}
+
+/// The int to print for an integer conversion: the argument itself,
+/// or what `__index__` gives for `o x X` and `int()` for the others.
+/// NULL when the argument has no such value.
+fn pct_as_int(w: World, mut t: Thread, v: Val, ch: u32) -> Val
+    needs { Sys } fails { PyErr } {
+    if !pct_is_number(w, v) { return NULL }
+    if is_int(w, v) { return newref(w, t, v) }
+    let strict = ch == 'o' || ch == 'x' || ch == 'X'
+    let r = try {
+        if strict { number_index(w, mut t, v)? } else {
+            int_from_obj(w, mut t, v)?
+        }
+    } catch {
+        PyErr { .. } => {
+            if !err_is(w, t, T_TYPE_ERROR) { fail PyErr {} }
+            err_clear(w, mut t)
+            NULL
+        }
+    }
+    r
+}
+
+/// The text of an integer conversion, CPython's `mainformatlong`.
+pub fn pct_int_text(w: World, mut t: Thread, v: Val, arg: PctArg) -> str
+    needs { Sys } fails { PyErr } {
+    let i = pct_as_int(w, mut t, v, arg.ch)?
+    if i.bits == 0 { fail pct_not_integer(w, mut t, arg.ch, v) }
+    defer decref(w, mut t, i)
+    pct_long_text(w, mut t, i, (arg.flags & PCT_ALT) != 0, arg.prec, arg.ch)?
+}
+
+/// The text of a float conversion, CPython's `formatfloat`.
+pub fn pct_float_text(w: World, mut t: Thread, v: Val, arg: PctArg) -> str
+    needs { Sys } fails { PyErr } {
+    let x = as_f64(w, mut t, v)?
+    let prec = if arg.prec < 0 { 6 } else { arg.prec }
+    let alt = (arg.flags & PCT_ALT) != 0
+    fmt_precision_room(w, mut t, x, arg.ch, prec, alt)?
+    let flags: u64 = if alt { FMT_ALT } else { 0 }
+    float_to_text(x, arg.ch.to_u8(), prec, flags)
+}
+
+fn pct_bad_char(w: World, mut t: Thread) -> PyErr needs { Sys } {
+    type_error(w, mut t, "%c requires int or char")
+}
+
+/// The code point `%c` writes: a str of one character, or the value of
+/// an int in range. This is CPython's `formatchar`.
+pub fn pct_char(w: World, mut t: Thread, v: Val) -> u32
+    needs { Sys } fails { PyErr } {
+    if is_str(w, v) {
+        if str_len(w, v.bits) != 1 { fail pct_bad_char(w, mut t) }
+        return str_char(w, v.bits, 0)
+    }
+    let i = try { number_index(w, mut t, v)? } catch {
+        PyErr { .. } => {
+            if !err_is(w, t, T_TYPE_ERROR) { fail PyErr {} }
+            err_clear(w, mut t)
+            fail pct_bad_char(w, mut t)
+        }
+    }
+    defer decref(w, mut t, i)
+    let (x, fits) = int_as_i64(w, i)
+    if !fits || x < 0 || x > 0x10_FFFF {
+        fail overflow_error(w, mut t, "%c arg not in range(0x110000)")
+    }
+    x.to_u32()
+}
+
+fn pct_push_text(mut piece: Vec<u32>, text: str) {
+    let b: [u8] = text
+    for c in b { piece.push(c.to_u32()) }
+}
+
+fn pct_unsupported(w: World, mut t: Thread, c: PctCtx, ch: u32) -> PyErr
+    needs { Sys } {
+    let shown = if ch >= 31 && ch <= 126 { pct_char_text(ch) } else { "?" }
+    let hex = int_to_text(w, imm(ch.to_i64()), 16)
+    value_error2(w, mut t, "unsupported format character '$shown' ",
+        "(0x$hex) at index ${c.pos - 1}")
+}
+
+/// Appends to `piece` the text of the next argument under the
+/// conversion `arg.ch`, as `unicode_format_arg_format` produces it.
+fn pct_convert(w: World, mut t: Thread, mut c: PctCtx, mut arg: PctArg,
+    mut piece: Vec<u32>) needs { Sys } fails { PyErr } {
+    let v = pct_next_arg(w, mut t, mut c)?
+    let ch = arg.ch
+    if ch == 's' || ch == 'r' || ch == 'a' {
+        let s = if ch == 's' {
+            obj_str(w, mut t, v)?
+        } else if ch == 'r' {
+            obj_repr(w, mut t, v)?
+        } else {
+            obj_ascii(w, mut t, v)?
+        }
+        str_chars(w, s.bits, mut piece)
+        decref(w, mut t, s)
+    } else if ch == 'i' || ch == 'd' || ch == 'u' || ch == 'o' || ch == 'x'
+        || ch == 'X' {
+        pct_push_text(mut piece, pct_int_text(w, mut t, v, arg)?)
+        arg.sign = true
+    } else if ch == 'e' || ch == 'E' || ch == 'f' || ch == 'F' || ch == 'g'
+        || ch == 'G' {
+        pct_push_text(mut piece, pct_float_text(w, mut t, v, arg)?)
+        arg.sign = true
+    } else if ch == 'c' {
+        piece.push(pct_char(w, mut t, v)?)
+    } else {
+        fail pct_unsupported(w, mut t, c, ch)
+    }
+}
+
+// ---- writing a field ---------------------------------------------------
+
+fn pct_fill(mut out: Vec<u32>, n: i64, fill: u32) {
+    for _ in 0..n.to_u64() { out.push(fill) }
+}
+
+fn pct_has_prefix(arg: PctArg) -> bool {
+    (arg.flags & PCT_ALT) != 0
+        && (arg.ch == 'x' || arg.ch == 'X' || arg.ch == 'o')
+}
+
+/// Appends the text of a conversion padded to its field: the sign and
+/// the `0x` prefix go before zero padding and after space padding. This
+/// is CPython's `unicode_format_arg_output`.
+pub fn pct_output(w: World, mut t: Thread, mut arg: PctArg, piece: [u32],
+    mut out: Vec<u32>) needs { Sys } fails { PyErr } {
+    let len = piece.len().to_i64()
+    let signed = (arg.flags & (PCT_SIGN | PCT_BLANK)) != 0
+    if (arg.width == -1 || arg.width <= len)
+        && (arg.prec == -1 || arg.prec >= len) && !signed {
+        for c in piece { out.push(c) }
+        return
+    }
+    let fill: u32 = if arg.sign && (arg.flags & PCT_ZERO) != 0 { '0' } else {
+        ' '
+    }
+    if (arg.ch == 's' || arg.ch == 'r' || arg.ch == 'a') && arg.prec >= 0
+        && len > arg.prec {
+        len = arg.prec
+    }
+    let at: u64 = 0
+    let sign: u32 = 0
+    if arg.sign {
+        if piece[0] == '-' || piece[0] == '+' {
+            sign = piece[0]
+            len -= 1
+            at = 1
+        } else if (arg.flags & PCT_SIGN) != 0 {
+            sign = '+'
+        } else if (arg.flags & PCT_BLANK) != 0 {
+            sign = ' '
+        } else {
+            arg.sign = false
+        }
+    }
+    let width = if arg.width < len { len } else { arg.width }
+    fmt_check_width(w, mut t, width)?
+
+    if arg.sign {
+        if fill != ' ' { out.push(sign) }
+        if width > len { width -= 1 }
+    }
+    let prefix = pct_has_prefix(arg)
+    if prefix {
+        if fill != ' ' {
+            out.push('0')
+            out.push(arg.ch)
+            at += 2
+        }
+        width = if width < 2 { 0 } else { width - 2 }
+        len -= 2
+    }
+    if width > len && (arg.flags & PCT_LJUST) == 0 {
+        pct_fill(mut out, width - len, fill)
+        width = len
+    }
+    if fill == ' ' {
+        if arg.sign { out.push(sign) }
+        if prefix {
+            out.push('0')
+            out.push(arg.ch)
+            at += 2
+        }
+    }
+    for i in 0..len.to_u64() { out.push(piece[at + i]) }
+    if width > len { pct_fill(mut out, width - len, ' ') }
+}
+
+// ---- the operation -----------------------------------------------------
+
+/// Formats one conversion specifier, which starts at the cursor just
+/// after its `%`. This is CPython's `unicode_format_arg`.
+fn pct_arg(w: World, mut t: Thread, mut c: PctCtx, mut out: Vec<u32>)
+    needs { Sys } fails { PyErr } {
+    let arg = PctArg {
+        ch: pct_peek(c), flags: 0, width: -1, prec: -1, sign: false
+    }
+    if arg.ch == '%' {
+        c.pos += 1
+        c.cnt -= 1
+        out.push('%')
+        return
+    }
+    pct_parse(w, mut t, mut c, mut arg)?
+    let piece: Vec<u32> = []
+    pct_convert(w, mut t, mut c, mut arg, mut piece)?
+    pct_output(w, mut t, mut arg, piece, mut out)?
+    if c.dict.bits != 0 && c.argidx < c.arglen {
+        fail type_error(w, mut t,
+            "not all arguments converted during string formatting")
+    }
+}
+
+/// Runs the whole format: literal text is copied and each conversion
+/// specifier formatted.
+fn pct_run(w: World, mut t: Thread, mut c: PctCtx, mut out: Vec<u32>)
+    needs { Sys } fails { PyErr } {
+    loop {
+        c.cnt -= 1
+        if c.cnt < 0 { break }
+        if pct_peek(c) == '%' {
+            c.pos += 1
+            pct_arg(w, mut t, mut c, mut out)?
+            continue
+        }
+        let from = c.pos
+        c.pos += 1
+        while c.cnt >= 0 && pct_peek(c) != '%' {
+            c.pos += 1
+            c.cnt -= 1
+        }
+        if c.cnt < 0 { c.pos -= 1 }
+        for i in from..c.pos { out.push(c.fmt[i]) }
+    }
+    if c.argidx < c.arglen && c.dict.bits == 0 {
+        fail type_error(w, mut t,
+            "not all arguments converted during string formatting")
+    }
+}
+
+/// A right operand that is a mapping: anything subscriptable by key
+/// except a tuple or a str.
+fn pct_is_mapping(w: World, args: Val) -> bool {
+    ld(w, type_of(w, args) + MP_SUBSCRIPT) != 0
+        && !has_flag(w, args, TPF_TUPLE) && !has_flag(w, args, TPF_STR)
+}
+
+/// `format % args` for a str `format`, CPython's `PyUnicode_Format`. A
+/// tuple supplies one argument per conversion; any other value is the
+/// single argument, and a mapping also serves `%(key)` lookups.
+pub fn str_percent(w: World, mut t: Thread, format: Val, args: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let n = str_len(w, format.bits)
+    let fmt: Vec<u32> = Vec.with_capacity(n)
+    str_chars(w, format.bits, mut fmt)
+    let tuple = has_flag(w, args, TPF_TUPLE)
+    let c = PctCtx {
+        fmt: move fmt, pos: 0, cnt: n.to_i64(), args, owned: false,
+        arglen: if tuple { tuple_len(w, args.bits).to_i64() } else { -1 },
+        argidx: if tuple { 0 } else { -2 },
+        dict: if pct_is_mapping(w, args) { args } else { NULL }
+    }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let ok = try { pct_run(w, mut t, mut c, mut out)?; true } catch {
+        PyErr { .. } => false
+    }
+    if c.owned { decref(w, mut t, c.args) }
+    if !ok { fail PyErr {} }
+    str_from_span(w, mut t, out, 0, out.len())
+}
+
+// @slot T_STR.nb_remainder
+pub fn str_mod(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, a) { return NOTIMPL }
+    str_percent(w, mut t, a, b)?
+}

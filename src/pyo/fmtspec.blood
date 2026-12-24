@@ -1,0 +1,591 @@
+/// The format-spec mini-language: parsing a spec, the padding and
+/// digit-grouping machinery the `__format__` methods share, formatting
+/// a str, and `format(value, spec)` itself.
+///
+/// The specification is CPython's `Python/formatter_unicode.c`. A spec
+/// is `[[fill]align][sign][z][#][0][width][grouping][.precision][type]`.
+namespace bpython
+
+/// `FmtSpec.sep` for `_` with a binary, octal or hex type, which groups
+/// digits in fours.
+pub const FMT_UNDER_FOUR: u32 = 1
+
+/// The largest precision CPython accepts, C's `INT_MAX`.
+pub const FMT_INT_MAX: i64 = 0x7FFF_FFFF
+
+/// A parsed format spec. `width` and `precision` are -1 when absent,
+/// `sign` is 0 when absent, `kind` is the presentation type or the
+/// default of the type being formatted, and `sep` is 0, `,`, `_` or
+/// `FMT_UNDER_FOUR`.
+@derive(Copy)
+pub struct FmtSpec {
+    pub fill: u32
+    pub align: u32
+    pub alt: bool
+    pub no_neg_0: bool
+    pub sign: u32
+    pub width: i64
+    pub sep: u32
+    pub precision: i64
+    pub kind: u32
+}
+
+// ---- messages ----------------------------------------------------------
+
+/// Appends the code points of Blood text.
+pub fn fmt_push_text(mut out: Vec<u32>, s: str) {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let (c, next) = utf8_next(b, i)
+        out.push(c)
+        i = next
+    }
+}
+
+/// Raises `tp` with a message made of `head`, the code points `from..to`
+/// of the str at `s`, and `tail`.
+pub fn fmt_raise_around(w: World, mut t: Thread, tp: u64, head: str, s: u64,
+    from: u64, to: u64, tail: str) -> PyErr needs { Sys } {
+    let cs: Vec<u32> = []
+    fmt_push_text(mut cs, head)
+    for i in from..to { cs.push(str_char(w, s, i)) }
+    fmt_push_text(mut cs, tail)
+    let msg = str_from_span(w, mut t, cs, 0, cs.len())
+    let e = raise_arg(w, mut t, tp, msg)
+    decref(w, mut t, msg)
+    e
+}
+
+/// A character as CPython's messages show it: itself when it is visible
+/// ASCII, else `\x` and its code in hex.
+pub fn fmt_show_char(w: World, c: u32, last: u32) -> str {
+    if c > 32 && c < last {
+        let one: Vec<u8> = [c.to_u8()]
+        return one.to_str() ?? "?"
+    }
+    "\\x${int_to_text(w, imm(c.to_i64()), 16)}"
+}
+
+/// The error for a presentation type the object's type does not have.
+pub fn fmt_unknown_kind(w: World, mut t: Thread, kind: u32, obj: Val)
+    -> PyErr needs { Sys } {
+    value_error2(w, mut t,
+        "Unknown format code '${fmt_show_char(w, kind, 128)}' ",
+        "for object of type '${tname(w, obj)}'")
+}
+
+fn fmt_both_separators(w: World, mut t: Thread) -> PyErr needs { Sys } {
+    value_error(w, mut t, "Cannot specify both ',' and '_'.")
+}
+
+// ---- parsing -----------------------------------------------------------
+
+fn fmt_is_align(c: u32) -> bool {
+    c == '<' || c == '>' || c == '=' || c == '^'
+}
+
+/// The code point at `pos`, or 0 at the end of the spec.
+@inline
+fn fmt_at(w: World, s: u64, pos: u64, end: u64) -> u32 {
+    if pos < end { str_char(w, s, pos) } else { 0 }
+}
+
+/// Reads decimal digits from `pos`, as `get_integer` does: their value
+/// and the position after them.
+pub fn fmt_get_integer(w: World, mut t: Thread, s: u64, pos: u64, end: u64)
+    -> (i64, u64) needs { Sys } fails { PyErr } {
+    let acc: i64 = 0
+    let at = pos
+    while at < end {
+        let d = uni_decimal(str_char(w, s, at))
+        if d < 0 { break }
+        if acc > (std.i64.MAX - d) / 10 {
+            fail value_error(w, mut t,
+                "Too many decimal digits in format string")
+        }
+        acc = acc * 10 + d
+        at += 1
+    }
+    (acc, at)
+}
+
+/// Reads `[[fill]align]` and returns the position after it and whether
+/// a fill character and an alignment were given.
+fn fmt_parse_align(w: World, mut f: FmtSpec, s: u64, pos: u64, end: u64)
+    -> (u64, bool, bool) {
+    if end - pos >= 2 && fmt_is_align(str_char(w, s, pos + 1)) {
+        f.align = str_char(w, s, pos + 1)
+        f.fill = str_char(w, s, pos)
+        return (pos + 2, true, true)
+    }
+    if end - pos >= 1 && fmt_is_align(str_char(w, s, pos)) {
+        f.align = str_char(w, s, pos)
+        return (pos + 1, false, true)
+    }
+    (pos, false, false)
+}
+
+/// Reads `[sign][z][#]` and returns the position after them.
+fn fmt_parse_flags(w: World, mut f: FmtSpec, s: u64, pos: u64, end: u64)
+    -> u64 {
+    let at = pos
+    let c = fmt_at(w, s, at, end)
+    if c == ' ' || c == '+' || c == '-' {
+        f.sign = c
+        at += 1
+    }
+    if fmt_at(w, s, at, end) == 'z' {
+        f.no_neg_0 = true
+        at += 1
+    }
+    if fmt_at(w, s, at, end) == '#' {
+        f.alt = true
+        at += 1
+    }
+    at
+}
+
+/// Reads the grouping option and returns the position after it.
+fn fmt_parse_grouping(w: World, mut t: Thread, mut f: FmtSpec, s: u64,
+    pos: u64, end: u64) -> u64 needs { Sys } fails { PyErr } {
+    let at = pos
+    if fmt_at(w, s, at, end) == ',' {
+        f.sep = ','
+        at += 1
+    }
+    if fmt_at(w, s, at, end) == '_' {
+        if f.sep != 0 { fail fmt_both_separators(w, mut t) }
+        f.sep = '_'
+        at += 1
+    }
+    if fmt_at(w, s, at, end) == ',' && f.sep == '_' {
+        fail fmt_both_separators(w, mut t)
+    }
+    at
+}
+
+/// Reads `[.precision]` and returns the position after it.
+fn fmt_parse_precision(w: World, mut t: Thread, mut f: FmtSpec, s: u64,
+    pos: u64, end: u64) -> u64 needs { Sys } fails { PyErr } {
+    if fmt_at(w, s, pos, end) != '.' { return pos }
+    let (precision, at) = fmt_get_integer(w, mut t, s, pos + 1, end)?
+    if at == pos + 1 {
+        fail value_error(w, mut t, "Format specifier missing precision")
+    }
+    f.precision = precision
+    at
+}
+
+fn fmt_is_float_kind(kind: u32) -> bool {
+    kind == 'e' || kind == 'E' || kind == 'f' || kind == 'F' || kind == 'g'
+        || kind == 'G' || kind == '%'
+}
+
+fn fmt_is_radix_kind(kind: u32) -> bool {
+    kind == 'b' || kind == 'o' || kind == 'x' || kind == 'X'
+}
+
+/// Checks that the presentation type allows the grouping option.
+fn fmt_check_grouping(w: World, mut t: Thread, mut f: FmtSpec)
+    needs { Sys } fails { PyErr } {
+    if f.sep == 0 { return }
+    if f.kind == 'd' || f.kind == 0 || fmt_is_float_kind(f.kind) { return }
+    if f.sep == '_' && fmt_is_radix_kind(f.kind) {
+        f.sep = FMT_UNDER_FOUR
+        return
+    }
+    let sep = fmt_show_char(w, f.sep, 128)
+    fail value_error(w, mut t,
+        "Cannot specify '$sep' with '${fmt_show_char(w, f.kind, 128)}'.")
+}
+
+/// Parses the code points `start..end` of the str at `s` as a format
+/// spec for `obj`, whose type's default presentation type is `kind` and
+/// default alignment `align`. This is CPython's
+/// `parse_internal_render_format_spec`.
+pub fn fmt_parse(w: World, mut t: Thread, obj: Val, s: u64, start: u64,
+    end: u64, kind: u32, align: u32) -> FmtSpec
+    needs { Sys } fails { PyErr } {
+    let f = FmtSpec {
+        fill: ' ', align, alt: false, no_neg_0: false, sign: 0, width: -1,
+        sep: 0, precision: -1, kind
+    }
+    let (after_align, fill_given, align_given) =
+        fmt_parse_align(w, mut f, s, start, end)
+    let pos = fmt_parse_flags(w, mut f, s, after_align, end)
+
+    if !fill_given && fmt_at(w, s, pos, end) == '0' {
+        f.fill = '0'
+        if !align_given && align == '>' { f.align = '=' }
+        pos += 1
+    }
+    let (width, after_width) = fmt_get_integer(w, mut t, s, pos, end)?
+    if after_width != pos { f.width = width }
+    pos = fmt_parse_grouping(w, mut t, mut f, s, after_width, end)?
+    pos = fmt_parse_precision(w, mut t, mut f, s, pos, end)?
+
+    if end - pos > 1 {
+        fail fmt_raise_around(w, mut t, T_VALUE_ERROR,
+            "Invalid format specifier '", s, start, end,
+            "' for object of type '${tname(w, obj)}'")
+    }
+    if end - pos == 1 { f.kind = str_char(w, s, pos) }
+    fmt_check_grouping(w, mut t, mut f)?
+    f
+}
+
+/// Checks the argument of a `__format__` method.
+pub fn fmt_spec_arg(w: World, mut t: Thread, spec: Val)
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, spec) {
+        fail bad_arg(w, mut t, "__format__", "argument", "str", spec)
+    }
+}
+
+// ---- padding -----------------------------------------------------------
+
+/// Stores the fill character at `n` positions of a str being built.
+/// Nothing is stored for no positions, where the str need not be wide
+/// enough for the fill.
+pub fn fmt_fill(w: World, a: u64, from: u64, n: u64, fill: u32) {
+    if n != 0 { str_fill(w, a, from, n, fill) }
+}
+
+/// The left and right padding that places `n` characters in a field of
+/// `width`, as `calc_padding` does.
+pub fn fmt_calc_padding(n: u64, width: i64, align: u32) -> (u64, u64) {
+    let total = if width >= 0 && width.to_u64() > n { width.to_u64() } else {
+        n
+    }
+    let left = if align == '>' {
+        total - n
+    } else if align == '^' {
+        (total - n) / 2
+    } else {
+        0
+    }
+    (left, total - n - left)
+}
+
+/// Fails with MemoryError when a field of `width` cannot fit in the
+/// heap. After it passes, sums of field parts cannot overflow.
+pub fn fmt_check_width(w: World, mut t: Thread, width: i64)
+    needs { Sys } fails { PyErr } {
+    if width > 0 { str_check_room(w, mut t, width.to_u64(), 0x7F)? }
+}
+
+// ---- numbers -----------------------------------------------------------
+
+/// How a number sits in its field, CPython's `NumberFieldWidths`: left
+/// padding, sign, prefix, padding after the sign, the grouped digits, a
+/// decimal point, the rest, right padding.
+@derive(Copy)
+pub struct FmtLayout {
+    pub lpad: u64
+    /// The sign character to write, or 0.
+    pub sign: u32
+    pub n_prefix: u64
+    pub spad: u64
+    /// Digits before the decimal point or exponent.
+    pub n_digits: u64
+    /// The least width of the grouped digits, filled with zeros.
+    pub min_width: i64
+    pub n_grouped: u64
+    pub decimal: bool
+    pub n_rest: u64
+    pub rpad: u64
+    /// Digits in a group, or 0 for no grouping, and the separator.
+    pub group: u64
+    pub sep: u32
+}
+
+pub fn FmtLayout.total(l: FmtLayout) -> u64 {
+    let sign: u64 = if l.sign != 0 { 1 } else { 0 }
+    let point: u64 = if l.decimal { 1 } else { 0 }
+    l.lpad + sign + l.n_prefix + l.spad + l.n_grouped + point + l.n_rest
+        + l.rpad
+}
+
+fn fmt_max3(a: i64, b: i64, c: i64) -> i64 {
+    let m = if a > b { a } else { b }
+    if m > c { m } else { c }
+}
+
+fn fmt_upper_digit(d: u8) -> u8 {
+    if d >= 'a' && d <= 'z' { d - 32 } else { d }
+}
+
+/// Groups `n` digits right to left, padding with zeros up to `min_width`
+/// characters: the loop of `_PyUnicode_InsertThousandsGrouping`. Returns
+/// the number of characters. When `a` is not 0 it also writes them into
+/// that str so that they end before position `end`; `digits` then holds
+/// the `n` digits.
+fn fmt_group(w: World, a: u64, end: u64, digits: [u8], n: u64,
+    min_width: i64, group: u64, sep: u32, upper: bool) -> u64 {
+    let remaining = n.to_i64()
+    let width = if min_width > 0 { min_width } else { 0 }
+    let count: u64 = 0
+    let at = end
+    let use_sep = false
+    loop {
+        let most = fmt_max3(remaining, width, 1)
+        let len = if group != 0 && group.to_i64() < most {
+            group.to_i64()
+        } else {
+            most
+        }
+        let chars = if remaining < len { remaining } else { len }
+        if chars < 0 { chars = 0 }
+        let zeros = if len > remaining { len - chars } else { 0 }
+        count += zeros.to_u64() + chars.to_u64()
+        if use_sep { count += 1 }
+
+        if a != 0 {
+            if use_sep {
+                at -= 1
+                str_put(w, a, at, sep)
+            }
+            for _ in 0..chars.to_u64() {
+                at -= 1
+                remaining -= 1
+                let d = digits[remaining.to_u64()]
+                let shown = if upper { fmt_upper_digit(d) } else { d }
+                str_put(w, a, at, shown.to_u32())
+            }
+            at -= zeros.to_u64()
+            str_fill(w, a, at, zeros.to_u64(), '0')
+        } else {
+            remaining -= chars
+        }
+        use_sep = true
+        width -= len
+        if group == 0 || (remaining <= 0 && width <= 0) { break }
+        width -= 1
+    }
+    count
+}
+
+fn fmt_group_size(sep: u32) -> u64 {
+    if sep == 0 { 0 } else if sep == FMT_UNDER_FOUR { 4 } else { 3 }
+}
+
+/// The layout of a number in the field `f` describes, as
+/// `calc_number_widths` computes it. The number is negative when `neg`,
+/// and has `n_prefix` prefix characters, `n_digits` digits to group, a
+/// decimal point when `decimal`, and `n_rest` characters after that.
+pub fn fmt_layout(w: World, f: FmtSpec, neg: bool, n_prefix: u64,
+    n_digits: u64, decimal: bool, n_rest: u64) -> FmtLayout {
+    let l = FmtLayout {
+        lpad: 0, sign: 0, n_prefix, spad: 0, n_digits, min_width: 0,
+        n_grouped: 0, decimal, n_rest, rpad: 0,
+        group: fmt_group_size(f.sep),
+        sep: if f.sep == ',' { ',' } else { '_' }
+    }
+    if f.sign == '+' {
+        l.sign = if neg { '-' } else { '+' }
+    } else if f.sign == ' ' {
+        l.sign = if neg { '-' } else { ' ' }
+    } else if neg {
+        l.sign = '-'
+    }
+    let plain = l.total().to_i64()
+    if f.fill == '0' && f.align == '=' { l.min_width = f.width - plain }
+    if n_digits != 0 {
+        let none: Vec<u8> = []
+        l.n_grouped = fmt_group(w, 0, 0, none, n_digits, l.min_width,
+            l.group, l.sep, false)
+    }
+
+    let padding = f.width - (plain + l.n_grouped.to_i64())
+    if padding <= 0 { return l }
+    let n = padding.to_u64()
+    if f.align == '<' {
+        l.rpad = n
+    } else if f.align == '^' {
+        l.lpad = n / 2
+        l.rpad = n - l.lpad
+    } else if f.align == '=' {
+        l.spad = n
+    } else {
+        l.lpad = n
+    }
+    l
+}
+
+/// The widest code point a laid-out number holds besides ASCII.
+pub fn fmt_layout_max(l: FmtLayout, fill: u32, rest: [u32]) -> u32 {
+    let max: u32 = 0
+    if l.lpad + l.spad + l.rpad != 0 { max = fill }
+    for c in rest { max |= c }
+    max
+}
+
+/// Writes a laid-out number into the str at `a` from position `at`, as
+/// `fill_number` does, and returns the position after it. `digits` are
+/// the digits to group and `rest` what follows the decimal point.
+pub fn fmt_write_number(w: World, a: u64, at: u64, l: FmtLayout, fill: u32,
+    prefix: [u8], digits: [u8], rest: [u32], upper: bool) -> u64 {
+    let pos = at
+    fmt_fill(w, a, pos, l.lpad, fill)
+    pos += l.lpad
+    if l.sign != 0 {
+        str_put(w, a, pos, l.sign)
+        pos += 1
+    }
+    for i in 0..l.n_prefix {
+        let c = if upper { fmt_upper_digit(prefix[i]) } else { prefix[i] }
+        str_put(w, a, pos + i, c.to_u32())
+    }
+    pos += l.n_prefix
+    fmt_fill(w, a, pos, l.spad, fill)
+    pos += l.spad
+
+    if l.n_digits != 0 {
+        pos += l.n_grouped
+        fmt_group(w, a, pos, digits, l.n_digits, l.min_width, l.group,
+            l.sep, upper)
+    }
+    if l.decimal {
+        str_put(w, a, pos, '.')
+        pos += 1
+    }
+    for i in 0..l.n_rest { str_put(w, a, pos + i, rest[i]) }
+    pos += l.n_rest
+    fmt_fill(w, a, pos, l.rpad, fill)
+    pos + l.rpad
+}
+
+/// A number formatted for the field `f` describes; the parts are as for
+/// `fmt_layout` and `fmt_write_number`.
+pub fn fmt_number(w: World, mut t: Thread, f: FmtSpec, neg: bool,
+    prefix: [u8], digits: [u8], decimal: bool, rest: [u32], upper: bool)
+    -> Val needs { Sys } fails { PyErr } {
+    fmt_check_width(w, mut t, f.width)?
+    let l = fmt_layout(w, f, neg, prefix.len(), digits.len(), decimal,
+        rest.len())
+    let max = fmt_layout_max(l, f.fill, rest)
+    let total = l.total()
+    str_check_room(w, mut t, total, max)?
+    let a = str_alloc(w, mut t, total, max)
+    fmt_write_number(w, a, 0, l, f.fill, prefix, digits, rest, upper)
+    ptr(a)
+}
+
+// ---- str ---------------------------------------------------------------
+
+/// `left` copies of `fill`, the first `n` code points of the str at `a`,
+/// then `right` copies of `fill`.
+pub fn fmt_pad_str(w: World, mut t: Thread, a: u64, n: u64, left: u64,
+    right: u64, fill: u32) -> Val needs { Sys } fails { PyErr } {
+    let total = left + n + right
+    if total == 0 { return str_empty(w) }
+    let max = str_span_max(w, a, 0, n)
+    if left + right != 0 { max |= fill }
+    str_check_room(w, mut t, total, max)?
+    let r = str_alloc(w, mut t, total, max)
+    fmt_fill(w, r, 0, left, fill)
+    str_copy(w, r, left, a, 0, n)
+    fmt_fill(w, r, left + n, right, fill)
+    ptr(r)
+}
+
+/// Formats a str for a parsed spec, as `format_string_internal` does.
+fn fmt_str_spec(w: World, mut t: Thread, v: Val, f: FmtSpec) -> Val
+    needs { Sys } fails { PyErr } {
+    if f.sign == ' ' {
+        fail value_error(w, mut t,
+            "Space not allowed in string format specifier")
+    }
+    if f.sign != 0 {
+        fail value_error(w, mut t,
+            "Sign not allowed in string format specifier")
+    }
+    if f.no_neg_0 {
+        fail value_error2(w, mut t, "Negative zero coercion (z) not allowed ",
+            "in string format specifier")
+    }
+    if f.alt {
+        fail value_error2(w, mut t, "Alternate form (#) not allowed in ",
+            "string format specifier")
+    }
+    if f.align == '=' {
+        fail value_error2(w, mut t, "'=' alignment not allowed ",
+            "in string format specifier")
+    }
+
+    let len = str_len(w, v.bits)
+    let n = if f.precision >= 0 && f.precision.to_u64() < len {
+        f.precision.to_u64()
+    } else {
+        len
+    }
+    if n == len && (f.width < 0 || f.width.to_u64() <= len) {
+        return str_exact(w, mut t, v)
+    }
+    fmt_check_width(w, mut t, f.width)?
+    let (left, right) = fmt_calc_padding(n, f.width, f.align)
+    fmt_pad_str(w, mut t, v.bits, n, left, right, f.fill)?
+}
+
+/// `str.__format__` with the code points `start..end` of the str at
+/// `s` as the spec.
+pub fn fmt_str(w: World, mut t: Thread, v: Val, s: u64, start: u64, end: u64)
+    -> Val needs { Sys } fails { PyErr } {
+    if start == end { return obj_str(w, mut t, v)? }
+    let f = fmt_parse(w, mut t, v, s, start, end, 's', '<')?
+    if f.kind != 's' { fail fmt_unknown_kind(w, mut t, f.kind, v) }
+    fmt_str_spec(w, mut t, v, f)?
+}
+
+// @meth1 T_STR.__format__
+pub fn str_format_spec(w: World, mut t: Thread, v: Val, spec: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    fmt_spec_arg(w, mut t, spec)?
+    fmt_str(w, mut t, v, spec.bits, 0, str_len(w, spec.bits))?
+}
+
+// ---- format() ----------------------------------------------------------
+
+/// Formats a value whose exact type has a built-in formatter, with the
+/// code points `start..end` of the str at `s` as the spec; NULL for any
+/// other value. Those types cannot be given another `__format__`, so
+/// skipping the method lookup changes nothing a program can see.
+pub fn fmt_builtin(w: World, mut t: Thread, v: Val, s: u64, start: u64,
+    end: u64) -> Val needs { Sys } fails { PyErr } {
+    if v.is_int() { return fmt_int(w, mut t, v, s, start, end)? }
+    if v.is_float() { return fmt_float(w, mut t, v, s, start, end)? }
+    let tp = obj_type(w, v.bits)
+    if tp == T_STR { return fmt_str(w, mut t, v, s, start, end)? }
+    if tp == T_INT { return fmt_int(w, mut t, v, s, start, end)? }
+    if tp == T_FLOAT { return fmt_float(w, mut t, v, s, start, end)? }
+    if tp == T_COMPLEX { return fmt_complex(w, mut t, v, s, start, end)? }
+    NULL
+}
+
+/// `format(v, spec)`, CPython's `PyObject_Format`: `spec` is a str, or
+/// NULL for the empty spec.
+pub fn obj_format(w: World, mut t: Thread, v: Val, spec: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if spec.bits != 0 && !is_str(w, spec) {
+        fail system_error(w, mut t,
+            "Format specifier must be a string, not ${tname(w, spec)}")
+    }
+    let s = if spec.bits == 0 { str_empty(w) } else { spec }
+    let direct = fmt_builtin(w, mut t, v, s.bits, 0, str_len(w, s.bits))?
+    if direct.bits != 0 { return direct }
+
+    let meth = lookup_special(w, mut t, v, SD_FORMAT)?
+    if meth.bits == 0 {
+        fail type_error(w, mut t,
+            "Type ${tname(w, v)} doesn't define __format__")
+    }
+    defer decref(w, mut t, meth)
+    let r = call1(w, mut t, meth, s)?
+    if !is_str(w, r) {
+        let got = tname(w, r)
+        decref(w, mut t, r)
+        fail type_error(w, mut t, "__format__ must return a str, not $got")
+    }
+    r
+}
