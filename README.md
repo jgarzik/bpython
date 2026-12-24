@@ -27,8 +27,9 @@ counting, and `str` core exist. It does not run Python programs yet. See
 Install the Blood toolchain (see the Blood README), then:
 
 ```sh
-blood build -o bpython     # build ./bpython
-./bpython                  # runs the current smoke test
+blood build -o bpython              # build ./bpython
+python3.12 -m py_compile script.py  # bpython runs CPython 3.12 bytecode
+./bpython script.py                 # finds __pycache__/script.cpython-312.pyc
 ```
 
 Regenerate the tables under `src/gen/` after adding a native function, a

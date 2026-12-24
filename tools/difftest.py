@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Differential tests: run each tests/test_*.py under CPython 3.12 and
+under bpython, and compare standard output and exit status.
+
+    python3.12 tools/difftest.py            # run all, enforce the floor
+    python3.12 tools/difftest.py NAME...    # run the named tests, verbose
+    python3.12 tools/difftest.py --update   # rewrite tests/passing.txt
+
+tests/passing.txt lists the tests that must pass. A listed test that
+fails is a regression and makes the run fail; an unlisted test that
+passes is reported so the list can be extended with --update.
+"""
+
+import argparse
+import concurrent.futures
+import difflib
+import os
+import py_compile
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TESTS = os.path.join(ROOT, "tests")
+BUILD = os.path.join(ROOT, "build", "difftest")
+FLOOR = os.path.join(TESTS, "passing.txt")
+TIMEOUT = 60
+
+
+def run(argv):
+    """Standard output and exit status of a command, or the reason it
+    could not finish."""
+    try:
+        p = subprocess.run(argv, cwd=TESTS, capture_output=True,
+                           timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return b"", "timeout", b""
+    return p.stdout, p.returncode, p.stderr
+
+
+def run_case(name, bpython):
+    """Returns (name, passed, report)."""
+    src = os.path.join(TESTS, name + ".py")
+    pyc = os.path.join(BUILD, name + ".pyc")
+    try:
+        py_compile.compile(src, cfile=pyc, dfile=name + ".py", doraise=True)
+    except py_compile.PyCompileError as e:
+        return name, False, f"does not compile: {e.msg.strip()}"
+    want_out, want_rc, _ = run([sys.executable, src])
+    got_out, got_rc, got_err = run([bpython, pyc])
+    if (want_out, want_rc) == (got_out, got_rc):
+        return name, True, ""
+    report = []
+    if want_rc != got_rc:
+        report.append(f"exit status: want {want_rc}, got {got_rc}")
+    diff = difflib.unified_diff(
+        want_out.decode("utf-8", "replace").splitlines(),
+        got_out.decode("utf-8", "replace").splitlines(),
+        "cpython", "bpython", lineterm="", n=1)
+    report.extend(list(diff)[:20])
+    tail = got_err.decode("utf-8", "replace").strip().splitlines()[-6:]
+    report.extend("stderr: " + line for line in tail)
+    return name, False, "\n".join(report)
+
+
+def all_cases():
+    return sorted(f[:-3] for f in os.listdir(TESTS)
+                  if f.startswith("test_") and f.endswith(".py"))
+
+
+def read_floor():
+    if not os.path.exists(FLOOR):
+        return set()
+    with open(FLOOR) as f:
+        return {line.strip() for line in f if line.strip()}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("names", nargs="*", help="tests to run (default: all)")
+    ap.add_argument("--bpython", default=os.path.join(ROOT, "bpython"))
+    ap.add_argument("--update", action="store_true",
+                    help="rewrite tests/passing.txt from this run")
+    ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count())
+    args = ap.parse_args()
+    if sys.version_info[:2] != (3, 12):
+        sys.exit("difftest: run with python3.12; bpython reads 3.12 bytecode")
+    if not os.path.exists(args.bpython):
+        sys.exit(f"difftest: {args.bpython} not found; build it first")
+
+    os.makedirs(BUILD, exist_ok=True)
+    names = [n.removesuffix(".py") for n in args.names] or all_cases()
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        results = list(pool.map(lambda n: run_case(n, args.bpython), names))
+
+    passed = {n for n, ok, _ in results if ok}
+    floor = read_floor()
+    regressions = sorted(n for n, ok, _ in results if not ok and n in floor)
+    gained = sorted(passed - floor)
+    for name, ok, report in results:
+        if not ok and (args.names or name in floor):
+            print(f"FAIL {name}\n{report}\n")
+    if args.update and not args.names:
+        with open(FLOOR, "w") as f:
+            f.writelines(n + "\n" for n in sorted(passed))
+        print(f"wrote {len(passed)} names to tests/passing.txt")
+    elif gained:
+        print("passing but not listed: " + " ".join(gained))
+    print(f"{len(passed)} of {len(results)} passed, "
+          f"{len(regressions)} regression(s)")
+    return 1 if regressions or (args.names and len(passed) != len(names)) \
+        else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
