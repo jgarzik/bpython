@@ -7,6 +7,7 @@ namespace bpython
 struct UpkIn {
     data: Vec<u8>,       // active buffer (in-memory payload or current frame)
     pos: u64,
+    frame_end: u64,      // active frame end offset (in-memory mode; 0 = none)
     is_mem: bool,        // true for loads(); false for file-backed load()
     read_fn: Val,
     readline_fn: Val,
@@ -16,6 +17,7 @@ fn upk_in_mem(move data: Vec<u8>) -> UpkIn {
     UpkIn {
         data: data,
         pos: 0,
+        frame_end: 0,
         is_mem: true,
         read_fn: NULL,
         readline_fn: NULL,
@@ -26,15 +28,21 @@ fn upk_in_file(read_fn: Val, readline_fn: Val) -> UpkIn {
     UpkIn {
         data: [],
         pos: 0,
+        frame_end: 0,
         is_mem: false,
         read_fn: read_fn,
         readline_fn: readline_fn,
     }
 }
 
+const UPK_MAX_SSIZE: u64 = 0x7fff_ffff_ffff_ffff
+
 fn upk_read_exact(w: World, mut t: Thread, mut inp: UpkIn, n: u64) -> Vec<u8>
     needs { Sys } fails { PyErr } {
     if n == 0 { return [] }
+    if n > UPK_MAX_SSIZE {
+        fail upk_err(w, mut t, "pickle data was truncated")
+    }
     let avail = inp.data.len() - inp.pos
     if inp.is_mem && avail < n {
         fail raise_msg(w, mut t, T_EOF_ERROR, "Ran out of input")
@@ -69,8 +77,10 @@ fn upk_read_exact(w: World, mut t: Thread, mut inp: UpkIn, n: u64) -> Vec<u8>
         if bs.len() == 0 {
             fail raise_msg(w, mut t, T_EOF_ERROR, "Ran out of input")
         }
+        if bs.len() > rem {
+            fail upk_err(w, mut t, "pickle data was truncated")
+        }
         for b in bs { out.push(b) }
-        if bs.len() >= rem { break }
         rem -= bs.len()
     }
     out
@@ -152,16 +162,33 @@ fn upk_readline(w: World, mut t: Thread, mut inp: UpkIn) -> Vec<u8>
         fail raise_msg(w, mut t, T_EOF_ERROR, "Ran out of input")
     }
     let n = bs.len()
-    let end = if bs[n - 1] == '\n' { n - 1 } else { n }
-    for i in 0..end { out.push(bs[i]) }
+    if bs[n - 1] != '\n' {
+        fail upk_err(w, mut t, "pickle data was truncated")
+    }
+    for i in 0..(n - 1) { out.push(bs[i]) }
     out
 }
 
 fn upk_load_frame(w: World, mut t: Thread, mut inp: UpkIn, flen: u64)
     needs { Sys } fails { PyErr } {
+    if flen > UPK_MAX_SSIZE {
+        fail upk_err(w, mut t, "frame size > sys.maxsize")
+    }
     if inp.is_mem {
-        // In-memory: frame is just a hint; verify bytes exist lazily
+        if inp.frame_end > inp.pos {
+            fail upk_err(w, mut t,
+                "beginning of a new frame before end of current frame")
+        }
+        let avail = inp.data.len() - inp.pos
+        if flen > avail {
+            fail upk_err(w, mut t, "pickle exhausted before end of frame")
+        }
+        inp.frame_end = inp.pos + flen
         return
+    }
+    if inp.pos < inp.data.len() {
+        fail upk_err(w, mut t,
+            "beginning of a new frame before end of current frame")
     }
     if flen == 0 { return }
     let fbytes = upk_read_exact(w, mut t, mut inp, flen)?
@@ -270,11 +297,17 @@ pub fn upk_init(w: World, mut t: Thread, slf: Val, args: Args)
     set_slot(w, mut t, a + UPK_ENCODING, enc)
     set_slot(w, mut t, a + UPK_ERRORS, errs)
     set_slot(w, mut t, a + UPK_BUFFERS, bufs_it)
+    let fresh_memo = dict_new(w, mut t)
+    set_slot(w, mut t, a + UPK_MEMO, fresh_memo)
     st(w, a + UPK_INITED, 1)
 }
 
 // @slot T_UNPICKLER.tp_traverse
 pub fn upk_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    if obj_type(w, a) == T_UNPICKLER {
+        let md = ld(w, a - PRE_DICT)
+        if md != 0 { out.push(md) }
+    }
     zlib_gc_push(w, ldv(w, a + UPK_READ), mut out)
     zlib_gc_push(w, ldv(w, a + UPK_READLINE), mut out)
     zlib_gc_push(w, ldv(w, a + UPK_ENCODING), mut out)
@@ -286,6 +319,8 @@ pub fn upk_traverse(w: World, a: u64, mut out: Vec<u64>) {
 
 // @slot T_UNPICKLER.tp_clear
 pub fn upk_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    st(w, a + UPK_INITED, 0)
+    clear_slot(w, mut t, a - PRE_DICT)
     clear_slot(w, mut t, a + UPK_READ)
     clear_slot(w, mut t, a + UPK_READLINE)
     clear_slot(w, mut t, a + UPK_ENCODING)
@@ -297,6 +332,7 @@ pub fn upk_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
 
 // @slot T_UNPICKLER.tp_dealloc
 pub fn upk_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    weakrefs_clear(w, mut t, a)
     gc_untrack(w, a)
     upk_clear(w, mut t, a)
     obj_free(w, mut t, a)
@@ -390,7 +426,7 @@ pub fn upk_find_class_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 PyErr { .. } => { err_clear(w, mut t); NULL }
             }
             let mapped = false
-            if nm.bits != 0 {
+            if nm.bits != 0 && has_flag(w, nm, TPF_DICT) {
                 defer decref(w, mut t, nm)
                 let pair = tuple_alloc(w, mut t, 2)
                 tuple_put(w, pair, 0, newref(w, t, mod_v))
@@ -400,11 +436,17 @@ pub fn upk_find_class_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 if hit.bits != 0 {
                     defer decref(w, mut t, hit)
                     if has_flag(w, hit, TPF_TUPLE) && tuple_len(w, hit.bits) == 2 {
-                        mod_s = str_text(w, tuple_get(w, hit.bits, 0).bits)
-                        name_s = str_text(w, tuple_get(w, hit.bits, 1).bits)
-                        mapped = true
+                        let h0 = tuple_get(w, hit.bits, 0)
+                        let h1 = tuple_get(w, hit.bits, 1)
+                        if is_str(w, h0) && is_str(w, h1) {
+                            mod_s = str_text(w, h0.bits)
+                            name_s = str_text(w, h1.bits)
+                            mapped = true
+                        }
                     }
                 }
+            } else {
+                decref(w, mut t, nm)
             }
             if !mapped {
                 let im_k = str_new(w, mut t, "IMPORT_MAPPING")
@@ -412,13 +454,15 @@ pub fn upk_find_class_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 let im = try { obj_getattr(w, mut t, cmap, im_k)? } catch {
                     PyErr { .. } => { err_clear(w, mut t); NULL }
                 }
-                if im.bits != 0 {
+                if im.bits != 0 && has_flag(w, im, TPF_DICT) {
                     defer decref(w, mut t, im)
                     let hit = dict_get(w, mut t, im.bits, mod_v)?
                     if hit.bits != 0 {
                         defer decref(w, mut t, hit)
                         if is_str(w, hit) { mod_s = str_text(w, hit.bits) }
                     }
+                } else {
+                    decref(w, mut t, im)
                 }
             }
         }
@@ -441,17 +485,35 @@ pub fn upk_find_class_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 
 // ---- Unpickler stack & VM helpers --------------------------------------
 
-fn upk_pop(w: World, mut t: Thread, mut stack: Vec<Val>) -> Val
+fn upk_floor(marks: Vec<u64>) -> u64 {
+    if marks.len() > 0 { marks[marks.len() - 1] } else { 0 }
+}
+
+fn upk_pop(w: World, mut t: Thread, mut stack: Vec<Val>, marks: Vec<u64>) -> Val
     needs { Sys } fails { PyErr } {
+    if stack.len() <= upk_floor(marks) {
+        fail upk_err(w, mut t, "unpickling stack underflow")
+    }
     try { stack.pop()? } catch {
         std.NotFound { .. } => fail upk_err(w, mut t, "unpickling stack underflow"),
     }
+}
+
+fn upk_peek(w: World, mut t: Thread, stack: Vec<Val>, marks: Vec<u64>) -> Val
+    needs { Sys } fails { PyErr } {
+    if stack.len() <= upk_floor(marks) {
+        fail upk_err(w, mut t, "unpickling stack underflow")
+    }
+    stack[stack.len() - 1]
 }
 
 fn upk_pop_mark(w: World, mut t: Thread, mut stack: Vec<Val>,
     mut marks: Vec<u64>) -> Vec<Val> needs { Sys } fails { PyErr } {
     let mark = try { marks.pop()? } catch {
         std.NotFound { .. } => fail upk_err(w, mut t, "unpickling stack underflow"),
+    }
+    if stack.len() < mark {
+        fail upk_err(w, mut t, "unpickling stack underflow")
     }
     let count = stack.len() - mark
     let items: Vec<Val> = Vec.with_capacity(count)
@@ -467,7 +529,6 @@ fn upk_decref_vec(w: World, mut t: Thread, mut v: Vec<Val>) needs { Sys } {
 
 fn upk_decode_utf8_surrogatepass(w: World, mut t: Thread, bs: [u8]) -> Val
     needs { Sys } fails { PyErr } {
-    // Try fast valid UTF-8 first, fall back to surrogatepass decode
     let cps: Vec<u32> = Vec.with_capacity(bs.len())
     let n = bs.len()
     let i: u64 = 0
@@ -479,13 +540,13 @@ fn upk_decode_utf8_surrogatepass(w: World, mut t: Thread, bs: [u8]) -> Val
         } else if (b0 & 0xe0) == 0xc0 && i + 1 < n {
             let b1 = bs[i + 1].to_u32()
             if (b1 & 0xc0) != 0x80 {
-                fail raise_msg(w, mut t, T_UNICODE_DECODE_ERROR,
-                    "invalid utf-8 in pickle string")
+                fail raise_unicode_decode_error(w, mut t, "utf-8", bs, i,
+                    i + 1, "invalid continuation byte")
             }
             let cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f)
             if cp < 0x80 {
-                fail raise_msg(w, mut t, T_UNICODE_DECODE_ERROR,
-                    "overlong utf-8 in pickle string")
+                fail raise_unicode_decode_error(w, mut t, "utf-8", bs, i,
+                    i + 1, "invalid start byte")
             }
             cps.push(cp)
             i += 2
@@ -493,13 +554,13 @@ fn upk_decode_utf8_surrogatepass(w: World, mut t: Thread, bs: [u8]) -> Val
             let b1 = bs[i + 1].to_u32()
             let b2 = bs[i + 2].to_u32()
             if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 {
-                fail raise_msg(w, mut t, T_UNICODE_DECODE_ERROR,
-                    "invalid utf-8 in pickle string")
+                fail raise_unicode_decode_error(w, mut t, "utf-8", bs, i,
+                    i + 1, "invalid continuation byte")
             }
             let cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
             if cp < 0x800 {
-                fail raise_msg(w, mut t, T_UNICODE_DECODE_ERROR,
-                    "overlong utf-8 in pickle string")
+                fail raise_unicode_decode_error(w, mut t, "utf-8", bs, i,
+                    i + 1, "invalid start byte")
             }
             cps.push(cp)
             i += 3
@@ -509,23 +570,30 @@ fn upk_decode_utf8_surrogatepass(w: World, mut t: Thread, bs: [u8]) -> Val
             let b3 = bs[i + 3].to_u32()
             if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80
                 || (b3 & 0xc0) != 0x80 {
-                fail raise_msg(w, mut t, T_UNICODE_DECODE_ERROR,
-                    "invalid utf-8 in pickle string")
+                fail raise_unicode_decode_error(w, mut t, "utf-8", bs, i,
+                    i + 1, "invalid continuation byte")
             }
             let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12)
                 | ((b2 & 0x3f) << 6) | (b3 & 0x3f)
             if cp < 0x10000 || cp > 0x10ffff {
-                fail raise_msg(w, mut t, T_UNICODE_DECODE_ERROR,
-                    "invalid utf-8 in pickle string")
+                fail raise_unicode_decode_error(w, mut t, "utf-8", bs, i,
+                    i + 1, "invalid start byte")
             }
             cps.push(cp)
             i += 4
         } else {
-            fail raise_msg(w, mut t, T_UNICODE_DECODE_ERROR,
-                "invalid utf-8 in pickle string")
+            fail raise_unicode_decode_error(w, mut t, "utf-8", bs, i,
+                i + 1, "invalid start byte")
         }
     }
     str_from_chars(w, mut t, cps.view_of())
+}
+
+fn upk_decode_utf8_strict(w: World, mut t: Thread, bs: [u8]) -> str
+    needs { Sys } fails { PyErr } {
+    let sv = upk_decode_utf8_surrogatepass(w, mut t, bs)?
+    defer decref(w, mut t, sv)
+    str_text(w, sv.bits)
 }
 
 fn upk_decode_raw_unicode_escape(w: World, mut t: Thread, bs: [u8]) -> Val
@@ -534,35 +602,43 @@ fn upk_decode_raw_unicode_escape(w: World, mut t: Thread, bs: [u8]) -> Val
     let cps: Vec<u32> = Vec.with_capacity(n)
     let i: u64 = 0
     while i < n {
-        if bs[i] == '\\' && i + 1 < n {
-            let nx = bs[i + 1]
-            if nx == 'u' && i + 6 <= n {
+        if bs[i] == '\\' {
+            let bs_start = i
+            while i < n && bs[i] == '\\' { i += 1 }
+            let count = i - bs_start
+            if (count & 1) == 1 && i < n && (bs[i] == 'u' || bs[i] == 'U') {
+                for _ in 0..(count - 1) { cps.push(92u32) }
+                let digits: u64 = if bs[i] == 'u' { 4 } else { 8 }
+                if i + 1 + digits > n {
+                    fail raise_unicode_decode_error(w, mut t,
+                        "rawunicodeescape", bs, i - 1, n,
+                        "truncated \\uXXXX escape")
+                }
                 let v: u32 = 0
-                let ok = true
-                for k in 0..4 {
-                    let b = bs[i + 2 + k]
+                for k in 0..digits {
+                    let b = bs[i + 1 + k]
                     let d: i32 = if b >= '0' && b <= '9' { (b - '0').to_i32() }
                         else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_i32() }
                         else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_i32() }
                         else { -1 }
-                    if d < 0 { ok = false; break }
+                    if d < 0 {
+                        fail raise_unicode_decode_error(w, mut t,
+                            "rawunicodeescape", bs, i - 1, i + 1 + k,
+                            "truncated \\uXXXX escape")
+                    }
                     v = (v << 4) | d.to_u32()
                 }
-                if ok { cps.push(v); i += 6; continue }
-            } else if nx == 'U' && i + 10 <= n {
-                let v: u32 = 0
-                let ok = true
-                for k in 0..8 {
-                    let b = bs[i + 2 + k]
-                    let d: i32 = if b >= '0' && b <= '9' { (b - '0').to_i32() }
-                        else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_i32() }
-                        else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_i32() }
-                        else { -1 }
-                    if d < 0 { ok = false; break }
-                    v = (v << 4) | d.to_u32()
+                if v > 0x10ffff {
+                    fail raise_unicode_decode_error(w, mut t,
+                        "rawunicodeescape", bs, i - 1, i + 1 + digits,
+                        "illegal Unicode character")
                 }
-                if ok && v <= 0x10ffff { cps.push(v); i += 10; continue }
+                cps.push(v)
+                i += 1 + digits
+                continue
             }
+            for _ in 0..count { cps.push(92u32) }
+            continue
         }
         cps.push(bs[i].to_u32())
         i += 1
@@ -683,30 +759,76 @@ fn upk_build_state(w: World, mut t: Thread, inst: Val, state: Val)
         }
         let idict = getattr_id(w, mut t, inst, SD_DICT)?
         defer decref(w, mut t, idict)
+        let pairs: Vec<(Val, Val)> = []
+        let lk = obj_lock(w, mut t, dict_state.bits)
         let p: u64 = 0
         loop {
             let (e, np) = dict_next(w, dict_state.bits, p)
             if e == 0 { break }
-            let k = ldv(w, e + E_KEY)
-            let v = ldv(w, e + E_VALUE)
-            obj_setitem(w, mut t, idict, k, v)?
+            pairs.push((newref(w, t, ldv(w, e + E_KEY)),
+                newref(w, t, ldv(w, e + E_VALUE))))
             p = np
+        }
+        obj_unlock(w, mut t, dict_state.bits, lk)
+        defer {
+            for i in 0..pairs.len() {
+                let (k, v) = pairs[i]
+                decref(w, mut t, k)
+                decref(w, mut t, v)
+            }
+        }
+        for i in 0..pairs.len() {
+            let (k, v) = pairs[i]
+            obj_setitem(w, mut t, idict, k, v)?
         }
     }
     if slotstate.bits != NONE.bits {
         if !has_flag(w, slotstate, TPF_DICT) {
             fail upk_err(w, mut t, "slotstate is not a dictionary")
         }
+        let pairs: Vec<(Val, Val)> = []
+        let lk = obj_lock(w, mut t, slotstate.bits)
         let p: u64 = 0
         loop {
             let (e, np) = dict_next(w, slotstate.bits, p)
             if e == 0 { break }
-            let k = ldv(w, e + E_KEY)
-            let v = ldv(w, e + E_VALUE)
-            obj_setattr(w, mut t, inst, k, v)?
+            pairs.push((newref(w, t, ldv(w, e + E_KEY)),
+                newref(w, t, ldv(w, e + E_VALUE))))
             p = np
         }
+        obj_unlock(w, mut t, slotstate.bits, lk)
+        defer {
+            for i in 0..pairs.len() {
+                let (k, v) = pairs[i]
+                decref(w, mut t, k)
+                decref(w, mut t, v)
+            }
+        }
+        for i in 0..pairs.len() {
+            let (k, v) = pairs[i]
+            obj_setattr(w, mut t, inst, k, v)?
+        }
     }
+}
+
+fn upk_instantiate(w: World, mut t: Thread, cls: Val, args_tup: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if tuple_len(w, args_tup.bits) == 0 && is_type(w, cls) {
+        let gi_k = str_new(w, mut t, "__getinitargs__")
+        defer decref(w, mut t, gi_k)
+        let gi = obj_lookup_attr(w, mut t, cls, gi_k) ?? NULL
+        if t.exc.bits != 0 { err_clear(w, mut t) }
+        if gi.bits == 0 {
+            let new_fn = getattr_id(w, mut t, cls, SD_NEW)?
+            defer decref(w, mut t, new_fn)
+            let one = tuple_alloc(w, mut t, 1)
+            tuple_put(w, one, 0, newref(w, t, cls))
+            defer decref(w, mut t, ptr(one))
+            return upk_call_tuple(w, mut t, new_fn, ptr(one))?
+        }
+        decref(w, mut t, gi)
+    }
+    upk_call_tuple(w, mut t, cls, args_tup)?
 }
 
 fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
@@ -723,7 +845,7 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
         let op = upk_read_u8(w, mut t, mut inp)?
         if op == '.' {
             // STOP
-            let res = upk_pop(w, mut t, mut stack)?
+            let res = upk_pop(w, mut t, mut stack, marks)?
             for i in 0..stack.len() { decref(w, mut t, stack[i]) }
             return res
         }
@@ -880,23 +1002,29 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             stack.push(tuple_empty(w))
         } else if op == 0x85 {
             // TUPLE1
-            let a = upk_pop(w, mut t, mut stack)?
+            let a = upk_pop(w, mut t, mut stack, marks)?
             let tup = tuple_alloc(w, mut t, 1)
             tuple_put(w, tup, 0, a)
             stack.push(ptr(tup))
         } else if op == 0x86 {
             // TUPLE2
-            let b = upk_pop(w, mut t, mut stack)?
-            let a = upk_pop(w, mut t, mut stack)?
+            if stack.len() < upk_floor(marks) + 2 {
+                fail upk_err(w, mut t, "unpickling stack underflow")
+            }
+            let b = upk_pop(w, mut t, mut stack, marks)?
+            let a = upk_pop(w, mut t, mut stack, marks)?
             let tup = tuple_alloc(w, mut t, 2)
             tuple_put(w, tup, 0, a)
             tuple_put(w, tup, 1, b)
             stack.push(ptr(tup))
         } else if op == 0x87 {
             // TUPLE3
-            let c = upk_pop(w, mut t, mut stack)?
-            let b = upk_pop(w, mut t, mut stack)?
-            let a = upk_pop(w, mut t, mut stack)?
+            if stack.len() < upk_floor(marks) + 3 {
+                fail upk_err(w, mut t, "unpickling stack underflow")
+            }
+            let c = upk_pop(w, mut t, mut stack, marks)?
+            let b = upk_pop(w, mut t, mut stack, marks)?
+            let a = upk_pop(w, mut t, mut stack, marks)?
             let tup = tuple_alloc(w, mut t, 3)
             tuple_put(w, tup, 0, a)
             tuple_put(w, tup, 1, b)
@@ -919,8 +1047,8 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             stack.push(lst)
         } else if op == 'a' {
             // APPEND
-            let val = upk_pop(w, mut t, mut stack)?
-            if stack.len() == 0 {
+            let val = upk_pop(w, mut t, mut stack, marks)?
+            if stack.len() <= upk_floor(marks) {
                 decref(w, mut t, val)
                 fail upk_err(w, mut t, "unpickling stack underflow")
             }
@@ -935,7 +1063,7 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
         } else if op == 'e' {
             // APPENDS
             let items = upk_pop_mark(w, mut t, mut stack, mut marks)?
-            if stack.len() == 0 {
+            if stack.len() <= upk_floor(marks) {
                 upk_decref_vec(w, mut t, mut items)
                 fail upk_err(w, mut t, "unpickling stack underflow")
             }
@@ -955,6 +1083,10 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
         } else if op == 'd' {
             // DICT
             let items = upk_pop_mark(w, mut t, mut stack, mut marks)?
+            if (items.len() & 1) != 0 {
+                upk_decref_vec(w, mut t, mut items)
+                fail upk_err(w, mut t, "DICT requires an even number of items")
+            }
             let dct = dict_new(w, mut t)
             errdefer {
                 decref(w, mut t, dct)
@@ -969,14 +1101,11 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             stack.push(dct)
         } else if op == 's' {
             // SETITEM
-            let val = upk_pop(w, mut t, mut stack)?
+            let val = upk_pop(w, mut t, mut stack, marks)?
             errdefer decref(w, mut t, val)
-            let key = upk_pop(w, mut t, mut stack)?
+            let key = upk_pop(w, mut t, mut stack, marks)?
             errdefer decref(w, mut t, key)
-            if stack.len() == 0 {
-                fail upk_err(w, mut t, "unpickling stack underflow")
-            }
-            let dct = stack[stack.len() - 1]
+            let dct = upk_peek(w, mut t, stack, marks)?
             if is_exact(w, dct, T_DICT) {
                 dict_set(w, mut t, dct.bits, key, val)?
             } else {
@@ -988,10 +1117,10 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             // SETITEMS
             let items = upk_pop_mark(w, mut t, mut stack, mut marks)?
             errdefer upk_decref_vec(w, mut t, mut items)
-            if stack.len() == 0 {
-                fail upk_err(w, mut t, "unpickling stack underflow")
+            if (items.len() & 1) != 0 {
+                fail upk_err(w, mut t, "SETITEMS requires an even number of items")
             }
-            let dct = stack[stack.len() - 1]
+            let dct = upk_peek(w, mut t, stack, marks)?
             let i: u64 = 0
             while i + 1 < items.len() {
                 if is_exact(w, dct, T_DICT) {
@@ -1009,10 +1138,7 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             // ADDITEMS
             let items = upk_pop_mark(w, mut t, mut stack, mut marks)?
             errdefer upk_decref_vec(w, mut t, mut items)
-            if stack.len() == 0 {
-                fail upk_err(w, mut t, "unpickling stack underflow")
-            }
-            let st_obj = stack[stack.len() - 1]
+            let st_obj = upk_peek(w, mut t, stack, marks)?
             for el in items {
                 let r = call_method1(w, mut t, st_obj, S_ADD, el)?
                 decref(w, mut t, r)
@@ -1027,11 +1153,9 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             stack.push(call1(w, mut t, ptr(T_FROZENSET), lst)?)
         } else if op == '0' {
             // POP
-            let mark_top: u64 = if marks.len() > 0 {
-                marks[marks.len() - 1]
-            } else { 0 }
+            let mark_top = upk_floor(marks)
             if stack.len() > mark_top {
-                let v = upk_pop(w, mut t, mut stack)?
+                let v = upk_pop(w, mut t, mut stack, marks)?
                 decref(w, mut t, v)
             } else {
                 let items = upk_pop_mark(w, mut t, mut stack, mut marks)?
@@ -1043,23 +1167,21 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             upk_decref_vec(w, mut t, mut items)
         } else if op == '2' {
             // DUP
-            if stack.len() == 0 {
-                fail upk_err(w, mut t, "unpickling stack underflow")
-            }
-            stack.push(newref(w, t, stack[stack.len() - 1]))
+            let top = upk_peek(w, mut t, stack, marks)?
+            stack.push(newref(w, t, top))
         } else if op == 'c' {
             // GLOBAL
             let mod_l = upk_readline(w, mut t, mut inp)?
             let name_l = upk_readline(w, mut t, mut inp)?
-            let obj = upk_find_class_call(w, mut t, upk_v,
-                std.text.from_utf8_lossy(mod_l.view_of()),
-                std.text.from_utf8_lossy(name_l.view_of()))?
+            let mod_s = upk_decode_utf8_strict(w, mut t, mod_l.view_of())?
+            let name_s = upk_decode_utf8_strict(w, mut t, name_l.view_of())?
+            let obj = upk_find_class_call(w, mut t, upk_v, mod_s, name_s)?
             stack.push(obj)
         } else if op == 0x93 {
             // STACK_GLOBAL
-            let name_v = upk_pop(w, mut t, mut stack)?
+            let name_v = upk_pop(w, mut t, mut stack, marks)?
             defer decref(w, mut t, name_v)
-            let mod_v = upk_pop(w, mut t, mut stack)?
+            let mod_v = upk_pop(w, mut t, mut stack, marks)?
             defer decref(w, mut t, mod_v)
             if !is_str(w, mod_v) || !is_str(w, name_v) {
                 fail upk_err(w, mut t, "STACK_GLOBAL requires str")
@@ -1069,9 +1191,9 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             stack.push(obj)
         } else if op == 'R' {
             // REDUCE
-            let args = upk_pop(w, mut t, mut stack)?
+            let args = upk_pop(w, mut t, mut stack, marks)?
             defer decref(w, mut t, args)
-            let func = upk_pop(w, mut t, mut stack)?
+            let func = upk_pop(w, mut t, mut stack, marks)?
             defer decref(w, mut t, func)
             if !has_flag(w, args, TPF_TUPLE) {
                 fail upk_err(w, mut t, "REDUCE args must be a tuple")
@@ -1079,9 +1201,9 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             stack.push(upk_call_tuple(w, mut t, func, args)?)
         } else if op == 0x81 {
             // NEWOBJ
-            let args = upk_pop(w, mut t, mut stack)?
+            let args = upk_pop(w, mut t, mut stack, marks)?
             defer decref(w, mut t, args)
-            let cls = upk_pop(w, mut t, mut stack)?
+            let cls = upk_pop(w, mut t, mut stack, marks)?
             defer decref(w, mut t, cls)
             if !has_flag(w, args, TPF_TUPLE) {
                 fail upk_err(w, mut t, "NEWOBJ args must be a tuple")
@@ -1098,12 +1220,18 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             stack.push(upk_call_tuple(w, mut t, new_fn, ptr(full))?)
         } else if op == 0x92 {
             // NEWOBJ_EX
-            let kwargs = upk_pop(w, mut t, mut stack)?
+            let kwargs = upk_pop(w, mut t, mut stack, marks)?
             defer decref(w, mut t, kwargs)
-            let args = upk_pop(w, mut t, mut stack)?
+            let args = upk_pop(w, mut t, mut stack, marks)?
             defer decref(w, mut t, args)
-            let cls = upk_pop(w, mut t, mut stack)?
+            let cls = upk_pop(w, mut t, mut stack, marks)?
             defer decref(w, mut t, cls)
+            if !has_flag(w, args, TPF_TUPLE) {
+                fail upk_err(w, mut t, "NEWOBJ_EX args must be a tuple")
+            }
+            if !has_flag(w, kwargs, TPF_DICT) {
+                fail upk_err(w, mut t, "NEWOBJ_EX kwargs must be a dict")
+            }
             let new_fn = getattr_id(w, mut t, cls, SD_NEW)?
             defer decref(w, mut t, new_fn)
             let n = tuple_len(w, args.bits)
@@ -1118,15 +1246,15 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             // INST
             let mod_l = upk_readline(w, mut t, mut inp)?
             let name_l = upk_readline(w, mut t, mut inp)?
-            let cls = upk_find_class_call(w, mut t, upk_v,
-                std.text.from_utf8_lossy(mod_l.view_of()),
-                std.text.from_utf8_lossy(name_l.view_of()))?
+            let mod_s = upk_decode_utf8_strict(w, mut t, mod_l.view_of())?
+            let name_s = upk_decode_utf8_strict(w, mut t, name_l.view_of())?
+            let cls = upk_find_class_call(w, mut t, upk_v, mod_s, name_s)?
             defer decref(w, mut t, cls)
             let items = upk_pop_mark(w, mut t, mut stack, mut marks)?
             let tup = tuple_alloc(w, mut t, items.len())
             for i in 0..items.len() { tuple_put(w, tup, i, items[i]) }
             defer decref(w, mut t, ptr(tup))
-            stack.push(upk_call_tuple(w, mut t, cls, ptr(tup))?)
+            stack.push(upk_instantiate(w, mut t, cls, ptr(tup))?)
         } else if op == 'o' {
             // OBJ
             let items = upk_pop_mark(w, mut t, mut stack, mut marks)?
@@ -1138,37 +1266,28 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             for i in 1..items.len() { tuple_put(w, tup, i - 1, items[i]) }
             defer decref(w, mut t, cls)
             defer decref(w, mut t, ptr(tup))
-            stack.push(upk_call_tuple(w, mut t, cls, ptr(tup))?)
+            stack.push(upk_instantiate(w, mut t, cls, ptr(tup))?)
         } else if op == 'b' {
             // BUILD
-            let state = upk_pop(w, mut t, mut stack)?
+            let state = upk_pop(w, mut t, mut stack, marks)?
             defer decref(w, mut t, state)
-            if stack.len() == 0 {
-                fail upk_err(w, mut t, "unpickling stack underflow")
-            }
-            let inst = stack[stack.len() - 1]
+            let inst = upk_peek(w, mut t, stack, marks)?
             upk_build_state(w, mut t, inst, state)?
         } else if op == 0x94 {
             // MEMOIZE
-            if stack.len() == 0 {
-                fail upk_err(w, mut t, "unpickling stack underflow")
-            }
+            let top = upk_peek(w, mut t, stack, marks)?
             let idx = dict_len(w, ldv(w, upk + UPK_MEMO).bits)
-            upk_memo_put(w, mut t, upk, idx, stack[stack.len() - 1])?
+            upk_memo_put(w, mut t, upk, idx, top)?
         } else if op == 'q' {
             // BINPUT
             let idx = upk_read_u8(w, mut t, mut inp)?.to_u64()
-            if stack.len() == 0 {
-                fail upk_err(w, mut t, "unpickling stack underflow")
-            }
-            upk_memo_put(w, mut t, upk, idx, stack[stack.len() - 1])?
+            let top = upk_peek(w, mut t, stack, marks)?
+            upk_memo_put(w, mut t, upk, idx, top)?
         } else if op == 'r' {
             // LONG_BINPUT
             let idx = upk_read_u32_le(w, mut t, mut inp)?
-            if stack.len() == 0 {
-                fail upk_err(w, mut t, "unpickling stack underflow")
-            }
-            upk_memo_put(w, mut t, upk, idx, stack[stack.len() - 1])?
+            let top = upk_peek(w, mut t, stack, marks)?
+            upk_memo_put(w, mut t, upk, idx, top)?
         } else if op == 'p' {
             // PUT
             let line = upk_readline(w, mut t, mut inp)?
@@ -1178,10 +1297,8 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             defer decref(w, mut t, iv)
             let (idx, ok) = int_as_i64(w, iv)
             if !ok || idx < 0 { fail value_error(w, mut t, "negative PUT argument") }
-            if stack.len() == 0 {
-                fail upk_err(w, mut t, "unpickling stack underflow")
-            }
-            upk_memo_put(w, mut t, upk, idx.to_u64(), stack[stack.len() - 1])?
+            let top = upk_peek(w, mut t, stack, marks)?
+            upk_memo_put(w, mut t, upk, idx.to_u64(), top)?
         } else if op == 'h' {
             // BINGET
             let idx = upk_read_u8(w, mut t, mut inp)?.to_u64()
@@ -1203,10 +1320,10 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
         } else if op == 'P' || op == 'Q' {
             // PERSID / BINPERSID
             let pid = if op == 'Q' {
-                upk_pop(w, mut t, mut stack)?
+                upk_pop(w, mut t, mut stack, marks)?
             } else {
                 let line = upk_readline(w, mut t, mut inp)?
-                str_new(w, mut t, std.text.from_utf8_lossy(line.view_of()))
+                upk_decode_utf8_surrogatepass(w, mut t, line.view_of())?
             }
             defer decref(w, mut t, pid)
             let pl = ldv(w, upk + UPK_PERSISTENT_LOAD)
@@ -1245,6 +1362,9 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             defer decref(w, mut t, ik)
             let inv = obj_getattr(w, mut t, cr, ik)?
             defer decref(w, mut t, inv)
+            if !has_flag(w, inv, TPF_DICT) {
+                fail upk_err(w, mut t, "copyreg._inverted_registry must be a dict")
+            }
             let cv = int_from_i64(w, mut t, code)
             defer decref(w, mut t, cv)
             let pair = dict_get(w, mut t, inv.bits, cv)?
@@ -1252,6 +1372,9 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
                 fail value_error(w, mut t, "unregistered extension code $code")
             }
             defer decref(w, mut t, pair)
+            if !has_flag(w, pair, TPF_TUPLE) || tuple_len(w, pair.bits) != 2 {
+                fail upk_err(w, mut t, "invalid extension registry entry")
+            }
             let obj = call_method2(w, mut t, upk_v, S_FIND_CLASS,
                 tuple_get(w, pair.bits, 0), tuple_get(w, pair.bits, 1))?
             stack.push(obj)
@@ -1269,10 +1392,7 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             stack.push(bv)
         } else if op == 0x98 {
             // READONLY_BUFFER
-            if stack.len() == 0 {
-                fail upk_err(w, mut t, "unpickling stack underflow")
-            }
-            let top = stack[stack.len() - 1]
+            let top = upk_peek(w, mut t, stack, marks)?
             let mv = call1(w, mut t, ptr(T_MEMORYVIEW), top)?
             defer decref(w, mut t, mv)
             let ro = call_method0(w, mut t, mv, S_TOREADONLY)?
@@ -1291,8 +1411,11 @@ pub fn upk_load_m(w: World, mut t: Thread, slf: Val) -> Val
         fail upk_err(w, mut t,
             "Unpickler.__init__() was not called by ${tname(w, slf)}.__init__()")
     }
-    let inp = upk_in_file(ldv(w, slf.bits + UPK_READ),
-        ldv(w, slf.bits + UPK_READLINE))
+    let read_fn = newref(w, t, ldv(w, slf.bits + UPK_READ))
+    defer decref(w, mut t, read_fn)
+    let rl_fn = newref(w, t, ldv(w, slf.bits + UPK_READLINE))
+    defer decref(w, mut t, rl_fn)
+    let inp = upk_in_file(read_fn, rl_fn)
     upk_load_impl(w, mut t, slf, mut inp)?
 }
 
@@ -1345,7 +1468,7 @@ pub fn pickle_loads_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         }
         newref(w, t, enc_v)
     }
-    errdefer decref(w, mut t, enc)
+    defer decref(w, mut t, enc)
     let errs = if err_v.bits == 0 { str_new(w, mut t, "strict") } else {
         if !is_str(w, err_v) {
             fail type_error(w, mut t,
@@ -1353,19 +1476,19 @@ pub fn pickle_loads_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         }
         newref(w, t, err_v)
     }
-    errdefer decref(w, mut t, errs)
+    defer decref(w, mut t, errs)
     let bufs_it = if bufs_v.bits != 0 && bufs_v.bits != NONE.bits {
         obj_iter(w, mut t, bufs_v)?
     } else { NULL }
-    errdefer decref(w, mut t, bufs_it)
+    defer decref(w, mut t, bufs_it)
 
     let a = type_alloc(w, mut t, T_UNPICKLER, 0)
     stv(w, a + UPK_READ, NULL)
     stv(w, a + UPK_READLINE, NULL)
     st(w, a + UPK_FIX_IMPORTS, if fix { 1 } else { 0 })
-    stv(w, a + UPK_ENCODING, enc)
-    stv(w, a + UPK_ERRORS, errs)
-    stv(w, a + UPK_BUFFERS, bufs_it)
+    stv(w, a + UPK_ENCODING, newref(w, t, enc))
+    stv(w, a + UPK_ERRORS, newref(w, t, errs))
+    stv(w, a + UPK_BUFFERS, newref(w, t, bufs_it))
     stv(w, a + UPK_MEMO, dict_new(w, mut t))
     stv(w, a + UPK_PERSISTENT_LOAD, NULL)
     st(w, a + UPK_INITED, 1)
