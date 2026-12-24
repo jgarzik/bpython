@@ -1,0 +1,464 @@
+/// The code object: one compiled function, class body or module.
+///
+/// Besides the fields CPython exposes, a code object carries its bytecode
+/// predecoded to one word per 16-bit code unit and its exception table
+/// decoded to fixed-size entries. Instruction indexes are CPython's code
+/// unit indexes, so jump offsets, the exception table, the line table and
+/// `f_lasti` all mean what they mean in CPython.
+namespace bpython
+
+pub const CODE_ARGCOUNT: u64 = 3
+pub const CODE_POSONLY: u64 = 4
+pub const CODE_KWONLY: u64 = 5
+pub const CODE_STACKSIZE: u64 = 6
+pub const CODE_FLAGS: u64 = 7
+pub const CODE_FIRSTLINENO: u64 = 8
+pub const CODE_NLOCALSPLUS: u64 = 9
+pub const CODE_NLOCALS: u64 = 10
+pub const CODE_NCELLS: u64 = 11
+pub const CODE_NFREE: u64 = 12
+pub const CODE_CODE: u64 = 13        // bytes
+pub const CODE_CONSTS: u64 = 14      // tuple
+pub const CODE_NAMES: u64 = 15       // tuple
+pub const CODE_LPNAMES: u64 = 16     // tuple: locals, cells, free variables
+pub const CODE_LPKINDS: u64 = 17     // bytes: one CO_FAST_* byte per name
+pub const CODE_FILENAME: u64 = 18
+pub const CODE_NAME: u64 = 19
+pub const CODE_QUALNAME: u64 = 20
+pub const CODE_LINETABLE: u64 = 21   // bytes
+pub const CODE_EXCTABLE: u64 = 22    // bytes
+pub const CODE_INSTR: u64 = 23       // raw block, one word per code unit
+pub const CODE_NINSTR: u64 = 24
+pub const CODE_HANDLERS: u64 = 25    // raw block of HANDLER_WORDS entries
+pub const CODE_NHANDLERS: u64 = 26
+pub const CODE_WORDS: u64 = 27
+
+pub const CO_OPTIMIZED: u64 = 0x1
+pub const CO_NEWLOCALS: u64 = 0x2
+pub const CO_VARARGS: u64 = 0x4
+pub const CO_VARKEYWORDS: u64 = 0x8
+pub const CO_NESTED: u64 = 0x10
+pub const CO_GENERATOR: u64 = 0x20
+pub const CO_COROUTINE: u64 = 0x80
+pub const CO_ITERABLE_COROUTINE: u64 = 0x100
+pub const CO_ASYNC_GENERATOR: u64 = 0x200
+pub const CO_ANY_GENERATOR: u64 = CO_GENERATOR | CO_COROUTINE
+    | CO_ASYNC_GENERATOR
+
+pub const CO_FAST_HIDDEN: u8 = 0x10
+pub const CO_FAST_LOCAL: u8 = 0x20
+pub const CO_FAST_CELL: u8 = 0x40
+pub const CO_FAST_FREE: u8 = 0x80
+
+// One decoded exception table entry.
+pub const H_START: u64 = 0
+pub const H_END: u64 = 1
+pub const H_TARGET: u64 = 2
+/// The stack depth to restore, shifted left once; the low bit asks for
+/// the index of the raising instruction to be pushed under the exception.
+pub const H_DEPTH_LASTI: u64 = 3
+pub const HANDLER_WORDS: u64 = 4
+
+// @setup
+pub fn code_setup(w: World) {
+    type_spec(w, T_CODE, CODE_WORDS, PRE_PLAIN, 0)
+}
+
+/// The fields a new code object is built from. Every object field is
+/// borrowed; `code_new` takes its own references.
+pub struct CodeInit {
+    pub argcount: u64
+    pub posonly: u64
+    pub kwonly: u64
+    pub stacksize: u64
+    pub flags: u64
+    pub firstlineno: u64
+    pub code: Val
+    pub consts: Val
+    pub names: Val
+    pub lpnames: Val
+    pub lpkinds: Val
+    pub filename: Val
+    pub name: Val
+    pub qualname: Val
+    pub linetable: Val
+    pub exctable: Val
+}
+
+fn code_store(w: World, t: Thread, a: u64, off: u64, v: Val) {
+    stv(w, a + off, newref(w, t, v))
+}
+
+fn count_kinds(w: World, kinds: u64, mask: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..bytes_len(w, kinds) {
+        if (bytes_get(w, kinds, i) & mask) != 0 { n += 1 }
+    }
+    n
+}
+
+/// Folds each `EXTENDED_ARG` prefix into the instruction it extends and
+/// writes one word per code unit: the opcode in the low byte, the full
+/// argument above it. A prefix unit becomes a `NOP`, so a jump to the
+/// prefix still reaches the instruction.
+fn predecode(w: World, mut t: Thread, code: u64) -> (u64, u64)
+    needs { Sys } {
+    let n = bytes_len(w, code) / 2
+    let block = alloc_raw(w, mut t, if n == 0 { 1 } else { n })
+    let i: u64 = 0
+    let ext: u64 = 0
+    while i < n {
+        let op = bytes_get(w, code, i * 2).to_u64()
+        let arg = bytes_get(w, code, i * 2 + 1).to_u64() | (ext << 8)
+        if op == OP_EXTENDED_ARG {
+            st(w, block + i, OP_NOP)
+            ext = arg
+            i += 1
+            continue
+        }
+        st(w, block + i, op | (arg << 8))
+        ext = 0
+        i += 1
+        for _ in 0..op_caches(op) {
+            if i < n { st(w, block + i, OP_CACHE) }
+            i += 1
+        }
+    }
+    (block, n)
+}
+
+/// Reads one 6-bit-per-byte big-endian varint of the exception table.
+fn exc_varint(raw: [u8], at: u64) -> (u64, u64) {
+    let i = at
+    let b = raw[i].to_u64()
+    let v = b & 63
+    while (b & 64) != 0 {
+        i += 1
+        b = raw[i].to_u64()
+        v = (v << 6) | (b & 63)
+    }
+    (v, i + 1)
+}
+
+fn decode_handlers(w: World, mut t: Thread, table: u64) -> (u64, u64)
+    needs { Sys } {
+    let raw = std.bytes.Bytes.new()
+    bytes_out_all(w, table, mut raw)
+    let view: [u8] = raw.view_of()
+    let entries: Vec<u64> = []
+    let i: u64 = 0
+    while i < view.len() {
+        let (start, a) = exc_varint(view, i)
+        let (size, b) = exc_varint(view, a)
+        let (target, c) = exc_varint(view, b)
+        let (depth_lasti, d) = exc_varint(view, c)
+        entries.push(start)
+        entries.push(start + size)
+        entries.push(target)
+        entries.push(depth_lasti)
+        i = d
+    }
+    let n = entries.len() / HANDLER_WORDS
+    if n == 0 { return (0, 0) }
+    let block = alloc_raw(w, mut t, entries.len())
+    for j in 0..entries.len() { st(w, block + j, entries[j]) }
+    (block, n)
+}
+
+pub fn code_new(w: World, mut t: Thread, init: CodeInit) -> Val
+    needs { Sys } {
+    let a = type_alloc(w, mut t, T_CODE, 0)
+    st(w, a + CODE_ARGCOUNT, init.argcount)
+    st(w, a + CODE_POSONLY, init.posonly)
+    st(w, a + CODE_KWONLY, init.kwonly)
+    st(w, a + CODE_STACKSIZE, init.stacksize)
+    st(w, a + CODE_FLAGS, init.flags)
+    st(w, a + CODE_FIRSTLINENO, init.firstlineno)
+    code_store(w, t, a, CODE_CODE, init.code)
+    code_store(w, t, a, CODE_CONSTS, init.consts)
+    code_store(w, t, a, CODE_NAMES, init.names)
+    code_store(w, t, a, CODE_LPNAMES, init.lpnames)
+    code_store(w, t, a, CODE_LPKINDS, init.lpkinds)
+    code_store(w, t, a, CODE_FILENAME, init.filename)
+    code_store(w, t, a, CODE_NAME, init.name)
+    code_store(w, t, a, CODE_QUALNAME, init.qualname)
+    code_store(w, t, a, CODE_LINETABLE, init.linetable)
+    code_store(w, t, a, CODE_EXCTABLE, init.exctable)
+
+    let kinds = init.lpkinds.bits
+    st(w, a + CODE_NLOCALSPLUS, tuple_len(w, init.lpnames.bits))
+    st(w, a + CODE_NLOCALS, count_kinds(w, kinds, CO_FAST_LOCAL))
+    st(w, a + CODE_NCELLS, count_kinds(w, kinds, CO_FAST_CELL))
+    st(w, a + CODE_NFREE, count_kinds(w, kinds, CO_FAST_FREE))
+
+    let (instr, ninstr) = predecode(w, mut t, init.code.bits)
+    st(w, a + CODE_INSTR, instr)
+    st(w, a + CODE_NINSTR, ninstr)
+    let (handlers, nhandlers) = decode_handlers(w, mut t, init.exctable.bits)
+    st(w, a + CODE_HANDLERS, handlers)
+    st(w, a + CODE_NHANDLERS, nhandlers)
+    ptr(a)
+}
+
+// @slot T_CODE.tp_dealloc
+pub fn code_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    for off in CODE_CODE..CODE_INSTR { clear_slot(w, mut t, a + off) }
+    free_words(w, mut t, ld(w, a + CODE_INSTR))
+    if ld(w, a + CODE_HANDLERS) != 0 {
+        free_words(w, mut t, ld(w, a + CODE_HANDLERS))
+    }
+    obj_free(w, mut t, a)
+}
+
+/// The handler entry covering instruction `pc`, or 0. Entries are sorted
+/// by start and do not overlap, as the compiler emits them.
+pub fn code_handler(w: World, code: u64, pc: u64) -> u64 {
+    let base = ld(w, code + CODE_HANDLERS)
+    let lo: u64 = 0
+    let hi = ld(w, code + CODE_NHANDLERS)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let e = base + mid * HANDLER_WORDS
+        if pc < ld(w, e + H_START) {
+            hi = mid
+        } else if pc >= ld(w, e + H_END) {
+            lo = mid + 1
+        } else {
+            return e
+        }
+    }
+    0
+}
+
+// ---- line numbers --------------------------------------------------------
+
+/// Reads one little-endian 6-bit-per-byte varint of the location table.
+fn loc_varint(raw: [u8], at: u64) -> (u64, u64) {
+    let i = at
+    let b = raw[i].to_u64()
+    let v = b & 63
+    let shift: u64 = 0
+    while (b & 64) != 0 {
+        i += 1
+        shift += 6
+        b = raw[i].to_u64()
+        v = v | ((b & 63) << shift)
+    }
+    (v, i + 1)
+}
+
+fn loc_svarint(raw: [u8], at: u64) -> (i64, u64) {
+    let (u, next) = loc_varint(raw, at)
+    let mag = (u >> 1).to_i64()
+    (if (u & 1) != 0 { -mag } else { mag }, next)
+}
+
+/// One decoded location table entry: the code units it covers and the
+/// source span. `line` is -1 when the instructions have no line.
+pub struct Loc {
+    pub units: u64
+    pub line: i64
+    pub end_line: i64
+    pub col: i64
+    pub end_col: i64
+}
+
+/// Decodes the entry at `at`. `line` is the line the previous entry left.
+fn loc_entry(raw: [u8], at: u64, line: i64) -> (Loc, u64, i64) {
+    let first = raw[at].to_u64()
+    let kind = (first >> 3) & 15
+    let units = (first & 7) + 1
+    let i = at + 1
+    if kind == 15 {
+        return (Loc { units, line: -1, end_line: -1, col: -1, end_col: -1 },
+            i, line)
+    }
+    if kind == 14 {
+        let (dl, a) = loc_svarint(raw, i)
+        let (del, b) = loc_varint(raw, a)
+        let (col, c) = loc_varint(raw, b)
+        let (ecol, d) = loc_varint(raw, c)
+        let l = line + dl
+        return (Loc { units, line: l, end_line: l + del.to_i64(),
+            col: col.to_i64() - 1, end_col: ecol.to_i64() - 1 }, d, l)
+    }
+    if kind == 13 {
+        let (dl, a) = loc_svarint(raw, i)
+        let l = line + dl
+        return (Loc { units, line: l, end_line: l, col: -1, end_col: -1 },
+            a, l)
+    }
+    if kind >= 10 {
+        let l = line + (kind - 10).to_i64()
+        let col = raw[i].to_i64()
+        let ecol = raw[i + 1].to_i64()
+        return (Loc { units, line: l, end_line: l, col, end_col: ecol },
+            i + 2, l)
+    }
+    let second = raw[i].to_u64()
+    let col = ((kind << 3) | (second >> 4)).to_i64()
+    let ecol = col + (second & 15).to_i64()
+    (Loc { units, line, end_line: line, col, end_col: ecol }, i + 1, line)
+}
+
+/// The source location of instruction `pc`.
+pub fn code_loc(w: World, code: u64, pc: u64) -> Loc {
+    let raw = std.bytes.Bytes.new()
+    bytes_out_all(w, ld(w, code + CODE_LINETABLE), mut raw)
+    let view: [u8] = raw.view_of()
+    let line = ldi(w, code + CODE_FIRSTLINENO)
+    let at: u64 = 0
+    let unit: u64 = 0
+    while at < view.len() {
+        let (loc, next, l) = loc_entry(view, at, line)
+        if pc < unit + loc.units { return loc }
+        unit += loc.units
+        line = l
+        at = next
+    }
+    Loc { units: 0, line: -1, end_line: -1, col: -1, end_col: -1 }
+}
+
+/// The source line of instruction `pc`, or -1 when it has none.
+pub fn code_line(w: World, code: u64, pc: u64) -> i64 {
+    code_loc(w, code, pc).line
+}
+
+// ---- attributes ------------------------------------------------------------
+
+/// The names in `co_localsplusnames` whose kind has any bit of `mask`.
+fn names_of_kind(w: World, mut t: Thread, code: u64, mask: u8) -> Val
+    needs { Sys } {
+    let names = ld(w, code + CODE_LPNAMES)
+    let kinds = ld(w, code + CODE_LPKINDS)
+    let picked: Vec<u64> = []
+    for i in 0..tuple_len(w, names) {
+        if (bytes_get(w, kinds, i) & mask) != 0 {
+            picked.push(tuple_get(w, names, i).bits)
+        }
+    }
+    let out = tuple_alloc(w, mut t, picked.len())
+    for i in 0..picked.len() {
+        tuple_put(w, out, i, newref(w, t, ptr(picked[i])))
+    }
+    ptr(out)
+}
+
+// @getter T_CODE.co_argcount
+pub fn code_get_argcount(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(ldi(w, slf.bits + CODE_ARGCOUNT))
+}
+
+// @getter T_CODE.co_posonlyargcount
+pub fn code_get_posonly(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(ldi(w, slf.bits + CODE_POSONLY))
+}
+
+// @getter T_CODE.co_kwonlyargcount
+pub fn code_get_kwonly(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(ldi(w, slf.bits + CODE_KWONLY))
+}
+
+// @getter T_CODE.co_nlocals
+pub fn code_get_nlocals(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(ldi(w, slf.bits + CODE_NLOCALS))
+}
+
+// @getter T_CODE.co_stacksize
+pub fn code_get_stacksize(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(ldi(w, slf.bits + CODE_STACKSIZE))
+}
+
+// @getter T_CODE.co_flags
+pub fn code_get_flags(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(ldi(w, slf.bits + CODE_FLAGS))
+}
+
+// @getter T_CODE.co_firstlineno
+pub fn code_get_firstlineno(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(ldi(w, slf.bits + CODE_FIRSTLINENO))
+}
+
+// @getter T_CODE.co_code
+pub fn code_get_code(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + CODE_CODE))
+}
+
+// @getter T_CODE.co_consts
+pub fn code_get_consts(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + CODE_CONSTS))
+}
+
+// @getter T_CODE.co_names
+pub fn code_get_names(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + CODE_NAMES))
+}
+
+// @getter T_CODE.co_varnames
+pub fn code_get_varnames(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    names_of_kind(w, mut t, slf.bits, CO_FAST_LOCAL)
+}
+
+// @getter T_CODE.co_cellvars
+pub fn code_get_cellvars(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    names_of_kind(w, mut t, slf.bits, CO_FAST_CELL)
+}
+
+// @getter T_CODE.co_freevars
+pub fn code_get_freevars(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    names_of_kind(w, mut t, slf.bits, CO_FAST_FREE)
+}
+
+// @getter T_CODE.co_filename
+pub fn code_get_filename(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + CODE_FILENAME))
+}
+
+// @getter T_CODE.co_name
+pub fn code_get_name(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + CODE_NAME))
+}
+
+// @getter T_CODE.co_qualname
+pub fn code_get_qualname(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + CODE_QUALNAME))
+}
+
+// @getter T_CODE.co_linetable
+pub fn code_get_linetable(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + CODE_LINETABLE))
+}
+
+// @getter T_CODE.co_exceptiontable
+pub fn code_get_exctable(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + CODE_EXCTABLE))
+}
+
+// @slot T_CODE.tp_repr
+pub fn code_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let name = str_text(w, ld(w, a + CODE_NAME))
+    let file = str_text(w, ld(w, a + CODE_FILENAME))
+    let line = ld(w, a + CODE_FIRSTLINENO)
+    str_new2(w, mut t, "<code object $name at ${addr_text(a)}, ",
+        "file \"$file\", line $line>")
+}
