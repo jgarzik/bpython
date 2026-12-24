@@ -19,6 +19,7 @@ import py_compile
 import signal
 import subprocess
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS = os.path.join(ROOT, "tests")
@@ -112,6 +113,8 @@ def main():
     ap.add_argument("--update", action="store_true",
                     help="rewrite tests/passing.txt from this run")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count())
+    ap.add_argument("--progress", action="store_true",
+                    help="print periodic progress and slow test notices")
     args = ap.parse_args()
     if sys.version_info[:2] != (3, 12):
         sys.exit("difftest: run with python3.12; bpython reads 3.12 bytecode")
@@ -120,8 +123,27 @@ def main():
 
     compile_helpers()
     names = [n.removesuffix(".py") for n in args.names] or all_cases()
-    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        results = list(pool.map(lambda n: run_case(n, args.bpython), names))
+    results = []
+    if args.progress:
+        t_start = time.monotonic()
+        done = 0
+        total = len(names)
+        with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+            futs = {}
+            for n in names:
+                futs[pool.submit(run_case, n, args.bpython)] = (n, time.monotonic())
+            for fut in concurrent.futures.as_completed(futs):
+                n, _ = futs[fut]
+                res = fut.result()
+                results.append(res)
+                done += 1
+                if done % 200 == 0 or done == total:
+                    print(f"[{done}/{total}] {time.monotonic() - t_start:.1f}s "
+                          f"(latest: {n})", flush=True)
+        results.sort(key=lambda r: r[0])
+    else:
+        with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+            results = list(pool.map(lambda n: run_case(n, args.bpython), names))
 
     passed = {n for n, ok, _ in results if ok}
     unusable = sorted(n for n, ok, _ in results if ok is None)
