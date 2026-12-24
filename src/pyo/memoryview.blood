@@ -1,0 +1,1227 @@
+/// `memoryview`, `_managedbuffer`, and `memory_iterator`.
+///
+/// Matches CPython 3.12's `_PyManagedBufferObject` + `PyMemoryViewObject`
+/// architecture: derived views (slices, casts, `toreadonly()`,
+/// `memoryview(mv)`) share one managed buffer and increment its export
+/// count so the underlying exporter remains pinned until every view is
+/// released or collected.
+namespace bpython
+
+// ---- ManagedBuffer layout ----------------------------------------------
+
+pub const MBUF_OBJ: u64 = 3
+pub const MBUF_INTERNAL: u64 = 4
+pub const MBUF_BASE: u64 = 5
+pub const MBUF_OFF: u64 = 6
+pub const MBUF_LEN: u64 = 7
+pub const MBUF_EXPORTS: u64 = 8
+pub const MBUF_FLAGS: u64 = 9
+pub const MBUF_WORDS: u64 = 10
+
+const MBF_RELEASED: u64 = 1 << 0
+const MBF_READONLY: u64 = 1 << 1
+
+// ---- memoryview layout -------------------------------------------------
+
+pub const MV_MBUF: u64 = 3
+pub const MV_HASH: u64 = 4
+pub const MV_FLAGS: u64 = 5
+pub const MV_EXPORTS: u64 = 6
+pub const MV_BASE: u64 = 7
+pub const MV_OFF: u64 = 8
+pub const MV_LEN: u64 = 9
+pub const MV_ITEMSIZE: u64 = 10
+pub const MV_NDIM: u64 = 11
+pub const MV_FORMAT: u64 = 12
+pub const MV_SHAPE: u64 = 13
+pub const MV_STRIDES: u64 = 14
+pub const MV_WORDS: u64 = 15
+
+const MVF_RELEASED: u64 = 1 << 0
+const MVF_READONLY: u64 = 1 << 1
+const MVF_C: u64 = 1 << 2
+const MVF_F: u64 = 1 << 3
+const MVF_HASHED: u64 = 1 << 4
+
+// ---- memory_iterator layout --------------------------------------------
+
+const MVI_VIEW: u64 = 3
+const MVI_POS: u64 = 4
+const MVI_WORDS: u64 = 5
+
+// @setup
+pub fn memoryview_setup(w: World) {
+    type_spec(w, T_MANAGED_BUFFER, MBUF_WORDS, PRE_GC, TPF_NO_INSTANCES)
+    type_spec(w, T_MEMORYVIEW, MV_WORDS, PRE_GC, TPF_WEAKREFABLE)
+    type_spec(w, T_MEMORY_ITER, MVI_WORDS, PRE_GC, TPF_NO_INSTANCES)
+}
+
+// ---- ManagedBuffer lifecycle -------------------------------------------
+
+fn mbuf_new(w: World, mut t: Thread, buf: PyBuf) -> u64 needs { Sys } {
+    let mb = type_alloc(w, mut t, T_MANAGED_BUFFER, 0)
+    st(w, mb + MBUF_OBJ, buf.obj.bits)
+    st(w, mb + MBUF_INTERNAL, buf.internal.bits)
+    st(w, mb + MBUF_BASE, buf.base)
+    sti(w, mb + MBUF_OFF, buf.off)
+    st(w, mb + MBUF_LEN, buf.len)
+    st(w, mb + MBUF_EXPORTS, 1)
+    let fl: u64 = if buf.readonly { MBF_READONLY } else { 0 }
+    st(w, mb + MBUF_FLAGS, fl)
+    mb
+}
+
+fn mbuf_add_export(w: World, mb: u64) {
+    let _ = mem_add(w, mb + MBUF_EXPORTS, 1)
+}
+
+fn mbuf_release_master(w: World, mut t: Thread, mb: u64) needs { Sys } {
+    let lk = obj_lock(w, mut t, mb)
+    let fl = ld(w, mb + MBUF_FLAGS)
+    if (fl & MBF_RELEASED) != 0 {
+        obj_unlock(w, mut t, mb, lk)
+        return
+    }
+    st(w, mb + MBUF_FLAGS, fl | MBF_RELEASED)
+    let obj = ldv(w, mb + MBUF_OBJ)
+    let internal = ldv(w, mb + MBUF_INTERNAL)
+    let base = ld(w, mb + MBUF_BASE)
+    let off = ldi(w, mb + MBUF_OFF)
+    let len = ld(w, mb + MBUF_LEN)
+    st(w, mb + MBUF_OBJ, 0)
+    st(w, mb + MBUF_INTERNAL, 0)
+    obj_unlock(w, mut t, mb, lk)
+    if obj.bits != 0 {
+        let rel = ld(w, type_of(w, obj) + BF_RELEASEBUFFER)
+        if rel != 0 {
+            let tmp = pybuf_empty()
+            tmp.obj = obj
+            tmp.internal = internal
+            tmp.base = base
+            tmp.off = off
+            tmp.len = len
+            call_releasebuffer(w, mut t, rel, obj, tmp)
+        }
+        decref(w, mut t, internal)
+        decref(w, mut t, obj)
+    }
+}
+
+fn mbuf_dec_export(w: World, mut t: Thread, mb: u64) needs { Sys } {
+    let prev = mem_add(w, mb + MBUF_EXPORTS, 0xFFFF_FFFF_FFFF_FFFF)
+    if prev == 1 { mbuf_release_master(w, mut t, mb) }
+}
+
+// @slot T_MANAGED_BUFFER.tp_traverse
+pub fn mbuf_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let o = ld(w, a + MBUF_OBJ)
+    if o != 0 { out.push(o) }
+    let i = ld(w, a + MBUF_INTERNAL)
+    if i != 0 { out.push(i) }
+}
+
+// @slot T_MANAGED_BUFFER.tp_clear
+pub fn mbuf_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    mbuf_release_master(w, mut t, a)
+}
+
+// @slot T_MANAGED_BUFFER.tp_dealloc
+pub fn mbuf_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    mbuf_release_master(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// ---- memoryview helpers ------------------------------------------------
+
+@inline(always)
+pub fn mv_is_released(w: World, a: u64) -> bool {
+    (ld(w, a + MV_FLAGS) & MVF_RELEASED) != 0
+}
+
+fn mv_check_released(w: World, mut t: Thread, a: u64)
+    needs { Sys } fails { PyErr } {
+    if mv_is_released(w, a) {
+        fail value_error(w, mut t,
+            "operation forbidden on released memoryview object")
+    }
+}
+
+fn mv_shape_vec(w: World, a: u64) -> Vec<i64> {
+    let nd = ld(w, a + MV_NDIM)
+    let blk = ld(w, a + MV_SHAPE)
+    let v: Vec<i64> = Vec.with_capacity(nd)
+    for i in 0..nd { v.push(ldi(w, blk + i)) }
+    v
+}
+
+fn mv_strides_vec(w: World, a: u64) -> Vec<i64> {
+    let nd = ld(w, a + MV_NDIM)
+    let blk = ld(w, a + MV_STRIDES)
+    let v: Vec<i64> = Vec.with_capacity(nd)
+    for i in 0..nd { v.push(ldi(w, blk + i)) }
+    v
+}
+
+fn mv_fmt_str(w: World, a: u64) -> str {
+    let f = ld(w, a + MV_FORMAT)
+    if f == 0 { return "B" }
+    str_text(w, f)
+}
+
+fn mv_alloc_i64s(w: World, mut t: Thread, xs: [i64]) -> u64 needs { Sys } {
+    if xs.len() == 0 { return 0 }
+    let blk = alloc_words(w, mut t, PRE_PLAIN, xs.len())
+    for i in 0..xs.len() { sti(w, blk + i, xs[i]) }
+    blk
+}
+
+fn mv_alloc_view(w: World, mut t: Thread, mb: u64, base: u64, off: i64,
+    len: u64, itemsize: u64, ndim: u64, fmt: Val, readonly: bool,
+    shape: [i64], strides: [i64]) -> u64 needs { Sys } {
+    let mv = type_alloc(w, mut t, T_MEMORYVIEW, 0)
+    st(w, mv + MV_MBUF, mb)
+    st(w, mv + MV_BASE, base)
+    sti(w, mv + MV_OFF, off)
+    st(w, mv + MV_LEN, len)
+    st(w, mv + MV_ITEMSIZE, itemsize)
+    st(w, mv + MV_NDIM, ndim)
+    let fval = if fmt.bits != 0 {
+        newref(w, t, fmt)
+    } else {
+        str_new(w, mut t, "B")
+    }
+    st(w, mv + MV_FORMAT, fval.bits)
+    let sblk = mv_alloc_i64s(w, mut t, shape)
+    let tblk = mv_alloc_i64s(w, mut t, strides)
+    st(w, mv + MV_SHAPE, sblk)
+    st(w, mv + MV_STRIDES, tblk)
+    let (c_ok, f_ok) = buffer_contiguity(ndim, len, itemsize, shape, strides)
+    let fl: u64 = 0
+    if readonly { fl |= MVF_READONLY }
+    if c_ok { fl |= MVF_C }
+    if f_ok { fl |= MVF_F }
+    st(w, mv + MV_FLAGS, fl)
+    mv
+}
+
+/// Constructs a `memoryview` by taking ownership of `buf` (without
+/// calling `buffer_release` on `buf` — the managed buffer owns it now).
+pub fn memoryview_from_buffer(w: World, mut t: Thread, buf: PyBuf) -> Val
+    needs { Sys } {
+    let mb = mbuf_new(w, mut t, buf)
+    let mv = mv_alloc_view(w, mut t, mb, buf.base, buf.off, buf.len,
+        buf.itemsize, buf.ndim, buf.format, buf.readonly, buf.shape,
+        buf.strides)
+    decref(w, mut t, buf.format)
+    ptr(mv)
+}
+
+/// Clones `src` sharing its managed buffer, optionally overriding fields.
+fn mv_clone_from(w: World, mut t: Thread, src: u64, off: i64, len: u64,
+    itemsize: u64, ndim: u64, fmt: Val, readonly: bool, shape: [i64],
+    strides: [i64]) -> Val needs { Sys } {
+    let mb = ld(w, src + MV_MBUF)
+    incref(w, t, ptr(mb))
+    mbuf_add_export(w, mb)
+    let mv = mv_alloc_view(w, mut t, mb, ld(w, src + MV_BASE), off, len,
+        itemsize, ndim, fmt, readonly, shape, strides)
+    ptr(mv)
+}
+
+/// Decrements `MV_EXPORTS` (used by PEP 688 `slot_bf_releasebuffer`).
+pub fn mv_release_export_slot(w: World, a: u64) {
+    let _ = mem_add(w, a + MV_EXPORTS, 0xFFFF_FFFF_FFFF_FFFF)
+}
+
+fn mv_do_release(w: World, mut t: Thread, a: u64, check_exports: bool)
+    needs { Sys } fails { PyErr } {
+    let fl = ld(w, a + MV_FLAGS)
+    if (fl & MVF_RELEASED) != 0 { return }
+    let ex = ld(w, a + MV_EXPORTS)
+    if check_exports && ex != 0 {
+        let noun = if ex == 1 { "buffer" } else { "buffers" }
+        fail raise_msg(w, mut t, T_BUFFER_ERROR,
+            "memoryview has $ex exported $noun")
+    }
+    st(w, a + MV_FLAGS, fl | MVF_RELEASED)
+    let mb = ld(w, a + MV_MBUF)
+    if mb != 0 {
+        st(w, a + MV_MBUF, 0)
+        mbuf_dec_export(w, mut t, mb)
+        decref(w, mut t, ptr(mb))
+    }
+}
+
+// ---- construction ------------------------------------------------------
+
+fn mv_from_object(w: World, mut t: Thread, obj: Val, flags: u64,
+    explicit_flags: bool) -> Val needs { Sys } fails { PyErr } {
+    if !explicit_flags && is_exact(w, obj, T_MEMORYVIEW) {
+        mv_check_released(w, mut t, obj.bits)?
+        let shape = mv_shape_vec(w, obj.bits)
+        let strides = mv_strides_vec(w, obj.bits)
+        let ro = (ld(w, obj.bits + MV_FLAGS) & MVF_READONLY) != 0
+        return mv_clone_from(w, mut t, obj.bits, ldi(w, obj.bits + MV_OFF),
+            ld(w, obj.bits + MV_LEN), ld(w, obj.bits + MV_ITEMSIZE),
+            ld(w, obj.bits + MV_NDIM), ldv(w, obj.bits + MV_FORMAT), ro,
+            shape, strides)
+    }
+    let buf = buffer_get_err(w, mut t, obj, flags, "memoryview: ")?
+    memoryview_from_buffer(w, mut t, buf)
+}
+
+// @slot T_MEMORYVIEW.tp_new
+pub fn mv_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_OBJECT]
+    let got: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "memoryview", names, 0, 1, 1, mut got)?
+    mv_from_object(w, mut t, got[0], PYBUF_FULL_RO, false)?
+}
+
+// @meth T_MEMORYVIEW._from_flags class
+pub fn mv_from_flags(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_OBJECT, S_FLAGS]
+    let got: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "_from_flags", names, 0, 2, 2, mut got)?
+    let flags = as_ssize(w, mut t, got[1], T_OVERFLOW_ERROR)?
+    if flags < 0 {
+        fail value_error(w, mut t, "flags must be non-negative")
+    }
+    mv_from_object(w, mut t, got[0], flags.to_u64(), true)?
+}
+
+// ---- GC & dealloc ------------------------------------------------------
+
+// @slot T_MEMORYVIEW.tp_traverse
+pub fn mv_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let mb = ld(w, a + MV_MBUF)
+    if mb != 0 { out.push(mb) }
+    let f = ld(w, a + MV_FORMAT)
+    if f != 0 { out.push(f) }
+}
+
+// @slot T_MEMORYVIEW.tp_clear
+pub fn mv_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    try { mv_do_release(w, mut t, a, false)? } catch {
+        PyErr { .. } => { err_clear(w, mut t) }
+    }
+}
+
+// @slot T_MEMORYVIEW.tp_dealloc
+pub fn mv_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    try { mv_do_release(w, mut t, a, false)? } catch {
+        PyErr { .. } => { err_clear(w, mut t) }
+    }
+    clear_slot(w, mut t, a + MV_FORMAT)
+    let sb = ld(w, a + MV_SHAPE)
+    if sb != 0 { free_words(w, mut t, sb) }
+    let tb = ld(w, a + MV_STRIDES)
+    if tb != 0 { free_words(w, mut t, tb) }
+    obj_free(w, mut t, a)
+}
+
+// ---- buffer protocol slots on memoryview -------------------------------
+
+// @slot T_MEMORYVIEW.bf_getbuffer
+pub fn memoryview_bf_getbuffer(w: World, mut t: Thread, a: Val,
+    mut buf: PyBuf, flags: u64) needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, a.bits)?
+    let fl = ld(w, a.bits + MV_FLAGS)
+    let ro = (fl & MVF_READONLY) != 0
+    if ro && (flags & PYBUF_WRITABLE) != 0 {
+        fail type_error(w, mut t, "underlying buffer is not writable")
+    }
+    let c_ok = (fl & MVF_C) != 0
+    let f_ok = (fl & MVF_F) != 0
+    if (flags & PYBUF_C_CONTIGUOUS) == PYBUF_C_CONTIGUOUS && !c_ok {
+        fail raise_msg(w, mut t, T_BUFFER_ERROR,
+            "memoryview: underlying buffer is not C-contiguous")
+    }
+    if (flags & PYBUF_F_CONTIGUOUS) == PYBUF_F_CONTIGUOUS && !f_ok {
+        fail raise_msg(w, mut t, T_BUFFER_ERROR,
+            "memoryview: underlying buffer is not Fortran contiguous")
+    }
+    if (flags & PYBUF_ANY_CONTIGUOUS) == PYBUF_ANY_CONTIGUOUS
+        && !c_ok && !f_ok {
+        fail raise_msg(w, mut t, T_BUFFER_ERROR,
+            "memoryview: underlying buffer is not contiguous")
+    }
+    if (flags & PYBUF_STRIDES) != PYBUF_STRIDES && !c_ok {
+        fail raise_msg(w, mut t, T_BUFFER_ERROR,
+            "memoryview: underlying buffer is not C-contiguous")
+    }
+    let _ = mem_add(w, a.bits + MV_EXPORTS, 1)
+    buf.obj = newref(w, t, a)
+    buf.base = ld(w, a.bits + MV_BASE)
+    buf.off = ldi(w, a.bits + MV_OFF)
+    buf.len = ld(w, a.bits + MV_LEN)
+    buf.itemsize = ld(w, a.bits + MV_ITEMSIZE)
+    buf.readonly = ro
+    buf.ndim = ld(w, a.bits + MV_NDIM)
+    buf.format = newref(w, t, ldv(w, a.bits + MV_FORMAT))
+    buf.shape = mv_shape_vec(w, a.bits)
+    buf.strides = mv_strides_vec(w, a.bits)
+    buf.internal = NULL
+}
+
+// @slot T_MEMORYVIEW.bf_releasebuffer
+pub fn memoryview_bf_releasebuffer(w: World, mut t: Thread, a: Val,
+    buf: PyBuf) needs { Sys } {
+    mv_release_export_slot(w, a.bits)
+}
+
+// ---- properties --------------------------------------------------------
+
+// @getter T_MEMORYVIEW.obj
+pub fn mv_get_obj(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    let mb = ld(w, slf.bits + MV_MBUF)
+    let o = ldv(w, mb + MBUF_OBJ)
+    if o.bits == 0 { return NONE }
+    newref(w, t, o)
+}
+
+// @getter T_MEMORYVIEW.nbytes
+pub fn mv_get_nbytes(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    int_from_u64(w, mut t, ld(w, slf.bits + MV_LEN))
+}
+
+// @getter T_MEMORYVIEW.readonly
+pub fn mv_get_readonly(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    bool_val((ld(w, slf.bits + MV_FLAGS) & MVF_READONLY) != 0)
+}
+
+// @getter T_MEMORYVIEW.format
+pub fn mv_get_format(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    newref(w, t, ldv(w, slf.bits + MV_FORMAT))
+}
+
+// @getter T_MEMORYVIEW.itemsize
+pub fn mv_get_itemsize(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    int_from_u64(w, mut t, ld(w, slf.bits + MV_ITEMSIZE))
+}
+
+// @getter T_MEMORYVIEW.ndim
+pub fn mv_get_ndim(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    imm(ld(w, slf.bits + MV_NDIM).to_i64())
+}
+
+fn mv_i64s_tuple(w: World, mut t: Thread, blk: u64, n: u64) -> Val
+    needs { Sys } {
+    if n == 0 { return tuple_empty(w) }
+    let r = tuple_alloc(w, mut t, n)
+    for i in 0..n {
+        let v = int_from_i64(w, mut t, ldi(w, blk + i))
+        st(w, r + TUPLE_ITEMS + i, v.bits)
+    }
+    ptr(r)
+}
+
+// @getter T_MEMORYVIEW.shape
+pub fn mv_get_shape(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    mv_i64s_tuple(w, mut t, ld(w, slf.bits + MV_SHAPE),
+        ld(w, slf.bits + MV_NDIM))
+}
+
+// @getter T_MEMORYVIEW.strides
+pub fn mv_get_strides(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    mv_i64s_tuple(w, mut t, ld(w, slf.bits + MV_STRIDES),
+        ld(w, slf.bits + MV_NDIM))
+}
+
+// @getter T_MEMORYVIEW.suboffsets
+pub fn mv_get_suboffsets(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    tuple_empty(w)
+}
+
+// @getter T_MEMORYVIEW.c_contiguous
+pub fn mv_get_c_contiguous(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    bool_val((ld(w, slf.bits + MV_FLAGS) & MVF_C) != 0)
+}
+
+// @getter T_MEMORYVIEW.f_contiguous
+pub fn mv_get_f_contiguous(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    bool_val((ld(w, slf.bits + MV_FLAGS) & MVF_F) != 0)
+}
+
+// @getter T_MEMORYVIEW.contiguous
+pub fn mv_get_contiguous(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    let fl = ld(w, slf.bits + MV_FLAGS)
+    bool_val((fl & (MVF_C | MVF_F)) != 0)
+}
+
+// ---- methods: release, context manager, toreadonly ---------------------
+
+// @meth0 T_MEMORYVIEW.release
+pub fn mv_release(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_do_release(w, mut t, slf.bits, true)?
+    NONE
+}
+
+// @meth0 T_MEMORYVIEW.__enter__
+pub fn mv_enter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    newref(w, t, slf)
+}
+
+// @meth T_MEMORYVIEW.__exit__
+pub fn mv_exit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_do_release(w, mut t, slf.bits, true)?
+    NONE
+}
+
+// @meth0 T_MEMORYVIEW.toreadonly
+pub fn mv_toreadonly(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    let a = slf.bits
+    let shape = mv_shape_vec(w, a)
+    let strides = mv_strides_vec(w, a)
+    mv_clone_from(w, mut t, a, ldi(w, a + MV_OFF), ld(w, a + MV_LEN),
+        ld(w, a + MV_ITEMSIZE), ld(w, a + MV_NDIM), ldv(w, a + MV_FORMAT),
+        true, shape, strides)
+}
+
+// ---- tobytes, tolist, hex ----------------------------------------------
+
+/// Copies the view's bytes into `out` in `'C'` or `'F'` order.
+pub fn mv_copy_bytes(w: World, a: u64, order: u8, mut out: std.bytes.Bytes) {
+    let shape = mv_shape_vec(w, a)
+    let strides = mv_strides_vec(w, a)
+    buffer_copy_raw(w, ld(w, a + MV_BASE), ldi(w, a + MV_OFF),
+        ld(w, a + MV_LEN), ld(w, a + MV_ITEMSIZE), ld(w, a + MV_NDIM),
+        shape, strides, order, mut out)
+}
+
+// @meth T_MEMORYVIEW.tobytes
+pub fn mv_tobytes(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    let names: Vec<u64> = [S_ORDER]
+    let got: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "tobytes", names, 0, 1, 0, mut got)?
+    let order: u8 = 'C'
+    if got[0].bits != 0 && got[0].bits != NONE.bits {
+        if !is_str(w, got[0]) {
+            fail type_error(w, mut t,
+                "tobytes() argument 'order' must be str or None, not ${tname(w, got[0])}")
+        }
+        let s = str_text(w, got[0].bits)
+        if s == "C" { order = 'C' }
+        else if s == "F" { order = 'F' }
+        else if s == "A" {
+            let fl = ld(w, slf.bits + MV_FLAGS)
+            order = if (fl & MVF_F) != 0 && (fl & MVF_C) == 0 { 'F' } else { 'C' }
+        } else {
+            fail value_error(w, mut t,
+                "order must be 'C', 'F', 'A' or None")
+        }
+    }
+    let n = ld(w, slf.bits + MV_LEN)
+    if n == 0 { return bytes_empty(w) }
+    let out = std.bytes.Bytes.with_capacity(n)
+    mv_copy_bytes(w, slf.bits, order, mut out)
+    bytes_new(w, mut t, out.view_of())
+}
+
+fn mv_tolist_rec(w: World, mut t: Thread, ch: u8, base: u64, off: i64,
+    ndim: u64, dim: u64, shape: [i64], strides: [i64]) -> Val
+    needs { Sys } fails { PyErr } {
+    if dim == ndim {
+        return buf_unpack_item(w, mut t, ch, base, off.to_u64())?
+    }
+    let n = shape[dim]
+    let stp = strides[dim]
+    let lst = list_new(w, mut t)
+    errdefer decref(w, mut t, lst)
+    let cur = off
+    let cnt = n.to_u64()
+    for i in 0..cnt {
+        let item = mv_tolist_rec(w, mut t, ch, base, cur, ndim, dim + 1,
+            shape, strides)?
+        list_push(w, mut t, lst.bits, item)
+        if i + 1 < cnt { cur += stp }
+    }
+    lst
+}
+
+// @meth0 T_MEMORYVIEW.tolist
+pub fn mv_tolist(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    let a = slf.bits
+    let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
+    if ch == 0 {
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "memoryview: format ${mv_fmt_str(w, a)} not supported")
+    }
+    let shape = mv_shape_vec(w, a)
+    let strides = mv_strides_vec(w, a)
+    mv_tolist_rec(w, mut t, ch, ld(w, a + MV_BASE), ldi(w, a + MV_OFF),
+        ld(w, a + MV_NDIM), 0, shape, strides)?
+}
+
+// @meth T_MEMORYVIEW.hex
+pub fn mv_hex(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    let names: Vec<u64> = [S_SEP, S_BYTES_PER_SEP]
+    let got: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "hex", names, 0, 2, 0, mut got)?
+    let n = ld(w, slf.bits + MV_LEN)
+    let raw = std.bytes.Bytes.with_capacity(n)
+    mv_copy_bytes(w, slf.bits, 'C', mut raw)
+    let bobj = bytes_new(w, mut t, raw.view_of())
+    defer decref(w, mut t, bobj)
+    bytesm_hex(w, mut t, bobj, args)?
+}
+
+// ---- cast --------------------------------------------------------------
+
+fn mv_parse_cast_shape(w: World, mut t: Thread, v: Val, itemsize: u64,
+    nbytes: u64) -> (Vec<i64>, Vec<i64>) needs { Sys } fails { PyErr } {
+    if !is_exact(w, v, T_TUPLE) && !is_exact(w, v, T_LIST) {
+        fail type_error(w, mut t, "shape must be a list or a tuple")
+    }
+    let nd = if is_exact(w, v, T_TUPLE) {
+        tuple_len(w, v.bits)
+    } else {
+        list_len(w, v.bits)
+    }
+    if nd > PYBUF_MAX_NDIM {
+        fail value_error(w, mut t,
+            "memoryview: number of dimensions must not exceed 64")
+    }
+    let shape: Vec<i64> = Vec.with_capacity(nd)
+    let prod: i64 = itemsize.to_i64()
+    let has_zero = false
+    for i in 0..nd {
+        let el = if is_exact(w, v, T_TUPLE) {
+            tuple_get(w, v.bits, i)
+        } else {
+            list_get(w, v.bits, i)
+        }
+        let dim = as_ssize(w, mut t, el, T_OVERFLOW_ERROR)?
+        if dim < 0 {
+            fail value_error(w, mut t,
+                "memoryview.cast(): elements of shape must be integers >= 0")
+        }
+        if dim == 0 { has_zero = true }
+        shape.push(dim)
+    }
+    if has_zero {
+        if nd > 1 {
+            if nbytes == 0 {
+                fail type_error(w, mut t,
+                    "memoryview: cannot cast view with zeros in shape or strides")
+            }
+            fail value_error(w, mut t,
+                "memoryview.cast(): elements of shape must be integers > 0")
+        }
+        if nbytes != 0 {
+            fail type_error(w, mut t,
+                "memoryview: product(shape) * itemsize != buffer size")
+        }
+        let strides: Vec<i64> = [itemsize.to_i64()]
+        return (shape, strides)
+    }
+    for i in 0..nd {
+        let d = shape[i]
+        if d > 0 && prod > std.i64.MAX / d {
+            fail value_error(w, mut t,
+                "memoryview: product(shape) * itemsize overflow")
+        }
+        prod *= d
+    }
+    if prod.to_u64() != nbytes {
+        fail type_error(w, mut t,
+            "memoryview: product(shape) * itemsize != buffer size")
+    }
+    let strides: Vec<i64> = Vec.with_capacity(nd)
+    for _ in 0..nd { strides.push(0) }
+    let sd = itemsize.to_i64()
+    let j = nd
+    while j > 0 {
+        j -= 1
+        strides[j] = sd
+        sd *= shape[j]
+    }
+    (shape, strides)
+}
+
+// @meth T_MEMORYVIEW.cast
+pub fn mv_cast(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, slf.bits)?
+    let names: Vec<u64> = [S_FORMAT, S_SHAPE]
+    let got: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "cast", names, 0, 2, 1, mut got)?
+    if !is_str(w, got[0]) {
+        fail type_error(w, mut t,
+            "cast() argument 'format' must be str, not ${tname(w, got[0])}")
+    }
+    let a = slf.bits
+    let fl = ld(w, a + MV_FLAGS)
+    if (fl & MVF_C) == 0 {
+        fail type_error(w, mut t,
+            "memoryview: casts are restricted to C-contiguous views")
+    }
+    let fmt_s = str_text(w, got[0].bits)
+    let (ch, new_itemsize) = buf_parse_native_fmt(fmt_s)
+    if ch == 0 {
+        fail value_error(w, mut t,
+            "memoryview: destination format must be a native single character format prefixed with an optional '@'")
+    }
+    let src_fmt = mv_fmt_str(w, a)
+    let src_byte = buf_is_byte_format(src_fmt)
+    let dst_byte = ch == 'B' || ch == 'b' || ch == 'c'
+    if !src_byte && !dst_byte {
+        fail type_error(w, mut t,
+            "memoryview: cannot cast between two non-byte formats")
+    }
+    let nbytes = ld(w, a + MV_LEN)
+    let old_ndim = ld(w, a + MV_NDIM)
+    let ro = (fl & MVF_READONLY) != 0
+    if got[1].bits != 0 {
+        if old_ndim > 1 {
+            fail type_error(w, mut t,
+                "memoryview: cast must be 1D -> ND or ND -> 1D")
+        }
+        let (shape, strides) = mv_parse_cast_shape(w, mut t, got[1],
+            new_itemsize, nbytes)?
+        return mv_clone_from(w, mut t, a, ldi(w, a + MV_OFF), nbytes,
+            new_itemsize, shape.len(), got[0], ro, shape, strides)
+    }
+    // 1D cast without explicit shape.
+    if nbytes % new_itemsize != 0 {
+        fail type_error(w, mut t,
+            "memoryview: length is not a multiple of itemsize")
+    }
+    let count = (nbytes / new_itemsize).to_i64()
+    let shape: Vec<i64> = [count]
+    let strides: Vec<i64> = [new_itemsize.to_i64()]
+    mv_clone_from(w, mut t, a, ldi(w, a + MV_OFF), nbytes, new_itemsize, 1,
+        got[0], ro, shape, strides)
+}
+
+// ---- repr, hash, richcompare -------------------------------------------
+
+fn mv_hex_addr(a: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(18)
+    out.push_str("0x")
+    let started = false
+    let sh: u64 = 64
+    while sh > 0 {
+        sh -= 4
+        let d = ((a >> sh) & 0xF)
+        if d != 0 || started || sh == 0 {
+            started = true
+            out.push_byte(digits.byte(d))
+        }
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) ?? "0x0"
+}
+
+// @slot T_MEMORYVIEW.tp_repr
+pub fn mv_tp_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let hex = mv_hex_addr(v.bits)
+    if mv_is_released(w, v.bits) {
+        return str_new(w, mut t, "<released memory at $hex>")
+    }
+    str_new(w, mut t, "<memory at $hex>")
+}
+
+// @slot T_MEMORYVIEW.tp_hash
+pub fn mv_tp_hash(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let a = v.bits
+    let fl = ld(w, a + MV_FLAGS)
+    if (fl & MVF_HASHED) != 0 { return ldi(w, a + MV_HASH) }
+    mv_check_released(w, mut t, a)?
+    if (fl & MVF_READONLY) == 0 {
+        fail value_error(w, mut t,
+            "cannot hash writable memoryview object")
+    }
+    if !buf_is_byte_format(mv_fmt_str(w, a)) {
+        fail value_error(w, mut t,
+            "memoryview: hashing is restricted to formats 'B', 'b' or 'c'")
+    }
+    let n = ld(w, a + MV_LEN)
+    let h: i64 = if n == 0 {
+        0
+    } else {
+        let raw = std.bytes.Bytes.with_capacity(n)
+        mv_copy_bytes(w, a, 'C', mut raw)
+        let bobj = bytes_new(w, mut t, raw.view_of())
+        let hv = bytes_hash(w, bobj.bits)
+        decref(w, mut t, bobj)
+        hv
+    }
+    sti(w, a + MV_HASH, h)
+    st(w, a + MV_FLAGS, fl | MVF_HASHED)
+    h
+}
+
+fn mv_eq_rec(w: World, mut t: Thread, ch_a: u8, base_a: u64, off_a: i64,
+    strides_a: [i64], ch_b: u8, base_b: u64, off_b: i64, strides_b: [i64],
+    shape: [i64], ndim: u64, dim: u64) -> bool needs { Sys } fails { PyErr } {
+    if dim == ndim {
+        let va = buf_unpack_item(w, mut t, ch_a, base_a, off_a.to_u64())?
+        defer decref(w, mut t, va)
+        let vb = buf_unpack_item(w, mut t, ch_b, base_b, off_b.to_u64())?
+        defer decref(w, mut t, vb)
+        return obj_eq(w, mut t, va, vb)?
+    }
+    let n = shape[dim]
+    let sa = strides_a[dim]
+    let sb = strides_b[dim]
+    let ca = off_a
+    let cb = off_b
+    for _ in 0..n.to_u64() {
+        if !mv_eq_rec(w, mut t, ch_a, base_a, ca, strides_a, ch_b, base_b,
+            cb, strides_b, shape, ndim, dim + 1)? {
+            return false
+        }
+        ca += sa
+        cb += sb
+    }
+    true
+}
+
+// @slot T_MEMORYVIEW.tp_richcompare
+pub fn mv_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if op != CMP_EQ && op != CMP_NE { return NOTIMPL }
+    let eq_res = op == CMP_EQ
+    if a.bits == b.bits { return bool_val(eq_res) }
+    if is_exact(w, a, T_MEMORYVIEW) && mv_is_released(w, a.bits) {
+        return bool_val(!eq_res)
+    }
+    if is_exact(w, b, T_MEMORYVIEW) && mv_is_released(w, b.bits) {
+        return bool_val(!eq_res)
+    }
+    if !buffer_check(w, a) || !buffer_check(w, b) { return NOTIMPL }
+    let ba = try { buffer_get(w, mut t, a, PYBUF_FULL_RO)? } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            return bool_val(!eq_res)
+        }
+    }
+    defer buffer_release(w, mut t, mut ba)
+    let bb = try { buffer_get(w, mut t, b, PYBUF_FULL_RO)? } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            return bool_val(!eq_res)
+        }
+    }
+    defer buffer_release(w, mut t, mut bb)
+    if ba.ndim != bb.ndim { return bool_val(!eq_res) }
+    for i in 0..ba.ndim {
+        if ba.shape[i] != bb.shape[i] { return bool_val(!eq_res) }
+    }
+    if ba.len == 0 && bb.len == 0 { return bool_val(eq_res) }
+    let fa = if ba.format.bits != 0 { str_text(w, ba.format.bits) } else { "B" }
+    let fb = if bb.format.bits != 0 { str_text(w, bb.format.bits) } else { "B" }
+    let (ca, _) = buf_parse_native_fmt(fa)
+    let (cb, _) = buf_parse_native_fmt(fb)
+    if ca == 0 || cb == 0 { return bool_val(!eq_res) }
+    // Fast path: both byte-shaped ('B') and C-contiguous.
+    if ca == 'B' && cb == 'B' && pybuf_is_c_contiguous(ba)
+        && pybuf_is_c_contiguous(bb) {
+        let va = BView { base: ba.base, off: ba.off.to_u64(), len: ba.len }
+        let vb = BView { base: bb.base, off: bb.off.to_u64(), len: bb.len }
+        let same = bv_eq(w, va, vb)
+        return bool_val(if eq_res { same } else { !same })
+    }
+    let same = mv_eq_rec(w, mut t, ca, ba.base, ba.off, ba.strides, cb,
+        bb.base, bb.off, bb.strides, ba.shape, ba.ndim, 0)?
+    bool_val(if eq_res { same } else { !same })
+}
+
+// ---- length, indexing, slicing, assignment, contains, count, index -----
+
+// @slot T_MEMORYVIEW.mp_length
+// @slot T_MEMORYVIEW.sq_length
+pub fn mv_length(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    mv_check_released(w, mut t, v.bits)?
+    if ld(w, v.bits + MV_NDIM) == 0 {
+        fail type_error(w, mut t, "0-dim memory has no length")
+    }
+    ldi(w, ld(w, v.bits + MV_SHAPE))
+}
+
+fn mv_check_index(w: World, mut t: Thread, idx: i64, dim: i64, dim_idx: u64)
+    -> i64 needs { Sys } fails { PyErr } {
+    let i = if idx < 0 { idx + dim } else { idx }
+    if i < 0 || i >= dim {
+        fail index_error(w, mut t,
+            "index out of bounds on dimension ${dim_idx + 1}")
+    }
+    i
+}
+
+// @slot T_MEMORYVIEW.sq_item
+pub fn mv_sq_item(w: World, mut t: Thread, v: Val, idx: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = v.bits
+    mv_check_released(w, mut t, a)?
+    let nd = ld(w, a + MV_NDIM)
+    if nd == 0 {
+        fail type_error(w, mut t, "invalid indexing of 0-dim memory")
+    }
+    if nd > 1 {
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "multi-dimensional sub-views are not implemented")
+    }
+    let dim = ldi(w, ld(w, a + MV_SHAPE))
+    let i = mv_check_index(w, mut t, idx, dim, 0)?
+    let stp = ldi(w, ld(w, a + MV_STRIDES))
+    let off = ldi(w, a + MV_OFF) + i * stp
+    let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
+    buf_unpack_item(w, mut t, ch, ld(w, a + MV_BASE), off.to_u64())?
+}
+
+fn mv_tuple_offset(w: World, mut t: Thread, a: u64, key: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let nd = ld(w, a + MV_NDIM)
+    let n = tuple_len(w, key.bits)
+    let has_slice = false
+    let all_slice = n > 0
+    for i in 0..n {
+        let item = tuple_get(w, key.bits, i)
+        if is_exact(w, item, T_SLICE) {
+            has_slice = true
+        } else {
+            all_slice = false
+        }
+    }
+    if has_slice {
+        if all_slice {
+            fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+                "multi-dimensional slicing is not implemented")
+        }
+        fail type_error(w, mut t,
+            "memoryview: invalid slice key")
+    }
+    if n != nd {
+        if n > nd {
+            fail type_error(w, mut t,
+                "cannot index ${nd}-dimension view with ${n}-element tuple")
+        }
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "sub-views are not implemented")
+    }
+    let off = ldi(w, a + MV_OFF)
+    let sblk = ld(w, a + MV_SHAPE)
+    let tblk = ld(w, a + MV_STRIDES)
+    for i in 0..n {
+        let item = tuple_get(w, key.bits, i)
+        let idx = as_ssize(w, mut t, item, T_INDEX_ERROR)?
+        mv_check_released(w, mut t, a)?
+        let j = mv_check_index(w, mut t, idx, ldi(w, sblk + i), i)?
+        off += j * ldi(w, tblk + i)
+    }
+    off
+}
+
+fn mv_slice_1d(w: World, mut t: Thread, a: u64, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let nd = ld(w, a + MV_NDIM)
+    if nd == 0 {
+        fail type_error(w, mut t, "invalid indexing of 0-dim memory")
+    }
+    if nd > 1 {
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "multi-dimensional sub-views are not implemented")
+    }
+    let dim = ldi(w, ld(w, a + MV_SHAPE))
+    let (start, _, step, slen) = slice_unpack(w, mut t, key, dim)?
+    mv_check_released(w, mut t, a)?
+    let old_stride = ldi(w, ld(w, a + MV_STRIDES))
+    let new_off = if slen == 0 {
+        ldi(w, a + MV_OFF)
+    } else {
+        ldi(w, a + MV_OFF) + start * old_stride
+    }
+    let new_stride = old_stride * step
+    let itemsize = ld(w, a + MV_ITEMSIZE)
+    let new_len = slen.to_u64() * itemsize
+    let ro = (ld(w, a + MV_FLAGS) & MVF_READONLY) != 0
+    let shape: Vec<i64> = [slen]
+    let strides: Vec<i64> = [new_stride]
+    mv_clone_from(w, mut t, a, new_off, new_len, itemsize, 1,
+        ldv(w, a + MV_FORMAT), ro, shape, strides)
+}
+
+// @slot T_MEMORYVIEW.mp_subscript
+pub fn mv_mp_subscript(w: World, mut t: Thread, v: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = v.bits
+    mv_check_released(w, mut t, a)?
+    if is_exact(w, key, T_SLICE) { return mv_slice_1d(w, mut t, a, key)? }
+    if is_exact(w, key, T_TUPLE) {
+        let off = mv_tuple_offset(w, mut t, a, key)?
+        let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
+        return buf_unpack_item(w, mut t, ch, ld(w, a + MV_BASE),
+            off.to_u64())?
+    }
+    if has_index(w, key) {
+        let idx = as_ssize(w, mut t, key, T_INDEX_ERROR)?
+        mv_check_released(w, mut t, a)?
+        return mv_sq_item(w, mut t, v, idx)?
+    }
+    fail type_error(w, mut t, "memoryview: invalid slice key")
+}
+
+fn mv_assign_slice_1d(w: World, mut t: Thread, a: u64, key: Val, val: Val)
+    needs { Sys } fails { PyErr } {
+    let nd = ld(w, a + MV_NDIM)
+    if nd == 0 {
+        fail type_error(w, mut t, "invalid indexing of 0-dim memory")
+    }
+    if nd > 1 {
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "multi-dimensional sub-views are not implemented")
+    }
+    let dim = ldi(w, ld(w, a + MV_SHAPE))
+    let (start, _, step, slen) = slice_unpack(w, mut t, key, dim)?
+    mv_check_released(w, mut t, a)?
+    let src = buffer_get(w, mut t, val, PYBUF_FULL_RO)?
+    defer buffer_release(w, mut t, mut src)
+    mv_check_released(w, mut t, a)?
+    let itemsize = ld(w, a + MV_ITEMSIZE)
+    let dst_fmt = mv_fmt_str(w, a)
+    let src_fmt = if src.format.bits != 0 {
+        str_text(w, src.format.bits)
+    } else {
+        "B"
+    }
+    if src.ndim != 1 || src.shape[0] != slen {
+        fail value_error(w, mut t,
+            "memoryview assignment: lvalue and rvalue have different structures")
+    }
+    if src.itemsize != itemsize || src_fmt != dst_fmt {
+        fail value_error(w, mut t,
+            "memoryview assignment: lvalue and rvalue have different structures")
+    }
+    if slen == 0 { return }
+    // Snapshot source bytes first to safely handle overlapping self-slices.
+    let raw = std.bytes.Bytes.with_capacity(src.len)
+    buffer_copy_bytes(w, src, 'C', mut raw)
+    let src_bytes = std.bytes.Bytes.into_vec(move raw)
+    let old_stride = ldi(w, ld(w, a + MV_STRIDES))
+    let dst_off = ldi(w, a + MV_OFF) + start * old_stride
+    let dst_stride = old_stride * step
+    let shape: Vec<i64> = [slen]
+    let strides: Vec<i64> = [dst_stride]
+    let pos: u64 = 0
+    buf_write_c_rec(w, ld(w, a + MV_BASE), dst_off, itemsize, 1, 0, shape,
+        strides, src_bytes, mut pos)
+}
+
+// @slot T_MEMORYVIEW.mp_ass_subscript
+pub fn mv_mp_ass_subscript(w: World, mut t: Thread, v: Val, key: Val,
+    val: Val) needs { Sys } fails { PyErr } {
+    let a = v.bits
+    mv_check_released(w, mut t, a)?
+    if val.bits == 0 {
+        fail type_error(w, mut t, "cannot delete memory")
+    }
+    if (ld(w, a + MV_FLAGS) & MVF_READONLY) != 0 {
+        fail type_error(w, mut t, "cannot modify read-only memory")
+    }
+    if is_exact(w, key, T_SLICE) {
+        return mv_assign_slice_1d(w, mut t, a, key, val)?
+    }
+    if is_exact(w, key, T_TUPLE) {
+        let off = mv_tuple_offset(w, mut t, a, key)?
+        let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
+        return buf_pack_item_guarded(w, mut t, ch, ld(w, a + MV_BASE),
+            off.to_u64(), val, a)?
+    }
+    if has_index(w, key) {
+        let nd = ld(w, a + MV_NDIM)
+        if nd == 0 {
+            fail type_error(w, mut t, "invalid indexing of 0-dim memory")
+        }
+        if nd > 1 {
+            fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+                "multi-dimensional sub-views are not implemented")
+        }
+        let idx = as_ssize(w, mut t, key, T_INDEX_ERROR)?
+        mv_check_released(w, mut t, a)?
+        let dim = ldi(w, ld(w, a + MV_SHAPE))
+        let i = mv_check_index(w, mut t, idx, dim, 0)?
+        let stp = ldi(w, ld(w, a + MV_STRIDES))
+        let off = ldi(w, a + MV_OFF) + i * stp
+        let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
+        return buf_pack_item_guarded(w, mut t, ch, ld(w, a + MV_BASE),
+            off.to_u64(), val, a)?
+    }
+    fail type_error(w, mut t, "memoryview: invalid slice key")
+}
+
+// @meth1 T_MEMORYVIEW.count
+pub fn mv_count(w: World, mut t: Thread, slf: Val, value: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    mv_check_released(w, mut t, a)?
+    let nd = ld(w, a + MV_NDIM)
+    if nd != 1 {
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "memoryview.count() is only supported for 1D views")
+    }
+    let dim = ldi(w, ld(w, a + MV_SHAPE))
+    let stp = ldi(w, ld(w, a + MV_STRIDES))
+    let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
+    let cur = ldi(w, a + MV_OFF)
+    let count: i64 = 0
+    let cnt = dim.to_u64()
+    for i in 0..cnt {
+        let item = buf_unpack_item(w, mut t, ch, ld(w, a + MV_BASE),
+            cur.to_u64())?
+        defer decref(w, mut t, item)
+        if obj_eq(w, mut t, item, value)? { count += 1 }
+        if i + 1 < cnt { cur += stp }
+    }
+    imm(count)
+}
+
+// @meth T_MEMORYVIEW.index
+pub fn mv_index(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "index")?
+    check_args(w, mut t, args, "index", 1, 3)?
+    let a = slf.bits
+    mv_check_released(w, mut t, a)?
+    let nd = ld(w, a + MV_NDIM)
+    if nd != 1 {
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "memoryview.index() is only supported for 1D views")
+    }
+    let dim = ldi(w, ld(w, a + MV_SHAPE))
+    let start: i64 = if args.n >= 2 {
+        seq_arg_slice_index(w, mut t, arg(w, args, 1))?
+    } else {
+        0
+    }
+    let stop: i64 = if args.n >= 3 {
+        seq_arg_slice_index(w, mut t, arg(w, args, 2))?
+    } else {
+        dim
+    }
+    let (lo, hi) = str_adjust_indices(start, stop, dim)
+    let target = arg(w, args, 0)
+    let stp = ldi(w, ld(w, a + MV_STRIDES))
+    let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
+    let base = ld(w, a + MV_BASE)
+    let off0 = ldi(w, a + MV_OFF)
+    let i = lo
+    while i < hi {
+        let item = buf_unpack_item(w, mut t, ch, base,
+            (off0 + i * stp).to_u64())?
+        defer decref(w, mut t, item)
+        if obj_eq(w, mut t, item, target)? { return imm(i) }
+        i += 1
+    }
+    fail value_error(w, mut t, "memoryview.index(x): x not found")
+}
+
+// ---- memory_iterator ---------------------------------------------------
+
+// @slot T_MEMORYVIEW.tp_iter
+pub fn mv_tp_iter(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = v.bits
+    mv_check_released(w, mut t, a)?
+    let nd = ld(w, a + MV_NDIM)
+    if nd == 0 {
+        fail type_error(w, mut t, "invalid indexing of 0-dim memory")
+    }
+    if nd > 1 {
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "multi-dimensional sub-views are not implemented")
+    }
+    let it = type_alloc(w, mut t, T_MEMORY_ITER, 0)
+    st(w, it + MVI_VIEW, newref(w, t, v).bits)
+    st(w, it + MVI_POS, 0)
+    ptr(it)
+}
+
+// @slot T_MEMORY_ITER.tp_iter
+pub fn mvi_tp_iter(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, v)
+}
+
+// @slot T_MEMORY_ITER.tp_iternext
+pub fn mvi_tp_iternext(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = v.bits
+    let mv = ldv(w, a + MVI_VIEW)
+    if mv.bits == 0 { return NULL }
+    mv_check_released(w, mut t, mv.bits)?
+    let pos = ld(w, a + MVI_POS)
+    let dim = ldi(w, ld(w, mv.bits + MV_SHAPE)).to_u64()
+    if pos >= dim {
+        clear_slot(w, mut t, a + MVI_VIEW)
+        return NULL
+    }
+    st(w, a + MVI_POS, pos + 1)
+    let stp = ldi(w, ld(w, mv.bits + MV_STRIDES))
+    let off = ldi(w, mv.bits + MV_OFF) + pos.to_i64() * stp
+    let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, mv.bits))
+    buf_unpack_item(w, mut t, ch, ld(w, mv.bits + MV_BASE), off.to_u64())?
+}
+
+// @slot T_MEMORY_ITER.tp_traverse
+pub fn mvi_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let mv = ld(w, a + MVI_VIEW)
+    if mv != 0 { out.push(mv) }
+}
+
+// @slot T_MEMORY_ITER.tp_clear
+pub fn mvi_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + MVI_VIEW)
+}
+
+// @slot T_MEMORY_ITER.tp_dealloc
+pub fn mvi_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + MVI_VIEW)
+    obj_free(w, mut t, a)
+}

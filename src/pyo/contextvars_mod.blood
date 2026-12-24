@@ -1,0 +1,606 @@
+/// Native `_contextvars` module matching CPython 3.12 (`Python/context.c`).
+///
+/// Provides `Context`, `ContextVar`, `Token`, `Token.MISSING`, and
+/// `copy_context()` with per-thread `Thread.current_context`, full GC cycle
+/// traversal, snapshot iterators, and CPython-exact error messages.
+namespace bpython
+
+// ---- Context layout ----------------------------------------------------
+
+const CTX_DATA: u64 = OB_HEAD       // Val (dict: ContextVar -> value)
+const CTX_ENTERED: u64 = OB_HEAD + 1
+const CTX_WORDS: u64 = OB_HEAD + 2
+
+// ---- ContextVar layout -------------------------------------------------
+
+const CV_NAME: u64 = OB_HEAD        // Val (str)
+const CV_DEFAULT: u64 = OB_HEAD + 1 // Val (NULL if unset)
+const CV_HASH: u64 = OB_HEAD + 2    // i64 cached hash
+const CV_WORDS: u64 = OB_HEAD + 3
+
+// ---- Token layout ------------------------------------------------------
+
+const TOK_CTX: u64 = OB_HEAD        // Val (Context)
+const TOK_VAR: u64 = OB_HEAD + 1    // Val (ContextVar)
+const TOK_OLD: u64 = OB_HEAD + 2    // Val (old value or Token.MISSING)
+const TOK_USED: u64 = OB_HEAD + 3   // 0 or 1
+const TOK_WORDS: u64 = OB_HEAD + 4
+
+// @setup
+pub fn contextvars_setup(w: World) {
+    type_spec(w, T_CONTEXT, CTX_WORDS, PRE_GC,
+        TPF_WEAKREFABLE | TPF_MAPPING | TPF_DOTTED)
+    type_spec(w, T_CONTEXTVAR, CV_WORDS, PRE_GC, TPF_DOTTED)
+    type_spec(w, T_CONTEXT_TOKEN, TOK_WORDS, PRE_GC, TPF_DOTTED)
+    type_spec(w, T_TOKEN_MISSING, OB_HEAD, PRE_PLAIN,
+        TPF_DOTTED | TPF_NO_INSTANCES)
+    coll_unhashable(w, T_CONTEXT)
+    coll_unhashable(w, T_CONTEXT_TOKEN)
+}
+
+fn token_missing_val(w: World, mut t: Thread) -> Val needs { Sys } {
+    let cur = ldv(w, G_TOKEN_MISSING)
+    if cur.bits != 0 { return cur }
+    let m = type_alloc(w, mut t, T_TOKEN_MISSING, 0)
+    // Make Token.MISSING immortal so it lives forever.
+    obj_immortalize(w, m)
+    stv(w, G_TOKEN_MISSING, ptr(m))
+    ptr(m)
+}
+
+// @modinit _contextvars
+pub fn contextvars_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    let missing = token_missing_val(w, mut t)
+    type_dict_set(w, mut t, T_CONTEXT_TOKEN, S_MISSING, missing)
+    dict_put_text(w, mut t, d, "Context", ptr(T_CONTEXT))
+    dict_put_text(w, mut t, d, "ContextVar", ptr(T_CONTEXTVAR))
+    dict_put_text(w, mut t, d, "Token", ptr(T_CONTEXT_TOKEN))
+}
+
+// ---- Token.MISSING repr ------------------------------------------------
+
+// @slot T_TOKEN_MISSING.tp_repr
+pub fn token_missing_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    str_new(w, mut t, "<Token.MISSING>")
+}
+
+// ---- current thread Context helpers ------------------------------------
+
+fn ctx_alloc(w: World, mut t: Thread, data: Val) -> Val needs { Sys } {
+    let a = type_alloc(w, mut t, T_CONTEXT, 0)
+    stv(w, a + CTX_DATA, data)
+    st(w, a + CTX_ENTERED, 0)
+    ptr(a)
+}
+
+fn ctx_current(w: World, mut t: Thread) -> Val needs { Sys } {
+    if t.current_context.bits == 0 {
+        let d = dict_new(w, mut t)
+        t.current_context = ctx_alloc(w, mut t, d)
+    }
+    t.current_context
+}
+
+// @func0 _contextvars.copy_context
+pub fn contextvars_copy_context(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let cur = ctx_current(w, mut t)
+    let data = ldv(w, cur.bits + CTX_DATA)
+    let cloned = dict_copy(w, mut t, data.bits)
+    ctx_alloc(w, mut t, cloned)
+}
+
+// ---- GC / dealloc / pickle rejection -----------------------------------
+
+fn cv_visit(mut out: Vec<u64>, v: Val) {
+    if v.is_ptr() { out.push(v.bits) }
+}
+
+fn cv_hex_addr(addr: u64) -> str {
+    let digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.new()
+    b.push_str("0x")
+    let started = false
+    let shift: u64 = 60
+    loop {
+        let nib = (addr >> shift) & 0xF
+        if nib != 0 || started || shift == 0 {
+            b.push_byte(digits.byte(nib))
+            started = true
+        }
+        if shift == 0 { break }
+        shift -= 4
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+// @slot T_CONTEXT.tp_traverse
+pub fn ctx_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    cv_visit(mut out, ldv(w, a + CTX_DATA))
+}
+
+// @slot T_CONTEXT.tp_clear
+pub fn ctx_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let d = ldv(w, a + CTX_DATA)
+    stv(w, a + CTX_DATA, NULL)
+    decref(w, mut t, d)
+}
+
+// @slot T_CONTEXT.tp_dealloc
+pub fn ctx_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    ctx_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_CONTEXTVAR.tp_traverse
+pub fn cv_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    cv_visit(mut out, ldv(w, a + CV_NAME))
+    cv_visit(mut out, ldv(w, a + CV_DEFAULT))
+}
+
+// @slot T_CONTEXTVAR.tp_clear
+pub fn cv_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let nm_v = ldv(w, a + CV_NAME)
+    let def_v = ldv(w, a + CV_DEFAULT)
+    stv(w, a + CV_NAME, NULL)
+    stv(w, a + CV_DEFAULT, NULL)
+    decref(w, mut t, nm_v)
+    decref(w, mut t, def_v)
+}
+
+// @slot T_CONTEXTVAR.tp_dealloc
+pub fn cv_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    cv_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_CONTEXT_TOKEN.tp_traverse
+pub fn tok_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    cv_visit(mut out, ldv(w, a + TOK_CTX))
+    cv_visit(mut out, ldv(w, a + TOK_VAR))
+    cv_visit(mut out, ldv(w, a + TOK_OLD))
+}
+
+// @slot T_CONTEXT_TOKEN.tp_clear
+pub fn tok_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let c = ldv(w, a + TOK_CTX)
+    let v = ldv(w, a + TOK_VAR)
+    let o = ldv(w, a + TOK_OLD)
+    stv(w, a + TOK_CTX, NULL)
+    stv(w, a + TOK_VAR, NULL)
+    stv(w, a + TOK_OLD, NULL)
+    decref(w, mut t, c)
+    decref(w, mut t, v)
+    decref(w, mut t, o)
+}
+
+// @slot T_CONTEXT_TOKEN.tp_dealloc
+pub fn tok_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    tok_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @meth T_CONTEXT.__reduce__
+pub fn ctx_reduce(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    fail type_error(w, mut t,
+        "cannot pickle '${tname(w, slf)}' object")
+}
+
+// @meth T_CONTEXTVAR.__reduce__
+pub fn cv_reduce(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    fail type_error(w, mut t,
+        "cannot pickle '${tname(w, slf)}' object")
+}
+
+// @meth T_CONTEXT_TOKEN.__reduce__
+pub fn tok_reduce(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    fail type_error(w, mut t,
+        "cannot pickle '${tname(w, slf)}' object")
+}
+
+// ---- ContextVar --------------------------------------------------------
+
+// @slot T_CONTEXTVAR.tp_new
+pub fn cv_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n == 0 {
+        fail type_error(w, mut t,
+            "ContextVar() takes exactly 1 positional argument (0 given)")
+    }
+    if args.n > 1 {
+        fail type_error(w, mut t,
+            "ContextVar() takes at most 1 positional argument (${args.n} given)")
+    }
+    let name_v = arg(w, args, 0)
+    if !is_str(w, name_v) {
+        fail type_error(w, mut t, "context variable name must be a str")
+    }
+    let def_v = NULL
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let k = tuple_get(w, args.kw.bits, j)
+        let ks = str_text(w, k.bits)
+        if ks == "default" {
+            def_v = arg(w, args, args.n + j)
+        } else {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for ContextVar()")
+        }
+    }
+    // Hash `name` eagerly like CPython (catches unhashable str subclasses).
+    let nh = obj_hash(w, mut t, name_v)?
+    let a = type_alloc(w, mut t, T_CONTEXTVAR, 0)
+    stv(w, a + CV_NAME, newref(w, t, name_v))
+    stv(w, a + CV_DEFAULT,
+        if def_v.bits == 0 { NULL } else { newref(w, t, def_v) })
+    let h = hash_imm(nh ^ hash_addr(a))
+    sti(w, a + CV_HASH, h)
+    ptr(a)
+}
+
+// @slot T_CONTEXTVAR.tp_hash
+pub fn cv_tp_hash(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    ldi(w, v.bits + CV_HASH)
+}
+
+// @slot T_CONTEXTVAR.tp_repr
+pub fn cv_tp_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let nm_v = ldv(w, v.bits + CV_NAME)
+    let def_v = ldv(w, v.bits + CV_DEFAULT)
+    let nm_r = obj_repr(w, mut t, nm_v)?
+    defer decref(w, mut t, nm_r)
+    let addr = cv_hex_addr(v.bits)
+    if def_v.bits == 0 {
+        return str_new(w, mut t,
+            "<ContextVar name=${str_text(w, nm_r.bits)} at $addr>")
+    }
+    if !repr_enter(mut t, v.bits) {
+        return str_new(w, mut t,
+            "<ContextVar name=${str_text(w, nm_r.bits)} default=... at $addr>")
+    }
+    defer repr_leave(mut t, v.bits)
+    let dr = obj_repr(w, mut t, def_v)?
+    defer decref(w, mut t, dr)
+    str_new(w, mut t,
+        "<ContextVar name=${str_text(w, nm_r.bits)} default=${str_text(w, dr.bits)} at $addr>")
+}
+
+// @getter T_CONTEXTVAR.name
+pub fn cv_get_name(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + CV_NAME))
+}
+
+// @setter T_CONTEXTVAR.name
+pub fn cv_set_name(w: World, mut t: Thread, slf: Val, val: Val)
+    needs { Sys } fails { PyErr } {
+    fail attribute_error(w, mut t, "readonly attribute", slf, nm(w, S_NAME))
+}
+
+// @meth T_CONTEXTVAR.get
+pub fn cv_get(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args_nkw(w, args) != 0 {
+        fail type_error(w, mut t,
+            "ContextVar.get() takes no keyword arguments")
+    }
+    if args.n > 1 {
+        fail type_error(w, mut t,
+            "get expected at most 1 argument, got ${args.n}")
+    }
+    let ctx = ctx_current(w, mut t)
+    let data = ldv(w, ctx.bits + CTX_DATA)
+    if data.bits != 0 {
+        let found = dict_get(w, mut t, data.bits, slf)?
+        if found.bits != 0 { return found }
+    }
+    if args.n == 1 {
+        return newref(w, t, arg(w, args, 0))
+    }
+    let def_v = ldv(w, slf.bits + CV_DEFAULT)
+    if def_v.bits != 0 {
+        return newref(w, t, def_v)
+    }
+    fail raise_arg(w, mut t, T_LOOKUP_ERROR, slf)
+}
+
+// @meth T_CONTEXTVAR.set
+pub fn cv_set(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "ContextVar.set")?
+    if args.n != 1 {
+        fail type_error(w, mut t,
+            "ContextVar.set() takes exactly one argument (${args.n} given)")
+    }
+    let val = arg(w, args, 0)
+    let ctx = ctx_current(w, mut t)
+    let data = ldv(w, ctx.bits + CTX_DATA)
+    let old = dict_get(w, mut t, data.bits, slf)?
+    let old_val = if old.bits == 0 {
+        token_missing_val(w, mut t)
+    } else { old }
+    errdefer decref(w, mut t, old_val)
+    dict_set(w, mut t, data.bits, slf, val)?
+    let tok = type_alloc(w, mut t, T_CONTEXT_TOKEN, 0)
+    stv(w, tok + TOK_CTX, newref(w, t, ctx))
+    stv(w, tok + TOK_VAR, newref(w, t, slf))
+    stv(w, tok + TOK_OLD, old_val)
+    st(w, tok + TOK_USED, 0)
+    ptr(tok)
+}
+
+// @meth1 T_CONTEXTVAR.reset
+pub fn cv_reset(w: World, mut t: Thread, slf: Val, tok: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_exact(w, tok, T_CONTEXT_TOKEN) {
+        let r = obj_repr(w, mut t, tok)?
+        defer decref(w, mut t, r)
+        fail type_error(w, mut t,
+            "expected an instance of Token, got ${str_text(w, r.bits)}")
+    }
+    if ld(w, tok.bits + TOK_USED) != 0 {
+        let r = obj_repr(w, mut t, tok)?
+        defer decref(w, mut t, r)
+        fail runtime_error(w, mut t,
+            "${str_text(w, r.bits)} has already been used once")
+    }
+    let tvar = ldv(w, tok.bits + TOK_VAR)
+    if tvar.bits != slf.bits {
+        let r = obj_repr(w, mut t, tok)?
+        defer decref(w, mut t, r)
+        fail value_error(w, mut t,
+            "${str_text(w, r.bits)} was created by a different ContextVar")
+    }
+    let ctx = ctx_current(w, mut t)
+    let tctx = ldv(w, tok.bits + TOK_CTX)
+    if tctx.bits != ctx.bits {
+        let r = obj_repr(w, mut t, tok)?
+        defer decref(w, mut t, r)
+        fail value_error(w, mut t,
+            "${str_text(w, r.bits)} was created in a different Context")
+    }
+    let data = ldv(w, ctx.bits + CTX_DATA)
+    let old = ldv(w, tok.bits + TOK_OLD)
+    let missing = token_missing_val(w, mut t)
+    if old.bits == missing.bits {
+        let _ = dict_del(w, mut t, data.bits, slf)?
+    } else {
+        dict_set(w, mut t, data.bits, slf, old)?
+    }
+    st(w, tok.bits + TOK_USED, 1)
+    NONE
+}
+
+// @meth1 T_CONTEXTVAR.__class_getitem__ class
+pub fn cv_class_getitem(w: World, mut t: Thread, cls: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    generic_alias_new(w, mut t, cls, key)
+}
+
+// ---- Token -------------------------------------------------------------
+
+// @slot T_CONTEXT_TOKEN.tp_new
+pub fn tok_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    fail runtime_error(w, mut t,
+        "Tokens can only be created by ContextVars")
+}
+
+// @slot T_CONTEXT_TOKEN.tp_repr
+pub fn tok_tp_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let used = ld(w, v.bits + TOK_USED) != 0
+    let vr = obj_repr(w, mut t, ldv(w, v.bits + TOK_VAR))?
+    defer decref(w, mut t, vr)
+    let addr = cv_hex_addr(v.bits)
+    if used {
+        str_new(w, mut t, "<Token used var=${str_text(w, vr.bits)} at $addr>")
+    } else {
+        str_new(w, mut t, "<Token var=${str_text(w, vr.bits)} at $addr>")
+    }
+}
+
+// @getter T_CONTEXT_TOKEN.var
+pub fn tok_get_var(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + TOK_VAR))
+}
+
+// @getter T_CONTEXT_TOKEN.old_value
+pub fn tok_get_old_value(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + TOK_OLD))
+}
+
+// @meth1 T_CONTEXT_TOKEN.__class_getitem__ class
+pub fn tok_class_getitem(w: World, mut t: Thread, cls: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    generic_alias_new(w, mut t, cls, key)
+}
+
+// ---- Context -----------------------------------------------------------
+
+// @slot T_CONTEXT.tp_new
+pub fn ctx_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n != 0 || args_nkw(w, args) != 0 {
+        fail type_error(w, mut t, "Context() does not accept any arguments")
+    }
+    let d = dict_new(w, mut t)
+    ctx_alloc(w, mut t, d)
+}
+
+fn ctx_check_key(w: World, mut t: Thread, key: Val)
+    needs { Sys } fails { PyErr } {
+    if !is_exact(w, key, T_CONTEXTVAR) {
+        let r = obj_repr(w, mut t, key)?
+        defer decref(w, mut t, r)
+        fail type_error(w, mut t,
+            "a ContextVar key was expected, got ${str_text(w, r.bits)}")
+    }
+}
+
+// @slot T_CONTEXT.tp_richcompare
+pub fn ctx_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if op != CMP_EQ && op != CMP_NE { return NOTIMPL }
+    if !is_exact(w, a, T_CONTEXT) || !is_exact(w, b, T_CONTEXT) {
+        return NOTIMPL
+    }
+    let da = ldv(w, a.bits + CTX_DATA)
+    let db = ldv(w, b.bits + CTX_DATA)
+    let eq = obj_eq(w, mut t, da, db)?
+    bool_val(if op == CMP_EQ { eq } else { !eq })
+}
+
+// @slot T_CONTEXT.mp_length
+pub fn ctx_length(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let d = ldv(w, v.bits + CTX_DATA)
+    if d.bits == 0 { 0 } else { dict_len(w, d.bits).to_i64() }
+}
+
+// @slot T_CONTEXT.mp_subscript
+pub fn ctx_subscript(w: World, mut t: Thread, v: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ctx_check_key(w, mut t, key)?
+    let d = ldv(w, v.bits + CTX_DATA)
+    let found = dict_get(w, mut t, d.bits, key)?
+    if found.bits == 0 { fail key_error(w, mut t, key) }
+    found
+}
+
+// @slot T_CONTEXT.sq_contains
+pub fn ctx_contains(w: World, mut t: Thread, v: Val, key: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    ctx_check_key(w, mut t, key)?
+    let d = ldv(w, v.bits + CTX_DATA)
+    let found = dict_get(w, mut t, d.bits, key)?
+    if found.bits == 0 { return false }
+    decref(w, mut t, found)
+    true
+}
+
+fn ctx_snapshot_iter(w: World, mut t: Thread, v: Val, kind: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    // kind: 0 = keys, 1 = values, 2 = items
+    let d = ldv(w, v.bits + CTX_DATA)
+    let n = if d.bits == 0 { 0 } else { dict_len(w, d.bits) }
+    let tup = tuple_alloc(w, mut t, n)
+    let idx: u64 = 0
+    if d.bits != 0 {
+        let pos: u64 = 0
+        loop {
+            let (e, next_pos) = dict_next(w, d.bits, pos)
+            if e == 0 { break }
+            pos = next_pos
+            if idx >= n { break }
+            let k = ldv(w, e + E_KEY)
+            let val = ldv(w, e + E_VALUE)
+            if kind == 0 {
+                tuple_put(w, tup, idx, newref(w, t, k))
+            } else if kind == 1 {
+                tuple_put(w, tup, idx, newref(w, t, val))
+            } else {
+                let pair = tuple_alloc(w, mut t, 2)
+                tuple_put(w, pair, 0, newref(w, t, k))
+                tuple_put(w, pair, 1, newref(w, t, val))
+                tuple_put(w, tup, idx, ptr(pair))
+            }
+            idx += 1
+        }
+    }
+    let tv = ptr(tup)
+    defer decref(w, mut t, tv)
+    tuple_iter(w, mut t, tv)?
+}
+
+// @slot T_CONTEXT.tp_iter
+pub fn ctx_iter(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ctx_snapshot_iter(w, mut t, v, 0)?
+}
+
+// @meth0 T_CONTEXT.keys
+pub fn ctx_keys(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ctx_snapshot_iter(w, mut t, slf, 0)?
+}
+
+// @meth0 T_CONTEXT.values
+pub fn ctx_values(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ctx_snapshot_iter(w, mut t, slf, 1)?
+}
+
+// @meth0 T_CONTEXT.items
+pub fn ctx_items(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ctx_snapshot_iter(w, mut t, slf, 2)?
+}
+
+// @meth T_CONTEXT.get
+pub fn ctx_get(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "Context.get")?
+    if args.n < 1 {
+        fail type_error(w, mut t,
+            "get expected at least 1 argument, got 0")
+    }
+    if args.n > 2 {
+        fail type_error(w, mut t,
+            "get expected at most 2 arguments, got ${args.n}")
+    }
+    let key = arg(w, args, 0)
+    ctx_check_key(w, mut t, key)?
+    let d = ldv(w, slf.bits + CTX_DATA)
+    let found = dict_get(w, mut t, d.bits, key)?
+    if found.bits != 0 { return found }
+    if args.n == 2 { newref(w, t, arg(w, args, 1)) } else { NONE }
+}
+
+// @meth0 T_CONTEXT.copy
+pub fn ctx_copy(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = ldv(w, slf.bits + CTX_DATA)
+    let cloned = dict_copy(w, mut t, d.bits)
+    ctx_alloc(w, mut t, cloned)
+}
+
+// @meth T_CONTEXT.run
+pub fn ctx_run(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n == 0 {
+        fail type_error(w, mut t,
+            "run() missing 1 required positional argument")
+    }
+    if ld(w, slf.bits + CTX_ENTERED) != 0 {
+        let r = obj_repr(w, mut t, slf)?
+        defer decref(w, mut t, r)
+        fail runtime_error(w, mut t,
+            "cannot enter context: ${str_text(w, r.bits)} is already entered")
+    }
+    let func = arg(w, args, 0)
+    st(w, slf.bits + CTX_ENTERED, 1)
+    let prev = t.current_context
+    t.current_context = newref(w, t, slf)
+    defer {
+        let cur = t.current_context
+        t.current_context = prev
+        st(w, slf.bits + CTX_ENTERED, 0)
+        decref(w, mut t, cur)
+    }
+    let sub = Args { base: args.base + 1, n: args.n - 1, kw: args.kw }
+    obj_call(w, mut t, func, sub)?
+}

@@ -1,0 +1,511 @@
+/// Native `marshal` module (`loads`, `load`, `dumps`, `dump`, `version`),
+/// extending the `.pyc` reader in `src/vm/marshal.blood` with a full
+/// CPython 3.12 writer for protocol versions 0..4.
+namespace bpython
+
+pub const MARSHAL_VERSION: i64 = 4
+const MARSHAL_WRITE_DEPTH_MAX: u64 = 2000
+
+// @modinit marshal
+pub fn marshal_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    let k = str_new(w, mut t, "version")
+    dict_set_str(w, mut t, d, k, imm(MARSHAL_VERSION))
+    decref(w, mut t, k)
+}
+
+// ---- open-addressed memo table (version >= 3) --------------------------
+
+struct MarshalWriter {
+    version: i64
+    depth: u64
+    out: std.bytes.Bytes
+    /// Open-addressed hash table mapping `Val.bits` -> `ref_id + 1`.
+    keys: Vec<u64>
+    vals: Vec<u32>
+    used: u64
+    next_id: u32
+    /// Owned references keeping every memoized object alive until done.
+    keep: Vec<Val>
+}
+
+fn mw_new(version: i64) -> MarshalWriter {
+    let cap: u64 = 64
+    let keys: Vec<u64> = Vec.with_capacity(cap)
+    let vals: Vec<u32> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        keys.push(0)
+        vals.push(0)
+    }
+    MarshalWriter {
+        version,
+        depth: 0,
+        out: std.bytes.Bytes.new(),
+        keys,
+        vals,
+        used: 0,
+        next_id: 0,
+        keep: [],
+    }
+}
+
+fn mw_release_keep(w: World, mut t: Thread, mut mw: MarshalWriter)
+    needs { Sys } {
+    for i in 0..mw.keep.len() { decref(w, mut t, mw.keep[i]) }
+    mw.keep.truncate(0)
+}
+
+@overflow(wrap)
+fn mw_hash_key(k: u64) -> u64 {
+    let x = k ^ (k >> 33)
+    x = x * 0xff51afd7ed558ccd
+    x ^ (x >> 33)
+}
+
+fn mw_grow(mut mw: MarshalWriter) {
+    let old_cap = mw.keys.len()
+    let new_cap = old_cap * 2
+    let nkeys: Vec<u64> = Vec.with_capacity(new_cap)
+    let nvals: Vec<u32> = Vec.with_capacity(new_cap)
+    for _ in 0..new_cap {
+        nkeys.push(0)
+        nvals.push(0)
+    }
+    let mask = new_cap - 1
+    for i in 0..old_cap {
+        if mw.vals[i] == 0 { continue }
+        let k = mw.keys[i]
+        let slot = mw_hash_key(k) & mask
+        while nvals[slot] != 0 { slot = (slot + 1) & mask }
+        nkeys[slot] = k
+        nvals[slot] = mw.vals[i]
+    }
+    mw.keys = nkeys
+    mw.vals = nvals
+}
+
+/// Looks up `key` in the memo table. Returns `(found, id)`.
+fn mw_memo_lookup(mw: MarshalWriter, key: u64) -> (bool, u32) {
+    let mask = mw.keys.len() - 1
+    let slot = mw_hash_key(key) & mask
+    loop {
+        let v = mw.vals[slot]
+        if v == 0 { return (false, 0) }
+        if mw.keys[slot] == key { return (true, v - 1) }
+        slot = (slot + 1) & mask
+    }
+}
+
+/// Inserts `v` into the memo table and returns its assigned ref id.
+fn mw_memo_insert(w: World, t: Thread, mut mw: MarshalWriter, v: Val) -> u32 {
+    if (mw.used + 1) * 3 >= mw.keys.len() * 2 { mw_grow(mut mw) }
+    let id = mw.next_id
+    mw.next_id += 1
+    let mask = mw.keys.len() - 1
+    let slot = mw_hash_key(v.bits) & mask
+    while mw.vals[slot] != 0 { slot = (slot + 1) & mask }
+    mw.keys[slot] = v.bits
+    mw.vals[slot] = id + 1
+    mw.used += 1
+    mw.keep.push(newref(w, t, v))
+    id
+}
+
+// ---- primitive writers -------------------------------------------------
+
+fn w_byte(mut mw: MarshalWriter, b: u8) { mw.out.push_byte(b) }
+
+fn w_u16(mut mw: MarshalWriter, v: u64) {
+    mw.out.push_byte((v & 0xFF).to_u8())
+    mw.out.push_byte(((v >> 8) & 0xFF).to_u8())
+}
+
+fn w_u32(mut mw: MarshalWriter, v: u64) {
+    mw.out.push_byte((v & 0xFF).to_u8())
+    mw.out.push_byte(((v >> 8) & 0xFF).to_u8())
+    mw.out.push_byte(((v >> 16) & 0xFF).to_u8())
+    mw.out.push_byte(((v >> 24) & 0xFF).to_u8())
+}
+
+@overflow(wrap)
+fn w_i32(mut mw: MarshalWriter, v: i64) {
+    w_u32(mut mw, v.to_u64())
+}
+
+fn w_u64(mut mw: MarshalWriter, v: u64) {
+    w_u32(mut mw, v & 0xFFFF_FFFF)
+    w_u32(mut mw, v >> 32)
+}
+
+fn w_bytes_raw(mut mw: MarshalWriter, data: [u8]) {
+    mw.out.push_bytes(data)
+}
+
+fn w_tag(mut mw: MarshalWriter, kind: u8, flag: bool) {
+    w_byte(mut mw, if flag { kind | FLAG_REF } else { kind })
+}
+
+fn w_bigint(w: World, mut mw: MarshalWriter, v: Val, flag: bool) {
+    let b = int_big(w, v)
+    // Convert base-2^64 limbs to base-2^15 marshal digits.
+    let digits: Vec<u16> = []
+    let rem = b.mag.clone()
+    while rem.len() > 0 {
+        let top = rem.len() - 1
+        if rem[top] == 0 {
+            rem.truncate(top)
+            continue
+        }
+        // Divide `rem` by 2^15 (`32768`), extracting low 15 bits.
+        let low = (rem[0] & 0x7FFF).to_u16()
+        digits.push(low)
+        let carry: u64 = 0
+        let i = rem.len()
+        while i > 0 {
+            i -= 1
+            let cur = rem[i]
+            rem[i] = (cur >> 15) | (carry << 49)
+            carry = cur & 0x7FFF
+        }
+        while rem.len() > 0 && rem[rem.len() - 1] == 0 {
+            rem.truncate(rem.len() - 1)
+        }
+    }
+    w_tag(mut mw, 'l', flag)
+    let cnt: i64 = if b.neg { -(digits.len().to_i64()) }
+        else { digits.len().to_i64() }
+    w_i32(mut mw, cnt)
+    for d in digits { w_u16(mut mw, d.to_u64()) }
+}
+
+fn w_float_text(w: World, mut t: Thread, mut mw: MarshalWriter, x: f64)
+    needs { Sys } fails { PyErr } {
+    let fv = float_new(w, mut t, x)
+    defer decref(w, mut t, fv)
+    let rs = obj_repr(w, mut t, fv)?
+    defer decref(w, mut t, rs)
+    let txt = str_text(w, rs.bits)
+    w_byte(mut mw, txt.len().to_u8())
+    w_bytes_raw(mut mw, std.bytes.of_str(txt))
+}
+
+fn w_str_utf8_surrogatepass(w: World, s: u64, mut out: std.bytes.Bytes) {
+    let n = str_len(w, s)
+    for i in 0..n {
+        let c = str_char(w, s, i)
+        if c < 0x80 {
+            out.push_byte(c.to_u8())
+        } else if c < 0x800 {
+            out.push_byte((0xC0 | (c >> 6)).to_u8())
+            out.push_byte((0x80 | (c & 0x3F)).to_u8())
+        } else if c < 0x10000 {
+            out.push_byte((0xE0 | (c >> 12)).to_u8())
+            out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (c & 0x3F)).to_u8())
+        } else {
+            out.push_byte((0xF0 | (c >> 18)).to_u8())
+            out.push_byte((0x80 | ((c >> 12) & 0x3F)).to_u8())
+            out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (c & 0x3F)).to_u8())
+        }
+    }
+}
+
+fn w_object(w: World, mut t: Thread, mut mw: MarshalWriter, v: Val)
+    needs { Sys } fails { PyErr } {
+    if mw.depth >= MARSHAL_WRITE_DEPTH_MAX {
+        fail value_error(w, mut t, "object too deeply nested to marshal")
+    }
+    if v.bits == 0 {
+        w_byte(mut mw, '0')
+        return
+    }
+    if v.bits == NONE.bits { w_byte(mut mw, 'N'); return }
+    if v.bits == FALSE.bits { w_byte(mut mw, 'F'); return }
+    if v.bits == TRUE.bits { w_byte(mut mw, 'T'); return }
+    if v.bits == ELLIPSIS.bits { w_byte(mut mw, '.'); return }
+    if v.bits == ptr(T_STOP_ITERATION).bits { w_byte(mut mw, 'S'); return }
+
+    // Reference memoization for version >= 3 on all non-singleton objects.
+    let flag = false
+    if mw.version >= 3 {
+        let (found, id) = mw_memo_lookup(mw, v.bits)
+        if found {
+            w_byte(mut mw, 'r')
+            w_u32(mut mw, id.to_u64())
+            return
+        }
+        let _ = mw_memo_insert(w, t, mut mw, v)
+        flag = true
+    }
+
+    mw.depth += 1
+    defer mw.depth -= 1
+
+    if v.is_int() || is_exact(w, v, T_INT) {
+        let (i, ok) = int_as_i64(w, v)
+        if ok && i >= -2147483648 && i <= 2147483647 {
+            w_tag(mut mw, 'i', flag)
+            w_i32(mut mw, i)
+        } else if mw.version == 0 && ok {
+            w_tag(mut mw, 'I', flag)
+            w_u64(mut mw, st_i64_to_u64(i))
+        } else {
+            w_bigint(w, mut mw, v, flag)
+        }
+        return
+    }
+    if v.is_float() || is_exact(w, v, T_FLOAT) {
+        let x = float_val(w, v)
+        if mw.version > 1 {
+            w_tag(mut mw, 'g', flag)
+            w_u64(mut mw, x.to_bits())
+        } else {
+            w_tag(mut mw, 'f', flag)
+            w_float_text(w, mut t, mut mw, x)?
+        }
+        return
+    }
+    if is_exact(w, v, T_COMPLEX) {
+        let (re, im) = complex_parts(w, v)
+        if mw.version > 1 {
+            w_tag(mut mw, 'y', flag)
+            w_u64(mut mw, re.to_bits())
+            w_u64(mut mw, im.to_bits())
+        } else {
+            w_tag(mut mw, 'x', flag)
+            w_float_text(w, mut t, mut mw, re)?
+            w_float_text(w, mut t, mut mw, im)?
+        }
+        return
+    }
+    if is_exact(w, v, T_BYTES) {
+        let n = bytes_len(w, v.bits)
+        w_tag(mut mw, 's', flag)
+        w_u32(mut mw, n)
+        if n != 0 {
+            let tmp = std.bytes.Bytes.with_capacity(n)
+            bytes_out_all(w, v.bits, mut tmp)
+            w_bytes_raw(mut mw, tmp.view_of())
+        }
+        return
+    }
+    if is_exact(w, v, T_STR) {
+        let ascii = str_is_ascii(w, v.bits)
+        let interned = mw.version >= 3
+            && (ld_acq(w, v.bits + STR_INFO) & STR_INTERNED) != 0
+        let n = str_len(w, v.bits)
+        if mw.version >= 4 && ascii {
+            let tmp = std.bytes.Bytes.with_capacity(n)
+            if n != 0 { bytes_out(w, v.bits + STR_DATA, 0, n, mut tmp) }
+            if n < 256 {
+                let tag: u8 = if interned { 'Z' } else { 'z' }
+                w_tag(mut mw, tag, flag)
+                w_byte(mut mw, n.to_u8())
+            } else {
+                let tag: u8 = if interned { 'A' } else { 'a' }
+                w_tag(mut mw, tag, flag)
+                w_u32(mut mw, n)
+            }
+            w_bytes_raw(mut mw, tmp.view_of())
+        } else {
+            let tmp = std.bytes.Bytes.with_capacity(n)
+            w_str_utf8_surrogatepass(w, v.bits, mut tmp)
+            let tag: u8 = if interned { 't' } else { 'u' }
+            w_tag(mut mw, tag, flag)
+            w_u32(mut mw, tmp.len())
+            w_bytes_raw(mut mw, tmp.view_of())
+        }
+        return
+    }
+    if is_exact(w, v, T_TUPLE) {
+        let n = tuple_len(w, v.bits)
+        if mw.version >= 4 && n < 256 {
+            w_tag(mut mw, ')', flag)
+            w_byte(mut mw, n.to_u8())
+        } else {
+            w_tag(mut mw, '(', flag)
+            w_u32(mut mw, n)
+        }
+        for i in 0..n {
+            w_object(w, mut t, mut mw, tuple_get(w, v.bits, i))?
+        }
+        return
+    }
+    if is_exact(w, v, T_LIST) {
+        let n = list_len(w, v.bits)
+        w_tag(mut mw, '[', flag)
+        w_u32(mut mw, n)
+        for i in 0..n {
+            w_object(w, mut t, mut mw, list_get(w, v.bits, i))?
+        }
+        return
+    }
+    if is_exact(w, v, T_DICT) {
+        w_tag(mut mw, '{', flag)
+        let pos: u64 = 0
+        loop {
+            let (entry, next_pos) = dict_next(w, v.bits, pos)
+            if entry == 0 { break }
+            pos = next_pos
+            w_object(w, mut t, mut mw, ldv(w, entry + E_KEY))?
+            w_object(w, mut t, mut mw, ldv(w, entry + E_VALUE))?
+        }
+        w_byte(mut mw, '0')
+        return
+    }
+    if is_exact(w, v, T_SET) || is_exact(w, v, T_FROZENSET) {
+        let n = set_len(w, v.bits)
+        let kind: u8 = if is_exact(w, v, T_SET) { '<' } else { '>' }
+        w_tag(mut mw, kind, flag)
+        w_u32(mut mw, n)
+        // Deterministic ordering (bpo-37596): sort elements by serialized key.
+        let elems: Vec<Val> = []
+        let keys: Vec<Vec<u8>> = []
+        let pos: u64 = 0
+        loop {
+            let (item, next_pos) = set_next(w, v.bits, pos)
+            if item.bits == 0 { break }
+            pos = next_pos
+            let sub = mw_new(mw.version)
+            defer mw_release_keep(w, mut t, mut sub)
+            w_object(w, mut t, mut sub, item)?
+            elems.push(item)
+            let kv: Vec<u8> = []
+            let view = sub.out.view_of()
+            for bi in 0..view.len() { kv.push(view[bi]) }
+            keys.push(move kv)
+        }
+        let order: Vec<u64> = []
+        for i in 0..elems.len() { order.push(i) }
+        // Insertion sort on order indices by lexicographic byte key.
+        for i in 1..order.len() {
+            let cur = order[i]
+            let j = i
+            while j > 0 && mw_bytes_lt(keys[cur], keys[order[j - 1]]) {
+                order[j] = order[j - 1]
+                j -= 1
+            }
+            order[j] = cur
+        }
+        for idx in order {
+            w_object(w, mut t, mut mw, elems[idx])?
+        }
+        return
+    }
+    if is_exact(w, v, T_CODE) {
+        let c = v.bits
+        w_tag(mut mw, 'c', flag)
+        w_u32(mut mw, ld(w, c + CODE_ARGCOUNT))
+        w_u32(mut mw, ld(w, c + CODE_POSONLY))
+        w_u32(mut mw, ld(w, c + CODE_KWONLY))
+        w_u32(mut mw, ld(w, c + CODE_STACKSIZE))
+        w_u32(mut mw, ld(w, c + CODE_FLAGS))
+        w_object(w, mut t, mut mw, ldv(w, c + CODE_CODE))?
+        w_object(w, mut t, mut mw, ldv(w, c + CODE_CONSTS))?
+        w_object(w, mut t, mut mw, ldv(w, c + CODE_NAMES))?
+        w_object(w, mut t, mut mw, ldv(w, c + CODE_LPNAMES))?
+        w_object(w, mut t, mut mw, ldv(w, c + CODE_LPKINDS))?
+        w_object(w, mut t, mut mw, ldv(w, c + CODE_FILENAME))?
+        w_object(w, mut t, mut mw, ldv(w, c + CODE_NAME))?
+        w_object(w, mut t, mut mw, ldv(w, c + CODE_QUALNAME))?
+        w_u32(mut mw, ld(w, c + CODE_FIRSTLINENO))
+        w_object(w, mut t, mut mw, ldv(w, c + CODE_LINETABLE))?
+        w_object(w, mut t, mut mw, ldv(w, c + CODE_EXCTABLE))?
+        return
+    }
+    // Buffer-exporting objects (bytearray, C-contiguous memoryview, array)
+    // marshal as bytes; non-contiguous or released buffers are unmarshallable.
+    if buffer_check(w, v) {
+        let got = try {
+            let buf = buffer_get(w, mut t, v, PYBUF_SIMPLE)?
+            let tmp = std.bytes.Bytes.with_capacity(buf.len)
+            buffer_copy_bytes(w, buf, 'C', mut tmp)
+            buffer_release(w, mut t, mut buf)
+            w_tag(mut mw, 's', flag)
+            w_u32(mut mw, tmp.len())
+            w_bytes_raw(mut mw, tmp.view_of())
+            true
+        } catch {
+            PyErr { .. } => {
+                err_clear(w, mut t)
+                false
+            }
+        }
+        if got { return }
+    }
+    fail value_error(w, mut t, "unmarshallable object")
+}
+
+fn mw_bytes_lt(a: [u8], b: [u8]) -> bool {
+    let m = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..m {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() < b.len()
+}
+
+fn marshal_check_version(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let iv = number_index(w, mut t, v)?
+    defer decref(w, mut t, iv)
+    let (n, ok) = int_as_i64(w, iv)
+    if !ok || n < -2147483648 || n > 2147483647 {
+        fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
+            "Python int too large to convert to C int")
+    }
+    n
+}
+
+pub fn marshal_dumps(w: World, mut t: Thread, v: Val, version: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let mw = mw_new(version)
+    defer mw_release_keep(w, mut t, mut mw)
+    w_object(w, mut t, mut mw, v)?
+    bytes_new(w, mut t, mw.out.view_of())
+}
+
+// ---- module functions --------------------------------------------------
+
+// @func marshal.dumps
+pub fn marshal_fn_dumps(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "dumps")?
+    check_args(w, mut t, args, "dumps", 1, 2)?
+    let ver: i64 = if args.n == 2 {
+        marshal_check_version(w, mut t, arg(w, args, 1))?
+    } else { MARSHAL_VERSION }
+    marshal_dumps(w, mut t, arg(w, args, 0), ver)?
+}
+
+// @func marshal.dump
+pub fn marshal_fn_dump(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "dump")?
+    check_args(w, mut t, args, "dump", 2, 3)?
+    let ver: i64 = if args.n == 3 {
+        marshal_check_version(w, mut t, arg(w, args, 2))?
+    } else { MARSHAL_VERSION }
+    let data = marshal_dumps(w, mut t, arg(w, args, 0), ver)?
+    defer decref(w, mut t, data)
+    let f = arg(w, args, 1)
+    let write_fn = getattr_id(w, mut t, f, S_WRITE)?
+    defer decref(w, mut t, write_fn)
+    call1(w, mut t, write_fn, data)?
+}
+
+// @func1 marshal.loads
+pub fn marshal_fn_loads(w: World, mut t: Thread, slf: Val, src: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let buf = buffer_get(w, mut t, src, PYBUF_SIMPLE)?
+    let tmp = std.bytes.Bytes.with_capacity(buf.len)
+    buffer_copy_bytes(w, buf, 'C', mut tmp)
+    buffer_release(w, mut t, mut buf)
+    marshal_loads(w, mut t, tmp.view_of())?
+}
+
+// @func1 marshal.load
+pub fn marshal_fn_load(w: World, mut t: Thread, slf: Val, f: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    marshal_load_file(w, mut t, f)?
+}

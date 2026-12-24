@@ -10,9 +10,9 @@ assert isinstance(_thread.get_native_id(), int)
 assert _thread.daemon_threads_allowed() is True
 assert _thread._is_main_interpreter() is True
 assert _thread.stack_size() == 0
-old = _thread.stack_size(65536)
+old = _thread.stack_size(262144)
 assert old == 0
-assert _thread.stack_size(0) == 65536
+assert _thread.stack_size(0) == 262144
 
 try:
     _thread.stack_size(1024)

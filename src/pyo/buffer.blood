@@ -1,0 +1,588 @@
+/// The Python buffer protocol (PEP 3118 & PEP 688) and shared native
+/// format packing/unpacking over `World.mem`.
+namespace bpython
+
+pub const PYBUF_SIMPLE: u64 = 0
+pub const PYBUF_WRITABLE: u64 = 0x0001
+pub const PYBUF_FORMAT: u64 = 0x0004
+pub const PYBUF_ND: u64 = 0x0008
+pub const PYBUF_STRIDES: u64 = 0x0010 | PYBUF_ND
+pub const PYBUF_C_CONTIGUOUS: u64 = 0x0020 | PYBUF_STRIDES
+pub const PYBUF_F_CONTIGUOUS: u64 = 0x0040 | PYBUF_STRIDES
+pub const PYBUF_ANY_CONTIGUOUS: u64 = 0x0080 | PYBUF_STRIDES
+pub const PYBUF_INDIRECT: u64 = 0x0100 | PYBUF_STRIDES
+
+pub const PYBUF_CONTIG: u64 = PYBUF_ND | PYBUF_WRITABLE
+pub const PYBUF_CONTIG_RO: u64 = PYBUF_ND
+pub const PYBUF_STRIDED: u64 = PYBUF_STRIDES | PYBUF_WRITABLE
+pub const PYBUF_STRIDED_RO: u64 = PYBUF_STRIDES
+pub const PYBUF_RECORDS: u64 = PYBUF_STRIDES | PYBUF_WRITABLE | PYBUF_FORMAT
+pub const PYBUF_RECORDS_RO: u64 = PYBUF_STRIDES | PYBUF_FORMAT
+pub const PYBUF_FULL: u64 = PYBUF_INDIRECT | PYBUF_WRITABLE | PYBUF_FORMAT
+pub const PYBUF_FULL_RO: u64 = PYBUF_INDIRECT | PYBUF_FORMAT
+
+pub const PYBUF_MAX_NDIM: u64 = 64
+
+/// Descriptor of an acquired Python buffer in `World.mem`.
+///
+/// `base` is a word address in `World.mem` (or 0 when `len == 0`) and
+/// `off` is the byte offset to element `[0, ..., 0]`. For negative
+/// strides, `off` points at the highest-addressed item so `off + sum(i*s)`
+/// stays non-negative for every valid index.
+pub struct PyBuf {
+    pub obj: Val
+    pub base: u64
+    pub off: i64
+    pub len: u64
+    pub itemsize: u64
+    pub readonly: bool
+    pub ndim: u64
+    pub format: Val
+    pub shape: Vec<i64>
+    pub strides: Vec<i64>
+    /// Owned inner `memoryview` returned by PEP 688 `__buffer__`, if any.
+    pub internal: Val
+}
+
+pub fn pybuf_empty() -> PyBuf {
+    PyBuf {
+        obj: NULL,
+        base: 0,
+        off: 0,
+        len: 0,
+        itemsize: 1,
+        readonly: true,
+        ndim: 1,
+        format: NULL,
+        shape: [],
+        strides: [],
+        internal: NULL,
+    }
+}
+
+/// True when `v`'s type implements the buffer protocol (`BF_GETBUFFER`).
+pub fn buffer_check(w: World, v: Val) -> bool {
+    ld(w, type_of(w, v) + BF_GETBUFFER) != 0
+}
+
+/// Computes `(c_contiguous, f_contiguous)` for `(ndim, len, itemsize, shape, strides)`.
+pub fn buffer_contiguity(ndim: u64, len: u64, itemsize: u64,
+    shape: [i64], strides: [i64]) -> (bool, bool) {
+    if len == 0 || ndim == 0 { return (true, true) }
+    for i in 0..ndim {
+        if shape[i] == 0 { return (true, true) }
+    }
+    let c_ok = true
+    let sd = itemsize.to_i64()
+    let i = ndim
+    while i > 0 {
+        i -= 1
+        let dim = shape[i]
+        if dim > 1 {
+            if strides[i] != sd {
+                c_ok = false
+                break
+            }
+            sd *= dim
+        }
+    }
+    let f_ok = true
+    sd = itemsize.to_i64()
+    for j in 0..ndim {
+        let dim = shape[j]
+        if dim > 1 {
+            if strides[j] != sd {
+                f_ok = false
+                break
+            }
+            sd *= dim
+        }
+    }
+    (c_ok, f_ok)
+}
+
+pub fn pybuf_is_c_contiguous(b: PyBuf) -> bool {
+    let (c, _) = buffer_contiguity(b.ndim, b.len, b.itemsize, b.shape,
+        b.strides)
+    c
+}
+
+pub fn pybuf_is_f_contiguous(b: PyBuf) -> bool {
+    let (_, f) = buffer_contiguity(b.ndim, b.len, b.itemsize, b.shape,
+        b.strides)
+    f
+}
+
+pub fn pybuf_is_contiguous(b: PyBuf) -> bool {
+    let (c, f) = buffer_contiguity(b.ndim, b.len, b.itemsize, b.shape,
+        b.strides)
+    c || f
+}
+
+/// Acquires a buffer from `v` with `flags`, or raises `TypeError` with
+/// `msg_prefix` if `v` does not support the buffer protocol.
+pub fn buffer_get_err(w: World, mut t: Thread, v: Val, flags: u64,
+    msg_prefix: str) -> PyBuf needs { Sys } fails { PyErr } {
+    let slot = ld(w, type_of(w, v) + BF_GETBUFFER)
+    if slot == 0 {
+        fail type_error(w, mut t,
+            "${msg_prefix}a bytes-like object is required, not '${tname(w, v)}'")
+    }
+    let buf = pybuf_empty()
+    call_getbuffer(w, mut t, slot, v, mut buf, flags)?
+    if buf.obj.bits == 0 { buf.obj = newref(w, t, v) }
+    buf
+}
+
+/// Acquires a buffer from `v` with `flags`.
+pub fn buffer_get(w: World, mut t: Thread, v: Val, flags: u64) -> PyBuf
+    needs { Sys } fails { PyErr } {
+    buffer_get_err(w, mut t, v, flags, "")?
+}
+
+/// Releases a previously acquired `PyBuf` and decrefs its owned handles.
+pub fn buffer_release(w: World, mut t: Thread, mut buf: PyBuf)
+    needs { Sys } {
+    let obj = buf.obj
+    let fmt = buf.format
+    let internal = buf.internal
+    if obj.bits != 0 {
+        let rel = ld(w, type_of(w, obj) + BF_RELEASEBUFFER)
+        if rel != 0 { call_releasebuffer(w, mut t, rel, obj, buf) }
+    }
+    buf.obj = NULL
+    buf.format = NULL
+    buf.internal = NULL
+    decref(w, mut t, internal)
+    decref(w, mut t, fmt)
+    decref(w, mut t, obj)
+}
+
+/// Validates requested `flags` against a 1D contiguous buffer and fills `buf`.
+pub fn buffer_fill_1d(w: World, mut t: Thread, mut buf: PyBuf, obj: Val,
+    base: u64, off: i64, len: u64, itemsize: u64, fmt: Val, readonly: bool,
+    flags: u64) needs { Sys } fails { PyErr } {
+    if readonly && (flags & PYBUF_WRITABLE) != 0 {
+        fail type_error(w, mut t, "Object is not writable.")
+    }
+    buf.obj = newref(w, t, obj)
+    buf.base = base
+    buf.off = off
+    buf.len = len
+    buf.itemsize = itemsize
+    buf.readonly = readonly
+    buf.ndim = 1
+    buf.format = if fmt.bits != 0 { newref(w, t, fmt) } else { NULL }
+    let count = if itemsize != 0 { (len / itemsize).to_i64() } else { 0 }
+    buf.shape = [count]
+    buf.strides = [itemsize.to_i64()]
+    buf.internal = NULL
+}
+
+// ---- copying strided / N-D buffers -------------------------------------
+
+fn buf_copy_c_rec(w: World, base: u64, off: i64, itemsize: u64, ndim: u64,
+    dim: u64, shape: [i64], strides: [i64], mut out: std.bytes.Bytes) {
+    if dim == ndim {
+        if itemsize != 0 {
+            bytes_out(w, base, off.to_u64(), itemsize, mut out)
+        }
+        return
+    }
+    let n = shape[dim]
+    let stp = strides[dim]
+    let cur = off
+    for _ in 0..n.to_u64() {
+        buf_copy_c_rec(w, base, cur, itemsize, ndim, dim + 1, shape,
+            strides, mut out)
+        cur += stp
+    }
+}
+
+fn buf_copy_f_rec(w: World, base: u64, off: i64, itemsize: u64, dim: u64,
+    shape: [i64], strides: [i64], mut out: std.bytes.Bytes) {
+    let n = shape[dim]
+    let stp = strides[dim]
+    let cur = off
+    if dim == 0 {
+        for _ in 0..n.to_u64() {
+            if itemsize != 0 {
+                bytes_out(w, base, cur.to_u64(), itemsize, mut out)
+            }
+            cur += stp
+        }
+        return
+    }
+    for _ in 0..n.to_u64() {
+        buf_copy_f_rec(w, base, cur, itemsize, dim - 1, shape, strides,
+            mut out)
+        cur += stp
+    }
+}
+
+/// Copies all bytes of `(base, off, len, itemsize, ndim, shape, strides)`
+/// into `out` in `'C'` or `'F'` order.
+pub fn buffer_copy_raw(w: World, base: u64, off: i64, len: u64,
+    itemsize: u64, ndim: u64, shape: [i64], strides: [i64], order: u8,
+    mut out: std.bytes.Bytes) {
+    if len == 0 { return }
+    let (c_ok, f_ok) = buffer_contiguity(ndim, len, itemsize, shape, strides)
+    if (order == 'C' && c_ok) || (order == 'F' && f_ok) {
+        bytes_out(w, base, off.to_u64(), len, mut out)
+        return
+    }
+    if ndim == 0 {
+        bytes_out(w, base, off.to_u64(), len, mut out)
+        return
+    }
+    if order == 'F' {
+        buf_copy_f_rec(w, base, off, itemsize, ndim - 1, shape, strides,
+            mut out)
+    } else {
+        buf_copy_c_rec(w, base, off, itemsize, ndim, 0, shape, strides,
+            mut out)
+    }
+}
+
+/// Copies all bytes of `buf` into `out` in `order` (`'C'` or `'F'`).
+pub fn buffer_copy_bytes(w: World, buf: PyBuf, order: u8,
+    mut out: std.bytes.Bytes) {
+    buffer_copy_raw(w, buf.base, buf.off, buf.len, buf.itemsize, buf.ndim,
+        buf.shape, buf.strides, order, mut out)
+}
+
+/// Writes contiguous bytes `src` into a strided/N-D destination in C-order.
+pub fn buf_write_c_rec(w: World, base: u64, off: i64, itemsize: u64,
+    ndim: u64, dim: u64, shape: [i64], strides: [i64], src: [u8],
+    mut pos: u64) {
+    if dim == ndim {
+        if itemsize != 0 {
+            bytes_in(w, base, off.to_u64(), src[pos..(pos + itemsize)])
+            pos += itemsize
+        }
+        return
+    }
+    let n = shape[dim]
+    let stp = strides[dim]
+    let cur = off
+    for _ in 0..n.to_u64() {
+        buf_write_c_rec(w, base, cur, itemsize, ndim, dim + 1, shape,
+            strides, src, mut pos)
+        cur += stp
+    }
+}
+
+// ---- native format parsing & item pack/unpack --------------------------
+
+/// Parses a single native format string (optional `'@'` prefix plus one
+/// native struct code). Returns `(code, itemsize)`, or `(0, 0)` if invalid.
+pub fn buf_parse_native_fmt(fmt: str) -> (u8, u64) {
+    let idx: u64 = 0
+    if fmt.len() == 2 && fmt.byte(0) == '@' {
+        idx = 1
+    } else if fmt.len() != 1 {
+        return (0, 0)
+    }
+    let ch = fmt.byte(idx)
+    let sz: u64 = match ch {
+        'c' | 'b' | 'B' | '?' => 1,
+        'h' | 'H' | 'e' => 2,
+        'i' | 'I' | 'f' => 4,
+        'l' | 'L' | 'q' | 'Q' | 'n' | 'N' | 'P' | 'd' => 8,
+        _ => 0,
+    }
+    if sz == 0 { return (0, 0) }
+    (ch, sz)
+}
+
+pub fn buf_is_byte_format(fmt: str) -> bool {
+    let (ch, _) = buf_parse_native_fmt(fmt)
+    ch == 'B' || ch == 'b' || ch == 'c'
+}
+
+fn buf_load_le(w: World, base: u64, off: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n {
+        v = v | (ldb(w, base, off + i).to_u64() << (8 * i))
+    }
+    v
+}
+
+fn buf_store_le(w: World, base: u64, off: u64, n: u64, v: u64) {
+    for i in 0..n {
+        stb(w, base, off + i, ((v >> (8 * i)) & 0xFF).to_u8())
+    }
+}
+
+@overflow(wrap)
+fn buf_u64_to_i64(u: u64) -> i64 { u.to_i64() }
+
+@overflow(wrap)
+fn buf_i64_to_u64(i: i64) -> u64 { i.to_u64() }
+
+@overflow(wrap)
+fn buf_sign_ext(u: u64, bits: u64) -> i64 {
+    let sh = 64 - bits
+    ((u << sh).to_i64()) >> sh.to_i64()
+}
+
+/// Unpacks one native item of format `ch` from `(base, off)`.
+pub fn buf_unpack_item(w: World, mut t: Thread, ch: u8, base: u64, off: u64)
+    -> Val needs { Sys } fails { PyErr } {
+    match ch {
+        'B' => imm(ldb(w, base, off).to_i64()),
+        'b' => imm(buf_sign_ext(ldb(w, base, off).to_u64(), 8)),
+        'c' => bytes_from_byte(w, ldb(w, base, off)),
+        '?' => bool_val(ldb(w, base, off) != 0),
+        'h' => imm(buf_sign_ext(buf_load_le(w, base, off, 2), 16)),
+        'H' => imm(buf_load_le(w, base, off, 2).to_i64()),
+        'i' => imm(buf_sign_ext(buf_load_le(w, base, off, 4), 32)),
+        'I' => imm(buf_load_le(w, base, off, 4).to_i64()),
+        'l' | 'q' | 'n' => {
+            int_from_i64(w, mut t, buf_u64_to_i64(buf_load_le(w, base, off, 8)))
+        },
+        'L' | 'Q' | 'N' | 'P' => {
+            int_from_u64(w, mut t, buf_load_le(w, base, off, 8))
+        },
+        'e' => {
+            let bits = buf_load_le(w, base, off, 2).to_u16()
+            float_new(w, mut t, std.f16.from_bits(bits).to_f64())
+        },
+        'f' => {
+            let bits = buf_load_le(w, base, off, 4).to_u32()
+            float_new(w, mut t, std.f32.from_bits(bits).to_f64())
+        },
+        'd' => {
+            let bits = buf_load_le(w, base, off, 8)
+            float_new(w, mut t, std.f64.from_bits(bits))
+        },
+        _ => fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "memoryview: unsupported format"),
+    }
+}
+
+fn buf_pack_signed(w: World, mut t: Thread, v: Val, min: i64, max: i64,
+    base: u64, off: u64, n: u64) needs { Sys } fails { PyErr } {
+    let idx = number_index(w, mut t, v)?
+    defer decref(w, mut t, idx)
+    let (x, ok) = int_as_i64(w, idx)
+    if !ok || x < min || x > max {
+        fail value_error(w, mut t, "memoryview: invalid value for format")
+    }
+    buf_store_le(w, base, off, n, buf_i64_to_u64(x))
+}
+
+fn buf_pack_unsigned(w: World, mut t: Thread, v: Val, max: u64, base: u64,
+    off: u64, n: u64) needs { Sys } fails { PyErr } {
+    let idx = number_index(w, mut t, v)?
+    defer decref(w, mut t, idx)
+    let x: u64 = if idx.is_int() {
+        let i = idx.int()
+        if i < 0 {
+            fail value_error(w, mut t, "memoryview: invalid value for format")
+        }
+        i.to_u64()
+    } else {
+        let b = int_big(w, idx)
+        if b.neg || b.mag.len() > 1 {
+            fail value_error(w, mut t, "memoryview: invalid value for format")
+        }
+        if b.mag.len() == 0 { 0 } else { b.mag[0] }
+    }
+    if x > max {
+        fail value_error(w, mut t, "memoryview: invalid value for format")
+    }
+    buf_store_le(w, base, off, n, x)
+}
+
+/// Packs `v` as native format `ch` into `(base, off)`, checking
+/// `guard_mv` (if non-zero) is not released after evaluating `v`.
+pub fn buf_pack_item_guarded(w: World, mut t: Thread, ch: u8, base: u64,
+    off: u64, v: Val, guard_mv: u64) needs { Sys } fails { PyErr } {
+    match ch {
+        'B' | 'b' | 'h' | 'H' | 'i' | 'I' | 'l' | 'q' | 'n' | 'L' | 'Q'
+            | 'N' | 'P' => {
+            let idx = number_index(w, mut t, v)?
+            defer decref(w, mut t, idx)
+            if guard_mv != 0 && mv_is_released(w, guard_mv) {
+                fail value_error(w, mut t,
+                    "operation forbidden on released memoryview object")
+            }
+            match ch {
+                'B' => buf_pack_unsigned(w, mut t, idx, 255, base, off, 1)?,
+                'b' => buf_pack_signed(w, mut t, idx, -128, 127, base, off,
+                    1)?,
+                'h' => buf_pack_signed(w, mut t, idx, -32768, 32767, base,
+                    off, 2)?,
+                'H' => buf_pack_unsigned(w, mut t, idx, 65535, base, off, 2)?,
+                'i' => buf_pack_signed(w, mut t, idx, -2147483648,
+                    2147483647, base, off, 4)?,
+                'I' => buf_pack_unsigned(w, mut t, idx, 4294967295, base, off,
+                    4)?,
+                'l' | 'q' | 'n' => buf_pack_signed(w, mut t, idx,
+                    std.i64.MIN, std.i64.MAX, base, off, 8)?,
+                _ => buf_pack_unsigned(w, mut t, idx, std.u64.MAX, base, off,
+                    8)?,
+            }
+        },
+        '?' => {
+            let b = obj_truth(w, mut t, v)?
+            if guard_mv != 0 && mv_is_released(w, guard_mv) {
+                fail value_error(w, mut t,
+                    "operation forbidden on released memoryview object")
+            }
+            stb(w, base, off, if b { 1 } else { 0 })
+        },
+        'c' => {
+            if !is_bytes(w, v) {
+                fail type_error(w, mut t,
+                    "memoryview: invalid type for format 'c'")
+            }
+            if bytes_len(w, v.bits) != 1 {
+                fail value_error(w, mut t,
+                    "memoryview: invalid value for format 'c'")
+            }
+            stb(w, base, off, bytes_get(w, v.bits, 0))
+        },
+        'e' => {
+            let x = obj_float_value(w, mut t, v)?
+            if guard_mv != 0 && mv_is_released(w, guard_mv) {
+                fail value_error(w, mut t,
+                    "operation forbidden on released memoryview object")
+            }
+            let h = x.to_f16()
+            let x_inf = (x.to_bits() & 0x7FFF_FFFF_FFFF_FFFF)
+                == 0x7FF0_0000_0000_0000
+            let h_inf = (h.to_f64().to_bits() & 0x7FFF_FFFF_FFFF_FFFF)
+                == 0x7FF0_0000_0000_0000
+            if !x.is_nan() && !x_inf && h_inf {
+                fail overflow_error(w, mut t,
+                    "float too large to pack with e format")
+            }
+            buf_store_le(w, base, off, 2, h.to_bits().to_u64())
+        },
+        'f' => {
+            let x = obj_float_value(w, mut t, v)?
+            if guard_mv != 0 && mv_is_released(w, guard_mv) {
+                fail value_error(w, mut t,
+                    "operation forbidden on released memoryview object")
+            }
+            let f = x.to_f32()
+            buf_store_le(w, base, off, 4, f.to_bits().to_u64())
+        },
+        'd' => {
+            let x = obj_float_value(w, mut t, v)?
+            if guard_mv != 0 && mv_is_released(w, guard_mv) {
+                fail value_error(w, mut t,
+                    "operation forbidden on released memoryview object")
+            }
+            buf_store_le(w, base, off, 8, x.to_bits())
+        },
+        _ => fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "memoryview: unsupported format"),
+    }
+}
+
+pub fn buf_pack_item(w: World, mut t: Thread, ch: u8, base: u64, off: u64,
+    v: Val) needs { Sys } fails { PyErr } {
+    buf_pack_item_guarded(w, mut t, ch, base, off, v, 0)?
+}
+
+/// Converts a numeric Python object to `f64` for buffer/struct packing.
+pub fn obj_float_value(w: World, mut t: Thread, v: Val) -> f64
+    needs { Sys } fails { PyErr } {
+    if is_float(w, v) { return float_val(w, v) }
+    if is_int(w, v) { return int_to_f64(w, mut t, v)? }
+    let f = lookup_special(w, mut t, v, SD_FLOAT)?
+    if f.bits != 0 {
+        defer decref(w, mut t, f)
+        let r = call0(w, mut t, f)?
+        defer decref(w, mut t, r)
+        if !is_float(w, r) {
+            fail type_error(w, mut t,
+                "__float__ returned non-float (type ${tname(w, r)})")
+        }
+        return float_val(w, r)
+    }
+    if has_index(w, v) {
+        let idx = number_index(w, mut t, v)?
+        defer decref(w, mut t, idx)
+        return int_to_f64(w, mut t, idx)?
+    }
+    fail type_error(w, mut t, "must be real number, not ${tname(w, v)}")
+}
+
+// ---- built-in bytes & bytearray buffer slots ---------------------------
+
+// @slot T_BYTES.bf_getbuffer
+pub fn bytes_bf_getbuffer(w: World, mut t: Thread, a: Val, mut buf: PyBuf,
+    flags: u64) needs { Sys } fails { PyErr } {
+    buffer_fill_1d(w, mut t, mut buf, a, a.bits + BYTES_DATA, 0,
+        bytes_len(w, a.bits), 1, NULL, true, flags)?
+}
+
+// @slot T_BYTEARRAY.bf_getbuffer
+pub fn bytearray_bf_getbuffer(w: World, mut t: Thread, a: Val,
+    mut buf: PyBuf, flags: u64) needs { Sys } fails { PyErr } {
+    let view = bytearray_view(w, a.bits)
+    bytearray_export(w, a.bits)
+    errdefer bytearray_release(w, a.bits)
+    buffer_fill_1d(w, mut t, mut buf, a, view.base, view.off.to_i64(),
+        view.len, 1, NULL, false, flags)?
+}
+
+// @slot T_BYTEARRAY.bf_releasebuffer
+pub fn bytearray_bf_releasebuffer(w: World, mut t: Thread, a: Val,
+    buf: PyBuf) needs { Sys } {
+    bytearray_release(w, a.bits)
+}
+
+// ---- PEP 688 generic buffer slots on heap types ------------------------
+
+// @native getbuffer
+pub fn slot_bf_getbuffer(w: World, mut t: Thread, a: Val, mut buf: PyBuf,
+    flags: u64) needs { Sys } fails { PyErr } {
+    let f = lookup_special(w, mut t, a, SD_BUFFER)?
+    if f.bits == 0 {
+        fail type_error(w, mut t,
+            "a bytes-like object is required, not '${tname(w, a)}'")
+    }
+    defer decref(w, mut t, f)
+    let fval = int_from_u64(w, mut t, flags)
+    defer decref(w, mut t, fval)
+    let mv = call1(w, mut t, f, fval)?
+    errdefer decref(w, mut t, mv)
+    if !is_exact(w, mv, T_MEMORYVIEW) {
+        fail type_error(w, mut t,
+            "__buffer__ should return a memoryview, not '${tname(w, mv)}'")
+    }
+    if mv_is_released(w, mv.bits) {
+        fail value_error(w, mut t, "__buffer__ returned a released memoryview")
+    }
+    memoryview_bf_getbuffer(w, mut t, mv, mut buf, flags)?
+    // Replace buf.obj with the PEP 688 exporter and retain mv in buf.internal.
+    decref(w, mut t, buf.obj)
+    buf.obj = newref(w, t, a)
+    buf.internal = mv
+}
+
+// @native releasebuffer
+pub fn slot_bf_releasebuffer(w: World, mut t: Thread, a: Val, buf: PyBuf)
+    needs { Sys } {
+    let mv = buf.internal
+    if mv.bits != 0 {
+        // Release the export count taken on the inner memoryview first.
+        mv_release_export_slot(w, mv.bits)
+        // Call __release_buffer__(self, mv) if defined; ignore/write unraisable on error.
+        try {
+            let f = lookup_special(w, mut t, a, SD_RELEASE_BUFFER)?
+            if f.bits != 0 {
+                defer decref(w, mut t, f)
+                let r = call1(w, mut t, f, mv)?
+                decref(w, mut t, r)
+            }
+        } catch {
+            PyErr { .. } => { err_clear(w, mut t) }
+        }
+    }
+}

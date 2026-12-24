@@ -16,24 +16,44 @@ import concurrent.futures
 import difflib
 import os
 import py_compile
+import shutil
+import signal
 import subprocess
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS = os.path.join(ROOT, "tests")
 FLOOR = os.path.join(TESTS, "passing.txt")
 TIMEOUT = 60
+PRLIMIT = shutil.which("prlimit")
+CPY_AS_LIMIT = 3 << 30      # 3 GiB soft cap prevents 8+ GiB fuzz spikes
+BPY_AS_LIMIT = 3 << 30      # 3 GiB soft cap (1 GiB World.mem + runtime)
 
 
-def run(argv):
+def run(argv, as_limit=None):
     """Standard output and exit status of a command, or the reason it
     could not finish."""
+    if PRLIMIT and as_limit is not None:
+        argv = [PRLIMIT, f"--as={as_limit}:", "--", *argv]
+    p = subprocess.Popen(argv, cwd=TESTS, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                         start_new_session=True)
     try:
-        p = subprocess.run(argv, cwd=TESTS, capture_output=True,
-                           timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+        out, err = p.communicate(timeout=TIMEOUT)
+        return out, p.returncode, err
     except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            p.kill()
+        p.communicate()
         return b"", "timeout", b""
-    return p.stdout, p.returncode, p.stderr
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 def run_case(name, bpython):
@@ -44,12 +64,12 @@ def run_case(name, bpython):
         py_compile.compile(src, doraise=True)
     except py_compile.PyCompileError as e:
         return name, False, f"does not compile: {e.msg.strip()}"
-    want_out, want_rc, want_err = run([sys.executable, src])
+    want_out, want_rc, want_err = run([sys.executable, src], CPY_AS_LIMIT)
     if want_rc != 0 and b"Traceback (most recent call last)" in want_err:
         # Not a usable reference: bpython failing too would look like
         # agreement.
         return name, None, "fails under CPython"
-    got_out, got_rc, got_err = run([bpython, src])
+    got_out, got_rc, got_err = run([bpython, src], BPY_AS_LIMIT)
     if (want_out, want_rc) == (got_out, got_rc):
         return name, True, ""
     report = []
@@ -99,6 +119,8 @@ def main():
     ap.add_argument("--update", action="store_true",
                     help="rewrite tests/passing.txt from this run")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count())
+    ap.add_argument("--progress", action="store_true",
+                    help="print periodic progress and slow test notices")
     args = ap.parse_args()
     if sys.version_info[:2] != (3, 12):
         sys.exit("difftest: run with python3.12; bpython reads 3.12 bytecode")
@@ -107,8 +129,27 @@ def main():
 
     compile_helpers()
     names = [n.removesuffix(".py") for n in args.names] or all_cases()
-    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        results = list(pool.map(lambda n: run_case(n, args.bpython), names))
+    results = []
+    if args.progress:
+        t_start = time.monotonic()
+        done = 0
+        total = len(names)
+        with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+            futs = {}
+            for n in names:
+                futs[pool.submit(run_case, n, args.bpython)] = (n, time.monotonic())
+            for fut in concurrent.futures.as_completed(futs):
+                n, _ = futs[fut]
+                res = fut.result()
+                results.append(res)
+                done += 1
+                if done % 200 == 0 or done == total:
+                    print(f"[{done}/{total}] {time.monotonic() - t_start:.1f}s "
+                          f"(latest: {n})", flush=True)
+        results.sort(key=lambda r: r[0])
+    else:
+        with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+            results = list(pool.map(lambda n: run_case(n, args.bpython), names))
 
     passed = {n for n, ok, _ in results if ok}
     unusable = sorted(n for n, ok, _ in results if ok is None)

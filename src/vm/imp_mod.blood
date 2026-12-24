@@ -1,0 +1,291 @@
+/// Native `_imp` module matching CPython 3.12 (`Python/import.c`),
+/// including reentrant import lock, builtin module queries, and CPython's
+/// exact SipHash-1-3 `source_hash`.
+namespace bpython
+
+// @modinit _imp
+pub fn imp_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    let k = str_new(w, mut t, "check_hash_based_pycs")
+    let v = str_new(w, mut t, "default")
+    dict_set_str(w, mut t, d, k, v)
+    decref(w, mut t, v)
+    decref(w, mut t, k)
+}
+
+// ---- reentrant import lock ---------------------------------------------
+
+// @func0 _imp.lock_held
+pub fn imp_lock_held(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    spin_lock(w, G_IMP_LOCK)
+    let held = ld(w, G_IMP_OWNER) != 0
+    spin_unlock(w, G_IMP_LOCK)
+    bool_val(held)
+}
+
+// @func0 _imp.acquire_lock
+pub fn imp_acquire_lock(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let me = t.tid
+    loop {
+        spin_lock(w, G_IMP_LOCK)
+        let owner = ld(w, G_IMP_OWNER)
+        if owner == 0 || owner == me {
+            st(w, G_IMP_OWNER, me)
+            st(w, G_IMP_DEPTH, ld(w, G_IMP_DEPTH) + 1)
+            spin_unlock(w, G_IMP_LOCK)
+            return NONE
+        }
+        spin_unlock(w, G_IMP_LOCK)
+        eval_breaker(w, mut t)?
+        thread_detach(w, mut t)
+        let _ = w.yield_sem.acquire_timeout(1,
+            std.time.Duration { ns: 50_000 })
+        thread_attach(w, mut t)
+    }
+}
+
+// @func0 _imp.release_lock
+pub fn imp_release_lock(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let me = t.tid
+    spin_lock(w, G_IMP_LOCK)
+    let owner = ld(w, G_IMP_OWNER)
+    let depth = ld(w, G_IMP_DEPTH)
+    if owner != me || depth == 0 {
+        spin_unlock(w, G_IMP_LOCK)
+        fail runtime_error(w, mut t, "not holding the import lock")
+    }
+    let next = depth - 1
+    st(w, G_IMP_DEPTH, next)
+    if next == 0 { st(w, G_IMP_OWNER, 0) }
+    spin_unlock(w, G_IMP_LOCK)
+    NONE
+}
+
+// ---- builtin, frozen, and dynamic module queries -----------------------
+
+fn imp_is_builtin_code(name: str) -> i64 {
+    if name == "sys" || name == "builtins" { return -1 }
+    let mods = native_module_names()
+    for m in mods {
+        if m == name { return 1 }
+    }
+    0
+}
+
+// @func1 _imp.is_builtin
+pub fn imp_is_builtin(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, name_v) {
+        fail type_error(w, mut t,
+            "is_builtin() argument must be str, not ${tname(w, name_v)}")
+    }
+    imm(imp_is_builtin_code(str_text(w, name_v.bits)))
+}
+
+// @func1 _imp.create_builtin
+pub fn imp_create_builtin(w: World, mut t: Thread, slf: Val, spec: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let name_v = getattr_id(w, mut t, spec, S_NAME)?
+    defer decref(w, mut t, name_v)
+    if !is_str(w, name_v) {
+        fail type_error(w, mut t,
+            "spec.name must be str, not ${tname(w, name_v)}")
+    }
+    let name = str_text(w, name_v.bits)
+    let code = imp_is_builtin_code(name)
+    if code == 0 { return NONE }
+    let loaded = import_loaded(w, mut t, name_v)?
+    if loaded.bits != 0 { return loaded }
+    let m = module_new(w, mut t, name_v)
+    errdefer decref(w, mut t, m)
+    let d = module_dict(w, mut t, m.bits)
+    let _ = natives_install_module(w, mut t, name, ptr(d))
+    natives_init_module(w, mut t, name, d)?
+    m
+}
+
+// @func1 _imp.exec_builtin
+pub fn imp_exec_builtin(w: World, mut t: Thread, slf: Val, mod_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(0)
+}
+
+// @func0 _imp.extension_suffixes
+pub fn imp_extension_suffixes(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    list_new(w, mut t)
+}
+
+// @func1 _imp.is_frozen
+pub fn imp_is_frozen(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, name_v) {
+        fail type_error(w, mut t,
+            "is_frozen() argument must be str, not ${tname(w, name_v)}")
+    }
+    FALSE
+}
+
+// @func1 _imp.is_frozen_package
+pub fn imp_is_frozen_package(w: World, mut t: Thread, slf: Val, name_v: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    if !is_str(w, name_v) {
+        fail type_error(w, mut t,
+            "is_frozen_package() argument must be str, not ${tname(w, name_v)}")
+    }
+    fail raise_msg(w, mut t, T_IMPORT_ERROR,
+        "No such frozen object named '${str_text(w, name_v.bits)}'")
+}
+
+// @func _imp.find_frozen
+pub fn imp_find_frozen(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_NAME, S_WITHDATA]
+    let got: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "find_frozen", names, 1, 1, 1, mut got)?
+    if !is_str(w, got[0]) {
+        fail type_error(w, mut t,
+            "find_frozen() argument 1 must be str, not ${tname(w, got[0])}")
+    }
+    NONE
+}
+
+// @func _imp.get_frozen_object
+pub fn imp_get_frozen_object(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "get_frozen_object")?
+    check_args(w, mut t, args, "get_frozen_object", 1, 2)?
+    let name_v = arg(w, args, 0)
+    if !is_str(w, name_v) {
+        fail type_error(w, mut t,
+            "get_frozen_object() argument 1 must be str, not ${tname(w, name_v)}")
+    }
+    fail raise_msg(w, mut t, T_IMPORT_ERROR,
+        "No such frozen object named '${str_text(w, name_v.bits)}'")
+}
+
+// @func1 _imp.init_frozen
+pub fn imp_init_frozen(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    NONE
+}
+
+// @func _imp.create_dynamic
+pub fn imp_create_dynamic(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    fail raise_msg(w, mut t, T_IMPORT_ERROR,
+        "dynamic extension modules are not supported")
+}
+
+// @func1 _imp.exec_dynamic
+pub fn imp_exec_dynamic(w: World, mut t: Thread, slf: Val, mod_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(0)
+}
+
+// @func0 _imp.pyc_magic_number_token
+pub fn imp_pyc_magic_number_token(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(3531)
+}
+
+// @func _imp._fix_co_filename
+pub fn imp_fix_co_filename(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "_fix_co_filename")?
+    check_args(w, mut t, args, "_fix_co_filename", 2, 2)?
+    NONE
+}
+
+// ---- CPython exact SipHash-1-3 (_imp.source_hash) ----------------------
+
+@overflow(wrap)
+fn imp_rotl64(x: u64, b: u64) -> u64 {
+    (x << b) | (x >> (64 - b))
+}
+
+@overflow(wrap)
+fn imp_sip_round(mut v0: u64, mut v1: u64, mut v2: u64, mut v3: u64) {
+    v0 = v0 + v1
+    v2 = v2 + v3
+    v1 = imp_rotl64(v1, 13) ^ v0
+    v3 = imp_rotl64(v3, 16) ^ v2
+    v0 = imp_rotl64(v0, 32)
+    v2 = v2 + v1
+    v0 = v0 + v3
+    v1 = imp_rotl64(v1, 17) ^ v2
+    v3 = imp_rotl64(v3, 21) ^ v0
+    v2 = imp_rotl64(v2, 32)
+}
+
+@overflow(wrap)
+fn imp_siphash13(k0: u64, k1: u64, data: [u8]) -> u64 {
+    let n = data.len()
+    let b: u64 = (n & 0xFF) << 56
+    let v0: u64 = k0 ^ 0x736f6d6570736575
+    let v1: u64 = k1 ^ 0x646f72616e646f6d
+    let v2: u64 = k0 ^ 0x6c7967656e657261
+    let v3: u64 = k1 ^ 0x7465646279746573
+    let i: u64 = 0
+    while i + 8 <= n {
+        let mi: u64 = data[i].to_u64()
+            | (data[i + 1].to_u64() << 8)
+            | (data[i + 2].to_u64() << 16)
+            | (data[i + 3].to_u64() << 24)
+            | (data[i + 4].to_u64() << 32)
+            | (data[i + 5].to_u64() << 40)
+            | (data[i + 6].to_u64() << 48)
+            | (data[i + 7].to_u64() << 56)
+        v3 = v3 ^ mi
+        imp_sip_round(mut v0, mut v1, mut v2, mut v3)
+        v0 = v0 ^ mi
+        i += 8
+    }
+    let tail: u64 = 0
+    let rem = n - i
+    for k in 0..rem {
+        tail = tail | (data[i + k].to_u64() << (k * 8))
+    }
+    b = b | tail
+    v3 = v3 ^ b
+    imp_sip_round(mut v0, mut v1, mut v2, mut v3)
+    v0 = v0 ^ b
+    v2 = v2 ^ 0xFF
+    imp_sip_round(mut v0, mut v1, mut v2, mut v3)
+    imp_sip_round(mut v0, mut v1, mut v2, mut v3)
+    imp_sip_round(mut v0, mut v1, mut v2, mut v3)
+    (v0 ^ v1) ^ (v2 ^ v3)
+}
+
+@overflow(wrap)
+fn imp_key_u64(i: i64) -> u64 { i.to_u64() }
+
+// @func _imp.source_hash
+pub fn imp_source_hash(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "source_hash")?
+    check_args(w, mut t, args, "source_hash", 2, 2)?
+    let kv = number_index(w, mut t, arg(w, args, 0))?
+    defer decref(w, mut t, kv)
+    let (key_u, ok) = int_as_u64(w, kv)
+    if !ok {
+        fail overflow_error(w, mut t,
+            "Python int too large to convert to C unsigned long")
+    }
+    let data = bytes_like_vec(w, mut t, arg(w, args, 1))?
+    let h = imp_siphash13(key_u, 0, data)
+    let out: Vec<u8> = [
+        (h & 0xFF).to_u8(),
+        ((h >> 8) & 0xFF).to_u8(),
+        ((h >> 16) & 0xFF).to_u8(),
+        ((h >> 24) & 0xFF).to_u8(),
+        ((h >> 32) & 0xFF).to_u8(),
+        ((h >> 40) & 0xFF).to_u8(),
+        ((h >> 48) & 0xFF).to_u8(),
+        ((h >> 56) & 0xFF).to_u8(),
+    ]
+    bytes_new(w, mut t, out)
+}

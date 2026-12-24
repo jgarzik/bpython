@@ -13,11 +13,14 @@ const PYC_MAGIC_HI: u8 = 0x0D
 pub const PYC_HEADER: u64 = 16
 
 /// Reading position, the objects that later `r` references name, and
-/// the nesting depth.
+/// the nesting depth. When `file` is non-NULL, bytes are streamed
+/// incrementally via `readinto` on a writable 1D `memoryview`.
 struct Reader {
     pos: u64
     refs: Vec<Val>
     depth: u64
+    file: Val
+    readinto: Val
 }
 
 fn eof(w: World, mut t: Thread) -> PyErr needs { Sys } {
@@ -28,20 +31,108 @@ fn bad_marshal(w: World, mut t: Thread, what: str) -> PyErr needs { Sys } {
     value_error(w, mut t, "bad marshal data ($what)")
 }
 
-fn r_byte(w: World, mut t: Thread, d: [u8], mut r: Reader) -> u8
-    needs { Sys } fails { PyErr } {
+fn r_stream_bytes(w: World, mut t: Thread, r: Reader, n: u64,
+    is_obj_start: bool) -> Vec<u8> needs { Sys } fails { PyErr } {
+    let out: Vec<u8> = []
+    if n == 0 { return out }
+    let ba = bytearray_alloc(w, mut t, n)
+    let bav = ptr(ba)
+    defer decref(w, mut t, bav)
+    let got_total: u64 = 0
+    while got_total < n {
+        let want = n - got_total
+        let cur_ba = if got_total == 0 {
+            newref(w, t, bav)
+        } else {
+            ptr(bytearray_alloc(w, mut t, want))
+        }
+        defer decref(w, mut t, cur_ba)
+        let buf = buffer_get(w, mut t, cur_ba, PYBUF_FULL)?
+        let mv = memoryview_from_buffer(w, mut t, buf)
+        defer decref(w, mut t, mv)
+        let res = call1(w, mut t, r.readinto, mv)?
+        defer decref(w, mut t, res)
+        let got_i = as_ssize(w, mut t, res, T_OVERFLOW_ERROR)?
+        if got_i > 0 && got_i.to_u64() > want {
+            fail value_error(w, mut t,
+                "read() returned too much data: $want bytes requested, $got_i returned")
+        }
+        if got_i <= 0 {
+            if is_obj_start && got_total == 0 {
+                fail raise_msg(w, mut t, T_EOF_ERROR,
+                    "EOF read where object expected")
+            }
+            fail eof(w, mut t)
+        }
+        let got = got_i.to_u64()
+        let bv = bytearray_view(w, cur_ba.bits)
+        let actual = if got < bv.len { got } else { bv.len }
+        for i in 0..actual {
+            out.push(bv_get(w, bv, i))
+        }
+        if actual < got {
+            // Backing bytearray was truncated inside readinto.
+            if is_obj_start && out.len() == 0 {
+                fail raise_msg(w, mut t, T_EOF_ERROR,
+                    "EOF read where object expected")
+            }
+            fail eof(w, mut t)
+        }
+        got_total += got
+    }
+    out
+}
+
+fn r_read_vec(w: World, mut t: Thread, d: [u8], mut r: Reader, n: u64,
+    is_obj_start: bool) -> Vec<u8> needs { Sys } fails { PyErr } {
+    if r.file.bits != 0 {
+        return r_stream_bytes(w, mut t, r, n, is_obj_start)?
+    }
+    if r.pos + n > d.len() {
+        if is_obj_start {
+            fail raise_msg(w, mut t, T_EOF_ERROR,
+                "EOF read where object expected")
+        }
+        fail eof(w, mut t)
+    }
+    let out: Vec<u8> = []
+    for i in 0..n { out.push(d[r.pos + i]) }
+    r.pos += n
+    out
+}
+
+fn r_byte_kind(w: World, mut t: Thread, d: [u8], mut r: Reader,
+    is_obj_start: bool) -> u8 needs { Sys } fails { PyErr } {
+    if r.file.bits != 0 {
+        let bs = r_stream_bytes(w, mut t, r, 1, is_obj_start)?
+        return bs[0]
+    }
     if r.pos >= d.len() {
-        fail raise_msg(w, mut t, T_EOF_ERROR,
-            "EOF read where object expected")
+        if is_obj_start {
+            fail raise_msg(w, mut t, T_EOF_ERROR,
+                "EOF read where object expected")
+        }
+        fail eof(w, mut t)
     }
     let b = d[r.pos]
     r.pos += 1
     b
 }
 
+fn r_byte(w: World, mut t: Thread, d: [u8], mut r: Reader) -> u8
+    needs { Sys } fails { PyErr } {
+    r_byte_kind(w, mut t, d, mut r, false)?
+}
+
 /// A little-endian unsigned integer of `n` bytes.
 fn r_uint(w: World, mut t: Thread, d: [u8], mut r: Reader, n: u64) -> u64
     needs { Sys } fails { PyErr } {
+    if r.file.bits != 0 {
+        let bs = r_stream_bytes(w, mut t, r, n, false)?
+        let v: u64 = 0
+        for i in 0..n { v = v | (bs[i].to_u64() << (8 * i)) }
+        return v
+    }
     if r.pos + n > d.len() { fail eof(w, mut t) }
     let v: u64 = 0
     for i in 0..n { v = v | (d[r.pos + i].to_u64() << (8 * i)) }
@@ -101,14 +192,17 @@ fn r_big(w: World, mut t: Thread, d: [u8], mut r: Reader) -> Val
     needs { Sys } fails { PyErr } {
     let n = r_long(w, mut t, d, mut r)?
     let count = n.unsigned_abs()
+    let bs = r_read_vec(w, mut t, d, mut r, count * 2, false)?
     let big = big_zero()
     let i = count
-    let at = r_take(w, mut t, d, mut r, count * 2)?
     while i > 0 {
         i -= 1
-        let digit = d[at + i * 2].to_u64() | (d[at + i * 2 + 1].to_u64() << 8)
+        let digit = bs[i * 2].to_u64() | (bs[i * 2 + 1].to_u64() << 8)
         if digit >= 0x8000 {
             fail bad_marshal(w, mut t, "digit out of range in long")
+        }
+        if i + 1 == count && digit == 0 {
+            fail bad_marshal(w, mut t, "unnormalized long")
         }
         big = big_add(big_shl(big, 15), big_from_u64(digit))
     }
@@ -119,8 +213,8 @@ fn r_big(w: World, mut t: Thread, d: [u8], mut r: Reader) -> Val
 fn r_float_text(w: World, mut t: Thread, d: [u8], mut r: Reader) -> f64
     needs { Sys } fails { PyErr } {
     let n = r_byte(w, mut t, d, mut r)?.to_u64()
-    let at = r_take(w, mut t, d, mut r, n)?
-    std.num.parse_f64_bytes(d[at..at + n]) ?? 0.0
+    let bs = r_read_vec(w, mut t, d, mut r, n, false)?
+    std.num.parse_f64_bytes(bs) ?? 0.0
 }
 
 fn r_float_bin(w: World, mut t: Thread, d: [u8], mut r: Reader) -> f64
@@ -130,8 +224,13 @@ fn r_float_bin(w: World, mut t: Thread, d: [u8], mut r: Reader) -> f64
 
 fn r_str(w: World, mut t: Thread, d: [u8], mut r: Reader, n: u64,
     interned: bool) -> Val needs { Sys } fails { PyErr } {
-    let at = r_take(w, mut t, d, mut r, n)?
-    let s = str_from_utf8(w, mut t, d[at..at + n])
+    let s = if r.file.bits != 0 {
+        let bs = r_stream_bytes(w, mut t, r, n, false)?
+        str_from_utf8(w, mut t, bs)
+    } else {
+        let at = r_take(w, mut t, d, mut r, n)?
+        str_from_utf8(w, mut t, d[at..at + n])
+    }
     if interned { intern(w, mut t, s) } else { s }
 }
 
@@ -192,19 +291,17 @@ fn r_dict(w: World, mut t: Thread, d: [u8], mut r: Reader, flag: bool)
 fn r_set(w: World, mut t: Thread, d: [u8], mut r: Reader, flag: bool,
     frozen: bool) -> Val needs { Sys } fails { PyErr } {
     let n = r_size(w, mut t, d, mut r, "set")?
-    let idx = r_reserve(mut r, flag)
-    let items: Vec<Val> = []
-    r_items(w, mut t, d, mut r, n, mut items, "set")?
     let s = if frozen { frozenset_new(w, mut t) } else { set_new(w, mut t) }
-    for v in items {
-        let ok = try {
-            set_add(w, mut t, s.bits, v)?
-            true
-        } catch {
-            PyErr { .. } => false
+    errdefer decref(w, mut t, s)
+    let idx = r_reserve(mut r, flag)
+    if !frozen && flag { r.refs[idx] = s }
+    for _ in 0..n {
+        let v = r_object(w, mut t, d, mut r)?
+        if v.bits == 0 {
+            fail type_error(w, mut t, "NULL object in marshal data for set")
         }
-        decref(w, mut t, v)
-        if !ok { fail PyErr {} }
+        defer decref(w, mut t, v)
+        set_add(w, mut t, s.bits, v)?
     }
     r_fill(mut r, flag, idx, s)
 }
@@ -307,8 +404,14 @@ fn r_typed(w: World, mut t: Thread, d: [u8], mut r: Reader, kind: u8,
     }
     if kind == 's' {
         let n = r_size(w, mut t, d, mut r, "bytes object")?
-        let at = r_take(w, mut t, d, mut r, n)?
-        return r_ref(mut r, flag, bytes_new(w, mut t, d[at..at + n]))
+        let b = if r.file.bits != 0 {
+            let bs = r_stream_bytes(w, mut t, r, n, false)?
+            bytes_new(w, mut t, bs)
+        } else {
+            let at = r_take(w, mut t, d, mut r, n)?
+            bytes_new(w, mut t, d[at..at + n])
+        }
+        return r_ref(mut r, flag, b)
     }
     if kind == 'u' || kind == 't' || kind == 'a' || kind == 'A' {
         let n = r_size(w, mut t, d, mut r, "string")?
@@ -339,7 +442,7 @@ fn r_typed(w: World, mut t: Thread, d: [u8], mut r: Reader, kind: u8,
 /// Reads one object; NULL for the marker that ends a dict.
 fn r_object(w: World, mut t: Thread, d: [u8], mut r: Reader) -> Val
     needs { Sys } fails { PyErr } {
-    let code = r_byte(w, mut t, d, mut r)?
+    let code = r_byte_kind(w, mut t, d, mut r, true)?
     if r.depth >= MARSHAL_DEPTH_MAX {
         fail value_error(w, mut t, "recursion limit exceeded")
     }
@@ -359,8 +462,31 @@ fn r_object(w: World, mut t: Thread, d: [u8], mut r: Reader) -> Val
 /// `marshal.loads(data)`.
 pub fn marshal_loads(w: World, mut t: Thread, data: [u8]) -> Val
     needs { Sys } fails { PyErr } {
-    let r = Reader { pos: 0, refs: [], depth: 0 }
+    let r = Reader { pos: 0, refs: [], depth: 0, file: NULL, readinto: NULL }
     let v = r_object(w, mut t, data, mut r)?
+    if v.bits == 0 {
+        fail type_error(w, mut t, "NULL object in marshal data for object")
+    }
+    v
+}
+
+/// Incremental `marshal.load(file)` via `file.read(0)` validation and
+/// `file.readinto(memoryview)` streaming.
+pub fn marshal_load_file(w: World, mut t: Thread, file: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let read_fn = getattr_id(w, mut t, file, S_READ)?
+    defer decref(w, mut t, read_fn)
+    let probe = call1(w, mut t, read_fn, imm(0))?
+    defer decref(w, mut t, probe)
+    if !is_exact(w, probe, T_BYTES) {
+        fail type_error(w, mut t,
+            "file.read() returned not bytes but ${tname(w, probe)}")
+    }
+    let ri_fn = getattr_id(w, mut t, file, S_READINTO)?
+    defer decref(w, mut t, ri_fn)
+    let empty: Vec<u8> = []
+    let r = Reader { pos: 0, refs: [], depth: 0, file, readinto: ri_fn }
+    let v = r_object(w, mut t, empty, mut r)?
     if v.bits == 0 {
         fail type_error(w, mut t, "NULL object in marshal data for object")
     }

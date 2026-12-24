@@ -18,12 +18,19 @@ pub const GEN_AG_FLAGS: u64 = 9
 pub const GEN_AG_FINALIZER: u64 = 10
 pub const GEN_WORDS: u64 = 11
 
+pub const AGF_HOOKS_INITED: i64 = 1
+pub const AGF_CLOSED: i64 = 2
+pub const AGF_RUNNING_ASYNC: i64 = 4
+
 // @setup
 pub fn gen_setup(w: World) {
     type_spec(w, T_GENERATOR, GEN_WORDS, PRE_GC, 0)
     type_spec(w, T_COROUTINE, GEN_WORDS, PRE_GC, 0)
     type_spec(w, T_ASYNC_GEN, GEN_WORDS, PRE_GC, 0)
     type_spec(w, T_CORO_WRAPPER, CW_WORDS, PRE_GC, 0)
+    type_spec(w, T_ASYNC_GEN_WRAPPED, AGW_WORDS, PRE_GC, 0)
+    type_spec(w, T_ASYNC_GEN_ASEND, AGS_WORDS, PRE_GC, 0)
+    type_spec(w, T_ASYNC_GEN_ATHROW, AGT_WORDS, PRE_GC, 0)
 }
 
 /// "generator", "coroutine" or "async generator", for messages.
@@ -492,10 +499,16 @@ pub fn gen_get_code(w: World, mut t: Thread, gen: Val) -> Val
 
 // @getter T_GENERATOR.gi_running
 // @getter T_COROUTINE.cr_running
-// @getter T_ASYNC_GEN.ag_running
 pub fn gen_get_running(w: World, mut t: Thread, gen: Val) -> Val
     needs { Sys } fails { PyErr } {
     bool_val(gen_state(w, gen.bits) == FS_RUNNING)
+}
+
+// @getter T_ASYNC_GEN.ag_running
+pub fn ag_get_running(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(gen_state(w, gen.bits) == FS_RUNNING
+        || ag_has_flag(w, gen.bits, AGF_RUNNING_ASYNC))
 }
 
 // @getter T_GENERATOR.gi_suspended
@@ -590,4 +603,534 @@ pub fn coro_wrapper_throw(w: World, mut t: Thread, cw: Val, args: Args)
 pub fn coro_wrapper_close(w: World, mut t: Thread, cw: Val) -> Val
     needs { Sys } fails { PyErr } {
     gen_close(w, mut t, ldv(w, cw.bits + CW_CORO))?
+}
+
+// ---- async generator protocol (PEP 525) --------------------------------
+
+const AGW_VAL: u64 = 3
+const AGW_WORDS: u64 = 4
+
+const AGS_GEN: u64 = 3
+const AGS_SENDVAL: u64 = 4
+const AGS_STATE: u64 = 5
+const AGS_WORDS: u64 = 6
+
+const AGT_GEN: u64 = 3
+const AGT_ARGS: u64 = 4   // tuple of (typ[, val[, tb]]) or NULL for aclose()
+const AGT_STATE: u64 = 5
+const AGT_WORDS: u64 = 6
+
+const AWAITABLE_INIT: u64 = 0
+const AWAITABLE_ITER: u64 = 1
+const AWAITABLE_CLOSED: u64 = 2
+
+fn ag_flags(w: World, g: u64) -> i64 {
+    let v = ldv(w, g + GEN_AG_FLAGS)
+    if v.is_int() { v.int() } else { 0 }
+}
+
+fn ag_has_flag(w: World, g: u64, bit: i64) -> bool {
+    (ag_flags(w, g) & bit) != 0
+}
+
+fn ag_set_flag(w: World, g: u64, bit: i64, on: bool) {
+    let cur = ag_flags(w, g)
+    let next = if on { cur | bit } else { cur & ~bit }
+    stv(w, g + GEN_AG_FLAGS, imm(next))
+}
+
+/// Wraps a value yielded by an async generator (`ASYNC_GEN_WRAP`).
+pub fn async_gen_wrap(w: World, mut t: Thread, v: Val) -> Val needs { Sys } {
+    let a = type_alloc(w, mut t, T_ASYNC_GEN_WRAPPED, 0)
+    stv(w, a + AGW_VAL, newref(w, t, v))
+    ptr(a)
+}
+
+// @slot T_ASYNC_GEN_WRAPPED.tp_dealloc
+pub fn agw_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + AGW_VAL)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_ASYNC_GEN_WRAPPED.tp_traverse
+pub fn agw_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let v = ldv(w, a + AGW_VAL)
+    if v.is_ptr() { out.push(v.bits) }
+}
+
+// @slot T_ASYNC_GEN_WRAPPED.tp_clear
+pub fn agw_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + AGW_VAL)
+}
+
+fn ag_init_hooks(w: World, mut t: Thread, gen: Val)
+    needs { Sys } fails { PyErr } {
+    let g = gen.bits
+    if ag_has_flag(w, g, AGF_HOOKS_INITED) { return }
+    ag_set_flag(w, g, AGF_HOOKS_INITED, true)
+    let fin = t.ag_finalizer
+    if fin.bits != 0 && fin.bits != NONE.bits {
+        set_slot(w, mut t, g + GEN_AG_FINALIZER, newref(w, t, fin))
+    }
+    let fi = t.ag_firstiter
+    if fi.bits != 0 && fi.bits != NONE.bits {
+        incref(w, t, fi)
+        defer decref(w, mut t, fi)
+        let r = call1(w, mut t, fi, gen)?
+        decref(w, mut t, r)
+    }
+}
+
+// @slot T_ASYNC_GEN.tp_finalize
+pub fn ag_finalize(w: World, mut t: Thread, g: u64) needs { Sys } {
+    if gen_state(w, g) == FS_DONE { return }
+    let fin = ldv(w, g + GEN_AG_FINALIZER)
+    if fin.bits == 0 || fin.bits == NONE.bits {
+        gen_finalize(w, mut t, g)
+        return
+    }
+    if ag_has_flag(w, g, AGF_CLOSED) { return }
+    let saved = err_take(mut t)
+    let f = newref(w, t, fin)
+    let r = try { call1(w, mut t, f, ptr(g))? } catch {
+        PyErr { .. } => {
+            err_unraisable(w, mut t, "in async generator finalizer")
+            NULL
+        }
+    }
+    decref(w, mut t, r)
+    decref(w, mut t, f)
+    if saved.bits != 0 {
+        let _ = err_restore(w, mut t, saved)
+    }
+}
+
+// @slot T_ASYNC_GEN.am_aiter
+pub fn ag_aiter(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, gen)
+}
+
+// @meth0 T_ASYNC_GEN.__aiter__
+pub fn ag_aiter_m(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, gen)
+}
+
+fn ag_asend_new(w: World, mut t: Thread, gen: Val, sendval: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ag_init_hooks(w, mut t, gen)?
+    let a = type_alloc(w, mut t, T_ASYNC_GEN_ASEND, 0)
+    stv(w, a + AGS_GEN, newref(w, t, gen))
+    stv(w, a + AGS_SENDVAL,
+        if sendval.bits == 0 { NULL } else { newref(w, t, sendval) })
+    st(w, a + AGS_STATE, AWAITABLE_INIT)
+    ptr(a)
+}
+
+// @slot T_ASYNC_GEN.am_anext
+pub fn ag_anext(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ag_asend_new(w, mut t, gen, NULL)?
+}
+
+// @meth0 T_ASYNC_GEN.__anext__
+pub fn ag_anext_m(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ag_asend_new(w, mut t, gen, NULL)?
+}
+
+// @meth1 T_ASYNC_GEN.asend
+pub fn ag_asend(w: World, mut t: Thread, gen: Val, arg: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ag_asend_new(w, mut t, gen, arg)?
+}
+
+fn ag_athrow_new(w: World, mut t: Thread, gen: Val, args_tup: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ag_init_hooks(w, mut t, gen)?
+    let a = type_alloc(w, mut t, T_ASYNC_GEN_ATHROW, 0)
+    stv(w, a + AGT_GEN, newref(w, t, gen))
+    stv(w, a + AGT_ARGS, args_tup)
+    st(w, a + AGT_STATE, AWAITABLE_INIT)
+    ptr(a)
+}
+
+// @meth T_ASYNC_GEN.athrow
+pub fn ag_athrow(w: World, mut t: Thread, gen: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "athrow")?
+    let tup = tuple_alloc(w, mut t, args.n)
+    for i in 0..args.n {
+        tuple_put(w, tup, i, newref(w, t, arg(w, args, i)))
+    }
+    let tv = ptr(tup)
+    let ok = try { ag_athrow_new(w, mut t, gen, tv)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, tv)
+            fail PyErr {}
+        }
+    }
+    ok
+}
+
+// @meth0 T_ASYNC_GEN.aclose
+pub fn ag_aclose(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ag_athrow_new(w, mut t, gen, NULL)?
+}
+
+fn ag_unwrap_value(w: World, mut t: Thread, gen: Val, result: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let g = gen.bits
+    if result.bits == 0 {
+        if t.exc.bits == 0 {
+            let _ = raise_bare(w, mut t, T_STOP_ASYNC_ITERATION)
+        }
+        if err_is(w, t, T_STOP_ASYNC_ITERATION)
+            || err_is(w, t, T_GENERATOR_EXIT) {
+            ag_set_flag(w, g, AGF_CLOSED, true)
+        }
+        ag_set_flag(w, g, AGF_RUNNING_ASYNC, false)
+        fail PyErr {}
+    }
+    if is_exact(w, result, T_ASYNC_GEN_WRAPPED) {
+        let inner = newref(w, t, ldv(w, result.bits + AGW_VAL))
+        decref(w, mut t, result)
+        ag_set_flag(w, g, AGF_RUNNING_ASYNC, false)
+        defer decref(w, mut t, inner)
+        fail raise_stop(w, mut t, inner)
+    }
+    result
+}
+
+// ---- T_ASYNC_GEN_ASEND -------------------------------------------------
+
+// @slot T_ASYNC_GEN_ASEND.tp_dealloc
+pub fn ags_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + AGS_GEN)
+    clear_slot(w, mut t, a + AGS_SENDVAL)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_ASYNC_GEN_ASEND.tp_traverse
+pub fn ags_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let g = ldv(w, a + AGS_GEN)
+    if g.is_ptr() { out.push(g.bits) }
+    let v = ldv(w, a + AGS_SENDVAL)
+    if v.is_ptr() { out.push(v.bits) }
+}
+
+// @slot T_ASYNC_GEN_ASEND.tp_clear
+pub fn ags_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + AGS_GEN)
+    clear_slot(w, mut t, a + AGS_SENDVAL)
+}
+
+// @slot T_ASYNC_GEN_ASEND.am_await
+// @slot T_ASYNC_GEN_ASEND.tp_iter
+pub fn ags_self(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, slf)
+}
+
+// @meth0 T_ASYNC_GEN_ASEND.__await__
+pub fn ags_await_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, slf)
+}
+
+// @meth1 T_ASYNC_GEN_ASEND.send
+pub fn ags_send(w: World, mut t: Thread, slf: Val, arg_in: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let st_v = ld(w, a + AGS_STATE)
+    if st_v == AWAITABLE_CLOSED {
+        fail runtime_error(w, mut t,
+            "cannot reuse already awaited __anext__()/asend()")
+    }
+    let gen = ldv(w, a + AGS_GEN)
+    let send_arg = arg_in
+    if st_v == AWAITABLE_INIT {
+        if ag_has_flag(w, gen.bits, AGF_RUNNING_ASYNC) {
+            st(w, a + AGS_STATE, AWAITABLE_CLOSED)
+            fail runtime_error(w, mut t,
+                "anext(): asynchronous generator is already running")
+        }
+        if send_arg.bits == 0 || send_arg.bits == NONE.bits {
+            let sv = ldv(w, a + AGS_SENDVAL)
+            send_arg = if sv.bits == 0 { NONE } else { sv }
+        }
+        st(w, a + AGS_STATE, AWAITABLE_ITER)
+    }
+    ag_set_flag(w, gen.bits, AGF_RUNNING_ASYNC, true)
+    let raw = try { gen_send(w, mut t, gen, send_arg)? } catch {
+        PyErr { .. } => NULL
+    }
+    let res = try { ag_unwrap_value(w, mut t, gen, raw)? } catch {
+        PyErr { .. } => {
+            st(w, a + AGS_STATE, AWAITABLE_CLOSED)
+            fail PyErr {}
+        }
+    }
+    res
+}
+
+// @slot T_ASYNC_GEN_ASEND.tp_iternext
+pub fn ags_next(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ags_send(w, mut t, slf, NULL)?
+}
+
+// @meth T_ASYNC_GEN_ASEND.throw
+pub fn ags_throw(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let st_v = ld(w, a + AGS_STATE)
+    if st_v == AWAITABLE_CLOSED {
+        fail runtime_error(w, mut t,
+            "cannot reuse already awaited __anext__()/asend()")
+    }
+    let gen = ldv(w, a + AGS_GEN)
+    if st_v == AWAITABLE_INIT {
+        if ag_has_flag(w, gen.bits, AGF_RUNNING_ASYNC) {
+            st(w, a + AGS_STATE, AWAITABLE_CLOSED)
+            fail runtime_error(w, mut t,
+                "anext(): asynchronous generator is already running")
+        }
+        st(w, a + AGS_STATE, AWAITABLE_ITER)
+        ag_set_flag(w, gen.bits, AGF_RUNNING_ASYNC, true)
+    }
+    let raw = try { gen_throw_m(w, mut t, gen, args)? } catch {
+        PyErr { .. } => NULL
+    }
+    let res = try { ag_unwrap_value(w, mut t, gen, raw)? } catch {
+        PyErr { .. } => {
+            ag_set_flag(w, gen.bits, AGF_RUNNING_ASYNC, false)
+            st(w, a + AGS_STATE, AWAITABLE_CLOSED)
+            fail PyErr {}
+        }
+    }
+    res
+}
+
+// @meth0 T_ASYNC_GEN_ASEND.close
+pub fn ags_close(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    st(w, slf.bits + AGS_STATE, AWAITABLE_CLOSED)
+    NONE
+}
+
+// ---- T_ASYNC_GEN_ATHROW ------------------------------------------------
+
+// @slot T_ASYNC_GEN_ATHROW.tp_dealloc
+pub fn agt_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + AGT_GEN)
+    clear_slot(w, mut t, a + AGT_ARGS)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_ASYNC_GEN_ATHROW.tp_traverse
+pub fn agt_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let g = ldv(w, a + AGT_GEN)
+    if g.is_ptr() { out.push(g.bits) }
+    let ar = ldv(w, a + AGT_ARGS)
+    if ar.is_ptr() { out.push(ar.bits) }
+}
+
+// @slot T_ASYNC_GEN_ATHROW.tp_clear
+pub fn agt_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + AGT_GEN)
+    clear_slot(w, mut t, a + AGT_ARGS)
+}
+
+// @slot T_ASYNC_GEN_ATHROW.am_await
+// @slot T_ASYNC_GEN_ATHROW.tp_iter
+pub fn agt_self(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, slf)
+}
+
+// @meth0 T_ASYNC_GEN_ATHROW.__await__
+pub fn agt_await_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, slf)
+}
+
+fn agt_check_error(w: World, mut t: Thread, a: u64, gen: Val, is_close: bool)
+    -> PyErr needs { Sys } {
+    ag_set_flag(w, gen.bits, AGF_RUNNING_ASYNC, false)
+    st(w, a + AGT_STATE, AWAITABLE_CLOSED)
+    if is_close && (err_is(w, t, T_STOP_ASYNC_ITERATION)
+        || err_is(w, t, T_GENERATOR_EXIT)) {
+        err_clear(w, mut t)
+        return raise_bare(w, mut t, T_STOP_ITERATION)
+    }
+    PyErr {}
+}
+
+// @meth1 T_ASYNC_GEN_ATHROW.send
+pub fn agt_send(w: World, mut t: Thread, slf: Val, arg_in: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let st_v = ld(w, a + AGT_STATE)
+    if st_v == AWAITABLE_CLOSED {
+        fail runtime_error(w, mut t,
+            "cannot reuse already awaited aclose()/athrow()")
+    }
+    let gen = ldv(w, a + AGT_GEN)
+    let args_v = ldv(w, a + AGT_ARGS)
+    let is_close = args_v.bits == 0
+    if gen_state(w, gen.bits) == FS_DONE {
+        st(w, a + AGT_STATE, AWAITABLE_CLOSED)
+        fail raise_bare(w, mut t, T_STOP_ITERATION)
+    }
+    if st_v == AWAITABLE_INIT {
+        if ag_has_flag(w, gen.bits, AGF_RUNNING_ASYNC) {
+            st(w, a + AGT_STATE, AWAITABLE_CLOSED)
+            if is_close {
+                fail runtime_error(w, mut t,
+                    "aclose(): asynchronous generator is already running")
+            }
+            fail runtime_error(w, mut t,
+                "athrow(): asynchronous generator is already running")
+        }
+        if ag_has_flag(w, gen.bits, AGF_CLOSED) {
+            st(w, a + AGT_STATE, AWAITABLE_CLOSED)
+            fail raise_bare(w, mut t, T_STOP_ASYNC_ITERATION)
+        }
+        if arg_in.bits != NONE.bits && arg_in.bits != 0 {
+            fail runtime_error(w, mut t,
+                "can't send non-None value to a just-started coroutine")
+        }
+        st(w, a + AGT_STATE, AWAITABLE_ITER)
+        ag_set_flag(w, gen.bits, AGF_RUNNING_ASYNC, true)
+        if is_close {
+            ag_set_flag(w, gen.bits, AGF_CLOSED, true)
+            let raw = try {
+                gen_throw(w, mut t, gen, ptr(T_GENERATOR_EXIT), NULL, NULL)?
+            } catch {
+                PyErr { .. } => NULL
+            }
+            if raw.bits != 0 {
+                if is_exact(w, raw, T_ASYNC_GEN_WRAPPED) {
+                    decref(w, mut t, raw)
+                    ag_set_flag(w, gen.bits, AGF_RUNNING_ASYNC, false)
+                    st(w, a + AGT_STATE, AWAITABLE_CLOSED)
+                    fail runtime_error(w, mut t,
+                        "async generator ignored GeneratorExit")
+                }
+                return raw
+            }
+            fail agt_check_error(w, mut t, a, gen, true)
+        }
+        let n = tuple_len(w, args_v.bits)
+        if n < 1 {
+            fail type_error(w, mut t,
+                "athrow expected at least 1 argument, got 0")
+        }
+        if n > 3 {
+            fail type_error(w, mut t,
+                "athrow expected at most 3 arguments, got $n")
+        }
+        let typ = tuple_get(w, args_v.bits, 0)
+        let val = if n >= 2 { tuple_get(w, args_v.bits, 1) } else { NULL }
+        let tb = if n >= 3 { tuple_get(w, args_v.bits, 2) } else { NULL }
+        let raw = try { gen_throw(w, mut t, gen, typ, val, tb)? } catch {
+            PyErr { .. } => NULL
+        }
+        let res = try { ag_unwrap_value(w, mut t, gen, raw)? } catch {
+            PyErr { .. } => fail agt_check_error(w, mut t, a, gen, false)
+        }
+        return res
+    }
+
+    // AWAITABLE_ITER
+    let raw = try { gen_send(w, mut t, gen, arg_in)? } catch {
+        PyErr { .. } => NULL
+    }
+    if !is_close {
+        let res = try { ag_unwrap_value(w, mut t, gen, raw)? } catch {
+            PyErr { .. } => fail agt_check_error(w, mut t, a, gen, false)
+        }
+        return res
+    }
+    if raw.bits != 0 {
+        if is_exact(w, raw, T_ASYNC_GEN_WRAPPED) {
+            decref(w, mut t, raw)
+            ag_set_flag(w, gen.bits, AGF_RUNNING_ASYNC, false)
+            st(w, a + AGT_STATE, AWAITABLE_CLOSED)
+            fail runtime_error(w, mut t,
+                "async generator ignored GeneratorExit")
+        }
+        return raw
+    }
+    fail agt_check_error(w, mut t, a, gen, true)
+}
+
+// @slot T_ASYNC_GEN_ATHROW.tp_iternext
+pub fn agt_next(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    agt_send(w, mut t, slf, NONE)?
+}
+
+// @meth T_ASYNC_GEN_ATHROW.throw
+pub fn agt_throw(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let st_v = ld(w, a + AGT_STATE)
+    if st_v == AWAITABLE_CLOSED {
+        fail runtime_error(w, mut t,
+            "cannot reuse already awaited aclose()/athrow()")
+    }
+    let gen = ldv(w, a + AGT_GEN)
+    let args_v = ldv(w, a + AGT_ARGS)
+    let is_close = args_v.bits == 0
+    if st_v == AWAITABLE_INIT {
+        if ag_has_flag(w, gen.bits, AGF_RUNNING_ASYNC) {
+            st(w, a + AGT_STATE, AWAITABLE_CLOSED)
+            if is_close {
+                fail runtime_error(w, mut t,
+                    "aclose(): asynchronous generator is already running")
+            }
+            fail runtime_error(w, mut t,
+                "athrow(): asynchronous generator is already running")
+        }
+        st(w, a + AGT_STATE, AWAITABLE_ITER)
+        ag_set_flag(w, gen.bits, AGF_RUNNING_ASYNC, true)
+    }
+    let raw = try { gen_throw_m(w, mut t, gen, args)? } catch {
+        PyErr { .. } => NULL
+    }
+    if !is_close {
+        let res = try { ag_unwrap_value(w, mut t, gen, raw)? } catch {
+            PyErr { .. } => {
+                ag_set_flag(w, gen.bits, AGF_RUNNING_ASYNC, false)
+                st(w, a + AGT_STATE, AWAITABLE_CLOSED)
+                fail PyErr {}
+            }
+        }
+        return res
+    }
+    if raw.bits != 0 {
+        if is_exact(w, raw, T_ASYNC_GEN_WRAPPED) {
+            decref(w, mut t, raw)
+            ag_set_flag(w, gen.bits, AGF_RUNNING_ASYNC, false)
+            st(w, a + AGT_STATE, AWAITABLE_CLOSED)
+            fail runtime_error(w, mut t,
+                "async generator ignored GeneratorExit")
+        }
+        return raw
+    }
+    fail agt_check_error(w, mut t, a, gen, true)
+}
+
+// @meth0 T_ASYNC_GEN_ATHROW.close
+pub fn agt_close(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    st(w, slf.bits + AGT_STATE, AWAITABLE_CLOSED)
+    NONE
 }

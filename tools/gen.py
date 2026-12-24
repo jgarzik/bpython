@@ -63,6 +63,9 @@ CLASSES = {
     "clear": ("a: u64", "()", "a", "()", "sys"),
     "traverse": ("a: u64, mut out: Vec<u64>", "()", "a, mut out", "()",
                  "pure"),
+    "getbuffer": ("a: Val, mut buf: PyBuf, flags: u64", "()",
+                  "a, mut buf, flags", "()", "py"),
+    "releasebuffer": ("a: Val, buf: PyBuf", "()", "a, buf", "()", "sys"),
 }
 
 METH_KINDS = {"meth": "MK_VAR", "meth0": "MK_NOARGS", "meth1": "MK_ONE"}
@@ -110,6 +113,8 @@ SLOTS = {
     "sq_contains": ("SQ_CONTAINS", "contains"),
     "sq_inplace_concat": ("SQ_ICONCAT", "binary"),
     "sq_inplace_repeat": ("SQ_IREPEAT", "ssizearg"),
+    "bf_getbuffer": ("BF_GETBUFFER", "getbuffer"),
+    "bf_releasebuffer": ("BF_RELEASEBUFFER", "releasebuffer"),
 }
 for _name, _field in [
         ("add", "ADD"), ("subtract", "SUB"), ("multiply", "MUL"),
@@ -131,8 +136,12 @@ def die(msg):
     sys.exit(f"gen.py: {msg}")
 
 
-def name_const(name):
+def name_const(name, names=None):
     """`__init__` -> SD_INIT, `append` -> S_APPEND."""
+    if names is not None:
+        for const, text in names.items():
+            if text == name:
+                return const
     if not re.fullmatch(r"[a-z_][a-z0-9_]*", name):
         die(f"name {name!r} needs an explicit constant in names.txt")
     if len(name) > 4 and name.startswith("__") and name.endswith("__"):
@@ -261,18 +270,18 @@ class Natives:
         if kind in METH_KINDS:
             target, _, flag = arg.partition(" ")
             owner, name = target.split(".", 1)
-            add_name(names, name_const(name), name)
+            add_name(names, name_const(name, names), name)
             self.methods.append((owner, name, const, kind, flag))
             return kind
         if kind in ("func", "func0", "func1"):
             module, name = arg.rsplit(".", 1)
             cls = "meth" + kind[4:]
-            add_name(names, name_const(name), name)
+            add_name(names, name_const(name, names), name)
             self.funcs.setdefault(module, []).append((name, const, cls))
             return cls
         if kind in ("getter", "setter"):
             owner, name = arg.split(".", 1)
-            add_name(names, name_const(name), name)
+            add_name(names, name_const(name, names), name)
             table = self.getters if kind == "getter" else self.setters
             table[(owner, name)] = const
             return "unary" if kind == "getter" else "setter"
@@ -353,7 +362,7 @@ def gen_slots(nat):
     return "\n".join(out)
 
 
-def gen_install(nat):
+def gen_install(nat, names):
     out = ["pub fn natives_install_types(w: World, mut t: Thread)\n"
            "    needs { Sys } {"]
     for owner, name, const, kind, flag in nat.methods:
@@ -361,12 +370,12 @@ def gen_install(nat):
         if flag not in how:
             die(f"{owner}.{name}: unknown flag {flag!r}")
         out.append(f"    type_def_method(w, mut t, {owner}, "
-                   f"{name_const(name)}, {const},\n"
+                   f"{name_const(name, names)}, {const},\n"
                    f"        {METH_KINDS[kind]}, {how[flag]})")
     for (owner, name), getter in sorted(nat.getters.items()):
         setter = nat.setters.get((owner, name), "0")
         out.append(f"    type_def_getset(w, mut t, {owner}, "
-                   f"{name_const(name)},\n        {getter}, {setter})")
+                   f"{name_const(name, names)},\n        {getter}, {setter})")
     out.append("}\n")
     out.append("/// Adds a native module's functions to its dict. Returns "
                "false for a\n/// module with no native functions.")
@@ -378,7 +387,7 @@ def gen_install(nat):
         out.append(f"    if name == {blood_str(module)} {{")
         for fname, const, cls in nat.funcs.get(module, []):
             out.append(f"        mod_def_func(w, mut t, dict, "
-                       f"{name_const(fname)}, {const},\n"
+                       f"{name_const(fname, names)}, {const},\n"
                        f"            {METH_KINDS[cls]})")
         out.append("        return true\n    }")
     out.append("    false\n}\n")
@@ -399,7 +408,7 @@ def gen_install(nat):
     return "\n".join(out)
 
 
-def gen_natives(nat):
+def gen_natives(nat, names):
     out = [HEADER]
     out.append(f"pub const N_NATIVES: u64 = {len(nat.ids) + 1}\n")
     for i, (const, _, _) in enumerate(nat.ids):
@@ -411,7 +420,7 @@ def gen_natives(nat):
     for cls in CLASSES:
         out.append(gen_dispatch(nat, cls))
     out.append(gen_slots(nat))
-    out.append(gen_install(nat))
+    out.append(gen_install(nat, names))
     return "\n".join(out)
 
 
@@ -435,7 +444,7 @@ def main():
     changed = [
         emit(GEN / "types.blood", gen_types(read_types()), check),
         emit(GEN / "names.blood", gen_names(names), check),
-        emit(GEN / "natives.blood", gen_natives(nat), check),
+        emit(GEN / "natives.blood", gen_natives(nat, names), check),
     ]
     print(f"gen.py: {len(nat.ids)} natives, {len(names)} names, "
           f"{sum(changed)} file(s) rewritten")
