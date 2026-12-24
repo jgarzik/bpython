@@ -1,0 +1,383 @@
+/// Reader for CPython's marshal format, the payload of a `.pyc` file.
+///
+/// The format carries code objects, so its input is a program: loading
+/// marshal data is as trusted as running it, exactly as in CPython. The
+/// reader itself only bounds-checks and builds objects.
+namespace bpython
+
+const FLAG_REF: u8 = 0x80
+const MARSHAL_DEPTH_MAX: u64 = 2000
+/// The first two bytes of a CPython 3.12 `.pyc`: magic number 3531.
+const PYC_MAGIC_LO: u8 = 0xCB
+const PYC_MAGIC_HI: u8 = 0x0D
+pub const PYC_HEADER: u64 = 16
+
+/// Reading position, the objects that later `r` references name, and
+/// the nesting depth.
+struct Reader {
+    pos: u64
+    refs: Vec<Val>
+    depth: u64
+}
+
+fn eof(w: World, mut t: Thread) -> PyErr needs { Sys } {
+    raise_msg(w, mut t, T_EOF_ERROR, "marshal data too short")
+}
+
+fn bad_marshal(w: World, mut t: Thread, what: str) -> PyErr needs { Sys } {
+    value_error(w, mut t, "bad marshal data ($what)")
+}
+
+fn r_byte(w: World, mut t: Thread, d: [u8], mut r: Reader) -> u8
+    needs { Sys } fails { PyErr } {
+    if r.pos >= d.len() {
+        fail raise_msg(w, mut t, T_EOF_ERROR,
+            "EOF read where object expected")
+    }
+    let b = d[r.pos]
+    r.pos += 1
+    b
+}
+
+/// A little-endian unsigned integer of `n` bytes.
+fn r_uint(w: World, mut t: Thread, d: [u8], mut r: Reader, n: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    if r.pos + n > d.len() { fail eof(w, mut t) }
+    let v: u64 = 0
+    for i in 0..n { v = v | (d[r.pos + i].to_u64() << (8 * i)) }
+    r.pos += n
+    v
+}
+
+@overflow(wrap)
+fn r_long(w: World, mut t: Thread, d: [u8], mut r: Reader) -> i64
+    needs { Sys } fails { PyErr } {
+    let u = r_uint(w, mut t, d, mut r, 4)?
+    if u >= 0x8000_0000 { (u - 0x1_0000_0000).to_i64() } else { u.to_i64() }
+}
+
+/// Reinterprets 64 bits as a two's complement integer.
+@overflow(wrap)
+fn as_signed(u: u64) -> i64 { u.to_i64() }
+
+/// A non-negative count, such as a length.
+fn r_size(w: World, mut t: Thread, d: [u8], mut r: Reader, what: str)
+    -> u64 needs { Sys } fails { PyErr } {
+    let n = r_long(w, mut t, d, mut r)?
+    if n < 0 { fail bad_marshal(w, mut t, "$what size out of range") }
+    n.to_u64()
+}
+
+/// The next `n` bytes as a view of the input.
+fn r_take(w: World, mut t: Thread, d: [u8], mut r: Reader, n: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    if r.pos + n > d.len() { fail eof(w, mut t) }
+    let at = r.pos
+    r.pos += n
+    at
+}
+
+/// Records `v` for later back-references when its type byte asked for it.
+fn r_ref(mut r: Reader, flag: bool, v: Val) -> Val {
+    if flag { r.refs.push(v) }
+    v
+}
+
+/// Reserves a reference slot for a container that is read before it can
+/// be built. Returns the slot, or the reference count when none is kept.
+fn r_reserve(mut r: Reader, flag: bool) -> u64 {
+    let idx = r.refs.len()
+    if flag { r.refs.push(NULL) }
+    idx
+}
+
+fn r_fill(mut r: Reader, flag: bool, idx: u64, v: Val) -> Val {
+    if flag { r.refs[idx] = v }
+    v
+}
+
+/// An int stored as 15-bit digits, least significant first.
+fn r_big(w: World, mut t: Thread, d: [u8], mut r: Reader) -> Val
+    needs { Sys } fails { PyErr } {
+    let n = r_long(w, mut t, d, mut r)?
+    let count = n.unsigned_abs()
+    let big = big_zero()
+    let i = count
+    let at = r_take(w, mut t, d, mut r, count * 2)?
+    while i > 0 {
+        i -= 1
+        let digit = d[at + i * 2].to_u64() | (d[at + i * 2 + 1].to_u64() << 8)
+        if digit >= 0x8000 {
+            fail bad_marshal(w, mut t, "digit out of range in long")
+        }
+        big = big_add(big_shl(big, 15), big_from_u64(digit))
+    }
+    if n < 0 { big = big_neg(big) }
+    int_from_big(w, mut t, big)
+}
+
+fn r_float_text(w: World, mut t: Thread, d: [u8], mut r: Reader) -> f64
+    needs { Sys } fails { PyErr } {
+    let n = r_byte(w, mut t, d, mut r)?.to_u64()
+    let at = r_take(w, mut t, d, mut r, n)?
+    std.num.parse_f64_bytes(d[at..at + n]) ?? 0.0
+}
+
+fn r_float_bin(w: World, mut t: Thread, d: [u8], mut r: Reader) -> f64
+    needs { Sys } fails { PyErr } {
+    std.f64.from_bits(r_uint(w, mut t, d, mut r, 8)?)
+}
+
+fn r_str(w: World, mut t: Thread, d: [u8], mut r: Reader, n: u64,
+    interned: bool) -> Val needs { Sys } fails { PyErr } {
+    let at = r_take(w, mut t, d, mut r, n)?
+    let s = str_from_utf8(w, mut t, d[at..at + n])
+    if interned { intern(w, mut t, s) } else { s }
+}
+
+/// Reads `n` objects into consecutive references, releasing them all if
+/// one fails. A NULL object is an error inside a container.
+fn r_items(w: World, mut t: Thread, d: [u8], mut r: Reader, n: u64,
+    mut out: Vec<Val>, what: str) needs { Sys } fails { PyErr } {
+    for _ in 0..n {
+        let v = try { r_object(w, mut t, d, mut r)? } catch {
+            PyErr { .. } => NULL
+        }
+        if v.bits == 0 {
+            if t.exc.bits == 0 {
+                let _ = type_error(w, mut t,
+                    "NULL object in marshal data for $what")
+            }
+            for x in out { decref(w, mut t, x) }
+            fail PyErr {}
+        }
+        out.push(v)
+    }
+}
+
+fn r_tuple(w: World, mut t: Thread, d: [u8], mut r: Reader, n: u64,
+    flag: bool) -> Val needs { Sys } fails { PyErr } {
+    let idx = r_reserve(mut r, flag)
+    let items: Vec<Val> = []
+    r_items(w, mut t, d, mut r, n, mut items, "tuple")?
+    let tup = tuple_alloc(w, mut t, n)
+    for i in 0..n { tuple_put(w, tup, i, items[i]) }
+    r_fill(mut r, flag, idx, ptr(tup))
+}
+
+fn r_list(w: World, mut t: Thread, d: [u8], mut r: Reader, flag: bool)
+    -> Val needs { Sys } fails { PyErr } {
+    let n = r_size(w, mut t, d, mut r, "list")?
+    let l = r_ref(mut r, flag, list_new(w, mut t))
+    let items: Vec<Val> = []
+    r_items(w, mut t, d, mut r, n, mut items, "list")?
+    for v in items { list_push(w, mut t, l.bits, v) }
+    l
+}
+
+fn r_dict(w: World, mut t: Thread, d: [u8], mut r: Reader, flag: bool)
+    -> Val needs { Sys } fails { PyErr } {
+    let dict = r_ref(mut r, flag, dict_new(w, mut t))
+    loop {
+        let k = r_object(w, mut t, d, mut r)?
+        if k.bits == 0 { return dict }
+        defer decref(w, mut t, k)
+        let v = r_object(w, mut t, d, mut r)?
+        if v.bits == 0 { return dict }
+        defer decref(w, mut t, v)
+        dict_set(w, mut t, dict.bits, k, v)?
+    }
+}
+
+fn r_set(w: World, mut t: Thread, d: [u8], mut r: Reader, flag: bool,
+    frozen: bool) -> Val needs { Sys } fails { PyErr } {
+    let n = r_size(w, mut t, d, mut r, "set")?
+    let idx = r_reserve(mut r, flag)
+    let items: Vec<Val> = []
+    r_items(w, mut t, d, mut r, n, mut items, "set")?
+    let s = if frozen { frozenset_new(w, mut t) } else { set_new(w, mut t) }
+    for v in items {
+        let ok = try {
+            set_add(w, mut t, s.bits, v)?
+            true
+        } catch {
+            PyErr { .. } => false
+        }
+        decref(w, mut t, v)
+        if !ok { fail PyErr {} }
+    }
+    r_fill(mut r, flag, idx, s)
+}
+
+/// Reads one object that must be present, for a code object field.
+fn r_field(w: World, mut t: Thread, d: [u8], mut r: Reader,
+    mut keep: Vec<Val>) -> Val needs { Sys } fails { PyErr } {
+    let v = r_object(w, mut t, d, mut r)?
+    if v.bits == 0 {
+        fail type_error(w, mut t, "NULL object in marshal data for code")
+    }
+    keep.push(v)
+    v
+}
+
+fn r_code_fields(w: World, mut t: Thread, d: [u8], mut r: Reader,
+    mut keep: Vec<Val>) -> Val needs { Sys } fails { PyErr } {
+    let argcount = r_long(w, mut t, d, mut r)?.to_u64()
+    let posonly = r_long(w, mut t, d, mut r)?.to_u64()
+    let kwonly = r_long(w, mut t, d, mut r)?.to_u64()
+    let stacksize = r_long(w, mut t, d, mut r)?.to_u64()
+    let flags = r_long(w, mut t, d, mut r)?.to_u64()
+    let code = r_field(w, mut t, d, mut r, mut keep)?
+    let consts = r_field(w, mut t, d, mut r, mut keep)?
+    let names = r_field(w, mut t, d, mut r, mut keep)?
+    let lpnames = r_field(w, mut t, d, mut r, mut keep)?
+    let lpkinds = r_field(w, mut t, d, mut r, mut keep)?
+    let filename = r_field(w, mut t, d, mut r, mut keep)?
+    let name = r_field(w, mut t, d, mut r, mut keep)?
+    let qualname = r_field(w, mut t, d, mut r, mut keep)?
+    let firstlineno = r_long(w, mut t, d, mut r)?.to_u64()
+    let linetable = r_field(w, mut t, d, mut r, mut keep)?
+    let exctable = r_field(w, mut t, d, mut r, mut keep)?
+    code_new(w, mut t, CodeInit { argcount, posonly, kwonly, stacksize,
+        flags, firstlineno, code, consts, names, lpnames, lpkinds,
+        filename, name, qualname, linetable, exctable })
+}
+
+fn r_code(w: World, mut t: Thread, d: [u8], mut r: Reader, flag: bool)
+    -> Val needs { Sys } fails { PyErr } {
+    let idx = r_reserve(mut r, flag)
+    let keep: Vec<Val> = []
+    let c = try { r_code_fields(w, mut t, d, mut r, mut keep)? } catch {
+        PyErr { .. } => NULL
+    }
+    for v in keep { decref(w, mut t, v) }
+    if c.bits == 0 { fail PyErr {} }
+    r_fill(mut r, flag, idx, c)
+}
+
+fn r_backref(w: World, mut t: Thread, d: [u8], mut r: Reader) -> Val
+    needs { Sys } fails { PyErr } {
+    let n = r_long(w, mut t, d, mut r)?
+    if n < 0 || n.to_u64() >= r.refs.len() {
+        fail bad_marshal(w, mut t, "invalid reference")
+    }
+    let v = r.refs[n.to_u64()]
+    if v.bits == 0 { fail bad_marshal(w, mut t, "invalid reference") }
+    newref(w, t, v)
+}
+
+fn r_typed(w: World, mut t: Thread, d: [u8], mut r: Reader, kind: u8,
+    flag: bool) -> Val needs { Sys } fails { PyErr } {
+    if kind == '0' { return NULL }
+    if kind == 'N' { return NONE }
+    if kind == 'F' { return FALSE }
+    if kind == 'T' { return TRUE }
+    if kind == '.' { return ELLIPSIS }
+    if kind == 'S' { return ptr(T_STOP_ITERATION) }
+    if kind == 'r' { return r_backref(w, mut t, d, mut r)? }
+    if kind == 'i' {
+        let i = r_long(w, mut t, d, mut r)?
+        return r_ref(mut r, flag, imm(i))
+    }
+    if kind == 'I' {
+        let u = r_uint(w, mut t, d, mut r, 8)?
+        return r_ref(mut r, flag, int_from_i64(w, mut t, as_signed(u)))
+    }
+    if kind == 'l' {
+        let v = r_big(w, mut t, d, mut r)?
+        return r_ref(mut r, flag, v)
+    }
+    if kind == 'f' {
+        let x = r_float_text(w, mut t, d, mut r)?
+        return r_ref(mut r, flag, float_new(w, mut t, x))
+    }
+    if kind == 'g' {
+        let x = r_float_bin(w, mut t, d, mut r)?
+        return r_ref(mut r, flag, float_new(w, mut t, x))
+    }
+    if kind == 'x' {
+        let re = r_float_text(w, mut t, d, mut r)?
+        let im = r_float_text(w, mut t, d, mut r)?
+        return r_ref(mut r, flag, complex_new(w, mut t, re, im))
+    }
+    if kind == 'y' {
+        let re = r_float_bin(w, mut t, d, mut r)?
+        let im = r_float_bin(w, mut t, d, mut r)?
+        return r_ref(mut r, flag, complex_new(w, mut t, re, im))
+    }
+    if kind == 's' {
+        let n = r_size(w, mut t, d, mut r, "bytes object")?
+        let at = r_take(w, mut t, d, mut r, n)?
+        return r_ref(mut r, flag, bytes_new(w, mut t, d[at..at + n]))
+    }
+    if kind == 'u' || kind == 't' || kind == 'a' || kind == 'A' {
+        let n = r_size(w, mut t, d, mut r, "string")?
+        let s = r_str(w, mut t, d, mut r, n, kind == 't' || kind == 'A')?
+        return r_ref(mut r, flag, s)
+    }
+    if kind == 'z' || kind == 'Z' {
+        let n = r_byte(w, mut t, d, mut r)?.to_u64()
+        let s = r_str(w, mut t, d, mut r, n, kind == 'Z')?
+        return r_ref(mut r, flag, s)
+    }
+    if kind == ')' {
+        let n = r_byte(w, mut t, d, mut r)?.to_u64()
+        return r_tuple(w, mut t, d, mut r, n, flag)?
+    }
+    if kind == '(' {
+        let n = r_size(w, mut t, d, mut r, "tuple")?
+        return r_tuple(w, mut t, d, mut r, n, flag)?
+    }
+    if kind == '[' { return r_list(w, mut t, d, mut r, flag)? }
+    if kind == '{' { return r_dict(w, mut t, d, mut r, flag)? }
+    if kind == '<' { return r_set(w, mut t, d, mut r, flag, false)? }
+    if kind == '>' { return r_set(w, mut t, d, mut r, flag, true)? }
+    if kind == 'c' { return r_code(w, mut t, d, mut r, flag)? }
+    fail bad_marshal(w, mut t, "unknown type code")
+}
+
+/// Reads one object; NULL for the marker that ends a dict.
+fn r_object(w: World, mut t: Thread, d: [u8], mut r: Reader) -> Val
+    needs { Sys } fails { PyErr } {
+    let code = r_byte(w, mut t, d, mut r)?
+    if r.depth >= MARSHAL_DEPTH_MAX {
+        fail value_error(w, mut t, "recursion limit exceeded")
+    }
+    r.depth += 1
+    let v = try {
+        r_typed(w, mut t, d, mut r, code & ~FLAG_REF, (code & FLAG_REF) != 0)?
+    } catch {
+        PyErr { .. } => {
+            r.depth -= 1
+            fail PyErr {}
+        }
+    }
+    r.depth -= 1
+    v
+}
+
+/// `marshal.loads(data)`.
+pub fn marshal_loads(w: World, mut t: Thread, data: [u8]) -> Val
+    needs { Sys } fails { PyErr } {
+    let r = Reader { pos: 0, refs: [], depth: 0 }
+    let v = r_object(w, mut t, data, mut r)?
+    if v.bits == 0 {
+        fail type_error(w, mut t, "NULL object in marshal data for object")
+    }
+    v
+}
+
+/// The code object in the bytes of a `.pyc` file.
+pub fn pyc_load(w: World, mut t: Thread, data: [u8]) -> Val
+    needs { Sys } fails { PyErr } {
+    if data.len() < PYC_HEADER || data[0] != PYC_MAGIC_LO
+        || data[1] != PYC_MAGIC_HI || data[2] != '\r' || data[3] != '\n' {
+        fail runtime_error(w, mut t, "Bad magic number in .pyc file")
+    }
+    let code = marshal_loads(w, mut t, data[PYC_HEADER..])?
+    if !is_exact(w, code, T_CODE) {
+        decref(w, mut t, code)
+        fail runtime_error(w, mut t, "Bad code object in .pyc file")
+    }
+    code
+}
