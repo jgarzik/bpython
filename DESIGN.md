@@ -1,0 +1,114 @@
+# Design
+
+Architecture, contracts, and trade-offs of bpython, a Python 3.12
+interpreter in safe Blood. [doc/roadmap.md](doc/roadmap.md) lists what is
+not built yet; this document describes only what exists and the decisions
+that constrain the rest.
+
+## Constraints that shape everything
+
+- **Safe Blood only.** No FFI and no `std.Unsafe`, so there are no raw
+  pointers and the only OS access is the `std.sys` services.
+- **Free-threaded.** Several OS threads run Python at once. In safe Blood,
+  threads may share only atomics and locks.
+- **Reference counting plus a cycle collector.** Objects die when their
+  last reference drops, as CPython's tests expect. Blood has no
+  destructors, so every reference is counted by hand.
+- **CPython is the specification.** Bytecode, `.pyc` format, and behavior
+  are CPython 3.12's.
+
+## Word memory
+
+Every Python-visible object lives in `World.mem`, one fixed array of atomic
+64-bit words. An address is a word index; address 0 is NULL.
+
+```text
+  word 0        never used (NULL)
+  1 .. 255      global variables (G_* in core/layout.blood)
+  256 ..        static region: singletons, then built-in types
+  HEAP_BASE ..  allocator-managed heap
+```
+
+A function receives `w: World` as a shared borrow and reads or writes
+through relaxed atomic loads and stores, which compile to plain moves. This
+is the only storage safe Blood lets several threads mutate without a lock,
+which is why objects are not Blood structs.
+
+Consequences:
+
+- Object layouts are tables of word offsets, as in assembly. Typed
+  accessor functions (`str_len`, `str_char`) keep offsets out of callers.
+- Bytes pack eight to a word. Code that needs a `[u8]` copies out with
+  `bytes_out`.
+- The heap size is fixed when the process starts.
+- Built-in types and singletons sit at constant addresses, so a type check
+  is a compare with an immediate.
+
+Per-thread state (`Thread`) is an ordinary Blood struct that its thread
+owns exclusively: the pending exception, allocator caches, recursion
+counters. It needs no atomics.
+
+## Values
+
+A Python value is one NaN-boxed word (`Val`, `core/val.blood`), with
+apython's encoding: a pointer is stored raw, a non-NaN float is its bits
+plus `2^48`, and integers in `[-2^50, 2^50)` are immediates. A NaN has an
+identity, so it is a heap object.
+
+## Objects
+
+Every heap object starts with a three-word header:
+
+| Word | Holds |
+|------|-------|
+| `OB_REF` | Owner thread id (high half) and the owner's reference count |
+| `OB_SHARED` | Other threads' reference count (high half) and the object lock |
+| `OB_TYPE` | Address of the type object |
+
+Words in front of the object address hold the allocation header and, for
+types that ask for them, the cycle collector's links and the instance
+`__dict__`. The allocation header is always the word just before the
+object, so a block is freed without knowing its type.
+
+## Reference counting
+
+Counting is biased, as in apython. The owning thread updates its half of
+`OB_REF` with a plain load and store. Any other thread updates the shared
+half atomically. Owner id 0 marks an immortal object, which nothing counts.
+One compare of the owner id against the current thread selects the path.
+
+Deallocation runs through the type's `tp_dealloc`. Past a fixed depth, an
+object is queued on the thread's work list instead, so freeing a long
+chain does not overflow the native stack.
+
+## Allocator
+
+`core/alloc.blood` is a size-class allocator. Free blocks sit on
+per-thread stacks, so the common path touches no shared state. Fresh
+memory comes from a per-thread bump region refilled from the shared heap
+top. The header's state byte turns a double free into a fatal error.
+
+## Native functions
+
+Blood function pointers cannot carry `needs` or `fails`, so a table of
+native functions is not expressible. Each native gets a number, and
+`tools/gen.py` generates one `match` dispatcher per signature class
+(`call_unary`, `call_binary`, `call_meth`, ...) from `// @...` annotations
+in the sources. A type slot or a built-in function object stores the
+number.
+
+The same script generates the static type addresses and the static name
+strings, so each fact is stated once.
+
+## Errors
+
+A runtime function that can raise declares `fails { PyErr }`. `PyErr`
+carries nothing; the exception object is in `Thread.exc`. Callers
+propagate with `?`.
+
+## Strings
+
+A `str` stores code points in 1, 2, or 4 bytes each, the narrowest that
+fits, so indexing is constant time and a lone surrogate needs no special
+encoding. Every `str` is canonical, which lets equality and hashing work
+on whole words. Interned strings are immortal and compare by address.

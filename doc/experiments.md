@@ -1,0 +1,57 @@
+# Experiments
+
+Measurements behind design decisions. Each entry states the hypothesis,
+what was measured, and what it showed. Host for all entries: Linux x86-64,
+24 cores, Blood 0.0.20, release builds unless noted.
+
+## Dispatch by `match` is fast enough for an eval loop
+
+- **Hypothesis:** a `match` on a byte opcode inside a `loop` compiles to a
+  jump table with no per-instruction overhead worth avoiding.
+- **Method:** a six-instruction stack loop, 100M iterations (600M
+  dispatches).
+- **Result:** 229 ms, about 0.38 ns per dispatch.
+- **Conclusion:** use `match` dispatch. Threaded code is not available in
+  safe Blood and is not needed at this stage.
+
+## An atomic word array is a workable shared heap
+
+- **Hypothesis:** relaxed atomic loads and stores on `Vec<Atomic<u64>>`
+  cost close to plain memory, and the array can be shared by forked tasks.
+- **Method:** 200M iterations of "increment a refcount-like cell behind a
+  threaded-mode gate, then read it through a function that can fail",
+  against the same loop on a plain `Vec<u64>`. Then five OS threads doing
+  the same on shared cells, started dynamically by a supervisor task that
+  receives requests on a channel.
+- **Result:** 96 ms atomic against 45 ms plain. The threaded run used
+  4.9 s of CPU in 1.0 s of wall time. A `2^30`-word array (8 GiB virtual)
+  allocates instantly; pages commit lazily.
+- **Conclusion:** word memory is the heap. Failure propagation with
+  `fails` and `?` is cheap enough to use everywhere. Threads can be
+  started from deep in the interpreter by messaging a supervisor.
+- **Limitation:** the loop is trivial; real overhead on object-heavy code
+  is not measured yet.
+
+## Compile time does not constrain code size
+
+- **Hypothesis:** a program the size of the planned interpreter builds
+  fast enough for an edit-build-test loop.
+- **Method:** a generated 94k-line program of interdependent functions
+  using the word-memory accessors.
+- **Result:** `blood check` 0.8 s, dev build 1.2 s, release build 1.4 s
+  wall (17 s CPU).
+- **Conclusion:** keep one package and generated dispatch tables; no need
+  to split for build speed.
+
+## Language limits found by probing
+
+- Native stack overflow is a SIGSEGV, not a catchable failure, so
+  recursion depth is counted explicitly.
+- A function pointer type cannot carry `needs` or `fails`, and a `const`
+  array of function pointers is refused. Natives are dispatched by
+  generated `match`.
+- An enum payload cannot be mutated in place.
+- A bundle of shareable service layers works in `needs` and inside
+  `fork`; `std.sys.Host` includes services that are not shareable.
+- Cross-compiling to `linux-arm64` and running under `qemu-aarch64-static`
+  works out of the box.
