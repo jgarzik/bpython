@@ -1,0 +1,1055 @@
+/// Weak references: `weakref.ref`, `weakref.proxy`, the table that finds
+/// the references to an object, and what happens to them when it dies.
+///
+/// An object has no word for its weak references. They are found
+/// through one table for the whole interpreter, keyed by the object's
+/// address, and `OBF_WEAKREFS` in the object's header says whether the
+/// table has an entry, so that freeing an object nobody refers to weakly
+/// costs one flag test. The references to one object form a doubly
+/// linked list through the reference objects themselves, guarded by
+/// `G_WEAKREFS_LOCK`.
+namespace bpython
+
+/// The referent's address, not counted; 0 once it is dead.
+pub const WR_REFERENT: u64 = 3
+pub const WR_CALLBACK: u64 = 4
+/// The referent's hash as a raw word, or `WR_NO_HASH`.
+pub const WR_HASH: u64 = 5
+/// Raw addresses of the neighbors in the referent's list, or 0.
+pub const WR_PREV: u64 = 6
+pub const WR_NEXT: u64 = 7
+pub const WR_WORDS: u64 = 8
+
+/// No hash is ever -1, so its bit pattern marks "not computed".
+const WR_NO_HASH: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+// @setup
+pub fn weakref_setup(w: World) {
+    type_spec(w, T_WEAKREF, WR_WORDS, PRE_GC, TPF_BASETYPE | TPF_DOTTED)
+    type_spec(w, T_WEAKPROXY, WR_WORDS, PRE_GC, TPF_DOTTED)
+    type_spec(w, T_WEAKCALLPROXY, WR_WORDS, PRE_GC, TPF_DOTTED)
+    coll_unhashable(w, T_WEAKPROXY)
+    coll_unhashable(w, T_WEAKCALLPROXY)
+    let referable: Vec<u64> = [T_FUNCTION, T_TYPE, T_SET, T_FROZENSET,
+        T_GENERATOR, T_COROUTINE, T_ASYNC_GEN, T_CODE, T_MODULE, T_METHOD,
+        T_BUILTIN]
+    for tp in referable {
+        st(w, tp + TP_FLAGS, ld(w, tp + TP_FLAGS) | TPF_WEAKREFABLE)
+    }
+}
+
+// ---- locking and the table: object address -> first reference -------------
+
+fn wr_lock(w: World) {
+    while !mem_cas(w, G_WEAKREFS_LOCK, 0, 1) {}
+}
+
+fn wr_unlock(w: World) {
+    let _ = mem_and(w, G_WEAKREFS_LOCK, 0)
+}
+
+// An open-addressed table in one block: three counters, then pairs of
+// (object address, first reference). Address 0 marks a pair never used
+// and 1 a pair whose object is gone; no object lives at either.
+const WT_CAP: u64 = 0
+const WT_FILLED: u64 = 1
+const WT_LIVE: u64 = 2
+const WT_PAIRS: u64 = 3
+const WT_GONE: u64 = 1
+const WT_MIN_CAP: u64 = 64
+
+@overflow(wrap)
+fn wt_start(a: u64, cap: u64) -> u64 {
+    ((a * 0x9E37_79B9_7F4A_7C15) >> 24) & (cap - 1)
+}
+
+fn wt_new(w: World, mut t: Thread, cap: u64) -> u64 needs { Sys } {
+    let tab = alloc_words(w, mut t, PRE_PLAIN, WT_PAIRS + 2 * cap)
+    st(w, tab + WT_CAP, cap)
+    tab
+}
+
+/// The address of the pair for object `a`, or 0. Caller holds `wr_lock`.
+fn wt_find(w: World, a: u64) -> u64 {
+    let tab = ld(w, G_WEAKREFS)
+    if tab == 0 { return 0 }
+    let cap = ld(w, tab + WT_CAP)
+    let i = wt_start(a, cap)
+    loop {
+        let pair = tab + WT_PAIRS + 2 * i
+        let key = ld(w, pair)
+        if key == a { return pair }
+        if key == 0 { return 0 }
+        i = (i + 1) & (cap - 1)
+    }
+}
+
+/// Stores a pair for an object the table does not hold.
+fn wt_add(w: World, tab: u64, a: u64, head: u64) {
+    let cap = ld(w, tab + WT_CAP)
+    let i = wt_start(a, cap)
+    loop {
+        let pair = tab + WT_PAIRS + 2 * i
+        let key = ld(w, pair)
+        if key == 0 || key == WT_GONE {
+            if key == 0 { st(w, tab + WT_FILLED, ld(w, tab + WT_FILLED) + 1) }
+            st(w, pair, a)
+            st(w, pair + 1, head)
+            st(w, tab + WT_LIVE, ld(w, tab + WT_LIVE) + 1)
+            return
+        }
+        i = (i + 1) & (cap - 1)
+    }
+}
+
+/// Makes room for one more pair, moving to a table sized for the
+/// objects still alive when the current one is two thirds used.
+fn wt_reserve(w: World, mut t: Thread) -> u64 needs { Sys } {
+    let old = ld(w, G_WEAKREFS)
+    if old == 0 {
+        let tab = wt_new(w, mut t, WT_MIN_CAP)
+        st(w, G_WEAKREFS, tab)
+        return tab
+    }
+    let cap = ld(w, old + WT_CAP)
+    if (ld(w, old + WT_FILLED) + 1) * 3 <= cap * 2 { return old }
+    let want = WT_MIN_CAP
+    while want < (ld(w, old + WT_LIVE) + 1) * 4 { want = want * 2 }
+    let tab = wt_new(w, mut t, want)
+    for i in 0..cap {
+        let pair = old + WT_PAIRS + 2 * i
+        if ld(w, pair) > WT_GONE { wt_add(w, tab, ld(w, pair), ld(w, pair + 1)) }
+    }
+    st(w, G_WEAKREFS, tab)
+    free_words(w, mut t, old)
+    tab
+}
+
+/// The first weak reference to `a`, or 0. Caller holds `wr_lock`.
+fn wr_head_locked(w: World, a: u64) -> u64 {
+    if (ld(w, a + OB_SHARED) & OBF_WEAKREFS) == 0 { return 0 }
+    let pair = wt_find(w, a)
+    if pair == 0 { 0 } else { ld(w, pair + 1) }
+}
+
+/// The first live weak reference to `a` with a new ref, or None.
+pub fn weakref_first(w: World, t: Thread, a: u64) -> Val {
+    if (ld(w, a + OB_SHARED) & OBF_WEAKREFS) == 0 { return NONE }
+    wr_lock(w)
+    let first = wr_head_locked(w, a)
+    let out = if first != 0 && refcount(w, first) > 0 {
+        newref(w, t, ptr(first))
+    } else {
+        NONE
+    }
+    wr_unlock(w)
+    out
+}
+
+/// Records the first weak reference to an object; 0 for none.
+/// Caller holds `wr_lock`.
+fn weakref_set_head(w: World, mut t: Thread, a: u64, head: u64)
+    needs { Sys } {
+    let pair = wt_find(w, a)
+    if head != 0 {
+        if pair != 0 {
+            st(w, pair + 1, head)
+            return
+        }
+        wt_add(w, wt_reserve(w, mut t), a, head)
+        let _ = mem_or(w, a + OB_SHARED, OBF_WEAKREFS)
+        return
+    }
+    if pair == 0 { return }
+    let tab = ld(w, G_WEAKREFS)
+    st(w, pair, WT_GONE)
+    st(w, pair + 1, 0)
+    st(w, tab + WT_LIVE, ld(w, tab + WT_LIVE) - 1)
+    let _ = mem_and(w, a + OB_SHARED, 0xFFFF_FFFF_FFFF_FFFF ^ OBF_WEAKREFS)
+}
+
+// ---- the list of references to one object ---------------------------------
+
+pub fn is_weakref(w: World, v: Val) -> bool {
+    if !v.is_ptr() { return false }
+    let tp = type_of(w, v)
+    tp == T_WEAKPROXY || tp == T_WEAKCALLPROXY
+        || type_is_subtype(w, tp, T_WEAKREF)
+}
+
+pub fn is_weakproxy(w: World, v: Val) -> bool {
+    if !v.is_ptr() { return false }
+    let tp = type_of(w, v)
+    tp == T_WEAKPROXY || tp == T_WEAKCALLPROXY
+}
+
+/// True for a reference or proxy of an exact built-in type with no
+/// callback. An object has at most one of each kind, kept at the front
+/// of its list, and asking for another returns that one.
+fn wr_is_basic(w: World, wr: u64) -> bool {
+    if ld(w, wr + WR_CALLBACK) != 0 { return false }
+    let tp = obj_type(w, wr)
+    tp == T_WEAKREF || tp == T_WEAKPROXY || tp == T_WEAKCALLPROXY
+}
+
+/// Puts a new reference on its object's list: an exact callback-less
+/// `ref` first, any other reference after the basic ones and so in front
+/// of the older references, whose callbacks then run later than its own.
+/// Caller holds `wr_lock`.
+fn wr_link_locked(w: World, mut t: Thread, wr: u64, obj: u64) needs { Sys } {
+    let head = wr_head_locked(w, obj)
+    let after: u64 = 0
+    let basic_ref = obj_type(w, wr) == T_WEAKREF && wr_is_basic(w, wr)
+    if !basic_ref {
+        let cur = head
+        while cur != 0 && wr_is_basic(w, cur) {
+            after = cur
+            cur = ld(w, cur + WR_NEXT)
+        }
+    }
+    let next = if after == 0 { head } else { ld(w, after + WR_NEXT) }
+    st(w, wr + WR_PREV, after)
+    st(w, wr + WR_NEXT, next)
+    if next != 0 { st(w, next + WR_PREV, wr) }
+    if after != 0 {
+        st(w, after + WR_NEXT, wr)
+    } else {
+        weakref_set_head(w, mut t, obj, wr)
+    }
+}
+
+/// Takes a reference off its object's list and marks it dead.
+fn wr_unlink(w: World, mut t: Thread, wr: u64) needs { Sys } {
+    wr_lock(w)
+    let obj = ld(w, wr + WR_REFERENT)
+    if obj != 0 {
+        let prev = ld(w, wr + WR_PREV)
+        let next = ld(w, wr + WR_NEXT)
+        if next != 0 { st(w, next + WR_PREV, prev) }
+        if prev != 0 {
+            st(w, prev + WR_NEXT, next)
+        } else {
+            weakref_set_head(w, mut t, obj, next)
+        }
+        st(w, wr + WR_REFERENT, 0)
+        st(w, wr + WR_PREV, 0)
+        st(w, wr + WR_NEXT, 0)
+    }
+    wr_unlock(w)
+}
+
+/// The object a reference points to, with a new reference, or NULL when
+/// it is dead. An object whose count is zero is on its way out, possibly
+/// queued for deallocation, and counts as dead.
+pub fn weakref_get(w: World, t: Thread, wr: u64) -> Val {
+    wr_lock(w)
+    let obj = ld(w, wr + WR_REFERENT)
+    let out = if obj == 0 || refcount(w, obj) == 0 {
+        NULL
+    } else {
+        newref(w, t, ptr(obj))
+    }
+    wr_unlock(w)
+    out
+}
+
+/// The basic reference of type `tp` an object already has, or 0.
+/// Caller holds `wr_lock`.
+fn wr_existing(w: World, obj: u64, tp: u64) -> u64 {
+    let cur = wr_head_locked(w, obj)
+    while cur != 0 && wr_is_basic(w, cur) {
+        if obj_type(w, cur) == tp && refcount(w, cur) > 0 { return cur }
+        cur = ld(w, cur + WR_NEXT)
+    }
+    0
+}
+
+/// A weak reference of type `tp` to `obj`. `callback` may be NULL or
+/// None. Without a callback an exact built-in type yields the one
+/// reference of that kind the object has.
+pub fn weakref_new(w: World, mut t: Thread, tp: u64, obj: Val, callback: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    if !obj.is_ptr()
+        || (type_flags(w, type_of(w, obj)) & TPF_WEAKREFABLE) == 0 {
+        fail type_error2(w, mut t, "cannot create weak reference to ",
+            "'${tname(w, obj)}' object")
+    }
+    let cb = if callback.bits == NONE.bits { NULL } else { callback }
+    let exact = tp == T_WEAKREF || tp == T_WEAKPROXY || tp == T_WEAKCALLPROXY
+    let reuse = cb.bits == 0 && exact
+    if reuse {
+        wr_lock(w)
+        let have = wr_existing(w, obj.bits, tp)
+        let res = if have != 0 { newref(w, t, ptr(have)) } else { NULL }
+        wr_unlock(w)
+        if res.bits != 0 { return res }
+    }
+    let wr = type_alloc(w, mut t, tp, 0)
+    stv(w, wr + WR_CALLBACK, newref(w, t, cb))
+    st(w, wr + WR_HASH, WR_NO_HASH)
+    wr_lock(w)
+    if reuse {
+        let have = wr_existing(w, obj.bits, tp)
+        if have != 0 {
+            let res = newref(w, t, ptr(have))
+            wr_unlock(w)
+            decref(w, mut t, ptr(wr))
+            return res
+        }
+    }
+    st(w, wr + WR_REFERENT, obj.bits)
+    wr_link_locked(w, mut t, wr, obj.bits)
+    wr_unlock(w)
+    ptr(wr)
+}
+
+// ---- death of the referent ------------------------------------------------
+
+/// Marks every weak reference to the object at `a` dead. Each one that
+/// has a callback and is itself alive is pushed on `out` with a counted
+/// reference, for `weakref_callbacks_run`.
+pub fn weakrefs_detach(w: World, mut t: Thread, a: u64, mut out: Vec<u64>)
+    needs { Sys } {
+    wr_lock(w)
+    let cur = wr_head_locked(w, a)
+    if cur != 0 {
+        weakref_set_head(w, mut t, a, 0)
+        while cur != 0 {
+            let next = ld(w, cur + WR_NEXT)
+            st(w, cur + WR_REFERENT, 0)
+            st(w, cur + WR_PREV, 0)
+            st(w, cur + WR_NEXT, 0)
+            if ld(w, cur + WR_CALLBACK) != 0 && refcount(w, cur) > 0 {
+                incref(w, t, ptr(cur))
+                out.push(cur)
+            }
+            cur = next
+        }
+    }
+    wr_unlock(w)
+}
+
+/// Calls the callback of each reference, with the reference as its
+/// argument, and releases the reference. A callback's exception is
+/// reported and dropped; the caller's pending exception is kept.
+pub fn weakref_callbacks_run(w: World, mut t: Thread, refs: [u64])
+    needs { Sys } {
+    if refs.len() == 0 { return }
+    let saved = err_take(mut t)
+    for i in 0..refs.len() {
+        let wr = ptr(refs[i])
+        let cb = ldv(w, wr.bits + WR_CALLBACK)
+        st(w, wr.bits + WR_CALLBACK, 0)
+        if cb.bits != 0 {
+            let r = try { call1(w, mut t, cb, wr)? } catch {
+                PyErr { .. } => {
+                    err_unraisable(w, mut t, "in weakref callback")
+                    NULL
+                }
+            }
+            decref(w, mut t, r)
+            decref(w, mut t, cb)
+        }
+        decref(w, mut t, wr)
+    }
+    if saved.bits != 0 {
+        let _ = err_restore(w, mut t, saved)
+    }
+}
+
+/// Called by a deallocator before it takes its object apart: every weak
+/// reference to the object dies and the callbacks run.
+pub fn weakrefs_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    if (ld(w, a + OB_SHARED) & OBF_WEAKREFS) == 0 { return }
+    let pending: Vec<u64> = []
+    weakrefs_detach(w, mut t, a, mut pending)
+    weakref_callbacks_run(w, mut t, pending)
+}
+
+// ---- the ref type ---------------------------------------------------------
+
+/// The object and callback arguments of `ref`; the callback is NULL
+/// when absent. Keywords are not looked at, as in CPython.
+fn wr_arguments(w: World, mut t: Thread, args: Args, fname: str)
+    -> (Val, Val) needs { Sys } fails { PyErr } {
+    if args.n < 1 {
+        fail type_error(w, mut t,
+            "$fname expected at least 1 argument, got 0")
+    }
+    if args.n > 2 {
+        fail type_error(w, mut t,
+            "$fname expected at most 2 arguments, got ${args.n}")
+    }
+    (arg(w, args, 0), arg_or_null(w, args, 1))
+}
+
+// @slot T_WEAKREF.tp_new
+pub fn weakref_tp_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (obj, callback) = wr_arguments(w, mut t, args, "__new__")?
+    weakref_new(w, mut t, tp.bits, obj, callback)?
+}
+
+// @slot T_WEAKREF.tp_init
+pub fn weakref_tp_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "ref")?
+    let _ = wr_arguments(w, mut t, args, "__init__")?
+}
+
+// @slot T_WEAKREF.tp_dealloc
+// @slot T_WEAKPROXY.tp_dealloc
+// @slot T_WEAKCALLPROXY.tp_dealloc
+pub fn weakref_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    wr_unlink(w, mut t, a)
+    clear_slot(w, mut t, a + WR_CALLBACK)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_WEAKREF.tp_traverse
+// @slot T_WEAKPROXY.tp_traverse
+// @slot T_WEAKCALLPROXY.tp_traverse
+pub fn weakref_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + WR_CALLBACK))
+}
+
+// @slot T_WEAKREF.tp_clear
+// @slot T_WEAKPROXY.tp_clear
+// @slot T_WEAKCALLPROXY.tp_clear
+pub fn weakref_tp_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    wr_unlink(w, mut t, a)
+    clear_slot(w, mut t, a + WR_CALLBACK)
+}
+
+/// Calling a reference returns its object, or None once that is dead.
+// @slot T_WEAKREF.tp_call
+pub fn weakref_call(w: World, mut t: Thread, wr: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "weakref")?
+    if args.n != 0 {
+        fail type_error(w, mut t,
+            "weakref expected 0 arguments, got ${args.n}")
+    }
+    let obj = weakref_get(w, t, wr.bits)
+    if obj.bits == 0 { NONE } else { obj }
+}
+
+/// A reference hashes as its object does, and keeps that hash after
+/// the object dies.
+// @slot T_WEAKREF.tp_hash
+pub fn weakref_hash(w: World, mut t: Thread, wr: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let cached = ld(w, wr.bits + WR_HASH)
+    if cached != WR_NO_HASH { return hash_from_word(cached) }
+    let obj = weakref_get(w, t, wr.bits)
+    if obj.bits == 0 {
+        fail type_error(w, mut t, "weak object has gone away")
+    }
+    defer decref(w, mut t, obj)
+    let h = obj_hash(w, mut t, obj)?
+    st(w, wr.bits + WR_HASH, hash_to_word(h))
+    h
+}
+
+@overflow(wrap)
+fn hash_to_word(h: i64) -> u64 { h.to_u64() }
+
+@overflow(wrap)
+fn hash_from_word(x: u64) -> i64 { x.to_i64() }
+
+/// Two live references compare as their objects do; once either object
+/// is dead they are equal only when they are the same reference.
+// @slot T_WEAKREF.tp_richcompare
+pub fn weakref_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64)
+    -> Val needs { Sys } fails { PyErr } {
+    let both = type_is_subtype(w, type_of(w, a), T_WEAKREF)
+        && type_is_subtype(w, type_of(w, b), T_WEAKREF)
+    if (op != CMP_EQ && op != CMP_NE) || !both {
+        return NOTIMPL
+    }
+    let x = weakref_get(w, t, a.bits)
+    defer decref(w, mut t, x)
+    let y = weakref_get(w, t, b.bits)
+    defer decref(w, mut t, y)
+    if x.bits == 0 || y.bits == 0 {
+        return bool_val((a.bits == b.bits) == (op == CMP_EQ))
+    }
+    obj_richcmp(w, mut t, x, y, op)?
+}
+
+// @slot T_WEAKREF.tp_repr
+pub fn weakref_repr(w: World, mut t: Thread, wr: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let at = addr_text(wr.bits)
+    let obj = weakref_get(w, t, wr.bits)
+    if obj.bits == 0 { return str_new(w, mut t, "<weakref at $at; dead>") }
+    defer decref(w, mut t, obj)
+    let to = "to '${tname(w, obj)}' at ${addr_text(obj.bits)}"
+    let name = lookup_attr_id(w, mut t, obj, SD_NAME)?
+    defer decref(w, mut t, name)
+    if name.bits == 0 || !has_flag(w, name, TPF_STR) {
+        return str_new(w, mut t, "<weakref at $at; $to>")
+    }
+    str_new(w, mut t, "<weakref at $at; $to (${str_text(w, name.bits)})>")
+}
+
+// @getter T_WEAKREF.__callback__
+pub fn weakref_get_callback(w: World, mut t: Thread, wr: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let cb = ldv(w, wr.bits + WR_CALLBACK)
+    if cb.bits == 0 { NONE } else { newref(w, t, cb) }
+}
+
+// ---- weakref proxies ------------------------------------------------------
+
+fn proxy_dead(w: World, mut t: Thread) -> PyErr needs { Sys } {
+    raise_msg(w, mut t, T_REFERENCE_ERROR,
+        "weakly-referenced object no longer exists")
+}
+
+/// Unwraps a proxy to a new reference to its referent, or raises
+/// `ReferenceError` if the referent is dead. Non-proxies are returned
+/// with a new reference.
+fn proxy_unwrap(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_weakproxy(w, v) { return newref(w, t, v) }
+    let obj = weakref_get(w, t, v.bits)
+    if obj.bits == 0 { fail proxy_dead(w, mut t) }
+    obj
+}
+
+fn proxy_binop(w: World, mut t: Thread, a: Val, b: Val, slot: u64, sym: str)
+    -> Val needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, a)?
+    defer decref(w, mut t, x)
+    let y = proxy_unwrap(w, mut t, b)?
+    defer decref(w, mut t, y)
+    number_binop(w, mut t, x, y, slot, sym)?
+}
+
+fn proxy_iop(w: World, mut t: Thread, a: Val, b: Val, islot: u64, slot: u64,
+    sym: str) -> Val needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, a)?
+    defer decref(w, mut t, x)
+    let y = proxy_unwrap(w, mut t, b)?
+    defer decref(w, mut t, y)
+    number_iop(w, mut t, x, y, islot, slot, sym)?
+}
+
+fn proxy_unary_num(w: World, mut t: Thread, v: Val, slot: u64, what: str)
+    -> Val needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, v)?
+    defer decref(w, mut t, x)
+    number_unary(w, mut t, x, slot, what)?
+}
+
+// @slot T_WEAKPROXY.tp_repr
+// @slot T_WEAKCALLPROXY.tp_repr
+pub fn proxy_repr(w: World, mut t: Thread, p: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let obj = weakref_get(w, t, p.bits)
+    defer decref(w, mut t, obj)
+    let target = if obj.bits == 0 { NONE } else { obj }
+    let at = addr_text(p.bits)
+    let to = "${tname(w, target)} at ${addr_text(target.bits)}"
+    str_new(w, mut t, "<weakproxy at $at to $to>")
+}
+
+// @slot T_WEAKPROXY.tp_str
+// @slot T_WEAKCALLPROXY.tp_str
+pub fn proxy_str(w: World, mut t: Thread, p: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, p)?
+    defer decref(w, mut t, x)
+    obj_str(w, mut t, x)?
+}
+
+// @slot T_WEAKPROXY.tp_getattro
+// @slot T_WEAKCALLPROXY.tp_getattro
+pub fn proxy_getattro(w: World, mut t: Thread, p: Val, name: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, p)?
+    defer decref(w, mut t, x)
+    let n = proxy_unwrap(w, mut t, name)?
+    defer decref(w, mut t, n)
+    obj_getattr(w, mut t, x, n)?
+}
+
+// @slot T_WEAKPROXY.tp_setattro
+// @slot T_WEAKCALLPROXY.tp_setattro
+pub fn proxy_setattro(w: World, mut t: Thread, p: Val, name: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, p)?
+    defer decref(w, mut t, x)
+    obj_setattr(w, mut t, x, name, v)?
+}
+
+// @slot T_WEAKPROXY.tp_richcompare
+// @slot T_WEAKCALLPROXY.tp_richcompare
+pub fn proxy_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, a)?
+    defer decref(w, mut t, x)
+    let y = proxy_unwrap(w, mut t, b)?
+    defer decref(w, mut t, y)
+    obj_richcmp(w, mut t, x, y, op)?
+}
+
+// @slot T_WEAKPROXY.nb_bool
+// @slot T_WEAKCALLPROXY.nb_bool
+pub fn proxy_bool(w: World, mut t: Thread, p: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, p)?
+    defer decref(w, mut t, x)
+    obj_truth(w, mut t, x)?
+}
+
+// @slot T_WEAKPROXY.sq_length
+// @slot T_WEAKPROXY.mp_length
+// @slot T_WEAKCALLPROXY.sq_length
+// @slot T_WEAKCALLPROXY.mp_length
+pub fn proxy_len(w: World, mut t: Thread, p: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, p)?
+    defer decref(w, mut t, x)
+    obj_len(w, mut t, x)?
+}
+
+// @slot T_WEAKPROXY.sq_contains
+// @slot T_WEAKCALLPROXY.sq_contains
+pub fn proxy_contains(w: World, mut t: Thread, p: Val, item: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, p)?
+    defer decref(w, mut t, x)
+    obj_contains(w, mut t, x, item)?
+}
+
+// @slot T_WEAKPROXY.mp_subscript
+// @slot T_WEAKCALLPROXY.mp_subscript
+pub fn proxy_getitem(w: World, mut t: Thread, p: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, p)?
+    defer decref(w, mut t, x)
+    let k = proxy_unwrap(w, mut t, key)?
+    defer decref(w, mut t, k)
+    obj_getitem(w, mut t, x, k)?
+}
+
+// @slot T_WEAKPROXY.mp_ass_subscript
+// @slot T_WEAKCALLPROXY.mp_ass_subscript
+pub fn proxy_setitem(w: World, mut t: Thread, p: Val, key: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, p)?
+    defer decref(w, mut t, x)
+    obj_setitem(w, mut t, x, key, v)?
+}
+
+// @slot T_WEAKPROXY.tp_iter
+// @slot T_WEAKCALLPROXY.tp_iter
+pub fn proxy_iter(w: World, mut t: Thread, p: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, p)?
+    defer decref(w, mut t, x)
+    obj_iter(w, mut t, x)?
+}
+
+// @slot T_WEAKPROXY.tp_iternext
+// @slot T_WEAKCALLPROXY.tp_iternext
+pub fn proxy_iternext(w: World, mut t: Thread, p: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, p)?
+    defer decref(w, mut t, x)
+    if !is_iterator(w, x) {
+        fail type_error2(w, mut t, "Weakref proxy referenced a ",
+            "non-iterator '${tname(w, x)}' object")
+    }
+    iter_next(w, mut t, x)?
+}
+
+// @slot T_WEAKCALLPROXY.tp_call
+pub fn proxy_call(w: World, mut t: Thread, p: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, p)?
+    defer decref(w, mut t, x)
+    obj_call(w, mut t, x, args)?
+}
+
+// @meth0 T_WEAKPROXY.__bytes__
+pub fn proxy_bytes(w: World, mut t: Thread, p: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, p)?
+    defer decref(w, mut t, x)
+    call_method0(w, mut t, x, SD_BYTES)?
+}
+
+// @meth0 T_WEAKPROXY.__reversed__
+pub fn proxy_reversed(w: World, mut t: Thread, p: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, p)?
+    defer decref(w, mut t, x)
+    call_method0(w, mut t, x, SD_REVERSED)?
+}
+
+// ---- proxy number slots ---------------------------------------------------
+
+// @slot T_WEAKPROXY.nb_add
+// @slot T_WEAKCALLPROXY.nb_add
+pub fn proxy_add(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, a)?
+    defer decref(w, mut t, x)
+    let y = proxy_unwrap(w, mut t, b)?
+    defer decref(w, mut t, y)
+    number_add(w, mut t, x, y)?
+}
+
+// @slot T_WEAKPROXY.nb_subtract
+// @slot T_WEAKCALLPROXY.nb_subtract
+pub fn proxy_sub(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_binop(w, mut t, a, b, NB_SUB, "-")?
+}
+
+// @slot T_WEAKPROXY.nb_multiply
+// @slot T_WEAKCALLPROXY.nb_multiply
+pub fn proxy_mul(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, a)?
+    defer decref(w, mut t, x)
+    let y = proxy_unwrap(w, mut t, b)?
+    defer decref(w, mut t, y)
+    number_mul(w, mut t, x, y)?
+}
+
+// @slot T_WEAKPROXY.nb_floor_divide
+// @slot T_WEAKCALLPROXY.nb_floor_divide
+pub fn proxy_floordiv(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_binop(w, mut t, a, b, NB_FLOORDIV, "//")?
+}
+
+// @slot T_WEAKPROXY.nb_true_divide
+// @slot T_WEAKCALLPROXY.nb_true_divide
+pub fn proxy_truediv(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_binop(w, mut t, a, b, NB_TRUEDIV, "/")?
+}
+
+// @slot T_WEAKPROXY.nb_remainder
+// @slot T_WEAKCALLPROXY.nb_remainder
+pub fn proxy_mod(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_binop(w, mut t, a, b, NB_REM, "%")?
+}
+
+// @slot T_WEAKPROXY.nb_divmod
+// @slot T_WEAKCALLPROXY.nb_divmod
+pub fn proxy_divmod(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_binop(w, mut t, a, b, NB_DIVMOD, "divmod()")?
+}
+
+// @slot T_WEAKPROXY.nb_power
+// @slot T_WEAKCALLPROXY.nb_power
+pub fn proxy_pow(w: World, mut t: Thread, a: Val, b: Val, c: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, a)?
+    defer decref(w, mut t, x)
+    let y = proxy_unwrap(w, mut t, b)?
+    defer decref(w, mut t, y)
+    let z = proxy_unwrap(w, mut t, c)?
+    defer decref(w, mut t, z)
+    number_pow(w, mut t, x, y, z)?
+}
+
+// @slot T_WEAKPROXY.nb_negative
+// @slot T_WEAKCALLPROXY.nb_negative
+pub fn proxy_neg(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_unary_num(w, mut t, v, NB_NEG, "unary -")?
+}
+
+// @slot T_WEAKPROXY.nb_positive
+// @slot T_WEAKCALLPROXY.nb_positive
+pub fn proxy_pos(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_unary_num(w, mut t, v, NB_POS, "unary +")?
+}
+
+// @slot T_WEAKPROXY.nb_absolute
+// @slot T_WEAKCALLPROXY.nb_absolute
+pub fn proxy_abs(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_unary_num(w, mut t, v, NB_ABS, "abs()")?
+}
+
+// @slot T_WEAKPROXY.nb_invert
+// @slot T_WEAKCALLPROXY.nb_invert
+pub fn proxy_invert(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_unary_num(w, mut t, v, NB_INVERT, "unary ~")?
+}
+
+// @slot T_WEAKPROXY.nb_lshift
+// @slot T_WEAKCALLPROXY.nb_lshift
+pub fn proxy_lshift(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_binop(w, mut t, a, b, NB_LSHIFT, "<<")?
+}
+
+// @slot T_WEAKPROXY.nb_rshift
+// @slot T_WEAKCALLPROXY.nb_rshift
+pub fn proxy_rshift(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_binop(w, mut t, a, b, NB_RSHIFT, ">>")?
+}
+
+// @slot T_WEAKPROXY.nb_and
+// @slot T_WEAKCALLPROXY.nb_and
+pub fn proxy_and(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_binop(w, mut t, a, b, NB_AND, "&")?
+}
+
+// @slot T_WEAKPROXY.nb_xor
+// @slot T_WEAKCALLPROXY.nb_xor
+pub fn proxy_xor(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_binop(w, mut t, a, b, NB_XOR, "^")?
+}
+
+// @slot T_WEAKPROXY.nb_or
+// @slot T_WEAKCALLPROXY.nb_or
+pub fn proxy_or(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_binop(w, mut t, a, b, NB_OR, "|")?
+}
+
+// @slot T_WEAKPROXY.nb_matrix_multiply
+// @slot T_WEAKCALLPROXY.nb_matrix_multiply
+pub fn proxy_matmul(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_binop(w, mut t, a, b, NB_MATMUL, "@")?
+}
+
+// @slot T_WEAKPROXY.nb_int
+// @slot T_WEAKCALLPROXY.nb_int
+pub fn proxy_int(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, v)?
+    defer decref(w, mut t, x)
+    int_from_obj(w, mut t, x)?
+}
+
+// @slot T_WEAKPROXY.nb_float
+// @slot T_WEAKCALLPROXY.nb_float
+pub fn proxy_float(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, v)?
+    defer decref(w, mut t, x)
+    if ld(w, T_FLOAT + TP_NEW) != 0 {
+        return call1(w, mut t, ptr(T_FLOAT), x)?
+    }
+    let f = as_f64(w, mut t, x)?
+    float_new(w, mut t, f)
+}
+
+// @slot T_WEAKPROXY.nb_index
+// @slot T_WEAKCALLPROXY.nb_index
+pub fn proxy_index(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, v)?
+    defer decref(w, mut t, x)
+    number_index(w, mut t, x)?
+}
+
+// @slot T_WEAKPROXY.nb_inplace_add
+// @slot T_WEAKCALLPROXY.nb_inplace_add
+pub fn proxy_iadd(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, a)?
+    defer decref(w, mut t, x)
+    let y = proxy_unwrap(w, mut t, b)?
+    defer decref(w, mut t, y)
+    number_iadd(w, mut t, x, y)?
+}
+
+// @slot T_WEAKPROXY.nb_inplace_subtract
+// @slot T_WEAKCALLPROXY.nb_inplace_subtract
+pub fn proxy_isub(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_iop(w, mut t, a, b, NB_ISUB, NB_SUB, "-=")?
+}
+
+// @slot T_WEAKPROXY.nb_inplace_multiply
+// @slot T_WEAKCALLPROXY.nb_inplace_multiply
+pub fn proxy_imul(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, a)?
+    defer decref(w, mut t, x)
+    let y = proxy_unwrap(w, mut t, b)?
+    defer decref(w, mut t, y)
+    number_imul(w, mut t, x, y)?
+}
+
+// @slot T_WEAKPROXY.nb_inplace_floor_divide
+// @slot T_WEAKCALLPROXY.nb_inplace_floor_divide
+pub fn proxy_ifloordiv(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_iop(w, mut t, a, b, NB_IFLOORDIV, NB_FLOORDIV, "//=")?
+}
+
+// @slot T_WEAKPROXY.nb_inplace_true_divide
+// @slot T_WEAKCALLPROXY.nb_inplace_true_divide
+pub fn proxy_itruediv(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_iop(w, mut t, a, b, NB_ITRUEDIV, NB_TRUEDIV, "/=")?
+}
+
+// @slot T_WEAKPROXY.nb_inplace_remainder
+// @slot T_WEAKCALLPROXY.nb_inplace_remainder
+pub fn proxy_imod(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_iop(w, mut t, a, b, NB_IREM, NB_REM, "%=")?
+}
+
+// @slot T_WEAKPROXY.nb_inplace_power
+// @slot T_WEAKCALLPROXY.nb_inplace_power
+pub fn proxy_ipow(w: World, mut t: Thread, a: Val, b: Val, c: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let x = proxy_unwrap(w, mut t, a)?
+    defer decref(w, mut t, x)
+    let y = proxy_unwrap(w, mut t, b)?
+    defer decref(w, mut t, y)
+    let z = proxy_unwrap(w, mut t, c)?
+    defer decref(w, mut t, z)
+    number_ipow(w, mut t, x, y)?
+}
+
+// @slot T_WEAKPROXY.nb_inplace_lshift
+// @slot T_WEAKCALLPROXY.nb_inplace_lshift
+pub fn proxy_ilshift(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_iop(w, mut t, a, b, NB_ILSHIFT, NB_LSHIFT, "<<=")?
+}
+
+// @slot T_WEAKPROXY.nb_inplace_rshift
+// @slot T_WEAKCALLPROXY.nb_inplace_rshift
+pub fn proxy_irshift(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_iop(w, mut t, a, b, NB_IRSHIFT, NB_RSHIFT, ">>=")?
+}
+
+// @slot T_WEAKPROXY.nb_inplace_and
+// @slot T_WEAKCALLPROXY.nb_inplace_and
+pub fn proxy_iand(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_iop(w, mut t, a, b, NB_IAND, NB_AND, "&=")?
+}
+
+// @slot T_WEAKPROXY.nb_inplace_xor
+// @slot T_WEAKCALLPROXY.nb_inplace_xor
+pub fn proxy_ixor(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_iop(w, mut t, a, b, NB_IXOR, NB_XOR, "^=")?
+}
+
+// @slot T_WEAKPROXY.nb_inplace_or
+// @slot T_WEAKCALLPROXY.nb_inplace_or
+pub fn proxy_ior(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_iop(w, mut t, a, b, NB_IOR, NB_OR, "|=")?
+}
+
+// @slot T_WEAKPROXY.nb_inplace_matrix_multiply
+// @slot T_WEAKCALLPROXY.nb_inplace_matrix_multiply
+pub fn proxy_imatmul(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    proxy_iop(w, mut t, a, b, NB_IMATMUL, NB_MATMUL, "@=")?
+}
+
+// ---- the _weakref module --------------------------------------------------
+
+// @func1 _weakref.getweakrefcount
+pub fn weakref_count(w: World, mut t: Thread, slf: Val, obj: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !obj.is_ptr() { return imm(0) }
+    wr_lock(w)
+    let n: i64 = 0
+    let cur = wr_head_locked(w, obj.bits)
+    while cur != 0 {
+        n += 1
+        cur = ld(w, cur + WR_NEXT)
+    }
+    wr_unlock(w)
+    imm(n)
+}
+
+// @func1 _weakref.getweakrefs
+pub fn weakref_list(w: World, mut t: Thread, slf: Val, obj: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let out = list_new(w, mut t)
+    if !obj.is_ptr() { return out }
+    let refs: Vec<u64> = []
+    wr_lock(w)
+    let cur = wr_head_locked(w, obj.bits)
+    while cur != 0 {
+        if refcount(w, cur) > 0 {
+            incref(w, t, ptr(cur))
+            refs.push(cur)
+        }
+        cur = ld(w, cur + WR_NEXT)
+    }
+    wr_unlock(w)
+    for r in refs {
+        list_push(w, mut t, out.bits, ptr(r))
+    }
+    out
+}
+
+/// `_remove_dead_weakref(dict, key)`: deletes the entry when its value
+/// is a weak reference whose object is dead.
+// @func _weakref._remove_dead_weakref
+pub fn weakref_remove_dead(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "_remove_dead_weakref", 2, 2)?
+    let d = arg(w, args, 0)
+    let key = arg(w, args, 1)
+    if !has_flag(w, d, TPF_DICT) {
+        fail type_error2(w, mut t, "_remove_dead_weakref() argument 1 ",
+            "must be dict, not ${tname(w, d)}")
+    }
+    let v = dict_get(w, mut t, d.bits, key)?
+    if v.bits == 0 { return NONE }
+    defer decref(w, mut t, v)
+    if !is_weakref(w, v) { fail type_error(w, mut t, "not a weakref") }
+    let live = weakref_get(w, t, v.bits)
+    if live.bits != 0 {
+        decref(w, mut t, live)
+        return NONE
+    }
+    let _ = dict_del(w, mut t, d.bits, key)?
+    NONE
+}
+
+/// `proxy(object, callback=None)`: a callable proxy for a callable
+/// object, a plain one otherwise.
+// @func _weakref.proxy
+pub fn weakref_proxy(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "_weakref.proxy")?
+    let (obj, cb) = wr_arguments(w, mut t, args, "proxy")?
+    let tp = if is_callable(w, obj) { T_WEAKCALLPROXY } else { T_WEAKPROXY }
+    weakref_new(w, mut t, tp, obj, cb)?
+}
+
+// @modinit _weakref
+pub fn weakref_modinit(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    dict_set_str(w, mut t, d, nm(w, S_REF), ptr(T_WEAKREF))
+    dict_set_str(w, mut t, d, nm(w, S_REFERENCETYPE), ptr(T_WEAKREF))
+    dict_set_str(w, mut t, d, nm(w, S_PROXYTYPE), ptr(T_WEAKPROXY))
+    dict_set_str(w, mut t, d, nm(w, S_CALLABLEPROXYTYPE),
+        ptr(T_WEAKCALLPROXY))
+}
