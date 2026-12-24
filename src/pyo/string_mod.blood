@@ -1,0 +1,322 @@
+/// The `_string` native module: `formatter_parser` (`formatteriterator`)
+/// and `formatter_field_name_split` (`fieldnameiterator`).
+///
+/// The specification is CPython 3.12's `Objects/stringlib/unicode_format.h`
+/// and `Objects/unicodeobject.c`.
+namespace bpython
+
+// Shared layout for `formatteriterator` and `fieldnameiterator`: an owned
+// reference to the str being scanned and the current code-point offset.
+pub const STRFMT_STR: u64 = 3
+pub const STRFMT_POS: u64 = 4
+pub const STRFMT_WORDS: u64 = 5
+
+/// Parsed spans of a replacement field for `formatteriterator`.
+@derive(Copy)
+struct FmtIterPart {
+    name_from: u64
+    name_to: u64
+    spec_from: u64
+    spec_to: u64
+    conversion: u32
+}
+
+// @setup
+pub fn string_mod_setup(w: World) {
+    type_spec(w, T_FORMATTER_ITER, STRFMT_WORDS, PRE_PLAIN, 0)
+    type_spec(w, T_FIELDNAME_ITER, STRFMT_WORDS, PRE_PLAIN, 0)
+}
+
+// @modinit _string
+pub fn string_modinit(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    let doc = str_new(w, mut t, "string helper module")
+    dict_set_str(w, mut t, d, nm(w, SD_DOC), doc)
+    decref(w, mut t, doc)
+}
+
+// ---- shared iterator helpers -------------------------------------------
+
+fn strfmt_check_str(w: World, mut t: Thread, v: Val)
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, v) {
+        fail type_error(w, mut t, "expected str, got ${tname(w, v)}")
+    }
+}
+
+fn strfmt_iter_new(w: World, mut t: Thread, tp: u64, s: Val, pos: u64) -> Val
+    needs { Sys } {
+    let a = type_alloc(w, mut t, tp, 0)
+    stv(w, a + STRFMT_STR, newref(w, t, s))
+    st(w, a + STRFMT_POS, pos)
+    ptr(a)
+}
+
+// @slot T_FORMATTER_ITER.tp_dealloc
+// @slot T_FIELDNAME_ITER.tp_dealloc
+pub fn strfmt_iter_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    decref(w, mut t, ldv(w, a + STRFMT_STR))
+    obj_free(w, mut t, a)
+}
+
+// @slot T_FORMATTER_ITER.tp_iter
+// @slot T_FIELDNAME_ITER.tp_iter
+pub fn strfmt_iter_self(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, it)
+}
+
+/// The span `from..to` as a non-negative integer, or -1 when empty or
+/// containing a non-decimal character. Fails with ValueError on overflow.
+fn strfmt_get_integer(w: World, mut t: Thread, s: u64, from: u64, to: u64)
+    -> i64 needs { Sys } fails { PyErr } {
+    if from >= to { return -1 }
+    let (value, at) = fmt_get_integer(w, mut t, s, from, to)?
+    if at == to { value } else { -1 }
+}
+
+/// A 4-tuple taking ownership of its four elements.
+fn fmtiter_tuple(w: World, mut t: Thread, a: Val, b: Val, c: Val, d: Val)
+    -> Val needs { Sys } {
+    let tup = tuple_alloc(w, mut t, 4)
+    tuple_put(w, tup, 0, a)
+    tuple_put(w, tup, 1, b)
+    tuple_put(w, tup, 2, c)
+    tuple_put(w, tup, 3, d)
+    ptr(tup)
+}
+
+// ---- formatteriterator -------------------------------------------------
+
+/// Reads the conversion and format spec after `!` or `:`, updating the
+/// iterator's offset in lockstep with CPython's `parse_field`.
+fn fmtiter_parse_spec(w: World, mut t: Thread, a: u64, s: u64,
+    mut f: FmtIterPart, mark: u32, start: u64, end: u64)
+    needs { Sys } fails { PyErr } {
+    let pos = start
+    if mark == '!' {
+        if pos >= end {
+            st(w, a + STRFMT_POS, pos)
+            fail value_error2(w, mut t, "end of string while looking for ",
+                "conversion specifier")
+        }
+        f.conversion = str_char(w, s, pos)
+        pos += 1
+        if pos < end {
+            let c = str_char(w, s, pos)
+            pos += 1
+            if c == '}' {
+                st(w, a + STRFMT_POS, pos)
+                return
+            }
+            if c != ':' {
+                st(w, a + STRFMT_POS, pos)
+                fail value_error(w, mut t,
+                    "expected ':' after conversion specifier")
+            }
+        }
+    }
+    f.spec_from = pos
+    let depth: u64 = 1
+    while pos < end {
+        let c = str_char(w, s, pos)
+        pos += 1
+        if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 {
+                f.spec_to = pos - 1
+                st(w, a + STRFMT_POS, pos)
+                return
+            }
+        }
+    }
+    st(w, a + STRFMT_POS, pos)
+    fail value_error(w, mut t, "unmatched '{' in format spec")
+}
+
+/// Parses a replacement field starting at `start` (just after `{`).
+fn fmtiter_parse_field(w: World, mut t: Thread, a: u64, s: u64, start: u64,
+    end: u64) -> FmtIterPart needs { Sys } fails { PyErr } {
+    let f = FmtIterPart {
+        name_from: start, name_to: start, spec_from: 0, spec_to: 0,
+        conversion: 0
+    }
+    let pos = start
+    let c: u32 = 0
+    while pos < end {
+        c = str_char(w, s, pos)
+        pos += 1
+        if c == '{' {
+            st(w, a + STRFMT_POS, pos)
+            fail value_error(w, mut t, "unexpected '{' in field name")
+        }
+        if c == '[' {
+            while pos < end && str_char(w, s, pos) != ']' { pos += 1 }
+            continue
+        }
+        if c == '}' || c == ':' || c == '!' { break }
+    }
+    if c == '!' || c == ':' {
+        f.name_to = pos - 1
+        fmtiter_parse_spec(w, mut t, a, s, mut f, c, pos, end)?
+        return f
+    }
+    if c != '}' {
+        st(w, a + STRFMT_POS, pos)
+        fail value_error(w, mut t, "expected '}' before end of string")
+    }
+    f.name_to = pos - 1
+    st(w, a + STRFMT_POS, pos)
+    f
+}
+
+// @slot T_FORMATTER_ITER.tp_iternext
+pub fn formatteriter_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = it.bits
+    let s = ld(w, a + STRFMT_STR)
+    let start = ld(w, a + STRFMT_POS)
+    let end = str_len(w, s)
+    if start >= end { return NULL }
+
+    let pos = start
+    let c: u32 = 0
+    let markup = false
+    while pos < end {
+        c = str_char(w, s, pos)
+        pos += 1
+        if c == '{' || c == '}' {
+            markup = true
+            break
+        }
+    }
+    let at_end = pos >= end
+    let len = pos - start
+    if c == '}' && (at_end || str_char(w, s, pos) != '}') {
+        st(w, a + STRFMT_POS, pos)
+        fail value_error(w, mut t, "Single '}' encountered in format string")
+    }
+    if at_end && c == '{' {
+        st(w, a + STRFMT_POS, pos)
+        fail value_error(w, mut t, "Single '{' encountered in format string")
+    }
+    if !at_end {
+        if str_char(w, s, pos) == c {
+            pos += 1
+            markup = false
+        } else {
+            len -= 1
+        }
+    }
+    st(w, a + STRFMT_POS, pos)
+
+    if !markup {
+        let lit = str_slice(w, mut t, s, start, start + len)
+        return fmtiter_tuple(w, mut t, lit, NONE, NONE, NONE)
+    }
+    let f = fmtiter_parse_field(w, mut t, a, s, pos, end)?
+    let lit = str_slice(w, mut t, s, start, start + len)
+    let name = str_slice(w, mut t, s, f.name_from, f.name_to)
+    let spec = str_slice(w, mut t, s, f.spec_from, f.spec_to)
+    let conv = if f.conversion == 0 { NONE } else {
+        str_from_char(w, mut t, f.conversion)
+    }
+    fmtiter_tuple(w, mut t, lit, name, spec, conv)
+}
+
+// @func1 _string.formatter_parser
+pub fn string_formatter_parser(w: World, mut t: Thread, _m: Val, s: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    strfmt_check_str(w, mut t, s)?
+    strfmt_iter_new(w, mut t, T_FORMATTER_ITER, s, 0)
+}
+
+// ---- fieldnameiterator -------------------------------------------------
+
+// @slot T_FIELDNAME_ITER.tp_iternext
+pub fn fieldnameiter_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = it.bits
+    let s = ld(w, a + STRFMT_STR)
+    let pos = ld(w, a + STRFMT_POS)
+    let end = str_len(w, s)
+    if pos >= end { return NULL }
+
+    let c = str_char(w, s, pos)
+    pos += 1
+    let is_attr = false
+    let from = pos
+    let to = pos
+    let idx: i64 = -1
+
+    if c == '.' {
+        is_attr = true
+        while pos < end {
+            let ch = str_char(w, s, pos)
+            if ch == '[' || ch == '.' { break }
+            pos += 1
+        }
+        to = pos
+        st(w, a + STRFMT_POS, pos)
+    } else if c == '[' {
+        let found = false
+        while pos < end {
+            let ch = str_char(w, s, pos)
+            pos += 1
+            if ch == ']' {
+                found = true
+                break
+            }
+        }
+        st(w, a + STRFMT_POS, pos)
+        if !found {
+            fail value_error(w, mut t, "Missing ']' in format string")
+        }
+        to = pos - 1
+        idx = strfmt_get_integer(w, mut t, s, from, to)?
+    } else {
+        st(w, a + STRFMT_POS, pos)
+        fail value_error2(w, mut t, "Only '.' or '[' may follow ']' ",
+            "in format field specifier")
+    }
+
+    if from == to {
+        fail value_error(w, mut t, "Empty attribute in format string")
+    }
+    let key = if idx != -1 {
+        int_from_i64(w, mut t, idx)
+    } else {
+        str_slice(w, mut t, s, from, to)
+    }
+    let tup = tuple_alloc(w, mut t, 2)
+    tuple_put(w, tup, 0, bool_val(is_attr))
+    tuple_put(w, tup, 1, key)
+    ptr(tup)
+}
+
+// @func1 _string.formatter_field_name_split
+pub fn string_formatter_field_name_split(w: World, mut t: Thread, _m: Val,
+    s: Val) -> Val needs { Sys } fails { PyErr } {
+    strfmt_check_str(w, mut t, s)?
+    let a = s.bits
+    let end = str_len(w, a)
+    let i: u64 = 0
+    while i < end {
+        let c = str_char(w, a, i)
+        if c == '[' || c == '.' { break }
+        i += 1
+    }
+    let idx = strfmt_get_integer(w, mut t, a, 0, i)?
+    let first = if idx != -1 {
+        int_from_i64(w, mut t, idx)
+    } else {
+        str_slice(w, mut t, a, 0, i)
+    }
+    let rest = strfmt_iter_new(w, mut t, T_FIELDNAME_ITER, s, i)
+    let tup = tuple_alloc(w, mut t, 2)
+    tuple_put(w, tup, 0, first)
+    tuple_put(w, tup, 1, rest)
+    ptr(tup)
+}
