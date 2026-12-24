@@ -1,0 +1,805 @@
+/// The `_thread` module: real OS threads via Blood `std.tasks.PoolTasks`,
+/// kernel-futex `LockType` / `RLock`, and per-thread `_local` storage.
+namespace bpython
+
+const THREAD_TIMEOUT_MAX: f64 = 9_223_372_036.0
+const THREAD_NS_PER_SEC: f64 = 1_000_000_000.0
+const THREAD_MIN_STACK: i64 = 32_768
+
+// ---- object layouts ----------------------------------------------------
+
+pub const LOCK_SEM: u64 = 3
+pub const LOCK_HELD: u64 = 4
+pub const LOCK_WORDS: u64 = 5
+
+pub const RLOCK_SEM: u64 = 3
+pub const RLOCK_OWNER: u64 = 4
+pub const RLOCK_COUNT: u64 = 5
+pub const RLOCK_WORDS: u64 = 6
+
+pub const LOC_ARGS: u64 = 3
+pub const LOC_KW: u64 = 4
+pub const LOC_DICTS: u64 = 5
+pub const LOC_WORDS: u64 = 6
+
+// SpawnJob layout in World.mem (non-object raw block).
+const JOB_NEXT: u64 = 0
+const JOB_TID: u64 = 1
+const JOB_FUNC: u64 = 2
+const JOB_ARGS: u64 = 3
+const JOB_KW: u64 = 4
+const JOB_WORDS: u64 = 5
+
+// @setup
+pub fn thread_mod_setup(w: World) {
+    type_spec(w, T_LOCK, LOCK_WORDS, PRE_PLAIN,
+        TPF_WEAKREFABLE | TPF_NO_INSTANCES | TPF_DOTTED)
+    type_spec(w, T_RLOCK, RLOCK_WORDS, PRE_PLAIN,
+        TPF_BASETYPE | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_THREAD_LOCAL, LOC_WORDS, PRE_GC_DICT,
+        TPF_BASETYPE | TPF_WEAKREFABLE | TPF_MANAGED_DICT | TPF_DOTTED)
+}
+
+// ---- timeout parsing ---------------------------------------------------
+
+/// Parses `(blocking=True, timeout=-1)` matching CPython `_thread`.
+/// Returns `(blocking, timeout_ns)` where `timeout_ns < 0` means infinite.
+fn parse_acquire_args(w: World, mut t: Thread, args: Args, name: str)
+    -> (bool, i64) needs { Sys } fails { PyErr } {
+    let out: Vec<Val> = [NULL, NULL]
+    let names: Vec<u64> = [S_BLOCKING, S_TIMEOUT]
+    unpack_args(w, mut t, args, name, names, 0, 2, 0, mut out)?
+    let blocking = if out[0].bits == 0 {
+        true
+    } else {
+        obj_truth(w, mut t, out[0])?
+    }
+    let timeout: f64 = -1.0
+    if out[1].bits != 0 {
+        timeout = as_f64(w, mut t, out[1])?
+    }
+    if !blocking && timeout != -1.0 {
+        fail value_error(w, mut t,
+            "can't specify a timeout for a non-blocking call")
+    }
+    if timeout.is_nan() {
+        fail value_error(w, mut t, "timeout value must be positive")
+    }
+    if timeout < 0.0 && timeout != -1.0 {
+        fail value_error(w, mut t, "timeout value must be positive")
+    }
+    if timeout == -1.0 {
+        return (blocking, -1)
+    }
+    if timeout.is_infinite() || timeout > THREAD_TIMEOUT_MAX {
+        fail overflow_error(w, mut t,
+            "timestamp out of range for platform time_t")
+    }
+    let ns_f = timeout * THREAD_NS_PER_SEC
+    let ns: i64 = if ns_f >= 9223372036854775807.0 {
+        std.i64.MAX
+    } else {
+        ns_f.to_i64()
+    }
+    (blocking, ns)
+}
+
+fn sem_acquire_py(w: World, mut t: Thread, sem: u64, blocking: bool,
+    timeout_ns: i64) -> bool {
+    if !blocking {
+        return w.py_locks[sem].try_acquire_one()
+    }
+    if w.py_locks[sem].try_acquire_one() { return true }
+    if timeout_ns == 0 { return false }
+    thread_detach(w, mut t)
+    let got = if timeout_ns < 0 {
+        w.py_locks[sem].acquire(1)
+        true
+    } else {
+        w.py_locks[sem].acquire_timeout(1,
+            std.time.Duration { ns: timeout_ns })
+    }
+    thread_attach(w, mut t)
+    got
+}
+
+// ---- LockType (`_thread.lock`) -----------------------------------------
+
+pub fn lock_new_raw(w: World, mut t: Thread) -> Val
+    needs { Sys } fails { PyErr } {
+    let sem = py_sem_alloc(w)
+    if sem >= PY_LOCK_POOL_SIZE {
+        fail raise_msg(w, mut t, T_RUNTIME_ERROR, "can't allocate lock")
+    }
+    let a = obj_new(w, mut t, T_LOCK)
+    st(w, a + LOCK_SEM, sem)
+    st(w, a + LOCK_HELD, 0)
+    ptr(a)
+}
+
+pub fn lock_release_raw(w: World, a: u64) -> bool {
+    if !mem_cas(w, a + LOCK_HELD, 1, 0) { return false }
+    let sem = ld(w, a + LOCK_SEM)
+    w.py_locks[sem].release(1)
+    true
+}
+
+// @slot T_LOCK.tp_dealloc
+pub fn lock_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    weakrefs_clear(w, mut t, a)
+    py_sem_free(w, ld(w, a + LOCK_SEM))
+    obj_free(w, mut t, a)
+}
+
+// @slot T_LOCK.tp_repr
+pub fn lock_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = v.bits
+    let state = if ld_acq(w, a + LOCK_HELD) != 0 {
+        "locked"
+    } else {
+        "unlocked"
+    }
+    let tp = obj_type(w, a)
+    str_new(w, mut t, "<$state ${type_name(w, tp)} object at ${addr_text(a)}>")
+}
+
+// @meth T_LOCK.acquire
+pub fn lock_acquire(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (blocking, timeout_ns) = parse_acquire_args(w, mut t, args, "acquire")?
+    let a = slf.bits
+    let sem = ld(w, a + LOCK_SEM)
+    if sem_acquire_py(w, mut t, sem, blocking, timeout_ns) {
+        st_rel(w, a + LOCK_HELD, 1)
+        return TRUE
+    }
+    FALSE
+}
+
+// @meth T_LOCK.acquire_lock
+pub fn lock_acquire_lock(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    lock_acquire(w, mut t, slf, args)?
+}
+
+// @meth0 T_LOCK.release
+pub fn lock_release(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !lock_release_raw(w, slf.bits) {
+        fail raise_msg(w, mut t, T_RUNTIME_ERROR, "release unlocked lock")
+    }
+    NONE
+}
+
+// @meth0 T_LOCK.release_lock
+pub fn lock_release_lock(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    lock_release(w, mut t, slf)?
+}
+
+// @meth0 T_LOCK.locked
+pub fn lock_locked(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(ld_acq(w, slf.bits + LOCK_HELD) != 0)
+}
+
+// @meth0 T_LOCK.locked_lock
+pub fn lock_locked_lock(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    lock_locked(w, mut t, slf)?
+}
+
+// @meth0 T_LOCK.__enter__
+pub fn lock_enter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let sem = ld(w, a + LOCK_SEM)
+    let _ = sem_acquire_py(w, mut t, sem, true, -1)
+    st_rel(w, a + LOCK_HELD, 1)
+    TRUE
+}
+
+// @meth T_LOCK.__exit__
+pub fn lock_exit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    lock_release(w, mut t, slf)?
+}
+
+// @meth0 T_LOCK._at_fork_reinit
+pub fn lock_at_fork_reinit(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let sem = ld(w, a + LOCK_SEM)
+    st_rel(w, a + LOCK_HELD, 0)
+    while w.py_locks[sem].try_acquire_one() {}
+    w.py_locks[sem].release(1)
+    NONE
+}
+
+// ---- RLock (`_thread.RLock`) -------------------------------------------
+
+// @slot T_RLOCK.tp_new
+pub fn rlock_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let sem = py_sem_alloc(w)
+    if sem >= PY_LOCK_POOL_SIZE {
+        fail raise_msg(w, mut t, T_RUNTIME_ERROR, "can't allocate lock")
+    }
+    let a = type_alloc(w, mut t, tv.bits, 0)
+    st(w, a + RLOCK_SEM, sem)
+    st(w, a + RLOCK_OWNER, 0)
+    st(w, a + RLOCK_COUNT, 0)
+    ptr(a)
+}
+
+// @slot T_RLOCK.tp_dealloc
+pub fn rlock_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    weakrefs_clear(w, mut t, a)
+    py_sem_free(w, ld(w, a + RLOCK_SEM))
+    obj_free(w, mut t, a)
+}
+
+// @slot T_RLOCK.tp_repr
+pub fn rlock_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = v.bits
+    let owner = ld_acq(w, a + RLOCK_OWNER)
+    let count = if owner != 0 { ld(w, a + RLOCK_COUNT) } else { 0 }
+    let state = if count > 0 { "locked" } else { "unlocked" }
+    let tp = obj_type(w, a)
+    str_new2(w, mut t, "<$state ${type_name(w, tp)} object owner=$owner ",
+        "count=$count at ${addr_text(a)}>")
+}
+
+// @meth T_RLOCK.acquire
+pub fn rlock_acquire(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (blocking, timeout_ns) = parse_acquire_args(w, mut t, args, "acquire")?
+    let a = slf.bits
+    if ld_acq(w, a + RLOCK_OWNER) == t.tid {
+        let c = ld(w, a + RLOCK_COUNT)
+        if c == std.i64.MAX.to_u64() {
+            fail overflow_error(w, mut t,
+                "Internal lock count overflowed")
+        }
+        st(w, a + RLOCK_COUNT, c + 1)
+        return TRUE
+    }
+    let sem = ld(w, a + RLOCK_SEM)
+    if sem_acquire_py(w, mut t, sem, blocking, timeout_ns) {
+        st(w, a + RLOCK_COUNT, 1)
+        st_rel(w, a + RLOCK_OWNER, t.tid)
+        return TRUE
+    }
+    FALSE
+}
+
+// @meth0 T_RLOCK.release
+pub fn rlock_release(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    if ld_acq(w, a + RLOCK_OWNER) != t.tid {
+        fail raise_msg(w, mut t, T_RUNTIME_ERROR,
+            "cannot release un-acquired lock")
+    }
+    let c = ld(w, a + RLOCK_COUNT) - 1
+    st(w, a + RLOCK_COUNT, c)
+    if c == 0 {
+        st_rel(w, a + RLOCK_OWNER, 0)
+        w.py_locks[ld(w, a + RLOCK_SEM)].release(1)
+    }
+    NONE
+}
+
+// @meth0 T_RLOCK._is_owned
+pub fn rlock_is_owned(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(ld_acq(w, slf.bits + RLOCK_OWNER) == t.tid)
+}
+
+// @meth0 T_RLOCK._recursion_count
+pub fn rlock_recursion_count(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    if ld_acq(w, a + RLOCK_OWNER) != t.tid { return imm(0) }
+    int_from_i64(w, mut t, ld(w, a + RLOCK_COUNT).to_i64())
+}
+
+// @meth0 T_RLOCK._release_save
+pub fn rlock_release_save(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    if ld_acq(w, a + RLOCK_OWNER) != t.tid {
+        fail raise_msg(w, mut t, T_RUNTIME_ERROR,
+            "cannot release un-acquired lock")
+    }
+    let count = ld(w, a + RLOCK_COUNT)
+    let owner = t.tid
+    st(w, a + RLOCK_COUNT, 0)
+    st_rel(w, a + RLOCK_OWNER, 0)
+    w.py_locks[ld(w, a + RLOCK_SEM)].release(1)
+    let c_v = int_from_i64(w, mut t, count.to_i64())
+    let o_v = int_from_i64(w, mut t, owner.to_i64())
+    let tup = tuple_alloc(w, mut t, 2)
+    tuple_put(w, tup, 0, c_v)
+    tuple_put(w, tup, 1, o_v)
+    ptr(tup)
+}
+
+// @meth1 T_RLOCK._acquire_restore
+pub fn rlock_acquire_restore(w: World, mut t: Thread, slf: Val, state: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    if !is_exact(w, state, T_TUPLE) || tuple_len(w, state.bits) != 2 {
+        fail type_error(w, mut t, "expected a 2-tuple (count, owner)")
+    }
+    let count = as_ssize(w, mut t, tuple_get(w, state.bits, 0),
+        T_OVERFLOW_ERROR)?
+    let owner = as_ssize(w, mut t, tuple_get(w, state.bits, 1),
+        T_OVERFLOW_ERROR)?
+    let a = slf.bits
+    let sem = ld(w, a + RLOCK_SEM)
+    let _ = sem_acquire_py(w, mut t, sem, true, -1)
+    st(w, a + RLOCK_COUNT, count.to_u64())
+    st_rel(w, a + RLOCK_OWNER, owner.to_u64())
+    NONE
+}
+
+// @meth0 T_RLOCK.__enter__
+pub fn rlock_enter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    if ld_acq(w, a + RLOCK_OWNER) == t.tid {
+        st(w, a + RLOCK_COUNT, ld(w, a + RLOCK_COUNT) + 1)
+        return TRUE
+    }
+    let sem = ld(w, a + RLOCK_SEM)
+    let _ = sem_acquire_py(w, mut t, sem, true, -1)
+    st(w, a + RLOCK_COUNT, 1)
+    st_rel(w, a + RLOCK_OWNER, t.tid)
+    TRUE
+}
+
+// @meth T_RLOCK.__exit__
+pub fn rlock_exit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    rlock_release(w, mut t, slf)?
+}
+
+// @meth0 T_RLOCK._at_fork_reinit
+pub fn rlock_at_fork_reinit(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let sem = ld(w, a + RLOCK_SEM)
+    st(w, a + RLOCK_COUNT, 0)
+    st_rel(w, a + RLOCK_OWNER, 0)
+    while w.py_locks[sem].try_acquire_one() {}
+    w.py_locks[sem].release(1)
+    NONE
+}
+
+// ---- `_thread._local` --------------------------------------------------
+
+/// Registers a weakref to `loc` in `t.locals_dict` so thread exit removes
+/// `t.tid`'s per-thread dict from `loc`.
+fn local_register_thread(w: World, mut t: Thread, loc: u64)
+    needs { Sys } fails { PyErr } {
+    if t.locals_dict == 0 {
+        let td = dict_new(w, mut t)
+        t.locals_dict = td.bits
+    }
+    let wr = weakref_new(w, mut t, T_WEAKREF, ptr(loc), NULL)?
+    defer decref(w, mut t, wr)
+    dict_set(w, mut t, t.locals_dict, imm(loc.to_i64()), wr)?
+}
+
+/// Removes `t.tid`'s entries from every live `_local` touched by `t`.
+pub fn thread_cleanup_locals(w: World, mut t: Thread) needs { Sys } {
+    let td = t.locals_dict
+    if td == 0 { return }
+    t.locals_dict = 0
+    let tid_key = int_from_i64(w, mut t, t.tid.to_i64())
+    defer decref(w, mut t, tid_key)
+    let pos: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, td, pos)
+        if e == 0 { break }
+        pos = next
+        let wr = ldv(w, e + E_VALUE)
+        let loc = weakref_get(w, t, wr.bits)
+        if loc.bits != 0 {
+            let dicts = ld(w, loc.bits + LOC_DICTS)
+            if dicts != 0 {
+                let _ = try { dict_del(w, mut t, dicts, tid_key)?; true }
+                    catch { PyErr { .. } => { err_clear(w, mut t); false } }
+            }
+            decref(w, mut t, loc)
+        }
+    }
+    decref(w, mut t, ptr(td))
+}
+
+/// Returns an owned reference to the calling thread's dict for `loc`,
+/// creating it (and running subclass `__init__`) on first access.
+fn local_get_dict(w: World, mut t: Thread, loc: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let dicts = ld(w, loc + LOC_DICTS)
+    let tid_key = int_from_i64(w, mut t, t.tid.to_i64())
+    defer decref(w, mut t, tid_key)
+    let existing = dict_get(w, mut t, dicts, tid_key)?
+    if existing.bits != 0 { return existing }
+    let d = dict_new(w, mut t)
+    errdefer decref(w, mut t, d)
+    dict_set(w, mut t, dicts, tid_key, d)?
+    local_register_thread(w, mut t, loc)?
+    let tp = obj_type(w, loc)
+    let init = ld(w, tp + TP_INIT)
+    if init != 0 && init != N_OBJECT_INIT {
+        let pos = ldv(w, loc + LOC_ARGS)
+        let kw = ldv(w, loc + LOC_KW)
+        let init_fn = getattr_id(w, mut t, ptr(loc), SD_INIT)?
+        defer decref(w, mut t, init_fn)
+        let r = call_tuple_dict(w, mut t, init_fn, pos, kw)?
+        decref(w, mut t, r)
+    }
+    d
+}
+
+// @slot T_THREAD_LOCAL.tp_new
+pub fn local_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let tp = tv.bits
+    let has_a = args.n != 0 || args_nkw(w, args) != 0
+    if has_a && ld(w, tp + TP_INIT) == N_OBJECT_INIT {
+        fail type_error(w, mut t,
+            "Initialization arguments are not supported")
+    }
+    let a = type_alloc(w, mut t, tp, 0)
+    let pos = tuple_from_words(w, mut t, args.base, args.n)
+    stv(w, a + LOC_ARGS, pos)
+    let nkw = args_nkw(w, args)
+    if nkw != 0 {
+        let kd = dict_new(w, mut t)
+        for i in 0..nkw {
+            let k = tuple_get(w, args.kw.bits, i)
+            let v = ldv(w, args.base + args.n + i)
+            dict_set(w, mut t, kd.bits, k, v)?
+        }
+        stv(w, a + LOC_KW, kd)
+    }
+    let dicts = dict_new(w, mut t)
+    stv(w, a + LOC_DICTS, dicts)
+    // Create the current thread's dict now so `type.__call__` calling
+    // `__init__` does not trigger a second `__init__` on first access.
+    let tid_key = int_from_i64(w, mut t, t.tid.to_i64())
+    defer decref(w, mut t, tid_key)
+    let d0 = dict_new(w, mut t)
+    defer decref(w, mut t, d0)
+    dict_set(w, mut t, dicts.bits, tid_key, d0)?
+    local_register_thread(w, mut t, a)?
+    ptr(a)
+}
+
+// @slot T_THREAD_LOCAL.tp_dealloc
+pub fn local_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    clear_slot(w, mut t, a + LOC_ARGS)
+    clear_slot(w, mut t, a + LOC_KW)
+    clear_slot(w, mut t, a + LOC_DICTS)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_THREAD_LOCAL.tp_traverse
+pub fn local_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + LOC_ARGS))
+    out.push(ld(w, a + LOC_KW))
+    out.push(ld(w, a + LOC_DICTS))
+}
+
+// @slot T_THREAD_LOCAL.tp_clear
+pub fn local_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + LOC_ARGS)
+    clear_slot(w, mut t, a + LOC_KW)
+    clear_slot(w, mut t, a + LOC_DICTS)
+}
+
+// @getter T_THREAD_LOCAL.__dict__
+pub fn local_get_dict_attr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    local_get_dict(w, mut t, slf.bits)?
+}
+
+// @slot T_THREAD_LOCAL.tp_getattro
+pub fn local_getattro(w: World, mut t: Thread, obj: Val, name: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    check_attr_name(w, mut t, name)?
+    let tp = type_of(w, obj)
+    let descr = type_lookup(w, t, tp, name)
+    let get: u64 = 0
+    if descr.bits != 0 {
+        let dtp = type_of(w, descr)
+        get = ld(w, dtp + TP_DESCR_GET)
+        if get != 0 && ld(w, dtp + TP_DESCR_SET) != 0 {
+            defer decref(w, mut t, descr)
+            return call_ternary(w, mut t, get, descr, obj, ptr(tp))?
+        }
+    }
+    let d = local_get_dict(w, mut t, obj.bits)?
+    let v = dict_get_name(w, mut t, d.bits, name)?
+    decref(w, mut t, d)
+    if v.bits != 0 {
+        decref(w, mut t, descr)
+        return v
+    }
+    if get != 0 {
+        defer decref(w, mut t, descr)
+        return call_ternary(w, mut t, get, descr, obj, ptr(tp))?
+    }
+    if descr.bits != 0 { return descr }
+    fail attribute_error2(w, mut t, "'${type_name(w, tp)}' object has no ",
+        "attribute '${str_text(w, name.bits)}'", obj, name)
+}
+
+// @slot T_THREAD_LOCAL.tp_setattro
+pub fn local_setattro(w: World, mut t: Thread, obj: Val, name: Val,
+    value: Val) needs { Sys } fails { PyErr } {
+    check_attr_name(w, mut t, name)?
+    let tp = type_of(w, obj)
+    let descr = type_lookup(w, t, tp, name)
+    defer decref(w, mut t, descr)
+    if descr.bits != 0 {
+        let set = ld(w, type_of(w, descr) + TP_DESCR_SET)
+        if set != 0 {
+            return call_setattr(w, mut t, set, descr, obj, value)?
+        }
+    }
+    let d = local_get_dict(w, mut t, obj.bits)?
+    defer decref(w, mut t, d)
+    if value.bits != 0 {
+        let key = intern(w, mut t, newref(w, t, name))
+        return dict_set(w, mut t, d.bits, key, value)?
+    }
+    if !dict_del(w, mut t, d.bits, name)? {
+        fail attribute_error2(w, mut t, "'${type_name(w, tp)}' object has no ",
+            "attribute '${str_text(w, name.bits)}'", obj, name)
+    }
+}
+
+// ---- thread spawn queue & worker lifecycle -----------------------------
+
+fn spawn_enqueue(w: World, job: u64) {
+    st(w, job + JOB_NEXT, 0)
+    spin_lock(w, G_SPAWN_LOCK)
+    let tail = ld(w, G_SPAWN_TAIL)
+    if tail == 0 {
+        st(w, G_SPAWN_HEAD, job)
+        st(w, G_SPAWN_TAIL, job)
+    } else {
+        st(w, tail + JOB_NEXT, job)
+        st(w, G_SPAWN_TAIL, job)
+    }
+    spin_unlock(w, G_SPAWN_LOCK)
+}
+
+fn spawn_dequeue(w: World) -> u64 {
+    spin_lock(w, G_SPAWN_LOCK)
+    let head = ld(w, G_SPAWN_HEAD)
+    if head == 0 {
+        spin_unlock(w, G_SPAWN_LOCK)
+        return 0
+    }
+    let next = ld(w, head + JOB_NEXT)
+    st(w, G_SPAWN_HEAD, next)
+    if next == 0 { st(w, G_SPAWN_TAIL, 0) }
+    spin_unlock(w, G_SPAWN_LOCK)
+    head
+}
+
+/// Entry point of a newly spawned Python thread inside `PoolTasks`.
+pub fn py_thread_worker(w: World, job: u64) needs { Sys } {
+    let tid = ld(w, job + JOB_TID)
+    let func = ldv(w, job + JOB_FUNC)
+    let pos = ldv(w, job + JOB_ARGS)
+    let kw = ldv(w, job + JOB_KW)
+    let t = Thread.new(tid)
+    t.attached = false
+    thread_attach(w, mut t)
+    thread_init(w, mut t)
+    free_words(w, mut t, job)
+
+    let res = try { call_tuple_dict(w, mut t, func, pos, kw)? } catch {
+        PyErr { .. } => {
+            let exc = err_take(mut t)
+            if exc.bits != 0 {
+                if !type_is_subtype(w, obj_type(w, exc.bits), T_SYSTEM_EXIT) {
+                    let fr = repr_text(w, mut t, func) ?? "<unknown>"
+                    std.sys.Stdio.eprintln(
+                        "Unhandled exception in thread started by $fr")
+                    print_exception(w, mut t, exc)
+                }
+                decref(w, mut t, exc)
+            }
+            NULL
+        }
+    }
+    decref(w, mut t, res)
+    decref(w, mut t, func)
+    decref(w, mut t, pos)
+    decref(w, mut t, kw)
+    thread_cleanup_locals(w, mut t)
+    drain_trash(w, mut t)
+
+    // Release `_set_sentinel()` lock after Python cleanup completes.
+    if t.sentinel_lock.bits != 0 {
+        let sl = t.sentinel_lock
+        t.sentinel_lock = NULL
+        let _ = lock_release_raw(w, sl.bits)
+        decref(w, mut t, sl)
+        drain_trash(w, mut t)
+    }
+
+    let _ = mem_add(w, G_THREAD_COUNT, 0xFFFF_FFFF_FFFF_FFFF)
+    thread_detach(w, mut t)
+    alloc_flush_thread(w, mut t)
+}
+
+/// Background supervisor running inside `main`'s `PoolTasks` scope.
+/// Wakes on `w.spawn_sem` to fork real OS worker tasks for each job.
+pub fn thread_supervisor(w: World) needs { Sys, std.tasks.Tasks } {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        loop {
+            w.spawn_sem.acquire(1)
+            loop {
+                let job = spawn_dequeue(w)
+                if job == 0 { break }
+                let task = fork { py_thread_worker(w, job) }
+                tasks.push_linear(move task)
+            }
+            if ld_acq(w, G_SPAWN_STOP) != 0 { break }
+        }
+        for task in move tasks {
+            let _ = std.tasks.Task.join(move task)
+        }
+    }
+}
+
+// ---- `_thread` module functions ----------------------------------------
+
+// @func _thread.start_new_thread
+pub fn thread_start_new_thread(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "start_new_thread")?
+    if args.n < 2 || args.n > 3 {
+        fail type_error(w, mut t,
+            "start_new_thread expected 2 or 3 arguments, got ${args.n}")
+    }
+    let func = arg(w, args, 0)
+    let pos = arg(w, args, 1)
+    if !has_flag(w, pos, TPF_TUPLE) {
+        fail type_error(w, mut t, "2nd arg must be a tuple")
+    }
+    let kw = if args.n == 3 { arg(w, args, 2) } else { NULL }
+    if kw.bits != 0 && !has_flag(w, kw, TPF_DICT) {
+        fail type_error(w, mut t, "optional 3rd arg must be a dictionary")
+    }
+    st_rel(w, G_THREADED, 1)
+    let tid = mem_add(w, G_NEXT_TID, 1)
+    let job = alloc_words(w, mut t, PRE_PLAIN, JOB_WORDS)
+    st(w, job + JOB_TID, tid)
+    stv(w, job + JOB_FUNC, newref(w, t, func))
+    stv(w, job + JOB_ARGS, newref(w, t, pos))
+    stv(w, job + JOB_KW, newref(w, t, kw))
+    let _ = mem_add(w, G_THREAD_COUNT, 1)
+    spawn_enqueue(w, job)
+    w.spawn_sem.release(1)
+    int_from_i64(w, mut t, tid.to_i64())
+}
+
+// @func _thread.start_new
+pub fn thread_start_new(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    thread_start_new_thread(w, mut t, slf, args)?
+}
+
+// @func0 _thread.exit
+pub fn thread_exit(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    fail raise_bare(w, mut t, T_SYSTEM_EXIT)
+}
+
+// @func0 _thread.exit_thread
+pub fn thread_exit_thread(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    fail raise_bare(w, mut t, T_SYSTEM_EXIT)
+}
+
+// @func0 _thread.allocate_lock
+pub fn thread_allocate_lock(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    lock_new_raw(w, mut t)?
+}
+
+// @func0 _thread.allocate
+pub fn thread_allocate(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    lock_new_raw(w, mut t)?
+}
+
+// @func0 _thread._set_sentinel
+pub fn thread_set_sentinel(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let lk = lock_new_raw(w, mut t)?
+    let old = t.sentinel_lock
+    t.sentinel_lock = newref(w, t, lk)
+    decref(w, mut t, old)
+    lk
+}
+
+// @func0 _thread.get_ident
+pub fn thread_get_ident(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, t.tid.to_i64())
+}
+
+// @func0 _thread.get_native_id
+pub fn thread_get_native_id(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, t.tid.to_i64())
+}
+
+// @func0 _thread._count
+pub fn thread_count(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ld_acq(w, G_THREAD_COUNT).to_i64())
+}
+
+// @func _thread.stack_size
+pub fn thread_stack_size(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "stack_size")?
+    if args.n > 1 {
+        fail type_error(w, mut t,
+            "stack_size expected at most 1 argument, got ${args.n}")
+    }
+    let old = ld(w, G_THREAD_STACK_SIZE).to_i64()
+    if args.n == 1 {
+        let size = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
+        if size < 0 || (size > 0 && size < THREAD_MIN_STACK) {
+            fail value_error(w, mut t, "size not valid: $size bytes")
+        }
+        st(w, G_THREAD_STACK_SIZE, size.to_u64())
+    }
+    int_from_i64(w, mut t, old)
+}
+
+// @func0 _thread.daemon_threads_allowed
+pub fn thread_daemon_allowed(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    TRUE
+}
+
+// @func0 _thread._is_main_interpreter
+pub fn thread_is_main_interp(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    TRUE
+}
+
+// @func _thread.interrupt_main
+pub fn thread_interrupt_main(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
+    NONE
+}
+
+// @modinit _thread
+pub fn thread_modinit(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    dict_put_text(w, mut t, d, "error", ptr(T_RUNTIME_ERROR))
+    dict_put_text(w, mut t, d, "LockType", ptr(T_LOCK))
+    dict_put_text(w, mut t, d, "RLock", ptr(T_RLOCK))
+    dict_put_text(w, mut t, d, "_local", ptr(T_THREAD_LOCAL))
+    let tmax = float_new(w, mut t, THREAD_TIMEOUT_MAX)
+    dict_put_text(w, mut t, d, "TIMEOUT_MAX", tmax)
+}
