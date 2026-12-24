@@ -1,0 +1,609 @@
+/// A small evaluator of Python expressions for the str tests.
+///
+/// A test case is a Python expression and the `repr` of its value, or
+/// "ErrorType: message" when it raises, exactly as python3.12 gives
+/// them. `tools/check_str_cases.py` runs every case table on CPython and
+/// reports any expectation that differs. The evaluator goes through the
+/// public protocol: attribute lookup, calls, operators and subscripts.
+///
+/// It reads literals (str, bytes, int, tuple, list, dict, None, True,
+/// False), attribute access, calls with keyword arguments, subscripts,
+/// and one level of the operators `+ * in == != < <= > >=`. The names it
+/// knows are `str`, `S` (a subclass of str made by `type`), `HUGE`
+/// (2**70), and the functions `len`, `repr`, `ascii`, `iter`, `next`,
+/// `list`, `tyname(x)` for `type(x).__name__` and `samehash(a, b)` for
+/// `hash(a) == hash(b)`.
+namespace bpython
+
+struct PyExpr {
+    src: Vec<u32>
+    pos: u64
+    /// The class `S`, once an expression has named it.
+    sub: Val
+}
+
+fn pe_bad(p: PyExpr, what: str) needs { Sys } {
+    fatal("test expression: $what at offset ${p.pos}")
+}
+
+fn pe_at(p: PyExpr, i: u64) -> u32 {
+    if i < p.src.len() { p.src[i] } else { 0 }
+}
+
+fn pe_peek(p: PyExpr) -> u32 { pe_at(p, p.pos) }
+
+fn pe_skip(mut p: PyExpr) {
+    while pe_peek(p) == ' ' { p.pos += 1 }
+}
+
+fn pe_eat(mut p: PyExpr, c: u32) -> bool {
+    pe_skip(mut p)
+    if pe_peek(p) != c { return false }
+    p.pos += 1
+    true
+}
+
+fn pe_expect(mut p: PyExpr, c: u32) needs { Sys } {
+    if !pe_eat(mut p, c) { pe_bad(p, "unexpected text") }
+}
+
+fn pe_is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+fn pe_is_word(c: u32) -> bool {
+    pe_is_digit(c) || c == '_' || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z')
+}
+
+/// The identifier at the cursor, or "" when there is none.
+fn pe_word(mut p: PyExpr) -> str {
+    pe_skip(mut p)
+    let out: Vec<u8> = []
+    while pe_is_word(pe_peek(p)) {
+        out.push(pe_peek(p).to_u8())
+        p.pos += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn pe_hex(mut p: PyExpr, digits: u64) -> u32 {
+    let v: u32 = 0
+    for _ in 0..digits {
+        let c = pe_peek(p)
+        let d = if pe_is_digit(c) { c - '0' } else { (c | 0x20) - 'a' + 10 }
+        v = v * 16 + d
+        p.pos += 1
+    }
+    v
+}
+
+fn pe_escape(mut p: PyExpr) -> u32 {
+    let c = pe_peek(p)
+    p.pos += 1
+    match c {
+        'n' => 10,
+        't' => 9,
+        'r' => 13,
+        'f' => 12,
+        'v' => 11,
+        '0' => 0,
+        'x' => pe_hex(mut p, 2),
+        'u' => pe_hex(mut p, 4),
+        'U' => pe_hex(mut p, 8),
+        _ => c,
+    }
+}
+
+/// The code points of the string literal that starts at the cursor.
+fn pe_string(mut p: PyExpr) -> Vec<u32> needs { Sys } {
+    let quote = pe_peek(p)
+    p.pos += 1
+    let out: Vec<u32> = []
+    while pe_peek(p) != quote {
+        if p.pos >= p.src.len() { pe_bad(p, "unterminated string") }
+        let c = pe_peek(p)
+        p.pos += 1
+        if c == '\\' { c = pe_escape(mut p) }
+        out.push(c)
+    }
+    p.pos += 1
+    out
+}
+
+fn pe_int(w: World, mut t: Thread, mut p: PyExpr) -> Val needs { Sys } {
+    let neg = pe_eat(mut p, '-')
+    let v: i64 = 0
+    while pe_is_digit(pe_peek(p)) {
+        v = v * 10 + (pe_peek(p) - '0').to_i64()
+        p.pos += 1
+    }
+    int_from_i64(w, mut t, if neg { -v } else { v })
+}
+
+/// Evaluates expressions separated by commas up to `close`, and tells
+/// whether any comma was there.
+fn pe_items(w: World, mut t: Thread, mut p: PyExpr, close: u32,
+    mut out: Vec<Val>) -> bool needs { Sys } fails { PyErr } {
+    let comma = false
+    loop {
+        if pe_eat(mut p, close) { break }
+        let v = pe_expr(w, mut t, mut p)?
+        out.push(v)
+        if pe_eat(mut p, ',') {
+            comma = true
+        } else {
+            pe_expect(mut p, close)
+            break
+        }
+    }
+    comma
+}
+
+fn pe_tuple(w: World, mut t: Thread, items: [Val]) -> Val needs { Sys } {
+    let r = tuple_alloc(w, mut t, items.len())
+    for i in 0..items.len() { tuple_put(w, r, i, items[i]) }
+    ptr(r)
+}
+
+/// A parenthesized expression, or a tuple when it has a comma or is
+/// empty.
+fn pe_paren(w: World, mut t: Thread, mut p: PyExpr) -> Val
+    needs { Sys } fails { PyErr } {
+    let items: Vec<Val> = []
+    let comma = pe_items(w, mut t, mut p, ')', mut items)?
+    if items.len() == 1 && !comma { return items[0] }
+    pe_tuple(w, mut t, items)
+}
+
+fn pe_list(w: World, mut t: Thread, mut p: PyExpr) -> Val
+    needs { Sys } fails { PyErr } {
+    let items: Vec<Val> = []
+    pe_items(w, mut t, mut p, ']', mut items)?
+    let r = list_new(w, mut t)
+    for v in items { list_push(w, mut t, r.bits, v) }
+    r
+}
+
+fn pe_dict(w: World, mut t: Thread, mut p: PyExpr) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = dict_new(w, mut t)
+    loop {
+        if pe_eat(mut p, '}') { break }
+        let key = pe_expr(w, mut t, mut p)?
+        pe_expect(mut p, ':')
+        let value = pe_expr(w, mut t, mut p)?
+        dict_set(w, mut t, d.bits, key, value)?
+        decref(w, mut t, key)
+        decref(w, mut t, value)
+        if !pe_eat(mut p, ',') {
+            pe_expect(mut p, '}')
+            break
+        }
+    }
+    d
+}
+
+fn pe_subclass(w: World, mut t: Thread, mut p: PyExpr) -> Val
+    needs { Sys } fails { PyErr } {
+    if p.sub.bits == 0 {
+        let name = str_new(w, mut t, "S")
+        let bases = tuple1(w, mut t, ptr(T_STR))
+        let ns = dict_new(w, mut t)
+        p.sub = call3(w, mut t, ptr(T_TYPE), name, bases, ns)?
+        decref(w, mut t, name)
+        decref(w, mut t, bases)
+        decref(w, mut t, ns)
+    }
+    newref(w, t, p.sub)
+}
+
+/// Every item an iterable yields, as a list.
+fn pe_collect(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let it = obj_iter(w, mut t, v)?
+    let r = list_new(w, mut t)
+    loop {
+        let x = iter_next(w, mut t, it)?
+        if x.bits == 0 { break }
+        list_push(w, mut t, r.bits, x)
+    }
+    decref(w, mut t, it)
+    r
+}
+
+fn pe_function(w: World, mut t: Thread, name: str, args: [Val]) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = args[0]
+    if name == "len" { return imm(obj_len(w, mut t, a)?) }
+    if name == "repr" { return obj_repr(w, mut t, a)? }
+    if name == "ascii" { return obj_ascii(w, mut t, a)? }
+    if name == "iter" { return obj_iter(w, mut t, a)? }
+    if name == "list" { return pe_collect(w, mut t, a)? }
+    if name == "tyname" { return str_new(w, mut t, tname(w, a)) }
+    if name == "next" {
+        let r = iter_next(w, mut t, a)?
+        if r.bits == 0 { fail raise_bare(w, mut t, T_STOP_ITERATION) }
+        return r
+    }
+    if name == "samehash" {
+        let ha = obj_hash(w, mut t, a)?
+        let hb = obj_hash(w, mut t, args[1])?
+        return bool_val(ha == hb)
+    }
+    fatal("test expression: unknown name $name")
+    NULL
+}
+
+fn pe_named(w: World, mut t: Thread, mut p: PyExpr, name: str) -> Val
+    needs { Sys } fails { PyErr } {
+    if name == "None" { return NONE }
+    if name == "True" { return TRUE }
+    if name == "False" { return FALSE }
+    if name == "str" { return ptr(T_STR) }
+    if name == "S" { return pe_subclass(w, mut t, mut p)? }
+    if name == "HUGE" {
+        let mag: Vec<u64> = [0, 64]
+        return ptr(int_alloc(w, mut t, T_INT, false, mag))
+    }
+    pe_expect(mut p, '(')
+    let args: Vec<Val> = []
+    pe_items(w, mut t, mut p, ')', mut args)?
+    let r = pe_function(w, mut t, name, args)?
+    for v in args { decref(w, mut t, v) }
+    r
+}
+
+fn pe_atom(w: World, mut t: Thread, mut p: PyExpr) -> Val
+    needs { Sys } fails { PyErr } {
+    pe_skip(mut p)
+    let c = pe_peek(p)
+    if c == '\'' || c == '"' {
+        let cs = pe_string(mut p)
+        return str_from_chars(w, mut t, cs)
+    }
+    if c == '-' || pe_is_digit(c) { return pe_int(w, mut t, mut p) }
+    if pe_eat(mut p, '(') { return pe_paren(w, mut t, mut p)? }
+    if pe_eat(mut p, '[') { return pe_list(w, mut t, mut p)? }
+    if pe_eat(mut p, '{') { return pe_dict(w, mut t, mut p)? }
+    let name = pe_word(mut p)
+    if name == "b" && pe_peek(p) == '\'' {
+        let cs = pe_string(mut p)
+        let data: Vec<u8> = []
+        for ch in cs { data.push(ch.to_u8()) }
+        return bytes_new(w, mut t, data)
+    }
+    if name == "" { pe_bad(p, "no expression") }
+    pe_named(w, mut t, mut p, name)?
+}
+
+/// The name of a keyword argument at the cursor, which is moved past
+/// its `=`; "" when a positional argument is there.
+fn pe_keyword(mut p: PyExpr) -> str {
+    let start = p.pos
+    let word = pe_word(mut p)
+    pe_skip(mut p)
+    if word != "" && pe_peek(p) == '=' && pe_at(p, p.pos + 1) != '=' {
+        p.pos += 1
+        return word
+    }
+    p.pos = start
+    ""
+}
+
+/// Calls `f` with the arguments that follow an opening parenthesis.
+fn pe_call(w: World, mut t: Thread, mut p: PyExpr, f: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let vals: Vec<Val> = []
+    let names: Vec<Val> = []
+    loop {
+        if pe_eat(mut p, ')') { break }
+        let key = pe_keyword(mut p)
+        let v = pe_expr(w, mut t, mut p)?
+        if key != "" {
+            names.push(str_new(w, mut t, key))
+        } else if names.len() != 0 {
+            pe_bad(p, "positional argument after a keyword")
+        }
+        vals.push(v)
+        if !pe_eat(mut p, ',') {
+            pe_expect(mut p, ')')
+            break
+        }
+    }
+    let base = args_push(w, mut t, vals.len())?
+    defer args_pop(mut t, base)
+    for i in 0..vals.len() { stv(w, base + i, vals[i]) }
+    let kw = if names.len() == 0 { NULL } else { pe_tuple(w, mut t, names) }
+    let n = vals.len() - names.len()
+    let r = obj_call(w, mut t, f, Args { base, n, kw })?
+    for v in vals { decref(w, mut t, v) }
+    decref(w, mut t, kw)
+    r
+}
+
+/// `v.name`. Until staticmethod has its `__get__`, looking one up
+/// gives the staticmethod object, so the function is taken out of it.
+fn pe_attribute(w: World, mut t: Thread, v: Val, name: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let r = obj_getattr(w, mut t, v, name)?
+    if !is_exact(w, r, T_STATICMETHOD) { return r }
+    let f = newref(w, t, ldv(w, r.bits + CM_FUNC))
+    decref(w, mut t, r)
+    f
+}
+
+/// `v[key]`. A list or tuple is read directly, so that a test of str
+/// does not wait for their subscript slots.
+fn pe_subscript(w: World, mut t: Thread, v: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if key.is_int() && is_exact(w, v, T_LIST) {
+        return newref(w, t, list_get(w, v.bits, key.int().to_u64()))
+    }
+    if key.is_int() && is_exact(w, v, T_TUPLE) {
+        return newref(w, t, tuple_get(w, v.bits, key.int().to_u64()))
+    }
+    obj_getitem(w, mut t, v, key)?
+}
+
+fn pe_postfix(w: World, mut t: Thread, mut p: PyExpr) -> Val
+    needs { Sys } fails { PyErr } {
+    let v = pe_atom(w, mut t, mut p)?
+    loop {
+        let r = NULL
+        if pe_eat(mut p, '.') {
+            let name = str_new(w, mut t, pe_word(mut p))
+            r = pe_attribute(w, mut t, v, name)?
+            decref(w, mut t, name)
+        } else if pe_eat(mut p, '(') {
+            r = pe_call(w, mut t, mut p, v)?
+        } else if pe_eat(mut p, '[') {
+            let key = pe_expr(w, mut t, mut p)?
+            pe_expect(mut p, ']')
+            r = pe_subscript(w, mut t, v, key)?
+            decref(w, mut t, key)
+        } else {
+            break
+        }
+        decref(w, mut t, v)
+        v = r
+    }
+    v
+}
+
+/// The binary operator at the cursor, which is moved past it, or "".
+fn pe_operator(mut p: PyExpr) -> str {
+    pe_skip(mut p)
+    let c = pe_peek(p)
+    let next = pe_at(p, p.pos + 1)
+    let op = if c == '+' {
+        "+"
+    } else if c == '*' {
+        "*"
+    } else if c == '=' && next == '=' {
+        "=="
+    } else if c == '!' && next == '=' {
+        "!="
+    } else if c == '<' {
+        if next == '=' { "<=" } else { "<" }
+    } else if c == '>' {
+        if next == '=' { ">=" } else { ">" }
+    } else if c == 'i' && next == 'n' {
+        "in"
+    } else {
+        ""
+    }
+    p.pos += op.len()
+    op
+}
+
+/// `a * b`. Until the int type gives int its `nb_index`, which is how
+/// `number_mul` knows a repeat count, a str times an int goes straight
+/// to the repeat slot that `number_mul` will reach.
+fn pe_multiply(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let s = if is_str(w, a) { a } else { b }
+    let count = if is_str(w, a) { b } else { a }
+    if !is_str(w, s) || !is_int(w, count) {
+        return number_mul(w, mut t, a, b)?
+    }
+    let n = as_ssize(w, mut t, count, T_OVERFLOW_ERROR)?
+    call_ssizearg(w, mut t, ld(w, type_of(w, s) + SQ_REPEAT), s, n)?
+}
+
+fn pe_binary(w: World, mut t: Thread, op: str, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if op == "+" { return number_add(w, mut t, a, b)? }
+    if op == "*" { return pe_multiply(w, mut t, a, b)? }
+    if op == "in" { return bool_val(obj_contains(w, mut t, b, a)?) }
+    let cmp = if op == "==" {
+        CMP_EQ
+    } else if op == "!=" {
+        CMP_NE
+    } else if op == "<" {
+        CMP_LT
+    } else if op == "<=" {
+        CMP_LE
+    } else if op == ">" {
+        CMP_GT
+    } else {
+        CMP_GE
+    }
+    obj_richcmp(w, mut t, a, b, cmp)?
+}
+
+fn pe_expr(w: World, mut t: Thread, mut p: PyExpr) -> Val
+    needs { Sys } fails { PyErr } {
+    let left = pe_postfix(w, mut t, mut p)?
+    loop {
+        let op = pe_operator(mut p)
+        if op == "" { break }
+        let right = pe_postfix(w, mut t, mut p)?
+        let r = pe_binary(w, mut t, op, left, right)?
+        decref(w, mut t, left)
+        decref(w, mut t, right)
+        left = r
+    }
+    left
+}
+
+// ---- showing a value as python3.12's repr does --------------------------
+
+/// The repr of a str, marked when the str is not in canonical form: a
+/// result wider than its content, or with a wrong ASCII flag, differs
+/// from a freshly built str of the same text.
+fn pe_show_str(w: World, mut t: Thread, v: Val) -> str needs { Sys } {
+    let r = str_repr(w, mut t, v.bits)
+    let text = str_text(w, r.bits)
+    decref(w, mut t, r)
+    let cs: Vec<u32> = []
+    str_chars(w, v.bits, mut cs)
+    let fresh = str_from_chars(w, mut t, cs)
+    let canonical = str_eq(w, v.bits, fresh.bits)
+        && str_is_ascii(w, v.bits) == str_is_ascii(w, fresh.bits)
+        && str_hash(w, v.bits) == str_hash(w, fresh.bits)
+    decref(w, mut t, fresh)
+    if !canonical { return "NONCANONICAL $text" }
+    if obj_type(w, v.bits) == T_STR { text } else { "S($text)" }
+}
+
+fn pe_show_bytes(w: World, v: Val) -> str {
+    let out = "b'"
+    for i in 0..bytes_len(w, v.bits) {
+        let b = bytes_get(w, v.bits, i)
+        if b >= 0x20 && b < 0x7F && b != '\\' && b != '\'' {
+            let one: Vec<u8> = [b]
+            out = "$out${one.to_str() ?? "?"}"
+        } else {
+            let hex: Vec<u8> = [
+                str_hex_digit(b.to_u32() >> 4).to_u8(),
+                str_hex_digit(b.to_u32()).to_u8(),
+            ]
+            out = "$out\\x${hex.to_str() ?? "?"}"
+        }
+    }
+    "$out'"
+}
+
+fn pe_show_items(w: World, mut t: Thread, base: u64, n: u64) -> str
+    needs { Sys } {
+    let out = ""
+    for i in 0..n {
+        let item = pe_show(w, mut t, ldv(w, base + i))
+        out = if i == 0 { item } else { "$out, $item" }
+    }
+    out
+}
+
+fn pe_show_dict(w: World, mut t: Thread, d: u64) -> str needs { Sys } {
+    let out = ""
+    let pos: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, d, pos)
+        if e == 0 { break }
+        pos = next
+        let key = pe_show(w, mut t, ldv(w, e + E_KEY))
+        let value = pe_show(w, mut t, ldv(w, e + E_VALUE))
+        out = if out == "" { "$key: $value" } else { "$out, $key: $value" }
+    }
+    "{$out}"
+}
+
+fn pe_show(w: World, mut t: Thread, v: Val) -> str needs { Sys } {
+    if v.is_int() { return "${v.int()}" }
+    if v.bits == NONE.bits { return "None" }
+    if v.bits == TRUE.bits { return "True" }
+    if v.bits == FALSE.bits { return "False" }
+    if v.bits == NOTIMPL.bits { return "NotImplemented" }
+    if is_str(w, v) { return pe_show_str(w, mut t, v) }
+    if is_exact(w, v, T_LIST) {
+        let n = list_len(w, v.bits)
+        return "[${pe_show_items(w, mut t, list_buf(w, v.bits), n)}]"
+    }
+    if is_exact(w, v, T_TUPLE) {
+        let n = tuple_len(w, v.bits)
+        let items = pe_show_items(w, mut t, v.bits + TUPLE_ITEMS, n)
+        return if n == 1 { "($items,)" } else { "($items)" }
+    }
+    if is_exact(w, v, T_DICT) { return pe_show_dict(w, mut t, v.bits) }
+    if has_flag(w, v, TPF_BYTES) { return pe_show_bytes(w, v) }
+    "<${tname(w, v)}>"
+}
+
+/// Evaluates a Python expression and returns the repr of its value as
+/// python3.12 prints it, or "ErrorType: message" when it raises.
+pub fn py(w: World, mut t: Thread, src: str) -> str needs { Sys } {
+    let text: [u8] = src
+    let p = PyExpr { src: [], pos: 0, sub: NULL }
+    let i: u64 = 0
+    while i < text.len() {
+        let (c, next) = utf8_next(text, i)
+        p.src.push(c)
+        i = next
+    }
+    let v = pe_expr(w, mut t, mut p) ?? NULL
+    if v.bits == 0 { return test_error(w, mut t) }
+    pe_skip(mut p)
+    if p.pos != p.src.len() { pe_bad(p, "text after the expression") }
+    let out = pe_show(w, mut t, v)
+    decref(w, mut t, v)
+    out
+}
+
+/// The case strings with each one that ends in " +" joined to the one
+/// after it, which is how a string too long for one line is written.
+fn pe_whole_strings(cases: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let open = ""
+    for i in 0..cases.len() {
+        let whole = "$open${cases[i]}"
+        if std.text.ends_with(whole, " +") {
+            open = "${whole[..whole.len() - 2]}"
+        } else {
+            out.push(whole)
+            open = ""
+        }
+    }
+    out
+}
+
+/// Runs cases given as pairs of an expression and its expected result,
+/// and returns a line for each one that differs: "" when all pass.
+pub fn py_all(w: World, mut t: Thread, cases: [str]) -> str needs { Sys } {
+    let all = pe_whole_strings(cases)
+    if all.len() % 2 != 0 { return "odd number of case strings" }
+    let bad = ""
+    let i: u64 = 0
+    while i < all.len() {
+        let got = py(w, mut t, all[i])
+        if got != all[i + 1] {
+            bad = "$bad\n${all[i]}\n    got  $got\n    want ${all[i + 1]}"
+        }
+        i += 2
+    }
+    if bad != "" { std.sys.Stdio.eprintln("failed cases:$bad") }
+    bad
+}
+
+test "the test evaluator reads literals and shows values" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        let cases: Vec<str> = [
+            "'abc'", "'abc'",
+            r"'a\n\x00\u20ac\U0001f600'", r"'a\n\x00€😀'",
+            "(1, 'a', None, True, False)", "(1, 'a', None, True, False)",
+            "('a',)", "('a',)",
+            "()", "()",
+            "['a', ['b']]", "['a', ['b']]",
+            "{1: 'a', 'b': None}", "{1: 'a', 'b': None}",
+            "-12", "-12",
+            "len('héllo')", "5",
+            "tyname('a')", "'str'",
+            "tyname(S('a'))", "'S'",
+            "S('a')", "S('a')",
+            "'a +", "b' +", " + 'c'", "'a +", "bc'",
+            r"b'a\x00'", r"b'a\x00'",
+            "'a'.nope",
+            "AttributeError: 'str' object has no attribute 'nope'",
+        ]
+        assert py_all(w, mut t, cases) == ""
+    }
+}

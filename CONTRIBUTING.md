@@ -9,6 +9,7 @@ Blood idioms and limits this code base runs into.
 ```sh
 python3 tools/gen.py          # regenerate src/gen/ after adding a native
 python3.12 tools/gen_opcodes.py   # only when the opcode table changes
+python3.12 tools/gen_unicode.py   # only when the Unicode tables change
 blood check                   # type-check everything
 blood test                    # run the unit tests
 blood build -o bpython        # build ./bpython
@@ -200,6 +201,11 @@ leaves test files out. `tools/gen.py` refuses a native in a test file.
 
 Behaviour that Python code can observe is better covered by a
 differential test in `tests/`.
+
+The str tests hold tables of Python expressions and the text CPython shows
+for each. `python3.12 tools/check_str_cases.py` evaluates every expression
+under CPython and reports an expectation that differs; run it after
+editing those tables.
 
 ## Commits
 

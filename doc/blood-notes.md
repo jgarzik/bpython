@@ -22,6 +22,14 @@ only what bpython code trips over.
 - Strings have no `+`. Interpolate: `"$name: ${expr}"`. `$$` is a dollar.
   A string literal cannot continue across lines.
 - A slice of a `str` kept in a local needs `let s: view str = x[a..b]`.
+  A view cannot outlive what it borrows; copy with `"${x[a..b]}"`.
+- String literals accept `\u{e9}`, `\x01` and `\0`. `r"..."` is verbatim
+  and does not interpolate.
+- A shift amount must have the type of the shifted value.
+- Every `fn`, private or not, shares the package namespace, so two files
+  cannot define the same name. Prefix helpers by module.
+- A `const` integer array is static data: indexing it copies nothing, and
+  tables of tens of thousands of entries type-check quickly.
 - A `for k in a..b` variable is `u64`; convert with `k.to_i64()` where
   a signed value is needed.
 - `let (a, _) = f()` discards a tuple field.

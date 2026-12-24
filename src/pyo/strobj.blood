@@ -1,0 +1,687 @@
+/// The str type: the shared one-character strs, the building blocks every
+/// str operation uses, and the type's slots.
+///
+/// A str result is always canonical: the narrowest width that holds its
+/// content, with the ASCII flag exact. Each builder here measures what it
+/// copies before it allocates, so no result needs narrowing afterwards.
+namespace bpython
+
+/// True for a str and for an instance of a str subclass.
+@inline(always)
+pub fn is_str(w: World, v: Val) -> bool {
+    v.is_ptr() && has_flag(w, v, TPF_STR)
+}
+
+/// The empty str, borrowed; it is immortal.
+@inline(always)
+pub fn str_empty(w: World) -> Val { ldv(w, G_EMPTY_STR) }
+
+/// Creates the empty str and the one-character strs of U+0000 to U+00FF.
+/// They are interned, so a name of one character is the same object.
+pub fn str_init(w: World, mut t: Thread) needs { Sys } {
+    let e = str_alloc(w, mut t, 0, 0)
+    stv(w, G_EMPTY_STR, intern(w, mut t, ptr(e)))
+    let block = alloc_words(w, mut t, PRE_PLAIN, 256)
+    st(w, G_LATIN1, block)
+    for c in 0..256u32 {
+        let a = str_alloc(w, mut t, 1, c)
+        str_put(w, a, 0, c)
+        stv(w, block + c.to_u64(), intern(w, mut t, ptr(a)))
+    }
+}
+
+/// A one-character str. Latin-1 code points share preallocated ones.
+pub fn str_from_char(w: World, mut t: Thread, c: u32) -> Val needs { Sys } {
+    if c < 0x100 { return ldv(w, ld(w, G_LATIN1) + c.to_u64()) }
+    let a = str_alloc(w, mut t, 1, c)
+    str_put(w, a, 0, c)
+    ptr(a)
+}
+
+// ---- measuring ---------------------------------------------------------
+
+/// The largest code point a str of this width and ASCII flag can hold,
+/// which is what `str_alloc` needs to make room for a copy of it.
+@inline
+pub fn str_max(w: World, a: u64) -> u32 {
+    let info = ld(w, a + STR_INFO)
+    if (info & STR_ASCII) != 0 { return 0x7F }
+    match info & STR_KIND_MASK {
+        1 => 0xFF,
+        2 => 0xFFFF,
+        _ => 0x10_FFFF,
+    }
+}
+
+/// Folds a word of packed code points into the OR of its code points.
+@inline
+fn str_fold_units(x: u64, kind: u64) -> u32 {
+    let y = x | (x >> 32)
+    if kind == 4 { return y.to_u32() }
+    y |= y >> 16
+    if kind == 2 { return y.to_u32() & 0xFFFF }
+    (y | (y >> 8)).to_u32() & 0xFF
+}
+
+/// The OR of the code points `from..to`. The width limits are powers of
+/// two, so this picks the same width and ASCII flag as their maximum.
+pub fn str_span_max(w: World, a: u64, from: u64, to: u64) -> u32 {
+    if str_is_ascii(w, a) || from >= to { return 0 }
+    let kind = str_kind(w, a)
+    let per = 8 / kind
+    let acc: u32 = 0
+    let i = from
+    while i < to && (i & (per - 1)) != 0 {
+        acc |= str_char(w, a, i)
+        i += 1
+    }
+    let words: u64 = 0
+    while i + per <= to {
+        words |= ld(w, a + STR_DATA + i / per)
+        i += per
+    }
+    while i < to {
+        acc |= str_char(w, a, i)
+        i += 1
+    }
+    acc | str_fold_units(words, kind)
+}
+
+/// Fails with MemoryError when a str of `len` code points cannot fit in
+/// what is left of the heap. Sizes a program chooses pass through here
+/// so that an absurd one raises instead of stopping the process.
+pub fn str_check_room(w: World, mut t: Thread, len: u64, max: u32)
+    needs { Sys } fails { PyErr } {
+    let room = heap_room(w)
+    if len / 8 > room { fail raise_bare(w, mut t, T_MEMORY_ERROR) }
+    let total = PRE_PLAIN + STR_DATA + str_data_words(len, kind_for(max))
+    if total <= BUMP_MAX_BLOCK { return }
+    let c = size_class(total)
+    let recycled = c < t.free.len() && t.free[c].len() != 0
+    if !recycled && class_words(c) > room {
+        fail raise_bare(w, mut t, T_MEMORY_ERROR)
+    }
+}
+
+// ---- copying -----------------------------------------------------------
+
+/// Eight bytes from byte `off` of a packed block that has them.
+@inline
+fn str_ld_bytes8(w: World, base: u64, off: u64) -> u64 {
+    let at = base + (off >> 3)
+    let sh = (off & 7) << 3
+    if sh == 0 { return ld(w, at) }
+    (ld(w, at) >> sh) | (ld(w, at + 1) << (64 - sh))
+}
+
+/// Copies `n` bytes between ranges of packed bytes that do not overlap.
+pub fn str_data_copy(w: World, dst: u64, doff: u64, src: u64, soff: u64,
+    n: u64) {
+    let i: u64 = 0
+    while i < n && ((doff + i) & 7) != 0 {
+        stb(w, dst, doff + i, ldb(w, src, soff + i))
+        i += 1
+    }
+    while i + 8 <= n {
+        st(w, dst + ((doff + i) >> 3), str_ld_bytes8(w, src, soff + i))
+        i += 8
+    }
+    while i < n {
+        stb(w, dst, doff + i, ldb(w, src, soff + i))
+        i += 1
+    }
+}
+
+/// Copies `n` code points from `src[si..]` to `dst[di..]`, where `dst`
+/// is a str still being built that is wide enough for each of them.
+pub fn str_copy(w: World, dst: u64, di: u64, src: u64, si: u64, n: u64) {
+    let kind = str_kind(w, src)
+    if kind == str_kind(w, dst) {
+        str_data_copy(w, dst + STR_DATA, di * kind, src + STR_DATA, si * kind,
+            n * kind)
+        return
+    }
+    for i in 0..n { str_put(w, dst, di + i, str_char(w, src, si + i)) }
+}
+
+/// Stores `c` at `n` positions from `from` of a str still being built.
+pub fn str_fill(w: World, a: u64, from: u64, n: u64, c: u32) {
+    let kind = str_kind(w, a)
+    let per = 8 / kind
+    let unit = c.to_u64()
+    let word = match kind {
+        1 => unit * 0x0101_0101_0101_0101,
+        2 => unit * 0x0001_0001_0001_0001,
+        _ => unit | (unit << 32),
+    }
+    let i = from
+    let end = from + n
+    while i < end && (i & (per - 1)) != 0 {
+        str_put(w, a, i, c)
+        i += 1
+    }
+    while i + per <= end {
+        st(w, a + STR_DATA + i / per, word)
+        i += per
+    }
+    while i < end {
+        str_put(w, a, i, c)
+        i += 1
+    }
+}
+
+/// A new str with the content of the str at `a`, whatever its type.
+pub fn str_dup(w: World, mut t: Thread, a: u64) -> Val needs { Sys } {
+    let n = str_len(w, a)
+    if n == 0 { return str_empty(w) }
+    let r = str_alloc(w, mut t, n, str_max(w, a))
+    mem_copy(w, r + STR_DATA, a + STR_DATA,
+        str_data_words(n, str_kind(w, a)))
+    ptr(r)
+}
+
+/// `v` itself when it is exactly a str, else a str with its content. This
+/// is how a method returns "the same string" for a subclass instance.
+pub fn str_exact(w: World, mut t: Thread, v: Val) -> Val needs { Sys } {
+    if obj_type(w, v.bits) == T_STR { return newref(w, t, v) }
+    str_dup(w, mut t, v.bits)
+}
+
+/// The code points `from..to` of a str, as a new str.
+pub fn str_slice(w: World, mut t: Thread, a: u64, from: u64, to: u64) -> Val
+    needs { Sys } {
+    if from >= to { return str_empty(w) }
+    let n = to - from
+    if n == 1 { return str_from_char(w, mut t, str_char(w, a, from)) }
+    if n == str_len(w, a) && obj_type(w, a) == T_STR {
+        return newref(w, t, ptr(a))
+    }
+    let r = str_alloc(w, mut t, n, str_span_max(w, a, from, to))
+    str_copy(w, r, 0, a, from, n)
+    ptr(r)
+}
+
+/// Every `step`-th code point from `start`, `count` of them: the general
+/// case of slicing. `step` may be negative.
+pub fn str_slice_step(w: World, mut t: Thread, a: u64, start: i64,
+    step: i64, count: u64) -> Val needs { Sys } {
+    if count == 0 { return str_empty(w) }
+    if step == 1 {
+        return str_slice(w, mut t, a, start.to_u64(), start.to_u64() + count)
+    }
+    let max: u32 = 0
+    let at = start
+    if !str_is_ascii(w, a) {
+        for _ in 0..count {
+            max |= str_char(w, a, at.to_u64())
+            at += step
+        }
+    }
+    let r = str_alloc(w, mut t, count, max)
+    at = start
+    for i in 0..count {
+        str_put(w, r, i, str_char(w, a, at.to_u64()))
+        at += step
+    }
+    ptr(r)
+}
+
+/// The strs at `a` and `b` joined, as a new str.
+pub fn str_concat(w: World, mut t: Thread, a: u64, b: u64) -> Val
+    needs { Sys } {
+    let la = str_len(w, a)
+    let lb = str_len(w, b)
+    if la == 0 { return str_exact(w, mut t, ptr(b)) }
+    if lb == 0 { return str_exact(w, mut t, ptr(a)) }
+    let r = str_alloc(w, mut t, la + lb, str_max(w, a) | str_max(w, b))
+    str_copy(w, r, 0, a, 0, la)
+    str_copy(w, r, la, b, 0, lb)
+    ptr(r)
+}
+
+/// The concatenation of `n` consecutive str values.
+pub fn str_join_words(w: World, mut t: Thread, base: u64, n: u64) -> Val
+    needs { Sys } {
+    let total: u64 = 0
+    let max: u32 = 0
+    for i in 0..n {
+        let s = ld(w, base + i)
+        total += str_len(w, s)
+        max |= str_max(w, s)
+    }
+    if total == 0 { return str_empty(w) }
+    if n == 1 { return str_exact(w, mut t, ldv(w, base)) }
+    let r = str_alloc(w, mut t, total, max)
+    let at: u64 = 0
+    for i in 0..n {
+        let s = ld(w, base + i)
+        let len = str_len(w, s)
+        str_copy(w, r, at, s, 0, len)
+        at += len
+    }
+    ptr(r)
+}
+
+/// `count` copies of a str, one after another. The caller has checked
+/// that the length fits.
+pub fn str_repeat(w: World, mut t: Thread, a: u64, count: u64) -> Val
+    needs { Sys } {
+    let n = str_len(w, a)
+    let total = n * count
+    if total == 0 { return str_empty(w) }
+    if count == 1 { return str_exact(w, mut t, ptr(a)) }
+    let r = str_alloc(w, mut t, total, str_max(w, a))
+    if n == 1 {
+        str_fill(w, r, 0, total, str_char(w, a, 0))
+        return ptr(r)
+    }
+    str_copy(w, r, 0, a, 0, n)
+    // Double what is there until the rest fits in one more copy.
+    let done = n
+    while done < total {
+        let step = if done <= total - done { done } else { total - done }
+        str_copy(w, r, done, r, 0, step)
+        done += step
+    }
+    ptr(r)
+}
+
+/// A str of the code points in `s[from..to]`.
+pub fn str_from_span(w: World, mut t: Thread, s: [u32], from: u64, to: u64)
+    -> Val needs { Sys } {
+    if from >= to { return str_empty(w) }
+    if to - from == 1 { return str_from_char(w, mut t, s[from]) }
+    let max: u32 = 0
+    for i in from..to { max |= s[i] }
+    let a = str_alloc(w, mut t, to - from, max)
+    for i in from..to { str_put(w, a, i - from, s[i]) }
+    ptr(a)
+}
+
+// ---- comparison --------------------------------------------------------
+
+/// The index of the first code point at which two strs of one width
+/// differ, or `n` when their first `n` code points are equal.
+fn str_mismatch(w: World, a: u64, b: u64, n: u64, kind: u64) -> u64 {
+    let per = 8 / kind
+    for i in 0..str_data_words(n, kind) {
+        let x = ld(w, a + STR_DATA + i) ^ ld(w, b + STR_DATA + i)
+        if x != 0 {
+            let at = i * per + x.trailing_zeros() / (kind * 8)
+            return if at < n { at } else { n }
+        }
+    }
+    n
+}
+
+/// Negative, zero or positive, comparing by code point.
+pub fn str_compare(w: World, a: u64, b: u64) -> i64 {
+    if a == b { return 0 }
+    let la = str_len(w, a)
+    let lb = str_len(w, b)
+    let n = if la < lb { la } else { lb }
+    let kind = str_kind(w, a)
+    let i: u64 = 0
+    if kind == str_kind(w, b) {
+        i = str_mismatch(w, a, b, n, kind)
+    } else {
+        while i < n && str_char(w, a, i) == str_char(w, b, i) { i += 1 }
+    }
+    if i < n {
+        return if str_char(w, a, i) < str_char(w, b, i) { -1 } else { 1 }
+    }
+    if la < lb { -1 } else if la > lb { 1 } else { 0 }
+}
+
+/// True when `a[at..]` starts with all of `b`. The caller has checked
+/// that `b` fits.
+pub fn str_match_at(w: World, a: u64, at: u64, b: u64) -> bool {
+    if str_max(w, b) > str_max(w, a) { return false }
+    for i in 0..str_len(w, b) {
+        if str_char(w, a, at + i) != str_char(w, b, i) { return false }
+    }
+    true
+}
+
+// ---- repr --------------------------------------------------------------
+
+fn str_hex_digit(x: u32) -> u32 {
+    let d = x & 15
+    if d < 10 { d + '0' } else { d - 10 + 'a' }
+}
+
+/// Appends `\xhh`, `\uhhhh` or `\Uhhhhhhhh`, by the size of `c`.
+fn str_push_escape(mut out: Vec<u32>, c: u32) {
+    out.push('\\')
+    let digits: u32 = if c < 0x100 { 2 } else if c < 0x1_0000 { 4 } else { 8 }
+    out.push(if digits == 2 { 'x' } else if digits == 4 { 'u' } else { 'U' })
+    let i = digits
+    while i > 0 {
+        i -= 1
+        out.push(str_hex_digit(c >> (i * 4)))
+    }
+}
+
+/// Appends one code point as `repr` writes it inside `quote`.
+fn str_push_repr_char(mut out: Vec<u32>, c: u32, quote: u32) {
+    if c == quote || c == '\\' {
+        out.push('\\')
+        out.push(c)
+    } else if c == '\t' {
+        out.push('\\')
+        out.push('t')
+    } else if c == '\n' {
+        out.push('\\')
+        out.push('n')
+    } else if c == '\r' {
+        out.push('\\')
+        out.push('r')
+    } else if uni_isprintable(c) {
+        out.push(c)
+    } else {
+        str_push_escape(mut out, c)
+    }
+}
+
+/// The quote `repr` chooses: a single quote unless the text has single
+/// quotes and no double ones.
+fn str_repr_quote(w: World, a: u64) -> u32 {
+    let single = false
+    for i in 0..str_len(w, a) {
+        let c = str_char(w, a, i)
+        if c == '"' { return '\'' }
+        if c == '\'' { single = true }
+    }
+    if single { '"' } else { '\'' }
+}
+
+/// The repr of the str at `a`.
+pub fn str_repr(w: World, mut t: Thread, a: u64) -> Val needs { Sys } {
+    let n = str_len(w, a)
+    let quote = str_repr_quote(w, a)
+    let out: Vec<u32> = Vec.with_capacity(n + 2)
+    out.push(quote)
+    for i in 0..n { str_push_repr_char(mut out, str_char(w, a, i), quote) }
+    out.push(quote)
+    str_from_span(w, mut t, out, 0, out.len())
+}
+
+// @slot T_STR.tp_repr
+pub fn str_tp_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    str_repr(w, mut t, v.bits)
+}
+
+/// `ascii(v)`: the repr with every non-ASCII code point escaped.
+pub fn obj_ascii(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let r = obj_repr(w, mut t, v)?
+    if str_is_ascii(w, r.bits) { return r }
+    defer decref(w, mut t, r)
+    let out: Vec<u32> = Vec.with_capacity(str_len(w, r.bits))
+    for i in 0..str_len(w, r.bits) {
+        let c = str_char(w, r.bits, i)
+        if c < 0x80 { out.push(c) } else { str_push_escape(mut out, c) }
+    }
+    str_from_span(w, mut t, out, 0, out.len())
+}
+
+// ---- construction ------------------------------------------------------
+
+/// An instance of a str subclass with the content of the str at `s`.
+fn str_subtype_new(w: World, mut t: Thread, tp: u64, s: u64) -> Val
+    needs { Sys } {
+    let words = str_data_words(str_len(w, s), str_kind(w, s))
+    let a = type_alloc(w, mut t, tp, words)
+    st(w, a + STR_LEN, str_len(w, s))
+    st(w, a + STR_INFO, ld(w, s + STR_INFO) & (STR_KIND_MASK | STR_ASCII))
+    mem_copy(w, a + STR_DATA, s + STR_DATA, words)
+    ptr(a)
+}
+
+/// Checks an `encoding` or `errors` argument: a str with no NUL in it.
+pub fn str_codec_arg(w: World, mut t: Thread, fname: str, which: str,
+    v: Val) needs { Sys } fails { PyErr } {
+    if v.bits == 0 { return }
+    if !is_str(w, v) { fail bad_arg(w, mut t, fname, which, "str", v) }
+    for i in 0..str_len(w, v.bits) {
+        if str_char(w, v.bits, i) == 0 {
+            fail value_error(w, mut t, "embedded null character")
+        }
+    }
+}
+
+/// `str(obj, encoding, errors)` with at least one of the last two given.
+fn str_decode_object(w: World, mut t: Thread, x: Val, encoding: Val,
+    errors: Val) -> Val needs { Sys } fails { PyErr } {
+    if is_str(w, x) {
+        fail type_error(w, mut t, "decoding str is not supported")
+    }
+    if !is_bytes_like(w, x) {
+        fail type_error2(w, mut t, "decoding to str: need a bytes-like ",
+            "object, ${tname(w, x)} found")
+    }
+    let data = std.bytes.Bytes.new()
+    bytes_like_out(w, mut t, x, mut data)?
+    codec_decode(w, mut t, data.view_of(), encoding, errors)?
+}
+
+// @slot T_STR.tp_new
+pub fn str_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_OBJECT, S_ENCODING, S_ERRORS]
+    let got: Vec<Val> = [NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "str", names, 0, 3, 0, mut got)?
+    let x = got[0]
+    let encoding = got[1]
+    let errors = got[2]
+    str_codec_arg(w, mut t, "str", "argument 'encoding'", encoding)?
+    str_codec_arg(w, mut t, "str", "argument 'errors'", errors)?
+    let s = if x.bits == 0 {
+        str_empty(w)
+    } else if encoding.bits == 0 && errors.bits == 0 {
+        obj_str(w, mut t, x)?
+    } else {
+        str_decode_object(w, mut t, x, encoding, errors)?
+    }
+    if tv.bits == T_STR { return s }
+    defer decref(w, mut t, s)
+    str_subtype_new(w, mut t, tv.bits, s.bits)
+}
+
+// ---- slots -------------------------------------------------------------
+
+// @slot T_STR.tp_str
+pub fn str_tp_str(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    str_exact(w, mut t, v)
+}
+
+// @slot T_STR.tp_hash
+pub fn str_tp_hash(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    str_hash(w, v.bits)
+}
+
+// @slot T_STR.tp_richcompare
+pub fn str_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, a) || !is_str(w, b) { return NOTIMPL }
+    if op == CMP_EQ { return bool_val(str_eq(w, a.bits, b.bits)) }
+    if op == CMP_NE { return bool_val(!str_eq(w, a.bits, b.bits)) }
+    let c = str_compare(w, a.bits, b.bits)
+    bool_val(match op {
+        CMP_LT => c < 0,
+        CMP_LE => c <= 0,
+        CMP_GT => c > 0,
+        _ => c >= 0,
+    })
+}
+
+// @slot T_STR.sq_length
+// @slot T_STR.mp_length
+pub fn str_length(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    str_len(w, v.bits).to_i64()
+}
+
+// @slot T_STR.sq_concat
+pub fn str_sq_concat(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, a) {
+        fail type_error(w, mut t, "must be str, not ${tname(w, a)}")
+    }
+    if !is_str(w, b) {
+        fail type_error2(w, mut t, "can only concatenate str ",
+            "(not \"${tname(w, b)}\") to str")
+    }
+    let total = str_len(w, a.bits) + str_len(w, b.bits)
+    str_check_room(w, mut t, total, str_max(w, a.bits) | str_max(w, b.bits))?
+    str_concat(w, mut t, a.bits, b.bits)
+}
+
+// @slot T_STR.sq_repeat
+pub fn str_sq_repeat(w: World, mut t: Thread, v: Val, count: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    if count < 1 { return str_empty(w) }
+    let n = str_len(w, v.bits)
+    if n.to_i64() > std.i64.MAX / count {
+        fail overflow_error(w, mut t, "repeated string is too long")
+    }
+    str_check_room(w, mut t, n * count.to_u64(), str_max(w, v.bits))?
+    str_repeat(w, mut t, v.bits, count.to_u64())
+}
+
+// @slot T_STR.sq_item
+pub fn str_sq_item(w: World, mut t: Thread, v: Val, i: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    if i < 0 || i.to_u64() >= str_len(w, v.bits) {
+        fail index_error(w, mut t, "string index out of range")
+    }
+    str_from_char(w, mut t, str_char(w, v.bits, i.to_u64()))
+}
+
+// @slot T_STR.sq_contains
+pub fn str_sq_contains(w: World, mut t: Thread, v: Val, item: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, item) {
+        fail type_error2(w, mut t, "'in <string>' requires string as left ",
+            "operand, not ${tname(w, item)}")
+    }
+    str_find(w, v.bits, item.bits, 0, str_len(w, v.bits)) >= 0
+}
+
+// @slot T_STR.mp_subscript
+pub fn str_subscript(w: World, mut t: Thread, v: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let n = str_len(w, v.bits).to_i64()
+    if is_int(w, key) || has_index(w, key) {
+        let i = as_ssize(w, mut t, key, T_INDEX_ERROR)?
+        return str_sq_item(w, mut t, v, if i < 0 { i + n } else { i })?
+    }
+    if !is_exact(w, key, T_SLICE) {
+        fail type_error2(w, mut t, "string indices must be integers, not ",
+            "'${tname(w, key)}'")
+    }
+    let (start, _, step, count) = slice_unpack(w, mut t, key, n)?
+    if count <= 0 { return str_empty(w) }
+    if start == 0 && step == 1 && count == n { return str_exact(w, mut t, v) }
+    str_slice_step(w, mut t, v.bits, start, step, count.to_u64())
+}
+
+// ---- iteration ---------------------------------------------------------
+
+// Both iterator types: the index of the next code point, and the str,
+// which the iterator lets go of when it reaches the end.
+pub const STRIT_INDEX: u64 = 3
+pub const STRIT_SEQ: u64 = 4
+pub const STRIT_WORDS: u64 = 5
+
+// @setup
+pub fn str_iter_setup(w: World) {
+    type_spec(w, T_STR_ITER, STRIT_WORDS, PRE_GC, 0)
+    type_spec(w, T_STR_ASCII_ITER, STRIT_WORDS, PRE_GC, 0)
+}
+
+// @slot T_STR.tp_iter
+pub fn str_tp_iter(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tp = if str_is_ascii(w, v.bits) { T_STR_ASCII_ITER } else {
+        T_STR_ITER
+    }
+    let it = type_alloc(w, mut t, tp, 0)
+    stv(w, it + STRIT_SEQ, newref(w, t, v))
+    ptr(it)
+}
+
+// @slot T_STR_ITER.tp_iter
+// @slot T_STR_ASCII_ITER.tp_iter
+pub fn str_iter_self(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, it)
+}
+
+// @slot T_STR_ITER.tp_iternext
+// @slot T_STR_ASCII_ITER.tp_iternext
+pub fn str_iter_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let seq = ld(w, it.bits + STRIT_SEQ)
+    if seq == 0 { return NULL }
+    let i = ld(w, it.bits + STRIT_INDEX)
+    if i < str_len(w, seq) {
+        st(w, it.bits + STRIT_INDEX, i + 1)
+        return str_from_char(w, mut t, str_char(w, seq, i))
+    }
+    clear_slot(w, mut t, it.bits + STRIT_SEQ)
+    NULL
+}
+
+// @meth0 T_STR_ITER.__length_hint__
+// @meth0 T_STR_ASCII_ITER.__length_hint__
+pub fn str_iter_length_hint(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let seq = ld(w, it.bits + STRIT_SEQ)
+    if seq == 0 { return imm(0) }
+    imm((str_len(w, seq) - ld(w, it.bits + STRIT_INDEX)).to_i64())
+}
+
+// @meth1 T_STR_ITER.__setstate__
+// @meth1 T_STR_ASCII_ITER.__setstate__
+pub fn str_iter_setstate(w: World, mut t: Thread, it: Val, state: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_int(w, state) {
+        fail type_error(w, mut t, "an integer is required")
+    }
+    let (index, fits) = int_as_i64(w, state)
+    if !fits {
+        fail overflow_error(w, mut t,
+            "Python int too large to convert to C ssize_t")
+    }
+    let seq = ld(w, it.bits + STRIT_SEQ)
+    if seq != 0 {
+        let n = str_len(w, seq).to_i64()
+        let at = if index < 0 { 0 } else if index > n { n } else { index }
+        st(w, it.bits + STRIT_INDEX, at.to_u64())
+    }
+    NONE
+}
+
+// @slot T_STR_ITER.tp_dealloc
+// @slot T_STR_ASCII_ITER.tp_dealloc
+pub fn str_iter_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    decref(w, mut t, ldv(w, a + STRIT_SEQ))
+    obj_free(w, mut t, a)
+}
+
+// @slot T_STR_ITER.tp_traverse
+// @slot T_STR_ASCII_ITER.tp_traverse
+pub fn str_iter_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + STRIT_SEQ))
+}
+
+// @slot T_STR_ITER.tp_clear
+// @slot T_STR_ASCII_ITER.tp_clear
+pub fn str_iter_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + STRIT_SEQ)
+}
