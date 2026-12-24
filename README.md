@@ -1,11 +1,14 @@
 # bpython
 
-A Python 3.12 interpreter written in safe [Blood](https://blood-lang.org),
-ported from [apython](https://github.com/jgarzik/apython).
+A free-threaded Python 3.12 interpreter written in pure safe
+[Blood](https://blood-lang.org), ported from
+[apython](https://github.com/jgarzik/apython).
 
-bpython is at an early stage: the object heap, allocator, reference
-counting, and `str` core exist. It does not run Python programs yet. See
-[doc/roadmap.md](doc/roadmap.md) for what is planned and in what order.
+bpython compiles and executes `.py` source files and CPython 3.12 `.pyc`
+bytecode directly, runs CPython's unmodified `stdlib/` modules across
+multiple OS threads with no GIL, and passes 806 / 1401 differential tests
+against CPython 3.12. See [doc/roadmap.md](doc/roadmap.md) for remaining
+milestones and documented safe-Blood limits.
 
 ## Goals
 
@@ -27,10 +30,10 @@ counting, and `str` core exist. It does not run Python programs yet. See
 Install the Blood toolchain (see the Blood README), then:
 
 ```sh
-blood build -o bpython              # build ./bpython
-python3.12 tools/vendor_stdlib.py --compile   # once: compile stdlib/
-python3.12 -m py_compile script.py  # bpython runs CPython 3.12 bytecode
-./bpython script.py                 # finds __pycache__/script.cpython-312.pyc
+blood build --release -o bpython    # build ./bpython
+./bpython script.py                 # compile and run .py directly
+./bpython -c "import re; print(re.findall(r'\w+', 'hello bpython'))"
+./bpython -m unittest ...           # run stdlib modules with -m
 ```
 
 Regenerate the tables under `src/gen/` after adding a native function, a

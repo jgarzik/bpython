@@ -161,3 +161,78 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   single-threaded VM speed and delivering `2.27x` faster 4-thread
   execution than GIL-bound CPython 3.12. `_sre` is the clear #1 target for
   Milestone 3.
+
+## Milestone 3 stdlib expansion, buffer protocol, and VM/core gaps
+
+- **Hypothesis:** landing the PEP 3118/688 buffer protocol + full N-D
+  `memoryview`, iterative `_sre` regex VM + `_tokenize`, `_struct`,
+  `array`, `_imp`/`marshal`/`_warnings`, `_contextvars`/`cmath`/`_stat`,
+  `_signal` (bridged to `std.sys.SignalWatcher`), `atexit`, and core VM
+  gaps (`code.co_lines`/`co_positions`/`replace`, `bytes`/`bytearray` `%`,
+  `async_generator`, `sys` hooks and `settrace`/`setprofile` gated by
+  `t.tracing != 0`) unblocks the entire Milestone 1 stdlib probe, enables
+  `./bpython -m unittest` on CPython's `Lib/test/`, and adds zero
+  single-threaded compute regression.
+- **Method:** run `nice blood test` and `nice python3 tools/difftest.py`
+  after every bisectable commit on `updates`, smoke-run CPython 3.12's
+  `Lib/test/` via `./bpython -m unittest`, and measure release performance
+  (`blood build --release`, without `nice`) against `/usr/bin/python3.12`.
+- **Conformance progression (0 regressions throughout):**
+  - Milestone 2 baseline (`75c67a6`): 450 unit, 657 / 1401 difftest
+  - `+ buffer protocol & memoryview` (`e72b628`): 450 unit, 678 / 1401
+  - `+ _sre regex VM & _tokenize` (`796895b`): 450 unit, 712 / 1401
+  - `+ _struct` (`fb54aa8`): 450 unit, 714 / 1401
+  - `+ array & buffer/memoryview parity` (`236f8ea`): 450 unit, 727 / 1401
+  - `+ _imp, marshal, _warnings` (`45d9de8`): 450 unit, 743 / 1401
+  - `+ _contextvars, cmath, _stat` (`a57f938`): 450 unit, 746 / 1401
+  - `+ _signal with SignalWatcher bridge` (`841be46`): 450 unit,
+    747 / 1401
+  - `+ code methods, bytes %, async_generator` (`ceda7fc`): 450 unit,
+    768 / 1401
+  - `+ sys hooks, settrace/setprofile, atexit, review fixes` (`a0ca16f`):
+    450 unit, 805 / 1401
+  - `+ posix.terminal_size, slice overflow & warnings lock` (`897afc7`):
+    450 unit, 806 / 1401 (57.5% of eligible; +149 over Milestone 2)
+- **Stdlib import probe:** 32 / 33 Milestone 1 probe modules cold-import
+  cleanly (33 / 33 when `os` is loaded, matching CPython's `genericpath`
+  circular import), unlocking all 7 previously blocked modules (`warnings`,
+  `re`, `typing`, `string`, `json`, `pathlib`, `dataclasses`). On an
+  extended 43-module Milestone 3 probe, 41 / 43 cold-import cleanly
+  (including `threading`, `queue`, `concurrent.futures`, `logging`,
+  `decimal`, `unittest`, `inspect`, `importlib`, `pickle`, `tokenize`,
+  `traceback`, `ast`, `dis`, `bdb`, `shutil`, `signal`, `struct`, `array`,
+  `contextvars`, `cmath`); only `statistics` and `tempfile` fail on
+  missing `_random`.
+- **CPython 3.12 `Lib/test/` unittest smoke-run (`./bpython -m unittest`):**
+  - `test.test_re.ReTests` + `test.test_array.ArrayReconstructorTest`:
+    134 passed, 0 failures, 4 skipped, 3 errors (missing `unicodedata`/
+    `locale`) in 0.27 s.
+  - `test.test_array` (`ArrayReconstructorTest`, `ByteTest`, `IntTest`,
+    `FloatTest`, `DoubleTest`): 226 passed, 12 skipped, 7 failures,
+    1 error in 0.11 s (after catching and fixing an `i64` slice-step
+    overflow in `array_mod.blood` and `memoryview.blood`).
+  - `test.test_struct` import is blocked on `_posixsubprocess` via
+    `test.support.script_helper`.
+- **Release A/B performance vs CPython 3.12 (`>1.0x` = bpython faster):**
+  - `startup_py` (direct `.py`): 2.84 ms vs 8.07 ms (`2.84x`)
+  - `compile_100fn` (compile + run 100 funcs from `.py`): 2.69 ms vs
+    9.45 ms (`3.51x`)
+  - `mt_4threads` (4 pure-Python OS threads): 21.04 ms vs 48.29 ms
+    (`2.30x`)
+  - `startup_pyc`: 1.95 ms vs 8.20 ms (`4.20x`)
+  - `fib_rec`: 115.24 ms vs 33.07 ms (`0.29x`)
+  - `int_loop`: 87.34 ms vs 58.83 ms (`0.67x`)
+  - `dict_list`: 9.76 ms vs 14.23 ms (`1.46x`)
+  - `str_fmt`: 11.50 ms vs 12.40 ms (`1.08x`)
+  - `oop_dispatch`: 28.00 ms vs 15.17 ms (`0.54x`)
+  - `gen_itertools`: 10.00 ms vs 11.30 ms (`1.13x`)
+  - `float_math`: 30.51 ms vs 17.63 ms (`0.58x`)
+  - Geometric mean (7 single-threaded compute workloads): `0.73x`
+- **Conclusion:** Milestone 3 adds +149 differential tests (657 -> 806)
+  with 0 regressions, brings cold stdlib import coverage to 32/33 core
+  and 41/43 extended modules, runs 360 unmodified CPython `Lib/test/`
+  cases via `./bpython -m unittest`, and maintains `0.73x` single-threaded
+  compute geomean (`2.30x` on 4-thread compute, `2.84x`-`4.20x` startup)
+  with zero overhead from `t.tracing == 0` and `eval_breaker`. `_random`,
+  `_json`, `binascii`, `zlib`, and `_hashlib` are the highest-leverage
+  targets for Milestone 4.
