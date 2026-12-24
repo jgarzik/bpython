@@ -33,6 +33,10 @@ only what bpython code trips over.
 - A `for k in a..b` variable is `u64`; convert with `k.to_i64()` where
   a signed value is needed.
 - `let (a, _) = f()` discards a tuple field.
+- `.to_u64()` on a negative `i64` traps unless the function is
+  `@overflow(wrap)`.
+- A `Vec` field of a read (non-`mut`) struct parameter cannot be bound
+  to a local; index `s.field[i]` directly.
 - `match` works on integer `const`s. An enum payload cannot be mutated in
   place.
 
@@ -60,7 +64,8 @@ only what bpython code trips over.
   `try` block is an expression; bind it with `let` before using it.
 - `defer call(...)` runs at scope exit, including when a failure
   propagates, and once per iteration inside a loop body.
-- `errdefer call(...)` runs only when a failure propagates.
+- `errdefer call(...)` runs only when a failure propagates. `defer` and
+  `errdefer` take one call whose arguments contain no nested call.
 - Inside a `catch` arm the Python exception is still pending. Call
   `err_clear` before raising a replacement, or `fail PyErr {}` to
   propagate it.

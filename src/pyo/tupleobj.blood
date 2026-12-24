@@ -1,0 +1,348 @@
+/// The tuple type's behavior: construction from iterables, hashing,
+/// comparison, indexing and iteration. Storage is in tuple.blood.
+namespace bpython
+
+// @setup
+pub fn tupleobj_setup(w: World) {
+    type_spec(w, T_TUPLE_ITER, ITER_WORDS, PRE_GC, 0)
+}
+
+// @slot T_TUPLE.tp_traverse
+pub fn tuple_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    for i in 0..tuple_len(w, a) { out.push(ld(w, a + TUPLE_ITEMS + i)) }
+}
+
+// ---- construction ------------------------------------------------------
+
+/// A tuple that takes over the references in `items`.
+pub fn tuple_from_owned(w: World, mut t: Thread, items: [Val]) -> Val
+    needs { Sys } {
+    let r = tuple_alloc(w, mut t, items.len())
+    for i in 0..items.len() { tuple_put(w, r, i, items[i]) }
+    ptr(r)
+}
+
+/// A tuple of the items of any iterable; a tuple is returned as is.
+pub fn seq_to_tuple(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if is_exact(w, v, T_TUPLE) { return newref(w, t, v) }
+    if is_exact(w, v, T_LIST) { return list_to_tuple(w, mut t, v.bits) }
+    let it = obj_iter(w, mut t, v)?
+    defer decref(w, mut t, it)
+    let hint = length_hint(w, mut t, v, 10)?
+    let room = if hint > 4096 { 4096 } else { hint.to_u64() }
+    let items: Vec<Val> = Vec.with_capacity(room)
+    let ok = try {
+        seq_collect(w, mut t, it, mut items)?
+        true
+    } catch {
+        PyErr { .. } => false
+    }
+    if !ok {
+        seq_release(w, mut t, items)
+        fail PyErr {}
+    }
+    tuple_from_owned(w, mut t, items)
+}
+
+/// An instance of the tuple subclass `tp` with the items of a tuple.
+fn tuple_subtype_copy(w: World, mut t: Thread, tp: u64, src: u64) -> Val
+    needs { Sys } {
+    let n = tuple_len(w, src)
+    let a = type_alloc(w, mut t, tp, n)
+    st(w, a + OB_SIZE, n)
+    for i in 0..n { tuple_put(w, a, i, newref(w, t, tuple_get(w, src, i))) }
+    ptr(a)
+}
+
+// @slot T_TUPLE.tp_new
+pub fn tuple_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let tp = tv.bits
+    if tp == T_TUPLE || ld(w, tp + TP_INIT) == ld(w, T_TUPLE + TP_INIT) {
+        no_kwargs(w, mut t, args, "tuple")?
+    }
+    seq_positional(w, mut t, args, "tuple", 0, 1)?
+    let items = if args.n == 0 {
+        tuple_empty(w)
+    } else {
+        seq_to_tuple(w, mut t, arg(w, args, 0))?
+    }
+    if tp == T_TUPLE { return items }
+    defer decref(w, mut t, items)
+    tuple_subtype_copy(w, mut t, tp, items.bits)
+}
+
+// ---- repr, hash, comparison --------------------------------------------
+
+// @slot T_TUPLE.tp_repr
+pub fn tuple_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = v.bits
+    let n = tuple_len(w, a)
+    if n == 0 { return str_new(w, mut t, "()") }
+    // An object stored in a tuple may hold the tuple in turn.
+    if !repr_enter(mut t, a) { return str_new(w, mut t, "(...)") }
+    defer repr_leave(mut t, a)
+    let out: Vec<u32> = []
+    seq_push_text(mut out, "(")
+    for i in 0..n {
+        if i > 0 { seq_push_text(mut out, ", ") }
+        seq_push_repr(w, mut t, tuple_get(w, a, i), mut out)?
+    }
+    seq_push_text(mut out, if n == 1 { ",)" } else { ")" })
+    str_from_chars(w, mut t, out)
+}
+
+pub const XXPRIME_1: u64 = 11400714785074694791
+pub const XXPRIME_2: u64 = 14029467366897019727
+pub const XXPRIME_5: u64 = 2870177450012600261
+
+/// Mixes one item hash into the xxHash-style accumulator CPython uses for
+/// tuples and slices.
+@inline
+@overflow(wrap)
+pub fn tuple_hash_lane(acc: u64, lane: u64) -> u64 {
+    let x = acc + lane * XXPRIME_2
+    ((x << 31) | (x >> 33)) * XXPRIME_1
+}
+
+// @slot T_TUPLE.tp_hash
+@overflow(wrap)
+pub fn tuple_hash(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let a = v.bits
+    let n = tuple_len(w, a)
+    let acc = XXPRIME_5
+    for i in 0..n {
+        let lane = obj_hash(w, mut t, tuple_get(w, a, i))?
+        acc = tuple_hash_lane(acc, lane.to_u64())
+    }
+    // The length is mangled to keep the historical value of hash(()).
+    acc += n ^ (XXPRIME_5 ^ 3527539)
+    if acc == std.u64.MAX { return 1546275796 }
+    acc.to_i64()
+}
+
+// @slot T_TUPLE.tp_richcompare
+pub fn tuple_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if !has_flag(w, a, TPF_TUPLE) || !has_flag(w, b, TPF_TUPLE) {
+        return NOTIMPL
+    }
+    let na = tuple_len(w, a.bits)
+    let nb = tuple_len(w, b.bits)
+    let i: u64 = 0
+    while i < na && i < nb {
+        let x = tuple_get(w, a.bits, i)
+        let y = tuple_get(w, b.bits, i)
+        if !obj_eq(w, mut t, x, y)? { break }
+        i += 1
+    }
+    if i >= na || i >= nb { return seq_cmp_sizes(na, nb, op) }
+    if op == CMP_EQ { return FALSE }
+    if op == CMP_NE { return TRUE }
+    obj_richcmp(w, mut t, tuple_get(w, a.bits, i), tuple_get(w, b.bits, i),
+        op)?
+}
+
+// ---- sequence slots ----------------------------------------------------
+
+// @slot T_TUPLE.sq_length
+// @slot T_TUPLE.mp_length
+pub fn tuple_length(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    tuple_len(w, v.bits).to_i64()
+}
+
+// @slot T_TUPLE.sq_concat
+pub fn tuple_concat(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let na = tuple_len(w, a.bits)
+    if na == 0 && is_exact(w, b, T_TUPLE) { return newref(w, t, b) }
+    if !has_flag(w, b, TPF_TUPLE) {
+        fail type_error2(w, mut t, "can only concatenate tuple ",
+            "(not \"${tname(w, b)}\") to tuple")
+    }
+    let nb = tuple_len(w, b.bits)
+    if nb == 0 && is_exact(w, a, T_TUPLE) { return newref(w, t, a) }
+    let r = tuple_alloc(w, mut t, na + nb)
+    for i in 0..na {
+        tuple_put(w, r, i, newref(w, t, tuple_get(w, a.bits, i)))
+    }
+    for i in 0..nb {
+        tuple_put(w, r, na + i, newref(w, t, tuple_get(w, b.bits, i)))
+    }
+    ptr(r)
+}
+
+// @slot T_TUPLE.sq_repeat
+pub fn tuple_repeat(w: World, mut t: Thread, a: Val, n: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let len = tuple_len(w, a.bits)
+    if (len == 0 || n == 1) && is_exact(w, a, T_TUPLE) {
+        return newref(w, t, a)
+    }
+    if len == 0 || n <= 0 { return tuple_empty(w) }
+    let total = seq_repeat_len(w, mut t, len, n.to_u64())?
+    let r = tuple_alloc(w, mut t, total)
+    for i in 0..total {
+        tuple_put(w, r, i, newref(w, t, tuple_get(w, a.bits, i % len)))
+    }
+    ptr(r)
+}
+
+// @slot T_TUPLE.sq_item
+pub fn tuple_item(w: World, mut t: Thread, a: Val, i: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    if i < 0 || i.to_u64() >= tuple_len(w, a.bits) {
+        fail index_error(w, mut t, "tuple index out of range")
+    }
+    newref(w, t, tuple_get(w, a.bits, i.to_u64()))
+}
+
+// @slot T_TUPLE.sq_contains
+pub fn tuple_contains(w: World, mut t: Thread, a: Val, x: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    for i in 0..tuple_len(w, a.bits) {
+        if obj_eq(w, mut t, tuple_get(w, a.bits, i), x)? { return true }
+    }
+    false
+}
+
+/// The items a slice selects, as an exact tuple.
+fn tuple_slice(w: World, mut t: Thread, a: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let (start, stop, step) = slice_unpack_raw(w, mut t, key)?
+    let len = tuple_len(w, a.bits)
+    let (from, _, n) = slice_adjust(len.to_i64(), start, stop, step)
+    if n <= 0 { return tuple_empty(w) }
+    let count = n.to_u64()
+    if from == 0 && step == 1 && count == len && is_exact(w, a, T_TUPLE) {
+        return newref(w, t, a)
+    }
+    let r = tuple_alloc(w, mut t, count)
+    for i in 0..count {
+        let at = (from + i.to_i64() * step).to_u64()
+        tuple_put(w, r, i, newref(w, t, tuple_get(w, a.bits, at)))
+    }
+    ptr(r)
+}
+
+// @slot T_TUPLE.mp_subscript
+pub fn tuple_subscript(w: World, mut t: Thread, a: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if seq_is_index(w, key) {
+        let i = as_ssize(w, mut t, key, T_INDEX_ERROR)?
+        if i < 0 { i += tuple_len(w, a.bits).to_i64() }
+        return tuple_item(w, mut t, a, i)?
+    }
+    if is_slice(w, key) { return tuple_slice(w, mut t, a, key)? }
+    fail type_error2(w, mut t, "tuple indices must be integers or slices, ",
+        "not ${tname(w, key)}")
+}
+
+// ---- methods -----------------------------------------------------------
+
+// @meth T_TUPLE.index
+pub fn tuple_index(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "tuple.index")?
+    seq_positional(w, mut t, args, "index", 1, 3)?
+    let value = arg(w, args, 0)
+    let start: i64 = 0
+    let stop: i64 = std.i64.MAX
+    if args.n > 1 { start = seq_arg_slice_index(w, mut t, arg(w, args, 1))? }
+    if args.n > 2 { stop = seq_arg_slice_index(w, mut t, arg(w, args, 2))? }
+    let n = tuple_len(w, slf.bits).to_i64()
+    if start < 0 {
+        start += n
+        if start < 0 { start = 0 }
+    }
+    if stop < 0 {
+        stop += n
+    } else if stop > n {
+        stop = n
+    }
+    let i = start
+    while i < stop {
+        let x = tuple_get(w, slf.bits, i.to_u64())
+        if obj_eq(w, mut t, x, value)? { return int_from_i64(w, mut t, i) }
+        i += 1
+    }
+    fail value_error(w, mut t, "tuple.index(x): x not in tuple")
+}
+
+// @meth1 T_TUPLE.count
+pub fn tuple_count(w: World, mut t: Thread, slf: Val, value: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let n: i64 = 0
+    for i in 0..tuple_len(w, slf.bits) {
+        if obj_eq(w, mut t, tuple_get(w, slf.bits, i), value)? { n += 1 }
+    }
+    int_from_i64(w, mut t, n)
+}
+
+// @meth0 T_TUPLE.__getnewargs__
+pub fn tuple_getnewargs(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let items = if is_exact(w, slf, T_TUPLE) {
+        newref(w, t, slf)
+    } else {
+        tuple_from_words(w, mut t, slf.bits + TUPLE_ITEMS,
+            tuple_len(w, slf.bits))
+    }
+    let r = tuple_alloc(w, mut t, 1)
+    tuple_put(w, r, 0, items)
+    ptr(r)
+}
+
+// @meth1 T_TUPLE.__class_getitem__ class
+pub fn tuple_class_getitem(w: World, mut t: Thread, cls: Val, key: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    type_subscript(w, mut t, cls, key)?
+}
+
+// ---- the tuple iterator ------------------------------------------------
+
+// @slot T_TUPLE.tp_iter
+pub fn tuple_iter(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    seqiter_alloc(w, mut t, T_TUPLE_ITER, v, 0)
+}
+
+// @slot T_TUPLE_ITER.tp_iternext
+pub fn tupleiter_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = it.bits
+    let seq = ld(w, a + ITER_SEQ)
+    if seq == 0 { return NULL }
+    let i = ld(w, a + ITER_INDEX)
+    if i < tuple_len(w, seq) {
+        st(w, a + ITER_INDEX, i + 1)
+        return newref(w, t, tuple_get(w, seq, i))
+    }
+    clear_slot(w, mut t, a + ITER_SEQ)
+    NULL
+}
+
+// @meth0 T_TUPLE_ITER.__length_hint__
+pub fn tupleiter_length_hint(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let seq = ld(w, it.bits + ITER_SEQ)
+    if seq == 0 { return imm(0) }
+    int_from_u64(w, mut t, tuple_len(w, seq) - ld(w, it.bits + ITER_INDEX))
+}
+
+// @meth1 T_TUPLE_ITER.__setstate__
+pub fn tupleiter_setstate(w: World, mut t: Thread, it: Val, state: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let index = seq_int_ssize(w, mut t, state)?
+    let seq = ld(w, it.bits + ITER_SEQ)
+    if seq == 0 { return NONE }
+    let n = tuple_len(w, seq).to_i64()
+    if index < 0 { index = 0 }
+    if index > n { index = n }
+    sti(w, it.bits + ITER_INDEX, index)
+    NONE
+}

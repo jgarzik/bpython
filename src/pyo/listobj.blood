@@ -1,0 +1,763 @@
+/// The list type's behavior: construction, comparison, indexing, slicing,
+/// the methods and the two iterators. Storage is in listcore.blood and
+/// sorting in listsort.blood.
+namespace bpython
+
+// @setup
+pub fn listobj_setup(w: World) {
+    type_spec(w, T_LIST_ITER, ITER_WORDS, PRE_GC, 0)
+    type_spec(w, T_LIST_REVITER, ITER_WORDS, PRE_GC, 0)
+    // The marker itself, not a native that calls it: only the marker
+    // makes `list.__hash__` None.
+    st(w, T_LIST + TP_HASH, N_HASH_NOT_IMPLEMENTED)
+}
+
+// ---- storage -----------------------------------------------------------
+
+/// Empties a list that holds anything. A list that holds nothing is left
+/// untouched: `sort` empties its list for the time it runs and takes any
+/// change of the storage for a mutation.
+fn list_empty(w: World, mut t: Thread, l: u64) needs { Sys } {
+    if list_len(w, l) == 0 && ld(w, l + LIST_CAP) == 0 { return }
+    list_clear(w, mut t, l)
+}
+
+/// Makes room for `n` items in all. A list with no storage gets exactly
+/// `n`, as CPython preallocates for `list(iterable)`.
+fn list_grow_to(w: World, mut t: Thread, l: u64, n: u64) needs { Sys } {
+    if n != 0 && ld(w, l + LIST_BUF) == 0 {
+        st(w, l + LIST_BUF, alloc_words(w, mut t, PRE_PLAIN, n))
+        st(w, l + LIST_CAP, n)
+        return
+    }
+    list_reserve(w, mut t, l, n)
+}
+
+/// Gives back room a list no longer uses, once less than half is in use.
+fn list_shrink(w: World, mut t: Thread, l: u64) needs { Sys } {
+    let n = list_len(w, l)
+    let cap = ld(w, l + LIST_CAP)
+    if cap == 0 || n >= cap >> 1 { return }
+    let old = ld(w, l + LIST_BUF)
+    let want = if n == 0 { 0 } else { (n + (n >> 3) + 6) & ~3u64 }
+    if want >= cap { return }
+    let buf: u64 = 0
+    if want != 0 {
+        buf = alloc_words(w, mut t, PRE_PLAIN, want)
+        mem_copy(w, buf, old, n)
+    }
+    st(w, l + LIST_BUF, buf)
+    st(w, l + LIST_CAP, want)
+    free_words(w, mut t, old)
+}
+
+/// An index into a list of `n` items, from one that may count from the
+/// end; any index is clipped into `0..=n`.
+fn list_clip(i: i64, n: u64) -> u64 {
+    let len = n.to_i64()
+    let j = if i < 0 { i + len } else { i }
+    if j < 0 { return 0 }
+    if j > len { return n }
+    j.to_u64()
+}
+
+/// A new list of `n` items starting at `from`, `step` apart.
+fn list_take(w: World, mut t: Thread, l: u64, from: i64, step: i64, n: u64)
+    -> Val needs { Sys } {
+    let r = list_with_capacity(w, mut t, n)
+    let src = list_buf(w, l)
+    let dst = list_buf(w, r.bits)
+    for i in 0..n {
+        let at = (from + i.to_i64() * step).to_u64()
+        stv(w, dst + i, newref(w, t, ldv(w, src + at)))
+    }
+    st(w, r.bits + LIST_LEN, n)
+    r
+}
+
+/// Replaces items `lo..hi` with the owned references in `items`. The
+/// bounds are clipped to the list as it is now. The old items are
+/// released last, when the list is whole again.
+fn list_splice(w: World, mut t: Thread, l: u64, lo: u64, hi: u64,
+    items: [Val]) needs { Sys } {
+    let n = list_len(w, l)
+    let from = if lo > n { n } else { lo }
+    let to = if hi < from { from } else if hi > n { n } else { hi }
+    let k = items.len()
+    if k == 0 && from == 0 && to == n {
+        list_empty(w, mut t, l)
+        return
+    }
+    let old: Vec<Val> = []
+    for i in from..to { old.push(list_get(w, l, i)) }
+    let total = n - (to - from) + k
+    if total > n { list_reserve(w, mut t, l, total) }
+    let buf = list_buf(w, l)
+    mem_move(w, buf + from + k, buf + to, n - to)
+    for i in 0..k { stv(w, buf + from + i, items[i]) }
+    st(w, l + LIST_LEN, total)
+    list_shrink(w, mut t, l)
+    seq_release(w, mut t, old)
+}
+
+/// New references to the items of an iterable, read before the list
+/// changes so that the iterable may be the list itself. A value that
+/// cannot be iterated fails with a TypeError saying `msg`.
+fn list_incoming(w: World, mut t: Thread, v: Val, msg: str) -> Vec<Val>
+    needs { Sys } fails { PyErr } {
+    let s = seq_fast(w, mut t, v, msg)?
+    let (base, n) = seq_fast_items(w, s)
+    let out: Vec<Val> = Vec.with_capacity(n)
+    for i in 0..n { out.push(newref(w, t, ldv(w, base + i))) }
+    decref(w, mut t, s)
+    out
+}
+
+// ---- construction ------------------------------------------------------
+
+// @slot T_LIST.tp_new
+pub fn list_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    ptr(type_alloc(w, mut t, tv.bits, 0))
+}
+
+// @slot T_LIST.tp_init
+pub fn list_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    let tp = type_of(w, slf)
+    if tp == T_LIST || ld(w, tp + TP_NEW) == ld(w, T_LIST + TP_NEW) {
+        no_kwargs(w, mut t, args, "list")?
+    }
+    seq_positional(w, mut t, args, "list", 0, 1)?
+    list_empty(w, mut t, slf.bits)
+    if args.n == 1 { list_extend(w, mut t, slf.bits, arg(w, args, 0))? }
+}
+
+/// Appends the items of an exact list or tuple, which may be `l` itself.
+fn list_extend_fast(w: World, mut t: Thread, l: u64, src: Val)
+    needs { Sys } fails { PyErr } {
+    let (_, n) = seq_fast_items(w, src)
+    if n == 0 { return }
+    let m = list_len(w, l)
+    seq_need_words(w, mut t, m + n)?
+    list_grow_to(w, mut t, l, m + n)
+    // Growing moved the items when the source is the list itself.
+    let (from, _) = seq_fast_items(w, src)
+    let buf = list_buf(w, l)
+    for i in 0..n { stv(w, buf + m + i, newref(w, t, ldv(w, from + i))) }
+    st(w, l + LIST_LEN, m + n)
+}
+
+/// Makes room for the items an iterator is expected to give. The hint is
+/// a guess: one too large to satisfy is ignored.
+fn list_extend_room(w: World, mut t: Thread, l: u64, hint: i64)
+    needs { Sys } {
+    if hint <= 0 { return }
+    let want = list_len(w, l) + hint.to_u64()
+    if want >= heap_room(w) >> 1 { return }
+    list_grow_to(w, mut t, l, want)
+}
+
+/// Appends every item of an iterable to a list.
+pub fn list_extend(w: World, mut t: Thread, l: u64, iterable: Val)
+    needs { Sys } fails { PyErr } {
+    if iterable.bits == l || is_exact(w, iterable, T_LIST)
+        || is_exact(w, iterable, T_TUPLE) {
+        list_extend_fast(w, mut t, l, iterable)?
+        return
+    }
+    let it = obj_iter(w, mut t, iterable)?
+    defer decref(w, mut t, it)
+    let hint = length_hint(w, mut t, iterable, 8)?
+    list_extend_room(w, mut t, l, hint)
+    loop {
+        let x = iter_next(w, mut t, it)?
+        if x.bits == 0 { break }
+        list_push(w, mut t, l, x)
+    }
+    list_shrink(w, mut t, l)
+}
+
+/// A new list of the items of any iterable.
+pub fn seq_to_list(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let l = list_new(w, mut t)
+    errdefer decref(w, mut t, l)
+    list_extend(w, mut t, l.bits, v)?
+    l
+}
+
+/// A tuple of a list's current items.
+pub fn list_to_tuple(w: World, mut t: Thread, l: u64) -> Val needs { Sys } {
+    tuple_from_words(w, mut t, list_buf(w, l), list_len(w, l))
+}
+
+// ---- repr and comparison -----------------------------------------------
+
+// @slot T_LIST.tp_repr
+pub fn list_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let l = v.bits
+    if list_len(w, l) == 0 { return str_new(w, mut t, "[]") }
+    if !repr_enter(mut t, l) { return str_new(w, mut t, "[...]") }
+    defer repr_leave(mut t, l)
+    let out: Vec<u32> = []
+    seq_push_text(mut out, "[")
+    let i: u64 = 0
+    // An item's repr may change the list: the length is read every turn.
+    while i < list_len(w, l) {
+        if i > 0 { seq_push_text(mut out, ", ") }
+        let x = newref(w, t, list_get(w, l, i))
+        defer decref(w, mut t, x)
+        seq_push_repr(w, mut t, x, mut out)?
+        i += 1
+    }
+    seq_push_text(mut out, "]")
+    str_from_chars(w, mut t, out)
+}
+
+/// Whether item `i` of both lists is equal; the items are held while
+/// their `__eq__` runs.
+fn list_items_eq(w: World, mut t: Thread, a: u64, b: u64, i: u64) -> bool
+    needs { Sys } fails { PyErr } {
+    let x = list_get(w, a, i)
+    let y = list_get(w, b, i)
+    if x.bits == y.bits { return true }
+    incref(w, t, x)
+    defer decref(w, mut t, x)
+    incref(w, t, y)
+    defer decref(w, mut t, y)
+    obj_eq(w, mut t, x, y)?
+}
+
+// @slot T_LIST.tp_richcompare
+pub fn list_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if !has_flag(w, a, TPF_LIST) || !has_flag(w, b, TPF_LIST) {
+        return NOTIMPL
+    }
+    let la = a.bits
+    let lb = b.bits
+    if list_len(w, la) != list_len(w, lb) {
+        if op == CMP_EQ { return FALSE }
+        if op == CMP_NE { return TRUE }
+    }
+    let i: u64 = 0
+    while i < list_len(w, la) && i < list_len(w, lb) {
+        if !list_items_eq(w, mut t, la, lb, i)? { break }
+        i += 1
+    }
+    let na = list_len(w, la)
+    let nb = list_len(w, lb)
+    if i >= na || i >= nb { return seq_cmp_sizes(na, nb, op) }
+    if op == CMP_EQ { return FALSE }
+    if op == CMP_NE { return TRUE }
+    let x = newref(w, t, list_get(w, la, i))
+    defer decref(w, mut t, x)
+    let y = newref(w, t, list_get(w, lb, i))
+    defer decref(w, mut t, y)
+    obj_richcmp(w, mut t, x, y, op)?
+}
+
+// ---- sequence slots ----------------------------------------------------
+
+// @slot T_LIST.sq_length
+// @slot T_LIST.mp_length
+pub fn list_length(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    list_len(w, v.bits).to_i64()
+}
+
+// @slot T_LIST.sq_concat
+pub fn list_concat(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !has_flag(w, b, TPF_LIST) {
+        fail type_error2(w, mut t, "can only concatenate list ",
+            "(not \"${tname(w, b)}\") to list")
+    }
+    let na = list_len(w, a.bits)
+    let nb = list_len(w, b.bits)
+    seq_need_words(w, mut t, na + nb)?
+    let r = list_with_capacity(w, mut t, na + nb)
+    let dst = list_buf(w, r.bits)
+    let pa = list_buf(w, a.bits)
+    for i in 0..na { stv(w, dst + i, newref(w, t, ldv(w, pa + i))) }
+    let pb = list_buf(w, b.bits)
+    for i in 0..nb { stv(w, dst + na + i, newref(w, t, ldv(w, pb + i))) }
+    st(w, r.bits + LIST_LEN, na + nb)
+    r
+}
+
+// @slot T_LIST.sq_repeat
+pub fn list_repeat(w: World, mut t: Thread, a: Val, n: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let len = list_len(w, a.bits)
+    if len == 0 || n <= 0 { return list_new(w, mut t) }
+    let total = seq_repeat_len(w, mut t, len, n.to_u64())?
+    let r = list_with_capacity(w, mut t, total)
+    let src = list_buf(w, a.bits)
+    let dst = list_buf(w, r.bits)
+    for i in 0..total {
+        stv(w, dst + i, newref(w, t, ldv(w, src + i % len)))
+    }
+    st(w, r.bits + LIST_LEN, total)
+    r
+}
+
+// @slot T_LIST.sq_inplace_concat
+pub fn list_inplace_concat(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    list_extend(w, mut t, a.bits, b)?
+    newref(w, t, a)
+}
+
+// @slot T_LIST.sq_inplace_repeat
+pub fn list_inplace_repeat(w: World, mut t: Thread, a: Val, n: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let l = a.bits
+    let len = list_len(w, l)
+    if len == 0 || n == 1 { return newref(w, t, a) }
+    if n < 1 {
+        list_empty(w, mut t, l)
+        return newref(w, t, a)
+    }
+    let total = seq_repeat_len(w, mut t, len, n.to_u64())?
+    list_reserve(w, mut t, l, total)
+    let buf = list_buf(w, l)
+    for i in len..total {
+        stv(w, buf + i, newref(w, t, ldv(w, buf + i % len)))
+    }
+    st(w, l + LIST_LEN, total)
+    newref(w, t, a)
+}
+
+// @slot T_LIST.sq_item
+pub fn list_item(w: World, mut t: Thread, a: Val, i: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    if i < 0 || i.to_u64() >= list_len(w, a.bits) {
+        fail index_error(w, mut t, "list index out of range")
+    }
+    newref(w, t, list_get(w, a.bits, i.to_u64()))
+}
+
+// @slot T_LIST.sq_ass_item
+pub fn list_ass_item(w: World, mut t: Thread, a: Val, i: i64, v: Val)
+    needs { Sys } fails { PyErr } {
+    let l = a.bits
+    if i < 0 || i.to_u64() >= list_len(w, l) {
+        fail index_error(w, mut t, "list assignment index out of range")
+    }
+    let at = i.to_u64()
+    if v.bits == 0 {
+        list_splice(w, mut t, l, at, at + 1, [])
+        return
+    }
+    set_slot(w, mut t, list_buf(w, l) + at, newref(w, t, v))
+}
+
+// @slot T_LIST.sq_contains
+pub fn list_contains(w: World, mut t: Thread, a: Val, x: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    list_find(w, mut t, a.bits, x, 0, std.i64.MAX)? >= 0
+}
+
+/// The first index in `from..to` whose item equals `x`, or -1. The list
+/// may change while items are compared.
+fn list_find(w: World, mut t: Thread, l: u64, x: Val, from: i64, to: i64)
+    -> i64 needs { Sys } fails { PyErr } {
+    let i = from
+    while i < to && i.to_u64() < list_len(w, l) {
+        let item = newref(w, t, list_get(w, l, i.to_u64()))
+        defer decref(w, mut t, item)
+        if obj_eq(w, mut t, item, x)? { return i }
+        i += 1
+    }
+    -1
+}
+
+// ---- subscripts --------------------------------------------------------
+
+fn list_bad_index(w: World, mut t: Thread, key: Val) -> PyErr
+    needs { Sys } {
+    type_error2(w, mut t, "list indices must be integers or slices, ",
+        "not ${tname(w, key)}")
+}
+
+fn list_slice(w: World, mut t: Thread, a: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let (start, stop, step) = slice_unpack_raw(w, mut t, key)?
+    let len = list_len(w, a.bits).to_i64()
+    let (from, _, n) = slice_adjust(len, start, stop, step)
+    if n <= 0 { return list_new(w, mut t) }
+    list_take(w, mut t, a.bits, from, step, n.to_u64())
+}
+
+// @slot T_LIST.mp_subscript
+pub fn list_subscript(w: World, mut t: Thread, a: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if seq_is_index(w, key) {
+        let i = as_ssize(w, mut t, key, T_INDEX_ERROR)?
+        if i < 0 { i += list_len(w, a.bits).to_i64() }
+        return list_item(w, mut t, a, i)?
+    }
+    if is_slice(w, key) { return list_slice(w, mut t, a, key)? }
+    fail list_bad_index(w, mut t, key)
+}
+
+/// `list.__getitem__` is a method in its own right, as in CPython, so
+/// that calling it skips the slot wrapper.
+// @meth1 T_LIST.__getitem__
+pub fn list_getitem_method(w: World, mut t: Thread, slf: Val, key: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    list_subscript(w, mut t, slf, key)?
+}
+
+/// Removes `n` items starting at `from`, `step` apart, with `step > 1`.
+fn list_delete_stride(w: World, mut t: Thread, l: u64, from: u64, step: u64,
+    n: u64) needs { Sys } {
+    let len = list_len(w, l)
+    let buf = list_buf(w, l)
+    let gone: Vec<Val> = Vec.with_capacity(n)
+    let keep = from
+    for i in from..len {
+        let off = i - from
+        if off % step == 0 && off / step < n {
+            gone.push(ldv(w, buf + i))
+        } else {
+            st(w, buf + keep, ld(w, buf + i))
+            keep += 1
+        }
+    }
+    st(w, l + LIST_LEN, keep)
+    list_shrink(w, mut t, l)
+    seq_release(w, mut t, gone)
+}
+
+fn list_delete_slice(w: World, mut t: Thread, l: u64, key: Val)
+    needs { Sys } fails { PyErr } {
+    let (start, stop, step) = slice_unpack_raw(w, mut t, key)?
+    let len = list_len(w, l).to_i64()
+    let (from, to, n) = slice_adjust(len, start, stop, step)
+    if step == 1 {
+        list_splice(w, mut t, l, from.to_u64(), list_clip(to, len.to_u64()),
+            [])
+        return
+    }
+    if n <= 0 { return }
+    if step == -1 {
+        list_splice(w, mut t, l, (from - n + 1).to_u64(),
+            (from + 1).to_u64(), [])
+        return
+    }
+    let count = n.to_u64()
+    if step < 0 {
+        let first = from + (n - 1) * step
+        list_delete_stride(w, mut t, l, first.to_u64(), (0 - step).to_u64(),
+            count)
+        return
+    }
+    list_delete_stride(w, mut t, l, from.to_u64(), step.to_u64(), count)
+}
+
+/// Stores owned references over the items a stepped slice selects.
+fn list_assign_stride(w: World, mut t: Thread, l: u64, from: i64, step: i64,
+    items: [Val]) needs { Sys } {
+    let buf = list_buf(w, l)
+    let old: Vec<Val> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let at = buf + (from + i.to_i64() * step).to_u64()
+        old.push(ldv(w, at))
+        stv(w, at, items[i])
+    }
+    seq_release(w, mut t, old)
+}
+
+fn list_assign_slice(w: World, mut t: Thread, l: u64, key: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    let (start, stop, step) = slice_unpack_raw(w, mut t, key)?
+    let msg = if step == 1 {
+        "can only assign an iterable"
+    } else {
+        "must assign iterable to extended slice"
+    }
+    let items = list_incoming(w, mut t, v, msg)?
+    // The indexes and the iterable have run their code: the list is
+    // measured only now.
+    let len = list_len(w, l)
+    let (from, to, n) = slice_adjust(len.to_i64(), start, stop, step)
+    if step == 1 {
+        list_splice(w, mut t, l, from.to_u64(), list_clip(to, len), items)
+        return
+    }
+    let count = if n < 0 { 0 } else { n.to_u64() }
+    if items.len() != count {
+        let got = items.len()
+        seq_release(w, mut t, items)
+        fail value_error2(w, mut t, "attempt to assign sequence of size ",
+            "$got to extended slice of size $count")
+    }
+    list_assign_stride(w, mut t, l, from, step, items)
+}
+
+// @slot T_LIST.mp_ass_subscript
+pub fn list_ass_subscript(w: World, mut t: Thread, a: Val, key: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if seq_is_index(w, key) {
+        let i = as_ssize(w, mut t, key, T_INDEX_ERROR)?
+        if i < 0 { i += list_len(w, a.bits).to_i64() }
+        list_ass_item(w, mut t, a, i, v)?
+        return
+    }
+    if !is_slice(w, key) { fail list_bad_index(w, mut t, key) }
+    if v.bits == 0 {
+        list_delete_slice(w, mut t, a.bits, key)?
+        return
+    }
+    list_assign_slice(w, mut t, a.bits, key, v)?
+}
+
+// ---- methods -----------------------------------------------------------
+
+// @meth1 T_LIST.append
+pub fn list_append_method(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    list_append(w, mut t, slf.bits, x)
+    NONE
+}
+
+// @meth1 T_LIST.extend
+pub fn list_extend_method(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    list_extend(w, mut t, slf.bits, x)?
+    NONE
+}
+
+// @meth T_LIST.insert
+pub fn list_insert(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "list.insert")?
+    seq_positional(w, mut t, args, "insert", 2, 2)?
+    let i = seq_arg_ssize(w, mut t, arg(w, args, 0))?
+    let l = slf.bits
+    let at = list_clip(i, list_len(w, l))
+    list_splice(w, mut t, l, at, at, [newref(w, t, arg(w, args, 1))])
+    NONE
+}
+
+// @meth T_LIST.pop
+pub fn list_pop(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "list.pop")?
+    seq_positional(w, mut t, args, "pop", 0, 1)?
+    let i: i64 = -1
+    if args.n == 1 { i = seq_arg_ssize(w, mut t, arg(w, args, 0))? }
+    let l = slf.bits
+    let n = list_len(w, l)
+    if n == 0 { fail index_error(w, mut t, "pop from empty list") }
+    if i < 0 { i += n.to_i64() }
+    if i < 0 || i.to_u64() >= n {
+        fail index_error(w, mut t, "pop index out of range")
+    }
+    let at = i.to_u64()
+    let buf = list_buf(w, l)
+    let x = ldv(w, buf + at)
+    mem_move(w, buf + at, buf + at + 1, n - at - 1)
+    st(w, l + LIST_LEN, n - 1)
+    list_shrink(w, mut t, l)
+    x
+}
+
+// @meth1 T_LIST.remove
+pub fn list_remove(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let l = slf.bits
+    let i = list_find(w, mut t, l, x, 0, std.i64.MAX)?
+    if i < 0 {
+        fail value_error(w, mut t, "list.remove(x): x not in list")
+    }
+    list_splice(w, mut t, l, i.to_u64(), i.to_u64() + 1, [])
+    NONE
+}
+
+// @meth T_LIST.index
+pub fn list_index(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "list.index")?
+    seq_positional(w, mut t, args, "index", 1, 3)?
+    let x = arg(w, args, 0)
+    let start: i64 = 0
+    let stop: i64 = std.i64.MAX
+    if args.n > 1 { start = seq_arg_slice_index(w, mut t, arg(w, args, 1))? }
+    if args.n > 2 { stop = seq_arg_slice_index(w, mut t, arg(w, args, 2))? }
+    let l = slf.bits
+    let n = list_len(w, l).to_i64()
+    if start < 0 {
+        start += n
+        if start < 0 { start = 0 }
+    }
+    if stop < 0 {
+        stop += n
+        if stop < 0 { stop = 0 }
+    }
+    let i = list_find(w, mut t, l, x, start, stop)?
+    if i >= 0 { return int_from_i64(w, mut t, i) }
+    seq_fail_repr(w, mut t, x, " is not in list")?
+    NULL
+}
+
+// @meth1 T_LIST.count
+pub fn list_count(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let l = slf.bits
+    let n: i64 = 0
+    let i: u64 = 0
+    while i < list_len(w, l) {
+        let item = newref(w, t, list_get(w, l, i))
+        defer decref(w, mut t, item)
+        if obj_eq(w, mut t, item, x)? { n += 1 }
+        i += 1
+    }
+    int_from_i64(w, mut t, n)
+}
+
+// @meth0 T_LIST.reverse
+pub fn list_reverse(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let n = list_len(w, slf.bits)
+    let buf = list_buf(w, slf.bits)
+    for i in 0..n / 2 {
+        let x = ld(w, buf + i)
+        st(w, buf + i, ld(w, buf + n - 1 - i))
+        st(w, buf + n - 1 - i, x)
+    }
+    NONE
+}
+
+// @meth T_LIST.sort
+pub fn list_sort_method(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let found: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "sort", [S_KEY, S_REVERSE], 0, 0, 0,
+        mut found)?
+    let key = if found[0].bits == NONE.bits { NULL } else { found[0] }
+    let reverse = false
+    if found[1].bits != 0 { reverse = obj_truth(w, mut t, found[1])? }
+    list_sort(w, mut t, slf.bits, key, reverse)?
+    NONE
+}
+
+// @meth0 T_LIST.copy
+pub fn list_copy(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    list_take(w, mut t, slf.bits, 0, 1, list_len(w, slf.bits))
+}
+
+// @meth0 T_LIST.clear
+pub fn list_clear_method(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    list_empty(w, mut t, slf.bits)
+    NONE
+}
+
+// @meth0 T_LIST.__reversed__
+pub fn list_reversed(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let last = list_len(w, slf.bits).to_i64() - 1
+    seqiter_alloc(w, mut t, T_LIST_REVITER, slf, last)
+}
+
+// @meth0 T_LIST.__sizeof__
+pub fn list_sizeof(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let words = block_capacity(w, slf.bits) + ld(w, slf.bits + LIST_CAP)
+    int_from_u64(w, mut t, words * 8)
+}
+
+// @meth1 T_LIST.__class_getitem__ class
+pub fn list_class_getitem(w: World, mut t: Thread, cls: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    type_subscript(w, mut t, cls, key)?
+}
+
+// ---- the list iterators ------------------------------------------------
+
+// @slot T_LIST.tp_iter
+pub fn list_iter(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    seqiter_alloc(w, mut t, T_LIST_ITER, v, 0)
+}
+
+// @slot T_LIST_ITER.tp_iternext
+pub fn listiter_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = it.bits
+    let seq = ld(w, a + ITER_SEQ)
+    if seq == 0 { return NULL }
+    let i = ld(w, a + ITER_INDEX)
+    if i < list_len(w, seq) {
+        st(w, a + ITER_INDEX, i + 1)
+        return newref(w, t, list_get(w, seq, i))
+    }
+    clear_slot(w, mut t, a + ITER_SEQ)
+    NULL
+}
+
+// @meth0 T_LIST_ITER.__length_hint__
+pub fn listiter_length_hint(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let seq = ld(w, it.bits + ITER_SEQ)
+    if seq == 0 { return imm(0) }
+    let left = list_len(w, seq).to_i64() - ldi(w, it.bits + ITER_INDEX)
+    int_from_i64(w, mut t, if left < 0 { 0 } else { left })
+}
+
+// @meth1 T_LIST_ITER.__setstate__
+pub fn listiter_setstate(w: World, mut t: Thread, it: Val, state: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let index = seq_int_ssize(w, mut t, state)?
+    let seq = ld(w, it.bits + ITER_SEQ)
+    if seq == 0 { return NONE }
+    let n = list_len(w, seq).to_i64()
+    if index < 0 { index = 0 }
+    if index > n { index = n }
+    sti(w, it.bits + ITER_INDEX, index)
+    NONE
+}
+
+// @slot T_LIST_REVITER.tp_iternext
+pub fn listreviter_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = it.bits
+    let seq = ld(w, a + ITER_SEQ)
+    if seq == 0 { return NULL }
+    let i = ldi(w, a + ITER_INDEX)
+    if i >= 0 && i.to_u64() < list_len(w, seq) {
+        sti(w, a + ITER_INDEX, i - 1)
+        return newref(w, t, list_get(w, seq, i.to_u64()))
+    }
+    sti(w, a + ITER_INDEX, -1)
+    clear_slot(w, mut t, a + ITER_SEQ)
+    NULL
+}
+
+// @meth0 T_LIST_REVITER.__length_hint__
+pub fn listreviter_length_hint(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let seq = ld(w, it.bits + ITER_SEQ)
+    let left = ldi(w, it.bits + ITER_INDEX) + 1
+    if seq == 0 || list_len(w, seq).to_i64() < left { return imm(0) }
+    int_from_i64(w, mut t, left)
+}
+
+// @meth1 T_LIST_REVITER.__setstate__
+pub fn listreviter_setstate(w: World, mut t: Thread, it: Val, state: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let index = seq_int_ssize(w, mut t, state)?
+    let seq = ld(w, it.bits + ITER_SEQ)
+    if seq == 0 { return NONE }
+    let n = list_len(w, seq).to_i64()
+    if index < -1 { index = -1 }
+    if index > n - 1 { index = n - 1 }
+    sti(w, it.bits + ITER_INDEX, index)
+    NONE
+}

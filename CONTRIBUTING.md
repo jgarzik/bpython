@@ -194,7 +194,8 @@ test "list append grows the list" {
 exception as `"TypeError: message"`.
 
 All files share one namespace, so prefix the helpers of a test file
-(`tdict_`, `tset_`). A native that a test binds as a method of a class it
+(`tdict_`, `tset_`), and do not start your own constants with `S_` or
+`SD_`: `tools/gen.py` interns every such token as a name. A native that a test binds as a method of a class it
 builds goes in `src/pyo/testsupport.blood`, not in the test file: the
 dispatch tables are generated for the whole package and a normal build
 leaves test files out. `tools/gen.py` refuses a native in a test file.
