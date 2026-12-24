@@ -1,0 +1,1448 @@
+/// Native `array` module (`array.array`, `array.arrayiterator`,
+/// `array.ArrayType`, `array.typecodes`, `array._array_reconstructor`)
+/// matching CPython 3.12 (`Modules/arraymodule.c`).
+namespace bpython
+
+// ---- array.array layout ------------------------------------------------
+
+const ARR_TC: u64 = 3        // u8 typecode
+const ARR_ITEMSIZE: u64 = 4  // 1, 2, 4, or 8
+const ARR_LEN: u64 = 5       // item count
+const ARR_ALLOC: u64 = 6     // allocated item capacity
+const ARR_BUF: u64 = 7       // packed byte word block, or 0
+const ARR_EXPORTS: u64 = 8   // active buffer export count
+const ARR_WORDS: u64 = 9
+
+// ---- arrayiterator layout ----------------------------------------------
+
+const AI_ARR: u64 = 3
+const AI_POS: u64 = 4
+const AI_WORDS: u64 = 5
+
+const ARR_TYPECODES: str = "bBuhHiIlLqQfd"
+
+// @setup
+pub fn array_mod_setup(w: World) {
+    type_spec(w, T_ARRAY, ARR_WORDS, PRE_GC,
+        TPF_BASETYPE | TPF_WEAKREFABLE | TPF_SEQUENCE | TPF_DOTTED)
+    coll_unhashable(w, T_ARRAY)
+    type_spec(w, T_ARRAY_ITER, AI_WORDS, PRE_GC,
+        TPF_NO_INSTANCES | TPF_DOTTED)
+}
+
+// @modinit array
+pub fn array_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    let k1 = str_new(w, mut t, "array")
+    dict_set_str(w, mut t, d, k1, ptr(T_ARRAY))
+    decref(w, mut t, k1)
+    let k2 = str_new(w, mut t, "ArrayType")
+    dict_set_str(w, mut t, d, k2, ptr(T_ARRAY))
+    decref(w, mut t, k2)
+    let k3 = str_new(w, mut t, "typecodes")
+    let tc = str_new(w, mut t, ARR_TYPECODES)
+    dict_set_str(w, mut t, d, k3, tc)
+    decref(w, mut t, tc)
+    decref(w, mut t, k3)
+    // Register with collections.abc.MutableSequence just like CPython.
+    let cabc = try { import_module(w, mut t, "collections.abc")? } catch {
+        PyErr { .. } => { err_clear(w, mut t); NULL }
+    }
+    if cabc.bits != 0 {
+        defer decref(w, mut t, cabc)
+        let ms_k = str_new(w, mut t, "MutableSequence")
+        defer decref(w, mut t, ms_k)
+        let ms = try { obj_getattr(w, mut t, cabc, ms_k)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        if ms.bits != 0 {
+            defer decref(w, mut t, ms)
+            let reg_k = str_new(w, mut t, "register")
+            defer decref(w, mut t, reg_k)
+            let reg = try { obj_getattr(w, mut t, ms, reg_k)? } catch {
+                PyErr { .. } => { err_clear(w, mut t); NULL }
+            }
+            if reg.bits != 0 {
+                defer decref(w, mut t, reg)
+                let r = call1(w, mut t, reg, ptr(T_ARRAY))?
+                decref(w, mut t, r)
+            }
+        }
+    }
+}
+
+// ---- typecode helpers --------------------------------------------------
+
+fn arr_tc_size(tc: u8) -> u64 {
+    match tc {
+        'b' | 'B' => 1,
+        'h' | 'H' => 2,
+        'u' | 'i' | 'I' | 'f' => 4,
+        'l' | 'L' | 'q' | 'Q' | 'd' => 8,
+        _ => 0,
+    }
+}
+
+fn arr_tc_mformat(tc: u8) -> i64 {
+    match tc {
+        'B' => 0,
+        'b' => 1,
+        'H' => 2,
+        'h' => 4,
+        'I' => 6,
+        'i' => 8,
+        'L' | 'Q' => 10,
+        'l' | 'q' => 12,
+        'f' => 14,
+        'd' => 16,
+        'u' => 20,
+        _ => -1,
+    }
+}
+
+fn is_array(w: World, v: Val) -> bool {
+    v.is_ptr() && type_is_subtype(w, obj_type(w, v.bits), T_ARRAY)
+}
+
+fn arr_check_resizable(w: World, mut t: Thread, a: u64)
+    needs { Sys } fails { PyErr } {
+    if ld(w, a + ARR_EXPORTS) != 0 {
+        fail raise_msg(w, mut t, T_BUFFER_ERROR,
+            "cannot resize an array that is exporting buffers")
+    }
+}
+
+fn arr_resize(w: World, mut t: Thread, a: u64, new_len: u64)
+    needs { Sys } fails { PyErr } {
+    let old_len = ld(w, a + ARR_LEN)
+    if new_len == old_len { return }
+    arr_check_resizable(w, mut t, a)?
+    let isz = ld(w, a + ARR_ITEMSIZE)
+    let cap = ld(w, a + ARR_ALLOC)
+    if new_len <= cap && new_len >= cap / 2 {
+        st(w, a + ARR_LEN, new_len)
+        return
+    }
+    let want: u64 = if new_len == 0 {
+        0
+    } else if new_len > cap {
+        let g = new_len + (new_len >> 3) + (if new_len < 9 { 3 } else { 6 })
+        g
+    } else {
+        new_len
+    }
+    if want > std.i64.MAX.to_u64() / isz {
+        fail raise_bare(w, mut t, T_MEMORY_ERROR)
+    }
+    let nbytes = want * isz
+    if nbytes != 0 { bytes_check_room(w, mut t, nbytes)? }
+    let old_buf = ld(w, a + ARR_BUF)
+    let new_buf: u64 = if nbytes != 0 {
+        let nb = alloc_words(w, mut t, PRE_PLAIN, words_for_bytes(nbytes))
+        let keep = if old_len < new_len { old_len } else { new_len }
+        if keep != 0 && old_buf != 0 {
+            bytes_data_copy(w, nb, 0, old_buf, 0, keep * isz)
+        }
+        nb
+    } else { 0 }
+    if old_buf != 0 { free_words(w, mut t, old_buf) }
+    st(w, a + ARR_BUF, new_buf)
+    st(w, a + ARR_ALLOC, want)
+    st(w, a + ARR_LEN, new_len)
+}
+
+fn arr_resize_exact(w: World, mut t: Thread, a: u64, new_len: u64)
+    needs { Sys } fails { PyErr } {
+    let old_len = ld(w, a + ARR_LEN)
+    if new_len == old_len { return }
+    arr_check_resizable(w, mut t, a)?
+    let isz = ld(w, a + ARR_ITEMSIZE)
+    let cap = ld(w, a + ARR_ALLOC)
+    if new_len <= cap {
+        st(w, a + ARR_LEN, new_len)
+        return
+    }
+    if new_len > std.i64.MAX.to_u64() / isz {
+        fail raise_bare(w, mut t, T_MEMORY_ERROR)
+    }
+    let nbytes = new_len * isz
+    bytes_check_room(w, mut t, nbytes)?
+    let old_buf = ld(w, a + ARR_BUF)
+    let nb = alloc_words(w, mut t, PRE_PLAIN, words_for_bytes(nbytes))
+    if old_len != 0 && old_buf != 0 {
+        bytes_data_copy(w, nb, 0, old_buf, 0, old_len * isz)
+    }
+    if old_buf != 0 { free_words(w, mut t, old_buf) }
+    st(w, a + ARR_BUF, nb)
+    st(w, a + ARR_ALLOC, new_len)
+    st(w, a + ARR_LEN, new_len)
+}
+
+// ---- item get / set ----------------------------------------------------
+
+fn arr_get_item(w: World, mut t: Thread, a: u64, idx: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let tc = ld(w, a + ARR_TC).to_u8()
+    let isz = ld(w, a + ARR_ITEMSIZE)
+    let buf = ld(w, a + ARR_BUF)
+    let off = idx * isz
+    if tc == 'u' {
+        let cp = st_load_u(w, buf, off, 4, false).to_u32()
+        return str_from_char(w, mut t, cp)
+    }
+    buf_unpack_item(w, mut t, tc, buf, off)?
+}
+
+fn arr_set_signed_msg(w: World, mut t: Thread, buf: u64, off: u64, n: u64,
+    min: i64, max: i64, label: str, big_msg: str, v: Val)
+    needs { Sys } fails { PyErr } {
+    let iv = number_index(w, mut t, v)?
+    defer decref(w, mut t, iv)
+    let (x, ok) = int_as_i64(w, iv)
+    if !ok { fail overflow_error(w, mut t, big_msg) }
+    if x < min { fail overflow_error(w, mut t, "$label is less than minimum") }
+    if x > max { fail overflow_error(w, mut t, "$label is greater than maximum") }
+    st_store_u(w, buf, off, n, st_i64_to_u64(x), false)
+}
+
+fn arr_set_unsigned_signed_long(w: World, mut t: Thread, buf: u64, off: u64,
+    n: u64, max: i64, label: str, v: Val) needs { Sys } fails { PyErr } {
+    let iv = number_index(w, mut t, v)?
+    defer decref(w, mut t, iv)
+    let (x, ok) = int_as_i64(w, iv)
+    if !ok {
+        fail overflow_error(w, mut t,
+            "Python int too large to convert to C long")
+    }
+    if x < 0 { fail overflow_error(w, mut t, "$label is less than minimum") }
+    if x > max { fail overflow_error(w, mut t, "$label is greater than maximum") }
+    st_store_u(w, buf, off, n, x.to_u64(), false)
+}
+
+fn arr_set_unsigned_msg(w: World, mut t: Thread, buf: u64, off: u64, n: u64,
+    max: u64, neg_msg: str, big_msg: str, gt_msg: str, v: Val)
+    needs { Sys } fails { PyErr } {
+    let iv = number_index(w, mut t, v)?
+    defer decref(w, mut t, iv)
+    let x: u64 = if iv.is_int() {
+        let i = iv.int()
+        if i < 0 { fail overflow_error(w, mut t, neg_msg) }
+        i.to_u64()
+    } else {
+        let b = int_big(w, iv)
+        if b.neg { fail overflow_error(w, mut t, neg_msg) }
+        if b.mag.len() > 1 { fail overflow_error(w, mut t, big_msg) }
+        if b.mag.len() == 0 { 0 } else { b.mag[0] }
+    }
+    if x > max { fail overflow_error(w, mut t, gt_msg) }
+    st_store_u(w, buf, off, n, x, false)
+}
+
+fn arr_set_item(w: World, mut t: Thread, a: u64, idx: u64, v: Val)
+    needs { Sys } fails { PyErr } {
+    let tc = ld(w, a + ARR_TC).to_u8()
+    let isz = ld(w, a + ARR_ITEMSIZE)
+    let buf = ld(w, a + ARR_BUF)
+    let off = idx * isz
+    let clong = "Python int too large to convert to C long"
+    let culong = "Python int too large to convert to C unsigned long"
+    let neg_uint = "can't convert negative value to unsigned int"
+    match tc {
+        'b' => arr_set_signed_msg(w, mut t, buf, off, 1, -128, 127,
+            "signed char", clong, v)?,
+        'B' => arr_set_unsigned_signed_long(w, mut t, buf, off, 1, 255,
+            "unsigned byte integer", v)?,
+        'h' => arr_set_signed_msg(w, mut t, buf, off, 2, -32768, 32767,
+            "signed short integer", clong, v)?,
+        'H' => arr_set_unsigned_signed_long(w, mut t, buf, off, 2, 65535,
+            "unsigned short", v)?,
+        'i' => arr_set_signed_msg(w, mut t, buf, off, 4, -2147483648,
+            2147483647, "signed integer", clong, v)?,
+        'I' => arr_set_unsigned_msg(w, mut t, buf, off, 4, 4294967295,
+            neg_uint, culong, "unsigned int is greater than maximum", v)?,
+        'l' => arr_set_signed_msg(w, mut t, buf, off, 8, std.i64.MIN,
+            std.i64.MAX, "signed long", clong, v)?,
+        'L' => arr_set_unsigned_msg(w, mut t, buf, off, 8, std.u64.MAX,
+            neg_uint, culong, culong, v)?,
+        'q' => arr_set_signed_msg(w, mut t, buf, off, 8, std.i64.MIN,
+            std.i64.MAX, "signed long long", "int too big to convert", v)?,
+        'Q' => arr_set_unsigned_msg(w, mut t, buf, off, 8, std.u64.MAX,
+            "can't convert negative int to unsigned",
+            "int too big to convert", "int too big to convert", v)?,
+        'u' => {
+            if !is_str(w, v) || str_len(w, v.bits) != 1 {
+                fail type_error(w, mut t,
+                    "array item must be unicode character")
+            }
+            let cp = str_char(w, v.bits, 0)
+            st_store_u(w, buf, off, 4, cp.to_u64(), false)
+        },
+        'f' => {
+            let x = obj_float_value(w, mut t, v)?
+            st_store_u(w, buf, off, 4, x.to_f32().to_bits().to_u64(), false)
+        },
+        'd' => {
+            let x = obj_float_value(w, mut t, v)?
+            st_store_u(w, buf, off, 8, x.to_bits(), false)
+        },
+        _ => fail value_error(w, mut t, "bad typecode"),
+    }
+}
+
+fn arr_alloc_new(w: World, mut t: Thread, tp: u64, tc: u8) -> u64
+    needs { Sys } {
+    let a = type_alloc(w, mut t, tp, 0)
+    st(w, a + ARR_TC, tc.to_u64())
+    st(w, a + ARR_ITEMSIZE, arr_tc_size(tc))
+    a
+}
+
+fn arr_append_val(w: World, mut t: Thread, a: u64, v: Val)
+    needs { Sys } fails { PyErr } {
+    let old = ld(w, a + ARR_LEN)
+    arr_resize(w, mut t, a, old + 1)?
+    try { arr_set_item(w, mut t, a, old, v)? } catch {
+        PyErr { .. } => {
+            st(w, a + ARR_LEN, old)
+            fail PyErr {}
+        }
+    }
+}
+
+fn arr_frombytes_raw(w: World, mut t: Thread, a: u64, data: [u8])
+    needs { Sys } fails { PyErr } {
+    let isz = ld(w, a + ARR_ITEMSIZE)
+    if data.len() % isz != 0 {
+        fail value_error(w, mut t, "bytes length not a multiple of item size")
+    }
+    let add = data.len() / isz
+    if add == 0 { return }
+    let old = ld(w, a + ARR_LEN)
+    arr_resize_exact(w, mut t, a, old + add)?
+    bytes_in(w, ld(w, a + ARR_BUF), old * isz, data)
+}
+
+fn arr_fromunicode_raw(w: World, mut t: Thread, a: u64, s: Val)
+    needs { Sys } fails { PyErr } {
+    if ld(w, a + ARR_TC).to_u8() != 'u' {
+        fail value_error(w, mut t,
+            "fromunicode() may only be called on unicode type arrays")
+    }
+    if !is_str(w, s) {
+        fail type_error(w, mut t,
+            "fromunicode() argument must be str, not ${tname(w, s)}")
+    }
+    let add = str_len(w, s.bits)
+    if add == 0 { return }
+    let old = ld(w, a + ARR_LEN)
+    arr_resize_exact(w, mut t, a, old + add)?
+    let buf = ld(w, a + ARR_BUF)
+    for i in 0..add {
+        let cp = str_char(w, s.bits, i)
+        st_store_u(w, buf, (old + i) * 4, 4, cp.to_u64(), false)
+    }
+}
+
+fn arr_extend_impl(w: World, mut t: Thread, a: u64, iterable: Val)
+    needs { Sys } fails { PyErr } {
+    if is_array(w, iterable) {
+        let other = iterable.bits
+        if ld(w, a + ARR_TC) != ld(w, other + ARR_TC) {
+            fail type_error(w, mut t,
+                "can only extend with array of same kind")
+        }
+        let olen = ld(w, other + ARR_LEN)
+        if olen == 0 { return }
+        let isz = ld(w, a + ARR_ITEMSIZE)
+        let old = ld(w, a + ARR_LEN)
+        arr_resize_exact(w, mut t, a, old + olen)?
+        let src_buf = if other == a { ld(w, a + ARR_BUF) }
+            else { ld(w, other + ARR_BUF) }
+        bytes_data_copy(w, ld(w, a + ARR_BUF), old * isz, src_buf, 0,
+            olen * isz)
+        return
+    }
+    if is_exact(w, iterable, T_LIST) {
+        let n = list_len(w, iterable.bits)
+        for i in 0..n {
+            arr_append_val(w, mut t, a, list_get(w, iterable.bits, i))?
+        }
+        return
+    }
+    if is_exact(w, iterable, T_TUPLE) {
+        let n = tuple_len(w, iterable.bits)
+        for i in 0..n {
+            arr_append_val(w, mut t, a, tuple_get(w, iterable.bits, i))?
+        }
+        return
+    }
+    let it = obj_iter(w, mut t, iterable)?
+    defer decref(w, mut t, it)
+    loop {
+        let item = iter_next(w, mut t, it)?
+        if item.bits == 0 { return }
+        defer decref(w, mut t, item)
+        arr_append_val(w, mut t, a, item)?
+    }
+}
+
+// ---- construction, GC, dealloc, buffer slots ---------------------------
+
+// @slot T_ARRAY.tp_new
+pub fn arr_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if tv.bits == T_ARRAY {
+        no_kwargs(w, mut t, args, "array")?
+    }
+    if args.n < 1 || args.n > 2 {
+        if args.n < 1 {
+            fail type_error(w, mut t,
+                "array() takes at least 1 argument (0 given)")
+        }
+        fail type_error(w, mut t,
+            "array() takes at most 2 arguments (${args.n} given)")
+    }
+    let tc_v = arg(w, args, 0)
+    if !is_str(w, tc_v) || str_len(w, tc_v.bits) != 1 {
+        fail type_error(w, mut t,
+            "array() argument 1 must be a unicode character, not ${tname(w, tc_v)}")
+    }
+    let cp = str_char(w, tc_v.bits, 0)
+    if cp > 127 || arr_tc_size(cp.to_u8()) == 0 {
+        fail value_error(w, mut t,
+            "bad typecode (must be b, B, u, h, H, i, I, l, L, q, Q, f or d)")
+    }
+    let tc = cp.to_u8()
+    let a = arr_alloc_new(w, mut t, tv.bits, tc)
+    let av = ptr(a)
+    errdefer decref(w, mut t, av)
+    if args.n == 2 {
+        let init = arg(w, args, 1)
+        if is_str(w, init) {
+            if tc != 'u' {
+                let tcs = std.text.from_utf8([tc]) ?? "?"
+                fail type_error(w, mut t,
+                    "cannot use a str to initialize an array with typecode '$tcs'")
+            }
+            arr_fromunicode_raw(w, mut t, a, init)?
+        } else if is_bytes(w, init) {
+            let data = bv_vec(w, bytes_like_view(w, init))
+            arr_frombytes_raw(w, mut t, a, data)?
+        } else if is_array(w, init) {
+            if ld(w, init.bits + ARR_TC) == tc.to_u64() {
+                arr_extend_impl(w, mut t, a, init)?
+            } else {
+                let it = obj_iter(w, mut t, init)?
+                defer decref(w, mut t, it)
+                loop {
+                    let item = iter_next(w, mut t, it)?
+                    if item.bits == 0 { break }
+                    defer decref(w, mut t, item)
+                    arr_append_val(w, mut t, a, item)?
+                }
+            }
+        } else {
+            arr_extend_impl(w, mut t, a, init)?
+        }
+    }
+    av
+}
+
+// @slot T_ARRAY.tp_dealloc
+pub fn arr_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    let buf = ld(w, a + ARR_BUF)
+    if buf != 0 { free_words(w, mut t, buf) }
+    obj_free(w, mut t, a)
+}
+
+// @slot T_ARRAY.bf_getbuffer
+pub fn arr_bf_getbuffer(w: World, mut t: Thread, a: Val, mut buf: PyBuf,
+    flags: u64) needs { Sys } fails { PyErr } {
+    let tc = ld(w, a.bits + ARR_TC).to_u8()
+    let isz = ld(w, a.bits + ARR_ITEMSIZE)
+    let len = ld(w, a.bits + ARR_LEN)
+    let fmt_s = if tc == 'u' { "w" } else { std.text.from_utf8([tc]) ?? "B" }
+    let fmt = str_new(w, mut t, fmt_s)
+    defer decref(w, mut t, fmt)
+    let _ = mem_add(w, a.bits + ARR_EXPORTS, 1)
+    errdefer mem_add(w, a.bits + ARR_EXPORTS, 0xFFFF_FFFF_FFFF_FFFF)
+    buffer_fill_1d(w, mut t, mut buf, a, ld(w, a.bits + ARR_BUF), 0,
+        len * isz, isz, fmt, false, flags)?
+}
+
+// @slot T_ARRAY.bf_releasebuffer
+pub fn arr_bf_releasebuffer(w: World, mut t: Thread, a: Val, buf: PyBuf)
+    needs { Sys } {
+    let _ = mem_add(w, a.bits + ARR_EXPORTS, 0xFFFF_FFFF_FFFF_FFFF)
+}
+
+// ---- properties --------------------------------------------------------
+
+// @getter T_ARRAY.typecode
+pub fn arr_get_typecode(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tc = ld(w, slf.bits + ARR_TC).to_u8()
+    str_from_char(w, mut t, tc.to_u32())
+}
+
+// @getter T_ARRAY.itemsize
+pub fn arr_get_itemsize(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(ld(w, slf.bits + ARR_ITEMSIZE).to_i64())
+}
+
+// ---- repr & richcompare ------------------------------------------------
+
+// @slot T_ARRAY.tp_repr
+pub fn arr_tp_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = v.bits
+    let tc = ld(w, a + ARR_TC).to_u8()
+    let tcs = std.text.from_utf8([tc]) ?? "?"
+    let tn = if obj_type(w, a) == T_ARRAY { "array" } else { tname(w, v) }
+    let n = ld(w, a + ARR_LEN)
+    if n == 0 { return str_new(w, mut t, "$tn('$tcs')") }
+    if tc == 'u' {
+        let u = arr_tounicode_impl(w, mut t, a)?
+        defer decref(w, mut t, u)
+        let r = obj_repr(w, mut t, u)?
+        defer decref(w, mut t, r)
+        return str_new(w, mut t, "$tn('u', ${str_text(w, r.bits)})")
+    }
+    let lst = arr_tolist_impl(w, mut t, a)?
+    defer decref(w, mut t, lst)
+    let r = obj_repr(w, mut t, lst)?
+    defer decref(w, mut t, r)
+    str_new(w, mut t, "$tn('$tcs', ${str_text(w, r.bits)})")
+}
+
+// @slot T_ARRAY.tp_richcompare
+pub fn arr_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_array(w, a) || !is_array(w, b) { return NOTIMPL }
+    let na = ld(w, a.bits + ARR_LEN)
+    let nb = ld(w, b.bits + ARR_LEN)
+    if na != nb && (op == CMP_EQ || op == CMP_NE) {
+        return bool_val(op == CMP_NE)
+    }
+    let lim = if na < nb { na } else { nb }
+    for i in 0..lim {
+        let va = arr_get_item(w, mut t, a.bits, i)?
+        defer decref(w, mut t, va)
+        let vb = arr_get_item(w, mut t, b.bits, i)?
+        defer decref(w, mut t, vb)
+        if !obj_eq(w, mut t, va, vb)? {
+            if op == CMP_EQ { return FALSE }
+            if op == CMP_NE { return TRUE }
+            return obj_richcmp(w, mut t, va, vb, op)?
+        }
+    }
+    bool_val(match op {
+        CMP_EQ => na == nb,
+        CMP_NE => na != nb,
+        CMP_LT => na < nb,
+        CMP_LE => na <= nb,
+        CMP_GT => na > nb,
+        _ => na >= nb,
+    })
+}
+
+// ---- sequence & mapping slots ------------------------------------------
+
+// @slot T_ARRAY.sq_length
+// @slot T_ARRAY.mp_length
+pub fn arr_length(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    ld(w, v.bits + ARR_LEN).to_i64()
+}
+
+// @slot T_ARRAY.sq_item
+pub fn arr_sq_item(w: World, mut t: Thread, v: Val, idx: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let n = ld(w, v.bits + ARR_LEN).to_i64()
+    let i = if idx < 0 { idx + n } else { idx }
+    if i < 0 || i >= n { fail index_error(w, mut t, "array index out of range") }
+    arr_get_item(w, mut t, v.bits, i.to_u64())?
+}
+
+// @slot T_ARRAY.sq_contains
+pub fn arr_sq_contains(w: World, mut t: Thread, v: Val, target: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let n = ld(w, v.bits + ARR_LEN)
+    for i in 0..n {
+        let item = arr_get_item(w, mut t, v.bits, i)?
+        defer decref(w, mut t, item)
+        if obj_eq(w, mut t, item, target)? { return true }
+    }
+    false
+}
+
+// @slot T_ARRAY.sq_concat
+pub fn arr_sq_concat(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_array(w, b) {
+        fail type_error(w, mut t,
+            "can only append array (not \"${tname(w, b)}\") to array")
+    }
+    let tc = ld(w, a.bits + ARR_TC).to_u8()
+    if ld(w, b.bits + ARR_TC).to_u8() != tc {
+        fail type_error(w, mut t, "bad argument type for built-in operation")
+    }
+    let na = ld(w, a.bits + ARR_LEN)
+    let nb = ld(w, b.bits + ARR_LEN)
+    let isz = ld(w, a.bits + ARR_ITEMSIZE)
+    let out = arr_alloc_new(w, mut t, T_ARRAY, tc)
+    errdefer decref(w, mut t, ptr(out))
+    arr_resize_exact(w, mut t, out, na + nb)?
+    let dst = ld(w, out + ARR_BUF)
+    if na != 0 {
+        bytes_data_copy(w, dst, 0, ld(w, a.bits + ARR_BUF), 0, na * isz)
+    }
+    if nb != 0 {
+        bytes_data_copy(w, dst, na * isz, ld(w, b.bits + ARR_BUF), 0, nb * isz)
+    }
+    ptr(out)
+}
+
+// @slot T_ARRAY.sq_inplace_concat
+pub fn arr_sq_iconcat(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_array(w, b) {
+        fail type_error(w, mut t,
+            "can only extend array with array (not \"${tname(w, b)}\")")
+    }
+    arr_extend_impl(w, mut t, a.bits, b)?
+    newref(w, t, a)
+}
+
+// @slot T_ARRAY.sq_repeat
+pub fn arr_sq_repeat(w: World, mut t: Thread, v: Val, count: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let tc = ld(w, v.bits + ARR_TC).to_u8()
+    let n = ld(w, v.bits + ARR_LEN)
+    let isz = ld(w, v.bits + ARR_ITEMSIZE)
+    let out = arr_alloc_new(w, mut t, T_ARRAY, tc)
+    errdefer decref(w, mut t, ptr(out))
+    if count <= 0 || n == 0 { return ptr(out) }
+    let times = count.to_u64()
+    if n > std.i64.MAX.to_u64() / times {
+        fail raise_bare(w, mut t, T_MEMORY_ERROR)
+    }
+    let total = n * times
+    arr_resize_exact(w, mut t, out, total)?
+    let dst = ld(w, out + ARR_BUF)
+    let unit = n * isz
+    bytes_data_copy(w, dst, 0, ld(w, v.bits + ARR_BUF), 0, unit)
+    bytes_data_repeat(w, dst, 0, unit, total * isz)
+    ptr(out)
+}
+
+// @slot T_ARRAY.sq_inplace_repeat
+pub fn arr_sq_irepeat(w: World, mut t: Thread, v: Val, count: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = v.bits
+    let n = ld(w, a + ARR_LEN)
+    if count == 1 || n == 0 { return newref(w, t, v) }
+    if count <= 0 {
+        arr_resize(w, mut t, a, 0)?
+        return newref(w, t, v)
+    }
+    let times = count.to_u64()
+    if n > std.i64.MAX.to_u64() / times {
+        fail raise_bare(w, mut t, T_MEMORY_ERROR)
+    }
+    let isz = ld(w, a + ARR_ITEMSIZE)
+    let total = n * times
+    arr_resize_exact(w, mut t, a, total)?
+    bytes_data_repeat(w, ld(w, a + ARR_BUF), 0, n * isz, total * isz)
+    newref(w, t, v)
+}
+
+// @slot T_ARRAY.mp_subscript
+pub fn arr_mp_subscript(w: World, mut t: Thread, v: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = v.bits
+    if is_exact(w, key, T_SLICE) {
+        let n = ld(w, a + ARR_LEN).to_i64()
+        let (start, _, step, slen) = slice_unpack(w, mut t, key, n)?
+        let tc = ld(w, a + ARR_TC).to_u8()
+        let isz = ld(w, a + ARR_ITEMSIZE)
+        let out = arr_alloc_new(w, mut t, T_ARRAY, tc)
+        errdefer decref(w, mut t, ptr(out))
+        if slen == 0 { return ptr(out) }
+        arr_resize_exact(w, mut t, out, slen.to_u64())?
+        let src = ld(w, a + ARR_BUF)
+        let dst = ld(w, out + ARR_BUF)
+        if step == 1 {
+            bytes_data_copy(w, dst, 0, src, start.to_u64() * isz,
+                slen.to_u64() * isz)
+        } else {
+            let cur = start
+            for i in 0..slen.to_u64() {
+                bytes_data_copy(w, dst, i * isz, src, cur.to_u64() * isz, isz)
+                cur += step
+            }
+        }
+        return ptr(out)
+    }
+    if has_index(w, key) {
+        let idx = as_ssize(w, mut t, key, T_INDEX_ERROR)?
+        return arr_sq_item(w, mut t, v, idx)?
+    }
+    fail type_error(w, mut t,
+        "array indices must be integers or slices, not ${tname(w, key)}")
+}
+
+fn arr_del_slice(w: World, mut t: Thread, a: u64, key: Val)
+    needs { Sys } fails { PyErr } {
+    let n = ld(w, a + ARR_LEN).to_i64()
+    let (start, _, step, slen) = slice_unpack(w, mut t, key, n)?
+    if slen == 0 { return }
+    arr_check_resizable(w, mut t, a)?
+    let isz = ld(w, a + ARR_ITEMSIZE)
+    let buf = ld(w, a + ARR_BUF)
+    if step == 1 {
+        let lo = start.to_u64()
+        let hi = lo + slen.to_u64()
+        let tail = n.to_u64() - hi
+        if tail != 0 {
+            bytes_data_move(w, buf, lo * isz, hi * isz, tail * isz)
+        }
+        arr_resize(w, mut t, a, n.to_u64() - slen.to_u64())?
+        return
+    }
+    // Extended slice delete: normalize to ascending indices.
+    let first = if step < 0 { start + (slen - 1) * step } else { start }
+    let astep = if step < 0 { -step } else { step }
+    let dst_i = first.to_u64()
+    let src_i = first.to_u64()
+    let del_next = first.to_u64()
+    let del_rem = slen.to_u64()
+    while src_i < n.to_u64() {
+        if del_rem != 0 && src_i == del_next {
+            del_rem -= 1
+            del_next += astep.to_u64()
+        } else {
+            if dst_i != src_i {
+                bytes_data_copy(w, buf, dst_i * isz, buf, src_i * isz, isz)
+            }
+            dst_i += 1
+        }
+        src_i += 1
+    }
+    arr_resize(w, mut t, a, n.to_u64() - slen.to_u64())?
+}
+
+fn arr_set_slice(w: World, mut t: Thread, a: u64, key: Val, val: Val)
+    needs { Sys } fails { PyErr } {
+    if !is_array(w, val) {
+        fail type_error(w, mut t,
+            "can only assign array (not \"${tname(w, val)}\") to array slice")
+    }
+    if ld(w, val.bits + ARR_TC) != ld(w, a + ARR_TC) {
+        fail type_error(w, mut t, "bad argument type for built-in operation")
+    }
+    let n = ld(w, a + ARR_LEN).to_i64()
+    let (start, _, step, slen) = slice_unpack(w, mut t, key, n)?
+    let isz = ld(w, a + ARR_ITEMSIZE)
+    let vlen = ld(w, val.bits + ARR_LEN)
+    if step != 1 {
+        if vlen != slen.to_u64() {
+            fail value_error(w, mut t,
+                "attempt to assign array of size $vlen to extended slice of size $slen")
+        }
+        if vlen == 0 { return }
+        let snap = std.bytes.Bytes.with_capacity(vlen * isz)
+        bytes_out(w, ld(w, val.bits + ARR_BUF), 0, vlen * isz, mut snap)
+        let sbytes = std.bytes.Bytes.into_vec(move snap)
+        let buf = ld(w, a + ARR_BUF)
+        let cur = start
+        for i in 0..vlen {
+            bytes_in(w, buf, cur.to_u64() * isz,
+                sbytes[(i * isz)..((i + 1) * isz)])
+            cur += step
+        }
+        return
+    }
+    // Contiguous slice assignment (handles self-assign and resize).
+    let lo = start.to_u64()
+    let hi = lo + slen.to_u64()
+    let snap = std.bytes.Bytes.with_capacity(vlen * isz)
+    if vlen != 0 {
+        bytes_out(w, ld(w, val.bits + ARR_BUF), 0, vlen * isz, mut snap)
+    }
+    let sbytes = std.bytes.Bytes.into_vec(move snap)
+    let old_n = n.to_u64()
+    let new_n = old_n - slen.to_u64() + vlen
+    if new_n != old_n { arr_check_resizable(w, mut t, a)? }
+    let tail = old_n - hi
+    if new_n > old_n {
+        arr_resize_exact(w, mut t, a, new_n)?
+        let buf = ld(w, a + ARR_BUF)
+        if tail != 0 {
+            bytes_data_move(w, buf, (lo + vlen) * isz, hi * isz, tail * isz)
+        }
+    } else if new_n < old_n {
+        let buf = ld(w, a + ARR_BUF)
+        if tail != 0 {
+            bytes_data_move(w, buf, (lo + vlen) * isz, hi * isz, tail * isz)
+        }
+        arr_resize(w, mut t, a, new_n)?
+    }
+    if vlen != 0 { bytes_in(w, ld(w, a + ARR_BUF), lo * isz, sbytes) }
+}
+
+// @slot T_ARRAY.mp_ass_subscript
+pub fn arr_mp_ass_subscript(w: World, mut t: Thread, v: Val, key: Val,
+    val: Val) needs { Sys } fails { PyErr } {
+    let a = v.bits
+    if is_exact(w, key, T_SLICE) {
+        if val.bits == 0 { return arr_del_slice(w, mut t, a, key)? }
+        return arr_set_slice(w, mut t, a, key, val)?
+    }
+    if has_index(w, key) {
+        let idx = as_ssize(w, mut t, key, T_INDEX_ERROR)?
+        let n = ld(w, a + ARR_LEN).to_i64()
+        let i = if idx < 0 { idx + n } else { idx }
+        if i < 0 || i >= n {
+            fail index_error(w, mut t, "array assignment index out of range")
+        }
+        if val.bits == 0 {
+            arr_check_resizable(w, mut t, a)?
+            let isz = ld(w, a + ARR_ITEMSIZE)
+            let buf = ld(w, a + ARR_BUF)
+            let iu = i.to_u64()
+            let tail = n.to_u64() - iu - 1
+            if tail != 0 {
+                bytes_data_move(w, buf, iu * isz, (iu + 1) * isz, tail * isz)
+            }
+            arr_resize(w, mut t, a, n.to_u64() - 1)?
+            return
+        }
+        arr_set_item(w, mut t, a, i.to_u64(), val)?
+        return
+    }
+    fail type_error(w, mut t,
+        "array indices must be integers or slices, not ${tname(w, key)}")
+}
+
+// ---- methods -----------------------------------------------------------
+
+// @meth1 T_ARRAY.append
+pub fn arr_append(w: World, mut t: Thread, slf: Val, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    arr_append_val(w, mut t, slf.bits, v)?
+    NONE
+}
+
+// @meth1 T_ARRAY.extend
+pub fn arr_extend(w: World, mut t: Thread, slf: Val, iterable: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    arr_extend_impl(w, mut t, slf.bits, iterable)?
+    NONE
+}
+
+// @meth T_ARRAY.insert
+pub fn arr_insert(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "insert")?
+    check_args(w, mut t, args, "insert", 2, 2)?
+    let a = slf.bits
+    let n = ld(w, a + ARR_LEN).to_i64()
+    let raw = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
+    let idx = if raw < 0 {
+        let p = raw + n
+        if p < 0 { 0 } else { p }
+    } else if raw > n { n } else { raw }
+    arr_resize(w, mut t, a, (n + 1).to_u64())?
+    let isz = ld(w, a + ARR_ITEMSIZE)
+    let buf = ld(w, a + ARR_BUF)
+    let iu = idx.to_u64()
+    let tail = n.to_u64() - iu
+    if tail != 0 {
+        bytes_data_move(w, buf, (iu + 1) * isz, iu * isz, tail * isz)
+    }
+    try { arr_set_item(w, mut t, a, iu, arg(w, args, 1))? } catch {
+        PyErr { .. } => {
+            if tail != 0 {
+                bytes_data_move(w, buf, iu * isz, (iu + 1) * isz, tail * isz)
+            }
+            st(w, a + ARR_LEN, n.to_u64())
+            fail PyErr {}
+        }
+    }
+    NONE
+}
+
+// @meth T_ARRAY.pop
+pub fn arr_pop(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "pop")?
+    check_args(w, mut t, args, "pop", 0, 1)?
+    let a = slf.bits
+    let n = ld(w, a + ARR_LEN).to_i64()
+    if n == 0 { fail index_error(w, mut t, "pop from empty array") }
+    let raw: i64 = if args.n == 1 {
+        as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
+    } else { -1 }
+    let i = if raw < 0 { raw + n } else { raw }
+    if i < 0 || i >= n { fail index_error(w, mut t, "pop index out of range") }
+    arr_check_resizable(w, mut t, a)?
+    let iu = i.to_u64()
+    let item = arr_get_item(w, mut t, a, iu)?
+    errdefer decref(w, mut t, item)
+    let isz = ld(w, a + ARR_ITEMSIZE)
+    let buf = ld(w, a + ARR_BUF)
+    let tail = n.to_u64() - iu - 1
+    if tail != 0 {
+        bytes_data_move(w, buf, iu * isz, (iu + 1) * isz, tail * isz)
+    }
+    arr_resize(w, mut t, a, n.to_u64() - 1)?
+    item
+}
+
+// @meth1 T_ARRAY.remove
+pub fn arr_remove(w: World, mut t: Thread, slf: Val, target: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let n = ld(w, a + ARR_LEN)
+    for i in 0..n {
+        let item = arr_get_item(w, mut t, a, i)?
+        defer decref(w, mut t, item)
+        if obj_eq(w, mut t, item, target)? {
+            arr_check_resizable(w, mut t, a)?
+            let isz = ld(w, a + ARR_ITEMSIZE)
+            let buf = ld(w, a + ARR_BUF)
+            let tail = n - i - 1
+            if tail != 0 {
+                bytes_data_move(w, buf, i * isz, (i + 1) * isz, tail * isz)
+            }
+            arr_resize(w, mut t, a, n - 1)?
+            return NONE
+        }
+    }
+    fail value_error(w, mut t, "array.remove(x): x not in array")
+}
+
+// @meth0 T_ARRAY.reverse
+pub fn arr_reverse(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let n = ld(w, a + ARR_LEN)
+    if n <= 1 { return NONE }
+    let isz = ld(w, a + ARR_ITEMSIZE)
+    let buf = ld(w, a + ARR_BUF)
+    let lo: u64 = 0
+    let hi = n - 1
+    while lo < hi {
+        for k in 0..isz {
+            let b0 = ldb(w, buf, lo * isz + k)
+            let b1 = ldb(w, buf, hi * isz + k)
+            stb(w, buf, lo * isz + k, b1)
+            stb(w, buf, hi * isz + k, b0)
+        }
+        lo += 1
+        hi -= 1
+    }
+    NONE
+}
+
+// @meth0 T_ARRAY.byteswap
+pub fn arr_byteswap(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let n = ld(w, a + ARR_LEN)
+    let isz = ld(w, a + ARR_ITEMSIZE)
+    if n == 0 || isz <= 1 { return NONE }
+    let buf = ld(w, a + ARR_BUF)
+    for i in 0..n {
+        let off = i * isz
+        let lo: u64 = 0
+        let hi = isz - 1
+        while lo < hi {
+            let b0 = ldb(w, buf, off + lo)
+            let b1 = ldb(w, buf, off + hi)
+            stb(w, buf, off + lo, b1)
+            stb(w, buf, off + hi, b0)
+            lo += 1
+            hi -= 1
+        }
+    }
+    NONE
+}
+
+// @meth1 T_ARRAY.count
+pub fn arr_count(w: World, mut t: Thread, slf: Val, target: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let n = ld(w, a + ARR_LEN)
+    let cnt: i64 = 0
+    for i in 0..n {
+        let item = arr_get_item(w, mut t, a, i)?
+        defer decref(w, mut t, item)
+        if obj_eq(w, mut t, item, target)? { cnt += 1 }
+    }
+    imm(cnt)
+}
+
+// @meth T_ARRAY.index
+pub fn arr_index(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "index")?
+    check_args(w, mut t, args, "index", 1, 3)?
+    let a = slf.bits
+    let n = ld(w, a + ARR_LEN).to_i64()
+    let start: i64 = if args.n >= 2 {
+        seq_arg_slice_index(w, mut t, arg(w, args, 1))?
+    } else { 0 }
+    let stop: i64 = if args.n >= 3 {
+        seq_arg_slice_index(w, mut t, arg(w, args, 2))?
+    } else { n }
+    let (lo, hi) = str_adjust_indices(start, stop, n)
+    let target = arg(w, args, 0)
+    let i = lo
+    while i < hi {
+        let item = arr_get_item(w, mut t, a, i.to_u64())?
+        defer decref(w, mut t, item)
+        if obj_eq(w, mut t, item, target)? { return imm(i) }
+        i += 1
+    }
+    fail value_error(w, mut t, "array.index(x): x not in array")
+}
+
+fn arr_tolist_impl(w: World, mut t: Thread, a: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let n = ld(w, a + ARR_LEN)
+    let lst = list_new(w, mut t)
+    errdefer decref(w, mut t, lst)
+    for i in 0..n {
+        let item = arr_get_item(w, mut t, a, i)?
+        list_push(w, mut t, lst.bits, item)
+    }
+    lst
+}
+
+// @meth0 T_ARRAY.tolist
+pub fn arr_tolist(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    arr_tolist_impl(w, mut t, slf.bits)?
+}
+
+// @meth1 T_ARRAY.fromlist
+pub fn arr_fromlist(w: World, mut t: Thread, slf: Val, lst: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !has_flag(w, lst, TPF_LIST) {
+        fail type_error(w, mut t, "arg must be list")
+    }
+    let a = slf.bits
+    let n = list_len(w, lst.bits)
+    if n == 0 { return NONE }
+    let old = ld(w, a + ARR_LEN)
+    for i in 0..n {
+        try { arr_append_val(w, mut t, a, list_get(w, lst.bits, i))? } catch {
+            PyErr { .. } => {
+                st(w, a + ARR_LEN, old)
+                fail PyErr {}
+            }
+        }
+    }
+    NONE
+}
+
+// @meth0 T_ARRAY.tobytes
+pub fn arr_tobytes(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let n = ld(w, a + ARR_LEN)
+    let isz = ld(w, a + ARR_ITEMSIZE)
+    let total = n * isz
+    if total == 0 { return bytes_empty(w) }
+    let out = std.bytes.Bytes.with_capacity(total)
+    bytes_out(w, ld(w, a + ARR_BUF), 0, total, mut out)
+    bytes_new(w, mut t, out.view_of())
+}
+
+// @meth1 T_ARRAY.frombytes
+pub fn arr_frombytes(w: World, mut t: Thread, slf: Val, src_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let src = buffer_get(w, mut t, src_v, PYBUF_SIMPLE)?
+    defer buffer_release(w, mut t, mut src)
+    if src.itemsize != 1 {
+        fail type_error(w, mut t, "a bytes-like object is required")
+    }
+    let raw = std.bytes.Bytes.with_capacity(src.len)
+    buffer_copy_bytes(w, src, 'C', mut raw)
+    arr_frombytes_raw(w, mut t, slf.bits, raw.view_of())?
+    NONE
+}
+
+fn arr_tounicode_impl(w: World, mut t: Thread, a: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if ld(w, a + ARR_TC).to_u8() != 'u' {
+        fail value_error(w, mut t,
+            "tounicode() may only be called on unicode type arrays")
+    }
+    let n = ld(w, a + ARR_LEN)
+    let buf = ld(w, a + ARR_BUF)
+    let cs: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        cs.push(st_load_u(w, buf, i * 4, 4, false).to_u32())
+    }
+    str_from_chars(w, mut t, cs)
+}
+
+// @meth0 T_ARRAY.tounicode
+pub fn arr_tounicode(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    arr_tounicode_impl(w, mut t, slf.bits)?
+}
+
+// @meth1 T_ARRAY.fromunicode
+pub fn arr_fromunicode(w: World, mut t: Thread, slf: Val, s: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    arr_fromunicode_raw(w, mut t, slf.bits, s)?
+    NONE
+}
+
+// @meth0 T_ARRAY.buffer_info
+pub fn arr_buffer_info(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tup = tuple_alloc(w, mut t, 2)
+    let addr = int_from_u64(w, mut t, ld(w, slf.bits + ARR_BUF) * 8)
+    let len = int_from_u64(w, mut t, ld(w, slf.bits + ARR_LEN))
+    st(w, tup + TUPLE_ITEMS + 0, addr.bits)
+    st(w, tup + TUPLE_ITEMS + 1, len.bits)
+    ptr(tup)
+}
+
+// @meth T_ARRAY.fromfile
+pub fn arr_fromfile(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "fromfile")?
+    if args.n != 2 {
+        fail type_error(w, mut t,
+            "fromfile() takes exactly 2 positional arguments (${args.n} given)")
+    }
+    let f = arg(w, args, 0)
+    let n = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    if n < 0 { fail value_error(w, mut t, "negative count") }
+    let read_fn = getattr_id(w, mut t, f, S_READ)?
+    defer decref(w, mut t, read_fn)
+    if n == 0 { return NONE }
+    let a = slf.bits
+    let isz = ld(w, a + ARR_ITEMSIZE)
+    let rem = n.to_u64()
+    if rem > std.i64.MAX.to_u64() / isz {
+        fail raise_bare(w, mut t, T_MEMORY_ERROR)
+    }
+    let chunk_items: u64 = 4096
+    while rem > 0 {
+        let want_items = if rem < chunk_items { rem } else { chunk_items }
+        let want_bytes = want_items * isz
+        let req = int_from_u64(w, mut t, want_bytes)
+        defer decref(w, mut t, req)
+        let data_v = call1(w, mut t, read_fn, req)?
+        defer decref(w, mut t, data_v)
+        if !is_bytes(w, data_v) {
+            fail type_error(w, mut t, "read() didn't return bytes")
+        }
+        let blen = bytes_len(w, data_v.bits)
+        let got_items = blen / isz
+        if got_items > 0 {
+            let old = ld(w, a + ARR_LEN)
+            arr_resize_exact(w, mut t, a, old + got_items)?
+            bytes_data_copy(w, ld(w, a + ARR_BUF), old * isz,
+                data_v.bits + BYTES_DATA, 0, got_items * isz)
+        }
+        if blen < want_bytes {
+            fail raise_msg(w, mut t, T_EOF_ERROR,
+                "read() didn't return enough bytes")
+        }
+        rem -= got_items
+    }
+    NONE
+}
+
+// @meth T_ARRAY.tofile
+pub fn arr_tofile(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "tofile")?
+    if args.n != 1 {
+        fail type_error(w, mut t,
+            "tofile() takes exactly 1 positional argument (${args.n} given)")
+    }
+    let n = ld(w, slf.bits + ARR_LEN)
+    if n == 0 { return NONE }
+    let f = arg(w, args, 0)
+    let write_fn = getattr_id(w, mut t, f, S_WRITE)?
+    defer decref(w, mut t, write_fn)
+    let data = arr_tobytes(w, mut t, slf)?
+    defer decref(w, mut t, data)
+    let r = call1(w, mut t, write_fn, data)?
+    decref(w, mut t, r)
+    NONE
+}
+
+// @meth0 T_ARRAY.__copy__
+pub fn arr_copy(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let tc = ld(w, a + ARR_TC).to_u8()
+    let n = ld(w, a + ARR_LEN)
+    let isz = ld(w, a + ARR_ITEMSIZE)
+    let out = arr_alloc_new(w, mut t, obj_type(w, a), tc)
+    errdefer decref(w, mut t, ptr(out))
+    if n != 0 {
+        arr_resize_exact(w, mut t, out, n)?
+        bytes_data_copy(w, ld(w, out + ARR_BUF), 0, ld(w, a + ARR_BUF), 0,
+            n * isz)
+    }
+    ptr(out)
+}
+
+// @meth1 T_ARRAY.__deepcopy__
+pub fn arr_deepcopy(w: World, mut t: Thread, slf: Val, memo: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    arr_copy(w, mut t, slf)?
+}
+
+// @meth1 T_ARRAY.__reduce_ex__
+pub fn arr_reduce_ex(w: World, mut t: Thread, slf: Val, proto_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let proto = as_ssize(w, mut t, proto_v, T_OVERFLOW_ERROR)?
+    let a = slf.bits
+    let tp = obj_type(w, a)
+    let tc = ld(w, a + ARR_TC).to_u8()
+    let tcs = str_from_char(w, mut t, tc.to_u32())
+    defer decref(w, mut t, tcs)
+    let state: Val = if (type_flags(w, tp) & TPF_MANAGED_DICT) != 0 {
+        let d = ldv(w, a - PRE_DICT)
+        if d.bits != 0 && dict_len(w, d.bits) != 0 {
+            newref(w, t, d)
+        } else { NONE }
+    } else { NONE }
+    defer decref(w, mut t, state)
+    if proto < 3 {
+        let items = if tc == 'u' { arr_tounicode_impl(w, mut t, a)? }
+            else { arr_tolist_impl(w, mut t, a)? }
+        let args_t = tuple_alloc(w, mut t, 2)
+        st(w, args_t + TUPLE_ITEMS + 0, newref(w, t, tcs).bits)
+        st(w, args_t + TUPLE_ITEMS + 1, items.bits)
+        let res = tuple_alloc(w, mut t, 3)
+        st(w, res + TUPLE_ITEMS + 0, newref(w, t, ptr(tp)).bits)
+        st(w, res + TUPLE_ITEMS + 1, args_t)
+        st(w, res + TUPLE_ITEMS + 2, newref(w, t, state).bits)
+        return ptr(res)
+    }
+    let amod = import_module(w, mut t, "array")?
+    defer decref(w, mut t, amod)
+    let rk = str_new(w, mut t, "_array_reconstructor")
+    defer decref(w, mut t, rk)
+    let recon = obj_getattr(w, mut t, amod, rk)?
+    defer decref(w, mut t, recon)
+    let raw = arr_tobytes(w, mut t, slf)?
+    let args_t = tuple_alloc(w, mut t, 4)
+    st(w, args_t + TUPLE_ITEMS + 0, newref(w, t, ptr(tp)).bits)
+    st(w, args_t + TUPLE_ITEMS + 1, newref(w, t, tcs).bits)
+    st(w, args_t + TUPLE_ITEMS + 2, imm(arr_tc_mformat(tc)).bits)
+    st(w, args_t + TUPLE_ITEMS + 3, raw.bits)
+    let res = tuple_alloc(w, mut t, 3)
+    st(w, res + TUPLE_ITEMS + 0, newref(w, t, recon).bits)
+    st(w, res + TUPLE_ITEMS + 1, args_t)
+    st(w, res + TUPLE_ITEMS + 2, newref(w, t, state).bits)
+    ptr(res)
+}
+
+// ---- _array_reconstructor (all 22 machine format codes 0..21) ----------
+
+fn arr_mf_size(mf: i64) -> u64 {
+    match mf {
+        0 | 1 => 1,
+        2 | 3 | 4 | 5 | 18 | 19 => 2,
+        6 | 7 | 8 | 9 | 14 | 15 | 20 | 21 => 4,
+        10 | 11 | 12 | 13 | 16 | 17 => 8,
+        _ => 0,
+    }
+}
+
+fn arr_mf_decode_item(w: World, mut t: Thread, mf: i64, base: u64, off: u64)
+    -> Val needs { Sys } fails { PyErr } {
+    let be = (mf & 1) != 0
+    match mf {
+        0 => imm(ldb(w, base, off).to_i64()),
+        1 => imm(st_sign_ext(ldb(w, base, off).to_u64(), 8)),
+        2 | 3 => imm(st_load_u(w, base, off, 2, be).to_i64()),
+        4 | 5 => imm(st_sign_ext(st_load_u(w, base, off, 2, be), 16)),
+        6 | 7 => imm(st_load_u(w, base, off, 4, be).to_i64()),
+        8 | 9 => imm(st_sign_ext(st_load_u(w, base, off, 4, be), 32)),
+        10 | 11 => int_from_u64(w, mut t, st_load_u(w, base, off, 8, be)),
+        12 | 13 => int_from_i64(w, mut t,
+            st_u64_to_i64(st_load_u(w, base, off, 8, be))),
+        14 | 15 => float_new(w, mut t,
+            std.f32.from_bits(st_load_u(w, base, off, 4, be).to_u32()).to_f64()),
+        16 | 17 => float_new(w, mut t,
+            std.f64.from_bits(st_load_u(w, base, off, 8, be))),
+        18 | 19 => str_from_char(w, mut t,
+            st_load_u(w, base, off, 2, be).to_u32()),
+        20 | 21 => str_from_char(w, mut t,
+            st_load_u(w, base, off, 4, be).to_u32()),
+        _ => fail value_error(w, mut t,
+            "third argument must be a valid machine format code."),
+    }
+}
+
+// @func array._array_reconstructor
+pub fn arr_reconstructor(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "_array_reconstructor")?
+    check_args(w, mut t, args, "_array_reconstructor", 4, 4)?
+    let atype = arg(w, args, 0)
+    let tc_v = arg(w, args, 1)
+    let mf_v = arg(w, args, 2)
+    let items = arg(w, args, 3)
+    if !has_flag(w, atype, TPF_TYPE) {
+        fail type_error(w, mut t,
+            "first argument must be a type object, not ${tname(w, atype)}")
+    }
+    if !type_is_subtype(w, atype.bits, T_ARRAY) {
+        fail type_error(w, mut t,
+            "${type_name(w, atype.bits)} is not a subtype of array.array")
+    }
+    if !is_str(w, tc_v) || str_len(w, tc_v.bits) != 1 {
+        fail type_error(w, mut t,
+            "_array_reconstructor() argument 2 must be a unicode character, not ${tname(w, tc_v)}")
+    }
+    let cp = str_char(w, tc_v.bits, 0)
+    if cp > 127 || arr_tc_size(cp.to_u8()) == 0 {
+        fail value_error(w, mut t,
+            "second argument must be a valid type code")
+    }
+    let tc = cp.to_u8()
+    let mf = as_ssize(w, mut t, mf_v, T_OVERFLOW_ERROR)?
+    if mf < 0 || mf > 21 {
+        fail value_error(w, mut t,
+            "third argument must be a valid machine format code.")
+    }
+    if !is_bytes(w, items) {
+        fail type_error(w, mut t,
+            "fourth argument should be bytes, not ${tname(w, items)}")
+    }
+    // Fast path: native machine format matches target typecode.
+    if mf == arr_tc_mformat(tc) {
+        return call2(w, mut t, atype, tc_v, items)?
+    }
+    let msz = arr_mf_size(mf)
+    let blen = bytes_len(w, items.bits)
+    if blen % msz != 0 {
+        fail value_error(w, mut t,
+            "string length not a multiple of item size")
+    }
+    // UTF-16 decoding for 'u' handles surrogate pairs via codec_decode.
+    if mf == 18 || mf == 19 {
+        let enc_s = if mf == 18 { "utf-16-le" } else { "utf-16-be" }
+        let enc = str_new(w, mut t, enc_s)
+        defer decref(w, mut t, enc)
+        let raw = bv_vec(w, bytes_like_view(w, items))
+        let ustr = codec_decode(w, mut t, raw, enc, NULL)?
+        defer decref(w, mut t, ustr)
+        return call2(w, mut t, atype, tc_v, ustr)?
+    }
+    let cnt = blen / msz
+    let lst = list_new(w, mut t)
+    defer decref(w, mut t, lst)
+    for i in 0..cnt {
+        let v = arr_mf_decode_item(w, mut t, mf, items.bits + BYTES_DATA,
+            i * msz)?
+        list_push(w, mut t, lst.bits, v)
+    }
+    call2(w, mut t, atype, tc_v, lst)?
+}
+
+// ---- arrayiterator -----------------------------------------------------
+
+// @slot T_ARRAY.tp_iter
+pub fn arr_tp_iter(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let it = type_alloc(w, mut t, T_ARRAY_ITER, 0)
+    st(w, it + AI_ARR, newref(w, t, v).bits)
+    st(w, it + AI_POS, 0)
+    ptr(it)
+}
+
+// @slot T_ARRAY_ITER.tp_iter
+pub fn ai_tp_iter(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, v)
+}
+
+// @slot T_ARRAY_ITER.tp_iternext
+pub fn ai_tp_iternext(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = v.bits
+    let arr = ldv(w, a + AI_ARR)
+    if arr.bits == 0 { return NULL }
+    let pos = ld(w, a + AI_POS)
+    if pos >= ld(w, arr.bits + ARR_LEN) {
+        clear_slot(w, mut t, a + AI_ARR)
+        return NULL
+    }
+    st(w, a + AI_POS, pos + 1)
+    arr_get_item(w, mut t, arr.bits, pos)?
+}
+
+// @meth0 T_ARRAY_ITER.__reduce__
+pub fn ai_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let arr = ldv(w, a + AI_ARR)
+    let iter_fn = dict_get_str(w, t, ld(w, G_BUILTINS), nm(w, S_ITER))
+    defer decref(w, mut t, iter_fn)
+    if arr.bits == 0 {
+        let empty = tuple_alloc(w, mut t, 1)
+        st(w, empty + TUPLE_ITEMS + 0, tuple_empty(w).bits)
+        let res = tuple_alloc(w, mut t, 2)
+        st(w, res + TUPLE_ITEMS + 0, newref(w, t, iter_fn).bits)
+        st(w, res + TUPLE_ITEMS + 1, empty)
+        return ptr(res)
+    }
+    let arg_t = tuple_alloc(w, mut t, 1)
+    st(w, arg_t + TUPLE_ITEMS + 0, newref(w, t, arr).bits)
+    let res = tuple_alloc(w, mut t, 3)
+    st(w, res + TUPLE_ITEMS + 0, newref(w, t, iter_fn).bits)
+    st(w, res + TUPLE_ITEMS + 1, arg_t)
+    let pos_v = int_from_u64(w, mut t, ld(w, a + AI_POS))
+    st(w, res + TUPLE_ITEMS + 2, pos_v.bits)
+    ptr(res)
+}
+
+// @meth1 T_ARRAY_ITER.__setstate__
+pub fn ai_setstate(w: World, mut t: Thread, slf: Val, state: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let idx = as_ssize(w, mut t, state, T_OVERFLOW_ERROR)?
+    let a = slf.bits
+    if ld(w, a + AI_ARR) != 0 {
+        let clamped: u64 = if idx < 0 { 0 } else { idx.to_u64() }
+        st(w, a + AI_POS, clamped)
+    }
+    NONE
+}
+
+// @slot T_ARRAY_ITER.tp_traverse
+pub fn ai_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let arr = ld(w, a + AI_ARR)
+    if arr != 0 { out.push(arr) }
+}
+
+// @slot T_ARRAY_ITER.tp_clear
+pub fn ai_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + AI_ARR)
+}
+
+// @slot T_ARRAY_ITER.tp_dealloc
+pub fn ai_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + AI_ARR)
+    obj_free(w, mut t, a)
+}
