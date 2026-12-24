@@ -19,6 +19,17 @@ pub const HDR_PRE_SHIFT: u64 = 16
 pub const BUMP_CHUNK: u64 = 32_768
 pub const BUMP_MAX_BLOCK: u64 = 4_096
 pub const EXACT_CLASSES: u64 = 32
+const THREAD_FREE_MAX: u64 = 256
+const GLOBAL_BATCH: u64 = 32
+const BUMP_MIN_REUSE: u64 = 64
+
+/// Initializes the global free-list head array at startup.
+pub fn alloc_init(w: World) needs { Sys } {
+    let tab = heap_grow(w, N_SIZE_CLASSES)
+    mem_fill(w, tab, N_SIZE_CLASSES, 0)
+    st(w, G_GLOBAL_FREE, tab)
+    st(w, G_BUMP_FREE, 0)
+}
 
 /// Classes 1..=32 are exact word counts. Above that, four classes per
 /// power of two bound the slack at a quarter of the request.
@@ -48,23 +59,152 @@ pub fn heap_grow(w: World, n: u64) -> u64 needs { Sys } {
     at
 }
 
+/// Pushes `[at, at + len)` onto `G_BUMP_FREE` when large enough to reuse.
+/// Caller holds `G_GLOBAL_FREE_LOCK`.
+fn bump_push_locked(w: World, at: u64, len: u64) {
+    if len < BUMP_MIN_REUSE { return }
+    st(w, at, ld(w, G_BUMP_FREE))
+    st(w, at + 1, len)
+    st(w, G_BUMP_FREE, at)
+}
+
+/// Pops a recycled bump chunk with at least `need` words, or returns `(0, 0)`.
+fn bump_pop_global(w: World, need: u64) -> (u64, u64) {
+    if ld_acq(w, G_BUMP_FREE) == 0 { return (0, 0) }
+    spin_lock(w, G_GLOBAL_FREE_LOCK)
+    let prev: u64 = 0
+    let cur = ld(w, G_BUMP_FREE)
+    while cur != 0 {
+        let next = ld(w, cur)
+        let len = ld(w, cur + 1)
+        if len >= need {
+            if prev == 0 {
+                st(w, G_BUMP_FREE, next)
+            } else {
+                st(w, prev, next)
+            }
+            spin_unlock(w, G_GLOBAL_FREE_LOCK)
+            return (cur, len)
+        }
+        prev = cur
+        cur = next
+    }
+    spin_unlock(w, G_GLOBAL_FREE_LOCK)
+    (0, 0)
+}
+
 fn carve(w: World, mut t: Thread, n: u64) -> u64 needs { Sys } {
     if n > BUMP_MAX_BLOCK { return heap_grow(w, n) }
     if t.bump + n > t.bump_end {
-        t.bump = heap_grow(w, BUMP_CHUNK)
-        t.bump_end = t.bump + BUMP_CHUNK
+        let rem = t.bump_end - t.bump
+        if rem >= BUMP_MIN_REUSE && ld(w, G_GLOBAL_FREE) != 0 {
+            spin_lock(w, G_GLOBAL_FREE_LOCK)
+            bump_push_locked(w, t.bump, rem)
+            spin_unlock(w, G_GLOBAL_FREE_LOCK)
+        }
+        let (got, len) = bump_pop_global(w, n)
+        if got != 0 {
+            t.bump = got
+            t.bump_end = got + len
+        } else {
+            t.bump = heap_grow(w, BUMP_CHUNK)
+            t.bump_end = t.bump + BUMP_CHUNK
+        }
     }
     let at = t.bump
     t.bump += n
     at
 }
 
+/// Pulls up to `GLOBAL_BATCH` blocks from `G_GLOBAL_FREE[c]`, returning
+/// the first directly and pushing the rest into `t.free[c]`. Returns 0
+/// if the global list for class `c` is empty.
+fn take_global_block(w: World, mut t: Thread, c: u64) -> u64 {
+    let tab = ld(w, G_GLOBAL_FREE)
+    if tab == 0 || ld_acq(w, tab + c) == 0 { return 0 }
+    spin_lock(w, G_GLOBAL_FREE_LOCK)
+    let head = ld(w, tab + c)
+    if head == 0 {
+        spin_unlock(w, G_GLOBAL_FREE_LOCK)
+        return 0
+    }
+    let first = head
+    let cur = ld(w, head) >> 16
+    let taken: u64 = 1
+    while cur != 0 && taken < GLOBAL_BATCH {
+        let next = ld(w, cur) >> 16
+        t.free[c].push(cur)
+        cur = next
+        taken += 1
+    }
+    st(w, tab + c, cur)
+    spin_unlock(w, G_GLOBAL_FREE_LOCK)
+    first
+}
+
+/// Spills the top half of `t.free[c]` onto `G_GLOBAL_FREE[c]`.
+fn spill_free_class(w: World, mut t: Thread, c: u64) {
+    let tab = ld(w, G_GLOBAL_FREE)
+    if tab == 0 { return }
+    let n = t.free[c].len()
+    let keep = n >> 1
+    spin_lock(w, G_GLOBAL_FREE_LOCK)
+    let head = ld(w, tab + c)
+    let i = n
+    while i > keep {
+        i -= 1
+        let b = t.free[c][i]
+        st(w, b, (head << 16) | HDR_FREE)
+        head = b
+    }
+    st(w, tab + c, head)
+    spin_unlock(w, G_GLOBAL_FREE_LOCK)
+    t.free[c].truncate(keep)
+}
+
+/// Flushes a thread's deferred trash, argument stack, free lists, and
+/// unused bump region back to the global allocator before thread exit.
+pub fn alloc_flush_thread(w: World, mut t: Thread) needs { Sys } {
+    drain_trash(w, mut t)
+    if t.asp != 0 {
+        let asp = t.asp
+        t.asp = 0
+        t.aend = 0
+        free_words(w, mut t, asp)
+    }
+    let tab = ld(w, G_GLOBAL_FREE)
+    if tab == 0 { return }
+    spin_lock(w, G_GLOBAL_FREE_LOCK)
+    for c in 0..N_SIZE_CLASSES {
+        let n = t.free[c].len()
+        if n == 0 { continue }
+        let head = ld(w, tab + c)
+        for i in 0..n {
+            let b = t.free[c][i]
+            st(w, b, (head << 16) | HDR_FREE)
+            head = b
+        }
+        st(w, tab + c, head)
+        t.free[c].truncate(0)
+    }
+    if t.bump_end > t.bump {
+        bump_push_locked(w, t.bump, t.bump_end - t.bump)
+        t.bump = 0
+        t.bump_end = 0
+    }
+    spin_unlock(w, G_GLOBAL_FREE_LOCK)
+}
+
 fn take_block(w: World, mut t: Thread, c: u64) -> u64 needs { Sys } {
     let have = t.free[c].len()
-    if have == 0 { return carve(w, mut t, class_words(c)) }
-    let b = t.free[c][have - 1]
-    t.free[c].truncate(have - 1)
-    b
+    if have != 0 {
+        let b = t.free[c][have - 1]
+        t.free[c].truncate(have - 1)
+        return b
+    }
+    let g = take_global_block(w, mut t, c)
+    if g != 0 { return g }
+    carve(w, mut t, class_words(c))
 }
 
 /// Allocates `pre` prefix words and `n` object words, all zero, and returns
@@ -97,6 +237,9 @@ pub fn free_words(w: World, mut t: Thread, a: u64) needs { Sys } {
     let pre = h >> HDR_PRE_SHIFT
     st(w, a - 1, (h & ~HDR_STATE) | HDR_FREE)
     t.free[c].push(a - pre)
+    if t.free[c].len() >= THREAD_FREE_MAX && ld(w, G_THREADED) != 0 {
+        spill_free_class(w, mut t, c)
+    }
 }
 
 /// Words usable from the object address to the end of its block.

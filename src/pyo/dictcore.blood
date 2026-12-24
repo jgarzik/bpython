@@ -95,45 +95,63 @@ pub fn dict_find_str(w: World, d: u64, key: u64, hash: i64) -> u64 {
     }
 }
 
-/// Compares a stored key with the wanted one. The stored key is kept
-/// alive across `__eq__`, which may delete it from the dict.
-fn key_matches(w: World, mut t: Thread, stored: Val, key: Val) -> bool
-    needs { Sys } fails { PyErr } {
-    incref(w, t, stored)
-    defer decref(w, mut t, stored)
-    obj_eq(w, mut t, stored, key)?
+/// Finds a key while caller holds `obj_lock(d)` (`lk`). Releases the
+/// lock across `__eq__` (and leaves it released on `PyErr`) and re-locks
+/// afterward, restarting if the table changed. Returns `(entry, lk)`.
+fn dict_find_held(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
+    lk0: bool) -> (u64, bool) needs { Sys } fails { PyErr } {
+    let lk = lk0
+    loop {
+        let keys = ld(w, d + DICT_KEYS)
+        if keys == 0 { return (0, lk) }
+        if ld(w, keys + DK_GENERAL) == 0 && is_exact(w, key, T_STR) {
+            return (dict_find_str(w, d, key.bits, hash), lk)
+        }
+        let mask = ld(w, keys + DK_SIZE) - 1
+        let perturb = hash.to_u64()
+        let i = perturb & mask
+        let restart = false
+        loop {
+            let ix = ld32(w, keys + DK_INDEX, i)
+            if ix == IX_EMPTY { return (0, lk) }
+            if ix != IX_DUMMY {
+                let e = dk_entry(w, keys, ix)
+                let k = ldv(w, e + E_KEY)
+                if k.bits == key.bits { return (e, lk) }
+                if ldi(w, e + E_HASH) == hash {
+                    incref(w, t, k)
+                    obj_unlock(w, mut t, d, lk)
+                    let same = try { obj_eq(w, mut t, k, key)? } catch {
+                        PyErr { .. } => {
+                            decref(w, mut t, k)
+                            fail PyErr {}
+                        }
+                    }
+                    decref(w, mut t, k)
+                    lk = obj_lock(w, mut t, d)
+                    if ld(w, d + DICT_KEYS) != keys
+                        || ld(w, e + E_KEY) != k.bits {
+                        restart = true
+                        break
+                    }
+                    if same { return (e, lk) }
+                }
+            }
+            perturb = perturb >> 5
+            i = probe_next(i, perturb, mask)
+        }
+        if !restart { return (0, lk) }
+    }
 }
 
 /// Finds a key of any type. Returns the entry address, or 0. `__eq__` may
 /// change the dict; the search then starts over, as CPython's does.
 pub fn dict_find(w: World, mut t: Thread, d: u64, key: Val, hash: i64) -> u64
     needs { Sys } fails { PyErr } {
-    let keys = ld(w, d + DICT_KEYS)
-    if keys == 0 { return 0 }
-    if ld(w, keys + DK_GENERAL) == 0 && is_exact(w, key, T_STR) {
-        return dict_find_str(w, d, key.bits, hash)
-    }
-    let mask = ld(w, keys + DK_SIZE) - 1
-    let perturb = hash.to_u64()
-    let i = perturb & mask
-    loop {
-        let ix = ld32(w, keys + DK_INDEX, i)
-        if ix == IX_EMPTY { return 0 }
-        if ix != IX_DUMMY {
-            let e = dk_entry(w, keys, ix)
-            let k = ldv(w, e + E_KEY)
-            if k.bits == key.bits { return e }
-            if ldi(w, e + E_HASH) == hash {
-                let same = key_matches(w, mut t, k, key)?
-                if ld(w, d + DICT_KEYS) != keys || ld(w, e + E_KEY) != k.bits {
-                    return dict_find(w, mut t, d, key, hash)?
-                }
-                if same { return e }
-            }
-        }
-        perturb = perturb >> 5
-        i = probe_next(i, perturb, mask)
-    }
+    let lk = obj_lock(w, mut t, d)
+    let (e, lk2) = dict_find_held(w, mut t, d, key, hash, lk)?
+    obj_unlock(w, mut t, d, lk2)
+    e
 }
 
 /// The index slot that refers to entry number `ix`.
@@ -218,17 +236,16 @@ fn dict_append(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
     st(w, d + DICT_VERSION, ld(w, d + DICT_VERSION) + 1)
 }
 
-/// Replaces an entry's value with a new reference to `value`.
-fn entry_set(w: World, mut t: Thread, e: u64, value: Val) needs { Sys } {
+/// Replaces an entry's value and returns the old owned value.
+fn entry_swap(w: World, t: Thread, e: u64, value: Val) -> Val {
     let old = ldv(w, e + E_VALUE)
     incref(w, t, value)
     stv(w, e + E_VALUE, value)
-    decref(w, mut t, old)
+    old
 }
 
-/// Removes an entry, dropping the dict's references after the table is
-/// consistent again, since dropping them may run user code.
-fn dict_remove(w: World, mut t: Thread, d: u64, e: u64) needs { Sys } {
+/// Unlinks an entry from the table and returns its owned `(key, value)`.
+fn dict_unlink(w: World, d: u64, e: u64) -> (Val, Val) {
     let keys = ld(w, d + DICT_KEYS)
     let ix = ((e - dk_entries(w, keys)) / E_WORDS + 2).to_u32()
     let slot = dk_slot_of(w, keys, ldi(w, e + E_HASH), ix)
@@ -239,8 +256,7 @@ fn dict_remove(w: World, mut t: Thread, d: u64, e: u64) needs { Sys } {
     st(w, e + E_VALUE, 0)
     st(w, d + DICT_USED, ld(w, d + DICT_USED) - 1)
     st(w, d + DICT_VERSION, ld(w, d + DICT_VERSION) + 1)
-    decref(w, mut t, key)
-    decref(w, mut t, value)
+    (key, value)
 }
 
 // ---- keys of any type --------------------------------------------------
@@ -249,25 +265,34 @@ fn dict_remove(w: World, mut t: Thread, d: u64, e: u64) needs { Sys } {
 pub fn dict_get(w: World, mut t: Thread, d: u64, key: Val) -> Val
     needs { Sys } fails { PyErr } {
     let hash = obj_hash(w, mut t, key)?
-    let e = dict_find(w, mut t, d, key, hash)?
-    if e == 0 { return NULL }
-    newref(w, t, ldv(w, e + E_VALUE))
+    let lk = obj_lock(w, mut t, d)
+    let (e, lk2) = dict_find_held(w, mut t, d, key, hash, lk)?
+    let out = if e == 0 { NULL } else { newref(w, t, ldv(w, e + E_VALUE)) }
+    obj_unlock(w, mut t, d, lk2)
+    out
 }
 
 pub fn dict_contains(w: World, mut t: Thread, d: u64, key: Val) -> bool
     needs { Sys } fails { PyErr } {
     let hash = obj_hash(w, mut t, key)?
-    dict_find(w, mut t, d, key, hash)? != 0
+    let lk = obj_lock(w, mut t, d)
+    let (e, lk2) = dict_find_held(w, mut t, d, key, hash, lk)?
+    obj_unlock(w, mut t, d, lk2)
+    e != 0
 }
 
 pub fn dict_set_hashed(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
     value: Val) needs { Sys } fails { PyErr } {
-    let e = dict_find(w, mut t, d, key, hash)?
-    if e != 0 {
-        entry_set(w, mut t, e, value)
+    let lk = obj_lock(w, mut t, d)
+    let (e, lk2) = dict_find_held(w, mut t, d, key, hash, lk)?
+    let old = if e != 0 {
+        entry_swap(w, t, e, value)
     } else {
         dict_append(w, mut t, d, key, hash, value)
+        NULL
     }
+    obj_unlock(w, mut t, d, lk2)
+    decref(w, mut t, old)
 }
 
 pub fn dict_set(w: World, mut t: Thread, d: u64, key: Val, value: Val)
@@ -280,9 +305,16 @@ pub fn dict_set(w: World, mut t: Thread, d: u64, key: Val, value: Val)
 pub fn dict_del(w: World, mut t: Thread, d: u64, key: Val) -> bool
     needs { Sys } fails { PyErr } {
     let hash = obj_hash(w, mut t, key)?
-    let e = dict_find(w, mut t, d, key, hash)?
-    if e == 0 { return false }
-    dict_remove(w, mut t, d, e)
+    let lk = obj_lock(w, mut t, d)
+    let (e, lk2) = dict_find_held(w, mut t, d, key, hash, lk)?
+    if e == 0 {
+        obj_unlock(w, mut t, d, lk2)
+        return false
+    }
+    let (dk, dv) = dict_unlink(w, d, e)
+    obj_unlock(w, mut t, d, lk2)
+    decref(w, mut t, dk)
+    decref(w, mut t, dv)
     true
 }
 
@@ -290,11 +322,16 @@ pub fn dict_del(w: World, mut t: Thread, d: u64, key: Val) -> bool
 pub fn dict_pop(w: World, mut t: Thread, d: u64, key: Val) -> Val
     needs { Sys } fails { PyErr } {
     let hash = obj_hash(w, mut t, key)?
-    let e = dict_find(w, mut t, d, key, hash)?
-    if e == 0 { return NULL }
-    let value = newref(w, t, ldv(w, e + E_VALUE))
-    dict_remove(w, mut t, d, e)
-    value
+    let lk = obj_lock(w, mut t, d)
+    let (e, lk2) = dict_find_held(w, mut t, d, key, hash, lk)?
+    if e == 0 {
+        obj_unlock(w, mut t, d, lk2)
+        return NULL
+    }
+    let (dk, dv) = dict_unlink(w, d, e)
+    obj_unlock(w, mut t, d, lk2)
+    decref(w, mut t, dk)
+    dv
 }
 
 /// The value for `key` as a new reference, after storing `value` under
@@ -302,10 +339,16 @@ pub fn dict_pop(w: World, mut t: Thread, d: u64, key: Val) -> Val
 pub fn dict_setdefault(w: World, mut t: Thread, d: u64, key: Val, value: Val)
     -> Val needs { Sys } fails { PyErr } {
     let hash = obj_hash(w, mut t, key)?
-    let e = dict_find(w, mut t, d, key, hash)?
-    if e != 0 { return newref(w, t, ldv(w, e + E_VALUE)) }
-    dict_append(w, mut t, d, key, hash, value)
-    newref(w, t, value)
+    let lk = obj_lock(w, mut t, d)
+    let (e, lk2) = dict_find_held(w, mut t, d, key, hash, lk)?
+    let out = if e != 0 {
+        newref(w, t, ldv(w, e + E_VALUE))
+    } else {
+        dict_append(w, mut t, d, key, hash, value)
+        newref(w, t, value)
+    }
+    obj_unlock(w, mut t, d, lk2)
+    out
 }
 
 // ---- str keys, for dicts the runtime owns --------------------------------
@@ -315,31 +358,50 @@ pub fn dict_setdefault(w: World, mut t: Thread, d: u64, key: Val, value: Val)
 // code controls goes through the functions above instead.
 
 pub fn dict_get_str(w: World, t: Thread, d: u64, key: Val) -> Val {
-    let e = dict_find_str(w, d, key.bits, str_hash(w, key.bits))
-    if e == 0 { return NULL }
-    newref(w, t, ldv(w, e + E_VALUE))
+    let hash = str_hash(w, key.bits)
+    let lk = obj_lock_leaf(w, d)
+    let e = dict_find_str(w, d, key.bits, hash)
+    let out = if e == 0 { NULL } else { newref(w, t, ldv(w, e + E_VALUE)) }
+    obj_unlock_leaf(w, d, lk)
+    out
 }
 
 pub fn dict_has_str(w: World, d: u64, key: Val) -> bool {
-    dict_find_str(w, d, key.bits, str_hash(w, key.bits)) != 0
+    let hash = str_hash(w, key.bits)
+    let lk = obj_lock_leaf(w, d)
+    let hit = dict_find_str(w, d, key.bits, hash) != 0
+    obj_unlock_leaf(w, d, lk)
+    hit
 }
 
 pub fn dict_set_str(w: World, mut t: Thread, d: u64, key: Val, value: Val)
     needs { Sys } {
     let hash = str_hash(w, key.bits)
+    let lk = obj_lock(w, mut t, d)
     let e = dict_find_str(w, d, key.bits, hash)
-    if e != 0 {
-        entry_set(w, mut t, e, value)
+    let old = if e != 0 {
+        entry_swap(w, t, e, value)
     } else {
         dict_append(w, mut t, d, key, hash, value)
+        NULL
     }
+    obj_unlock(w, mut t, d, lk)
+    decref(w, mut t, old)
 }
 
 pub fn dict_del_str(w: World, mut t: Thread, d: u64, key: Val) -> bool
     needs { Sys } {
-    let e = dict_find_str(w, d, key.bits, str_hash(w, key.bits))
-    if e == 0 { return false }
-    dict_remove(w, mut t, d, e)
+    let hash = str_hash(w, key.bits)
+    let lk = obj_lock(w, mut t, d)
+    let e = dict_find_str(w, d, key.bits, hash)
+    if e == 0 {
+        obj_unlock(w, mut t, d, lk)
+        return false
+    }
+    let (dk, dv) = dict_unlink(w, d, e)
+    obj_unlock(w, mut t, d, lk)
+    decref(w, mut t, dk)
+    decref(w, mut t, dv)
     true
 }
 
@@ -405,7 +467,11 @@ pub fn dict_prev(w: World, d: u64, pos: i64) -> (u64, i64) {
 
 pub fn dict_remove_entry(w: World, mut t: Thread, d: u64, e: u64)
     needs { Sys } {
-    dict_remove(w, mut t, d, e)
+    let lk = obj_lock(w, mut t, d)
+    let (dk, dv) = dict_unlink(w, d, e)
+    obj_unlock(w, mut t, d, lk)
+    decref(w, mut t, dk)
+    decref(w, mut t, dv)
 }
 
 /// Removes the last entry and gives its key and value, with the dict's
@@ -413,6 +479,8 @@ pub fn dict_remove_entry(w: World, mut t: Thread, d: u64, e: u64)
 /// at the end are dropped, so popping every item takes linear time.
 pub fn dict_pop_last(w: World, mut t: Thread, d: u64) -> (Val, Val)
     needs { Sys } {
+    let lk = obj_lock(w, mut t, d)
+    defer obj_unlock(w, mut t, d, lk)
     let e = dict_last(w, d)
     if e == 0 { return (NULL, NULL) }
     let keys = ld(w, d + DICT_KEYS)
@@ -433,6 +501,8 @@ pub fn dict_pop_last(w: World, mut t: Thread, d: u64) -> (Val, Val)
 /// Makes room for `n` more entries, so that adding them does not resize.
 pub fn dict_reserve(w: World, mut t: Thread, d: u64, n: u64) needs { Sys } {
     if n == 0 { return }
+    let lk = obj_lock(w, mut t, d)
+    defer obj_unlock(w, mut t, d, lk)
     let keys = ld(w, d + DICT_KEYS)
     if keys != 0 && ld(w, keys + DK_USABLE) >= n { return }
     let total = dict_len(w, d) + n
@@ -442,11 +512,16 @@ pub fn dict_reserve(w: World, mut t: Thread, d: u64, n: u64) needs { Sys } {
 /// Empties the dict. The table is detached first, so code that runs while
 /// the old contents are released sees an empty dict.
 pub fn dict_clear(w: World, mut t: Thread, d: u64) needs { Sys } {
+    let lk = obj_lock(w, mut t, d)
     let keys = ld(w, d + DICT_KEYS)
-    if keys == 0 { return }
+    if keys == 0 {
+        obj_unlock(w, mut t, d, lk)
+        return
+    }
     st(w, d + DICT_KEYS, 0)
     st(w, d + DICT_USED, 0)
     st(w, d + DICT_VERSION, ld(w, d + DICT_VERSION) + 1)
+    obj_unlock(w, mut t, d, lk)
     let base = dk_entries(w, keys)
     for j in 0..ld(w, keys + DK_NENTRIES) {
         let e = base + j * E_WORDS
@@ -459,6 +534,8 @@ pub fn dict_clear(w: World, mut t: Thread, d: u64) needs { Sys } {
 /// A new dict with the same items in the same order.
 pub fn dict_copy(w: World, mut t: Thread, d: u64) -> Val needs { Sys } {
     let out = dict_new(w, mut t)
+    let lk = obj_lock(w, mut t, d)
+    defer obj_unlock(w, mut t, d, lk)
     let used = dict_len(w, d)
     if used == 0 { return out }
     dict_resize(w, mut t, out.bits, used * 3)

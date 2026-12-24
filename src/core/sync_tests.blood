@@ -1,0 +1,186 @@
+/// Unit tests for free-threaded synchronization, biased-refcount merge,
+/// global allocator flushing, and stop-the-world GC barriers.
+namespace bpython
+
+fn refcount_stress_worker(w: World, tid: u64, objs: [u64]) needs { Sys } {
+    let t = Thread.new(tid)
+    thread_init(w, mut t)
+    for a in objs {
+        for _ in 0..20 {
+            incref(w, t, ptr(a))
+            decref(w, mut t, ptr(a))
+        }
+        decref(w, mut t, ptr(a))
+    }
+    alloc_flush_thread(w, mut t)
+}
+
+test "OBF_MERGED biased refcount handshake across threads" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        st_rel(w, G_THREADED, 1)
+        let n: u64 = 200
+        let objs: Vec<u64> = []
+        let dummy = Thread.new(2)
+        for _ in 0..n {
+            let l = list_new(w, mut t)
+            // Take a shared ref for each of 2 workers (tid != 1).
+            incref(w, dummy, l)
+            incref(w, dummy, l)
+            objs.push(l.bits)
+        }
+        let s1: Vec<u64> = []
+        let s2: Vec<u64> = []
+        for a in objs {
+            s1.push(a)
+            s2.push(a)
+        }
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let f1 = fork { refcount_stress_worker(w, 2, s1) }
+                let f2 = fork { refcount_stress_worker(w, 3, s2) }
+                // Owner drops its local refs concurrently with workers.
+                for a in objs {
+                    decref(w, mut t, ptr(a))
+                }
+                let _ = std.tasks.Task.join(move f1)
+                let _ = std.tasks.Task.join(move f2)
+            }
+        }
+        // Every object must have been deallocated exactly once.
+        for a in objs {
+            assert !block_is_live(w, a)
+        }
+    }
+}
+
+test "alloc_flush_thread recycles free blocks and bump regions" {
+    provide { Sys } {
+        let w = test_world()
+        let t1 = test_thread(w)
+        st_rel(w, G_THREADED, 1)
+        let top0 = ld(w, G_HEAP_TOP)
+        for round in 0..40u64 {
+            let wt = Thread.new(2 + round)
+            thread_init(w, mut wt)
+            let tmp: Vec<Val> = []
+            for _ in 0..50 { tmp.push(list_new(w, mut wt)) }
+            for v in tmp { decref(w, mut wt, v) }
+            alloc_flush_thread(w, mut wt)
+        }
+        let top1 = ld(w, G_HEAP_TOP)
+        // Without bump + global free-list recycling, 40 threads x 96K
+        // words would exceed 3.8M words. With recycling it stays tiny.
+        assert (top1 - top0) < 300_000
+    }
+}
+
+fn list_push_worker(w: World, tid: u64, l: u64, count: u64) needs { Sys } {
+    let t = Thread.new(tid)
+    thread_init(w, mut t)
+    for i in 0..count {
+        list_push(w, mut t, l, imm(i.to_i64()))
+    }
+    alloc_flush_thread(w, mut t)
+}
+
+test "obj_lock reentrancy and concurrent list_push" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        st_rel(w, G_THREADED, 1)
+        let l = list_new(w, mut t)
+        // Reentrant lock on the same thread returns false the second time.
+        let k1 = obj_lock(w, mut t, l.bits)
+        assert k1
+        let k2 = obj_lock(w, mut t, l.bits)
+        assert !k2
+        obj_unlock(w, mut t, l.bits, k2)
+        assert (ld(w, l.bits + OB_SHARED) & OBF_LOCKED) != 0
+        obj_unlock(w, mut t, l.bits, k1)
+        assert (ld(w, l.bits + OB_SHARED) & OBF_LOCKED) == 0
+
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let f1 = fork { list_push_worker(w, 2, l.bits, 500) }
+                let f2 = fork { list_push_worker(w, 3, l.bits, 500) }
+                let f3 = fork { list_push_worker(w, 4, l.bits, 500) }
+                let _ = std.tasks.Task.join(move f1)
+                let _ = std.tasks.Task.join(move f2)
+                let _ = std.tasks.Task.join(move f3)
+            }
+        }
+        assert list_len(w, l.bits) == 1500
+        decref(w, mut t, l)
+    }
+}
+
+fn stw_polling_worker(w: World, tid: u64, stop_slot: u64) needs { Sys } {
+    let t = Thread.new(tid)
+    t.attached = false
+    thread_attach(w, mut t)
+    thread_init(w, mut t)
+    let iter: u64 = 0
+    while ld_acq(w, stop_slot) == 0 {
+        if (ld_acq(w, G_EVAL_BREAKER) & EB_STOP_WORLD) != 0 {
+            stw_poll(w, mut t)
+        }
+        iter += 1
+        if (iter & 255) == 0 {
+            thread_detach(w, mut t)
+            thread_attach(w, mut t)
+        }
+    }
+    thread_detach(w, mut t)
+    alloc_flush_thread(w, mut t)
+}
+
+test "stw_enter and stw_leave with polling and detaching workers" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        st_rel(w, G_THREADED, 1)
+        let stop = alloc_words(w, mut t, PRE_PLAIN, 1)
+        st(w, stop, 0)
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let f1 = fork { stw_polling_worker(w, 2, stop) }
+                let f2 = fork { stw_polling_worker(w, 3, stop) }
+                let f3 = fork { stw_polling_worker(w, 4, stop) }
+                for _ in 0..25 {
+                    let entered = stw_enter(w, mut t)
+                    assert entered
+                    assert ld(w, G_ACTIVE_THREADS) == 1
+                    stw_leave(w, entered)
+                }
+                st_rel(w, stop, 1)
+                let _ = std.tasks.Task.join(move f1)
+                let _ = std.tasks.Task.join(move f2)
+                let _ = std.tasks.Task.join(move f3)
+            }
+        }
+        assert ld(w, G_ACTIVE_THREADS) == 1
+        free_words(w, mut t, stop)
+    }
+}
+
+test "py_sem_alloc and py_sem_free recycle semaphore slots" {
+    provide { Sys } {
+        let w = test_world()
+        let _ = test_thread(w)
+        let i0 = py_sem_alloc(w)
+        let i1 = py_sem_alloc(w)
+        assert i0 != i1
+        assert w.py_locks[i0].try_acquire_one()
+        assert !w.py_locks[i0].try_acquire_one()
+        py_sem_free(w, i0)
+        let i2 = py_sem_alloc(w)
+        assert i2 == i0
+        // Recycled semaphore must start unlocked (1 permit).
+        assert w.py_locks[i2].try_acquire_one()
+        w.py_locks[i2].release(1)
+        py_sem_free(w, i2)
+        py_sem_free(w, i1)
+    }
+}

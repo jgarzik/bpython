@@ -147,9 +147,14 @@ fn gc_handle_weakrefs(w: World, mut t: Thread, unreach: u64) needs { Sys } {
 /// Runs `tp_finalize` once on every unreachable object that defines one.
 fn gc_finalize_garbage(w: World, mut t: Thread, unreach: u64, seen: u64)
     needs { Sys } {
-    while !gc_list_empty(w, unreach) {
-        let a = gc_next(w, unreach)
-        gc_move_node(w, a, seen)
+    loop {
+        let mt = ld(w, G_THREADED) != 0
+        if mt { spin_lock(w, G_GC_LOCK) }
+        let empty = gc_list_empty(w, unreach)
+        let a: u64 = if empty { 0 } else { gc_next(w, unreach) }
+        if !empty { gc_move_node(w, a, seen) }
+        if mt { spin_unlock(w, G_GC_LOCK) }
+        if empty { break }
         let fin = ld(w, obj_type(w, a) + TP_FINALIZE)
         if fin != 0 && (ld(w, a + OB_SHARED) & OBF_FINALIZED) == 0 {
             let _ = mem_or(w, a + OB_SHARED, OBF_FINALIZED)
@@ -158,7 +163,10 @@ fn gc_finalize_garbage(w: World, mut t: Thread, unreach: u64, seen: u64)
             decref(w, mut t, ptr(a))
         }
     }
+    let mt = ld(w, G_THREADED) != 0
+    if mt { spin_lock(w, G_GC_LOCK) }
     gc_move_all(w, seen, unreach)
+    if mt { spin_unlock(w, G_GC_LOCK) }
 }
 
 /// Breaks remaining cycles in `unreach` by calling `tp_clear` while
@@ -176,26 +184,43 @@ fn gc_delete_garbage(w: World, mut t: Thread, unreach: u64, next_head: u64)
     let clear_mask = 0xFFFF_FFFF_FFFF_FFFF ^ OBF_GC_REACHABLE
     if saveall {
         let garb = gc_ensure_list(w, mut t, G_GC_GARBAGE)
-        while !gc_list_empty(w, unreach) {
-            let a = gc_next(w, unreach)
-            let _ = mem_and(w, a + OB_SHARED, clear_mask)
-            gc_move_node(w, a, next_head)
+        loop {
+            let mt = ld(w, G_THREADED) != 0
+            if mt { spin_lock(w, G_GC_LOCK) }
+            let empty = gc_list_empty(w, unreach)
+            let a: u64 = if empty { 0 } else { gc_next(w, unreach) }
+            if !empty {
+                let _ = mem_and(w, a + OB_SHARED, clear_mask)
+                gc_move_node(w, a, next_head)
+            }
+            if mt { spin_unlock(w, G_GC_LOCK) }
+            if empty { break }
             list_append(w, mut t, garb, ptr(a))
         }
         return (0, n)
     }
-    while !gc_list_empty(w, unreach) {
-        let a = gc_next(w, unreach)
-        let _ = mem_and(w, a + OB_SHARED, clear_mask)
+    loop {
+        let mt = ld(w, G_THREADED) != 0
+        if mt { spin_lock(w, G_GC_LOCK) }
+        let empty = gc_list_empty(w, unreach)
+        let a: u64 = if empty { 0 } else { gc_next(w, unreach) }
+        if !empty {
+            let _ = mem_and(w, a + OB_SHARED, clear_mask)
+        }
+        if mt { spin_unlock(w, G_GC_LOCK) }
+        if empty { break }
         let clr = ld(w, obj_type(w, a) + TP_CLEAR)
         if clr != 0 {
             incref(w, t, ptr(a))
             call_clear(w, mut t, clr, a)
             decref(w, mut t, ptr(a))
         }
+        let mt2 = ld(w, G_THREADED) != 0
+        if mt2 { spin_lock(w, G_GC_LOCK) }
         if !gc_list_empty(w, unreach) && gc_next(w, unreach) == a {
             gc_move_node(w, a, next_head)
         }
+        if mt2 { spin_unlock(w, G_GC_LOCK) }
     }
     (n, 0)
 }
@@ -237,31 +262,31 @@ fn gc_invoke_callbacks(w: World, mut t: Thread, phase: str, gen: u64,
 /// returns the number of unreachable objects found.
 pub fn gc_collect_gen(w: World, mut t: Thread, gen: u64) -> i64
     needs { Sys } {
-    if ld(w, G_GC_COLLECTING) != 0 { return 0 }
-    st(w, G_GC_COLLECTING, 1)
-    defer st(w, G_GC_COLLECTING, 0)
+    if !mem_cas(w, G_GC_COLLECTING, 0, 1) { return 0 }
+    defer st_rel(w, G_GC_COLLECTING, 0)
 
     gc_invoke_callbacks(w, mut t, "start", gen, 0, 0)
-
-    for g in 0..(gen + 1) { st(w, G_GC_COUNT0 + g, 0) }
-    if gen < 2 {
-        let nxt = G_GC_COUNT0 + gen + 1
-        st(w, nxt, ld(w, nxt) + 1)
-    }
 
     let unreach = gc_head_new(w, mut t)
     defer free_words(w, mut t, unreach)
     let seen = gc_head_new(w, mut t)
     defer free_words(w, mut t, seen)
 
+    let next_gen = if gen < 2 { gen + 1 } else { 2 }
+    let next_head = ld(w, G_GC_GEN0 + next_gen)
+
+    let stw1 = stw_enter(w, mut t)
+    for g in 0..(gen + 1) { st(w, G_GC_COUNT0 + g, 0) }
+    if gen < 2 {
+        let nxt = G_GC_COUNT0 + gen + 1
+        st(w, nxt, ld(w, nxt) + 1)
+    }
     let objs: Vec<u64> = []
     for g in 0..(gen + 1) {
         gc_detach_ring(w, ld(w, G_GC_GEN0 + g), mut objs)
     }
-
-    let next_gen = if gen < 2 { gen + 1 } else { 2 }
-    let next_head = ld(w, G_GC_GEN0 + next_gen)
     gc_partition(w, objs, next_head, unreach)
+    stw_leave(w, stw1)
 
     let collected: i64 = 0
     let uncollectable: i64 = 0
@@ -269,9 +294,11 @@ pub fn gc_collect_gen(w: World, mut t: Thread, gen: u64) -> i64
         gc_handle_weakrefs(w, mut t, unreach)
         gc_finalize_garbage(w, mut t, unreach, seen)
         // Re-check reachability in case a finalizer resurrected anything.
+        let stw2 = stw_enter(w, mut t)
         let post: Vec<u64> = []
         gc_detach_ring(w, unreach, mut post)
         gc_partition(w, post, next_head, unreach)
+        stw_leave(w, stw2)
         let (c, u) = gc_delete_garbage(w, mut t, unreach, next_head)
         collected = c
         uncollectable = u
@@ -301,7 +328,10 @@ fn gc_collect_if_needed(w: World, mut t: Thread) needs { Sys } {
 
 /// Signals, collection and cross-thread requests between instructions.
 pub fn pending_work(w: World, mut t: Thread) needs { Sys } fails { PyErr } {
-    let eb = ld(w, G_EVAL_BREAKER)
+    let eb = ld_acq(w, G_EVAL_BREAKER)
+    if (eb & EB_STOP_WORLD) != 0 {
+        stw_poll(w, mut t)
+    }
     if (eb & EB_GC) != 0 {
         let _ = mem_and(w, G_EVAL_BREAKER, 0xFFFF_FFFF_FFFF_FFFF ^ EB_GC)
         gc_collect_if_needed(w, mut t)
@@ -456,6 +486,7 @@ pub fn gc_get_objects_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             "available generations (3)")
     }
     let out = list_new(w, mut t)
+    let stw = stw_enter(w, mut t)
     if gen == -1 {
         for g in 0..3u64 {
             gc_append_ring(w, mut t, ld(w, G_GC_GEN0 + g), out.bits)
@@ -463,6 +494,7 @@ pub fn gc_get_objects_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     } else {
         gc_append_ring(w, mut t, ld(w, G_GC_GEN0 + gen.to_u64()), out.bits)
     }
+    stw_leave(w, stw)
     out
 }
 
@@ -517,10 +549,12 @@ pub fn gc_get_referrers_f(w: World, mut t: Thread, slf: Val, args: Args)
     let out = list_new(w, mut t)
     if args.n == 0 { return out }
     let children: Vec<u64> = []
+    let stw = stw_enter(w, mut t)
     for g in 0..3u64 {
         gc_ring_referrers(w, mut t, ld(w, G_GC_GEN0 + g), args, out.bits,
             mut children)
     }
+    stw_leave(w, stw)
     out
 }
 

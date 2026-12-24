@@ -1,0 +1,246 @@
+/// Free-threaded synchronization: spinlocks, reentrant per-object locks,
+/// stop-the-world GC barriers, and the `_thread.LockType` semaphore pool.
+namespace bpython
+
+const SPIN_LIMIT: u64 = 64
+const SPIN_YIELD_NS: i64 = 50_000
+
+// ---- spinlocks ---------------------------------------------------------
+
+/// Acquires a word-memory spinlock at `slot` using TTAS with timed park
+/// backoff so oversubscribed threads do not livelock.
+pub fn spin_lock(w: World, slot: u64) {
+    let spins: u64 = 0
+    loop {
+        if ld_acq(w, slot) == 0 && mem_cas(w, slot, 0, 1) { return }
+        spins += 1
+        if spins > SPIN_LIMIT {
+            let _ = w.yield_sem.acquire_timeout(1,
+                std.time.Duration { ns: SPIN_YIELD_NS })
+            spins = 0
+        }
+    }
+}
+
+@inline(always)
+pub fn spin_unlock(w: World, slot: u64) {
+    st_rel(w, slot, 0)
+}
+
+// ---- reentrant per-object locks ----------------------------------------
+
+/// Acquires the per-object lock in `OB_SHARED` when multi-threading is
+/// active. Returns `true` when this call acquired the lock (so the
+/// matching `obj_unlock` must release it), or `false` in single-threaded
+/// mode or on a reentrant acquisition by the same thread.
+@inline
+pub fn obj_lock(w: World, mut t: Thread, a: u64) -> bool {
+    if ld(w, G_THREADED) == 0 { return false }
+    for held in t.locks {
+        if held == a { return false }
+    }
+    obj_lock_slow(w, a)
+    t.locks.push(a)
+    true
+}
+
+fn obj_lock_slow(w: World, a: u64) {
+    let spins: u64 = 0
+    loop {
+        let cur = ld_acq(w, a + OB_SHARED)
+        if (cur & OBF_LOCKED) == 0 {
+            if mem_cas(w, a + OB_SHARED, cur, cur | OBF_LOCKED) { return }
+        } else {
+            spins += 1
+            if spins > SPIN_LIMIT {
+                let _ = w.yield_sem.acquire_timeout(1,
+                    std.time.Duration { ns: SPIN_YIELD_NS })
+                spins = 0
+            }
+        }
+    }
+}
+
+/// Releases a per-object lock previously acquired by `obj_lock`.
+@inline
+pub fn obj_unlock(w: World, mut t: Thread, a: u64, locked: bool) {
+    if !locked { return }
+    let n = t.locks.len()
+    if n > 0 && t.locks[n - 1] == a {
+        t.locks.truncate(n - 1)
+    } else {
+        let i = n
+        while i > 0 {
+            i -= 1
+            if t.locks[i] == a {
+                t.locks[i] = t.locks[n - 1]
+                t.locks.truncate(n - 1)
+                break
+            }
+        }
+    }
+    let _ = mem_and(w, a + OB_SHARED, 0xFFFF_FFFF_FFFF_FFFF ^ OBF_LOCKED)
+}
+
+/// Non-reentrant leaf lock for read-only helpers taking immutable `t`.
+/// Callers must never hold another lock on `a` or invoke Python code.
+@inline
+pub fn obj_lock_leaf(w: World, a: u64) -> bool {
+    if ld(w, G_THREADED) == 0 { return false }
+    obj_lock_slow(w, a)
+    true
+}
+
+@inline
+pub fn obj_unlock_leaf(w: World, a: u64, locked: bool) {
+    if !locked { return }
+    let _ = mem_and(w, a + OB_SHARED, 0xFFFF_FFFF_FFFF_FFFF ^ OBF_LOCKED)
+}
+
+// ---- stop-the-world (STW) protocol -------------------------------------
+
+/// Detaches `t` before entering a blocking operation (sleep, lock wait)
+/// or on thread exit, so STW GC never waits on a blocked thread.
+pub fn thread_detach(w: World, mut t: Thread) {
+    if !t.attached { return }
+    t.attached = false
+    spin_lock(w, G_STW_LOCK)
+    let rem = ld(w, G_ACTIVE_THREADS) - 1
+    st(w, G_ACTIVE_THREADS, rem)
+    if ld(w, G_STW_ACTIVE) != 0 && rem == 1 {
+        w.stw_ack.release(1)
+    }
+    spin_unlock(w, G_STW_LOCK)
+}
+
+fn thread_attach_inner(w: World, mut t: Thread) {
+    loop {
+        spin_lock(w, G_STW_LOCK)
+        if ld(w, G_STW_ACTIVE) == 0 {
+            st(w, G_ACTIVE_THREADS, ld(w, G_ACTIVE_THREADS) + 1)
+            t.attached = true
+            spin_unlock(w, G_STW_LOCK)
+            return
+        }
+        st(w, G_STW_PARKED, ld(w, G_STW_PARKED) + 1)
+        spin_unlock(w, G_STW_LOCK)
+        w.stw_park.acquire(1)
+    }
+}
+
+/// Re-attaches `t` after a blocking call or at worker start, waiting if
+/// a stop-the-world pause is in progress.
+pub fn thread_attach(w: World, mut t: Thread) {
+    if t.attached { return }
+    thread_attach_inner(w, mut t)
+}
+
+/// Parks `t` while `G_STW_LOCK` is held, dropping `G_ACTIVE_THREADS` and
+/// waking the STW initiator if `t` was the last running thread.
+fn stw_park_locked(w: World, mut t: Thread) {
+    t.attached = false
+    let rem = ld(w, G_ACTIVE_THREADS) - 1
+    st(w, G_ACTIVE_THREADS, rem)
+    st(w, G_STW_PARKED, ld(w, G_STW_PARKED) + 1)
+    if rem == 1 {
+        w.stw_ack.release(1)
+    }
+    spin_unlock(w, G_STW_LOCK)
+    w.stw_park.acquire(1)
+    thread_attach_inner(w, mut t)
+}
+
+/// Safe-point handler called from `pending_work` when `EB_STOP_WORLD` is
+/// armed. Parks the thread until the STW initiator calls `stw_leave`.
+pub fn stw_poll(w: World, mut t: Thread) {
+    if !t.attached { return }
+    spin_lock(w, G_STW_LOCK)
+    if ld(w, G_STW_ACTIVE) == 0 {
+        spin_unlock(w, G_STW_LOCK)
+        return
+    }
+    stw_park_locked(w, mut t)
+}
+
+/// Stops all other attached threads. Returns `true` when STW was entered
+/// (and must be matched with `stw_leave`), or `false` when single-threaded.
+pub fn stw_enter(w: World, mut t: Thread) -> bool {
+    if ld_acq(w, G_THREADED) == 0 { return false }
+    loop {
+        spin_lock(w, G_STW_LOCK)
+        if ld(w, G_STW_ACTIVE) == 0 {
+            st(w, G_STW_ACTIVE, 1)
+            let others = ld(w, G_ACTIVE_THREADS) - 1
+            if others > 0 {
+                let _ = mem_or(w, G_EVAL_BREAKER, EB_STOP_WORLD)
+            }
+            spin_unlock(w, G_STW_LOCK)
+            if others > 0 {
+                w.stw_ack.acquire(1)
+            }
+            return true
+        }
+        stw_park_locked(w, mut t)
+    }
+}
+
+/// Resumes all threads parked by `stw_enter`.
+pub fn stw_leave(w: World, entered: bool) {
+    if !entered { return }
+    spin_lock(w, G_STW_LOCK)
+    let _ = mem_and(w, G_EVAL_BREAKER, 0xFFFF_FFFF_FFFF_FFFF ^ EB_STOP_WORLD)
+    let parked = ld(w, G_STW_PARKED)
+    st(w, G_STW_PARKED, 0)
+    st(w, G_STW_ACTIVE, 0)
+    if parked > 0 {
+        w.stw_park.release(parked)
+    }
+    spin_unlock(w, G_STW_LOCK)
+}
+
+// ---- semaphore pool for `_thread.LockType` -----------------------------
+
+/// Initializes the semaphore pool free-link block during runtime startup.
+pub fn sync_init(w: World) needs { Sys } {
+    let link = heap_grow(w, PY_LOCK_POOL_SIZE)
+    mem_fill(w, link, PY_LOCK_POOL_SIZE, 0)
+    st(w, G_LOCK_POOL_LINK, link)
+    st(w, G_LOCK_POOL_HEAD, 0)
+    st(w, G_LOCK_POOL_NEXT, 0)
+    st(w, G_ACTIVE_THREADS, 1)
+    st(w, G_NEXT_TID, 2)
+}
+
+/// Allocates a semaphore slot index (`0..PY_LOCK_POOL_SIZE`) initialized
+/// with 1 permit, or returns `PY_LOCK_POOL_SIZE` if the pool is exhausted.
+pub fn py_sem_alloc(w: World) -> u64 {
+    spin_lock(w, G_LOCK_POOL_LOCK)
+    let head = ld(w, G_LOCK_POOL_HEAD)
+    if head != 0 {
+        let idx = head - 1
+        let link = ld(w, G_LOCK_POOL_LINK)
+        st(w, G_LOCK_POOL_HEAD, ld(w, link + idx))
+        spin_unlock(w, G_LOCK_POOL_LOCK)
+        return idx
+    }
+    let next = ld(w, G_LOCK_POOL_NEXT)
+    if next >= PY_LOCK_POOL_SIZE {
+        spin_unlock(w, G_LOCK_POOL_LOCK)
+        return PY_LOCK_POOL_SIZE
+    }
+    st(w, G_LOCK_POOL_NEXT, next + 1)
+    spin_unlock(w, G_LOCK_POOL_LOCK)
+    next
+}
+
+/// Resets `w.py_locks[idx]` to 1 permit and returns `idx` to the pool.
+pub fn py_sem_free(w: World, idx: u64) {
+    if idx >= PY_LOCK_POOL_SIZE { return }
+    while w.py_locks[idx].try_acquire(1) {}
+    w.py_locks[idx].release(1)
+    spin_lock(w, G_LOCK_POOL_LOCK)
+    let link = ld(w, G_LOCK_POOL_LINK)
+    st(w, link + idx, ld(w, G_LOCK_POOL_HEAD))
+    st(w, G_LOCK_POOL_HEAD, idx + 1)
+    spin_unlock(w, G_LOCK_POOL_LOCK)
+}
