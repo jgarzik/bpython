@@ -98,14 +98,21 @@ fn zlib_ba_empty(w: World, mut t: Thread) -> Val needs { Sys } {
 }
 
 fn zlib_ba_append(w: World, mut t: Thread, ba: u64, data: [u8])
-    needs { Sys } {
+    needs { Sys } fails { PyErr } {
     let n = data.len()
     if n == 0 { return }
     let old = bytearray_len(w, ba)
-    let _ = try { bytearray_resize(w, mut t, ba, old + n)? } catch {
-        PyErr { .. } => return,
-    }
+    bytearray_resize(w, mut t, ba, old + n)?
     bytes_in(w, ld(w, ba + BA_BUF), old, data)
+}
+
+fn zlib_ba_eq(w: World, ba: u64, data: [u8]) -> bool {
+    let bv = bytes_like_view(w, ptr(ba))
+    if bv.len != data.len() { return false }
+    for i in 0..bv.len {
+        if bv_get(w, bv, i) != data[i] { return false }
+    }
+    true
 }
 
 fn zlib_ba_clear(w: World, mut t: Thread, ba: u64) needs { Sys } {
@@ -505,6 +512,9 @@ pub fn zlib_compress_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         else { as_ssize(w, mut t, out_args[1], T_OVERFLOW_ERROR)? }
     let wbits: i64 = if out_args[2].bits == 0 { Z_MAX_WBITS }
         else { as_ssize(w, mut t, out_args[2], T_OVERFLOW_ERROR)? }
+    if !zlib_valid_comp_wbits(wbits) {
+        fail zlib_err(w, mut t, "Error -2 while compressing data: inconsistent stream state")
+    }
     let empty: Vec<u8> = []
     let comp = zlib_compress_bytes(w, mut t, data.view_of(), level, wbits,
         empty.view_of())?
@@ -602,13 +612,12 @@ pub fn zlib_comp_compress_m(w: World, mut t: Thread, slf: Val, data_v: Val)
     -> Val needs { Sys } fails { PyErr } {
     let data = buf_to_bytes_simple(w, mut t, data_v)?
     let lk = obj_lock(w, mut t, slf.bits)
+    defer obj_unlock(w, mut t, slf.bits, lk)
     if ld(w, slf.bits + ZC_DONE) != 0 {
-        obj_unlock(w, mut t, slf.bits, lk)
         fail zlib_err(w, mut t, "Error -2 while compressing data: inconsistent stream state")
     }
     let buf = ldv(w, slf.bits + ZC_BUF)
-    zlib_ba_append(w, mut t, buf.bits, data.view_of())
-    obj_unlock(w, mut t, slf.bits, lk)
+    zlib_ba_append(w, mut t, buf.bits, data.view_of())?
     bytes_empty(w)
 }
 
@@ -772,9 +781,9 @@ pub fn zlib_decomp_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
 fn zlib_decomp_step(w: World, mut t: Thread, slf: Val, data: [u8],
     max_len: i64, is_zdecomp: bool) -> Val needs { Sys } fails { PyErr } {
     let lk = obj_lock(w, mut t, slf.bits)
+    defer obj_unlock(w, mut t, slf.bits, lk)
     if ld(w, slf.bits + ZD_EOF) != 0 {
         if is_zdecomp {
-            obj_unlock(w, mut t, slf.bits, lk)
             fail raise_msg(w, mut t, T_EOF_ERROR, "End of stream already reached")
         }
         if data.len() > 0 {
@@ -783,16 +792,22 @@ fn zlib_decomp_step(w: World, mut t: Thread, slf: Val, data: [u8],
             let nu = bytes_new(w, mut t, cur.view_of())
             set_slot(w, mut t, slf.bits + ZD_UNUSED, nu)
         }
-        obj_unlock(w, mut t, slf.bits, lk)
         return bytes_empty(w)
     }
 
     let inbuf = ldv(w, slf.bits + ZD_INBUF)
     if data.len() > 0 {
-        // When resuming after max_length with `do.unconsumed_tail`, avoid
-        // duplicating bytes if already decoded into ZD_OUTBUF.
         if ld(w, slf.bits + ZD_DECODED) == 0 {
-            zlib_ba_append(w, mut t, inbuf.bits, data)
+            // Avoid duplicating inbuf if caller passed back unconsumed_tail.
+            if ld(w, slf.bits + ZD_OUTPOS) == 0 || !zlib_ba_eq(w, inbuf.bits, data) {
+                zlib_ba_append(w, mut t, inbuf.bits, data)?
+            }
+        } else if !zlib_ba_eq(w, inbuf.bits, data) {
+            // Genuinely new post-stream bytes belong in unused_data.
+            let cur = bv_vec(w, bytes_like_view(w, ldv(w, slf.bits + ZD_UNUSED)))
+            for b in data { cur.push(b) }
+            let nu = bytes_new(w, mut t, cur.view_of())
+            set_slot(w, mut t, slf.bits + ZD_UNUSED, nu)
         }
     }
 
@@ -807,29 +822,26 @@ fn zlib_decomp_step(w: World, mut t: Thread, slf: Val, data: [u8],
         }
         let res = zlib_try_inflate(raw_in.view_of(), wbits, zdict.view_of())
         if res.status == 2 {
-            obj_unlock(w, mut t, slf.bits, lk)
             fail zlib_err(w, mut t, res.msg)
         }
         if res.status == 0 {
             let outbuf = ldv(w, slf.bits + ZD_OUTBUF)
-            zlib_ba_append(w, mut t, outbuf.bits, res.out.view_of())
+            zlib_ba_append(w, mut t, outbuf.bits, res.out.view_of())?
             st(w, slf.bits + ZD_DECODED, 1)
             // Keep trailing bytes as unused_data once output is drained.
             let rem_in: Vec<u8> = Vec.with_capacity(raw_in.len() - res.consumed)
             for i in res.consumed..raw_in.len() { rem_in.push(raw_in[i]) }
             let nu = bytes_new(w, mut t, rem_in.view_of())
             set_slot(w, mut t, slf.bits + ZD_UNUSED, nu)
-            // Clear inbuf unless output still has remaining bytes.
             zlib_ba_clear(w, mut t, inbuf.bits)
         } else {
             // Stream incomplete: try prefix inflation if caller allows output.
             if is_zdecomp && max_len == 0 {
-                obj_unlock(w, mut t, slf.bits, lk)
                 return bytes_empty(w)
             }
             let pos = ld(w, slf.bits + ZD_OUTPOS)
             let want_total = if max_len > 0 { pos + max_len.to_u64() }
-                else { pos + 65536 }
+                else { pos + 16 * 1024 * 1024 }
             let pref = zlib_inflate_partial_prefix(raw_in.view_of(), wbits,
                 want_total)
             if pref.len() > pos {
@@ -842,10 +854,8 @@ fn zlib_decomp_step(w: World, mut t: Thread, slf: Val, data: [u8],
                 let slice: Vec<u8> = Vec.with_capacity(take)
                 for i in 0..take { slice.push(pref[pos + i]) }
                 st(w, slf.bits + ZD_OUTPOS, pos + take)
-                obj_unlock(w, mut t, slf.bits, lk)
                 return bytes_new(w, mut t, slice.view_of())
             }
-            obj_unlock(w, mut t, slf.bits, lk)
             return bytes_empty(w)
         }
     }
@@ -871,14 +881,13 @@ fn zlib_decomp_step(w: World, mut t: Thread, slf: Val, data: [u8],
         st(w, slf.bits + ZD_EOF, 1)
         zlib_ba_clear(w, mut t, inbuf.bits)
     } else {
-        // Expose a non-empty unconsumed_tail sentinel for `while do.unconsumed_tail:`
+        // Expose a non-empty unconsumed_tail while draining max_length chunks.
         let iv = bytes_like_view(w, inbuf)
         if iv.len == 0 {
             let one: Vec<u8> = [0u8]
-            zlib_ba_append(w, mut t, inbuf.bits, one.view_of())
+            zlib_ba_append(w, mut t, inbuf.bits, one.view_of())?
         }
     }
-    obj_unlock(w, mut t, slf.bits, lk)
     bytes_new(w, mut t, slice.view_of())
 }
 
@@ -902,7 +911,7 @@ pub fn zlib_zdecomp_decompress_m(w: World, mut t: Thread, slf: Val,
     args: Args) -> Val needs { Sys } fails { PyErr } {
     let out_args: [Val; 2] = [NULL, NULL]
     unpack_args(w, mut t, args, "decompress", [S_DATA, S_MAX_LENGTH],
-        1, 2, 1, mut out_args)?
+        0, 2, 1, mut out_args)?
     let data = buf_to_bytes_simple(w, mut t, out_args[0])?
     let max_len: i64 = if out_args[1].bits == 0 { -1 }
         else { as_ssize(w, mut t, out_args[1], T_OVERFLOW_ERROR)? }
