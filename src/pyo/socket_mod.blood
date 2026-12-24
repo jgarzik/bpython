@@ -126,18 +126,15 @@ pub fn socket_mod_setup(w: World) {
         TPF_BASETYPE | TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_DOTTED)
 }
 
+const SOCK_DEFAULT_TO_MASK: u64 = 0xbff0_0000_0000_0000 // (-1.0f64).to_bits()
+
 fn sock_default_timeout(w: World) -> f64 {
-    let bits = ld(w, G_SOCKET_DEFAULT_TIMEOUT)
-    if bits == 0 { return -1.0 }
-    f64.from_bits(bits)
+    f64.from_bits(ld_acq(w, G_SOCKET_DEFAULT_TIMEOUT) ^ SOCK_DEFAULT_TO_MASK)
 }
 
 // @modinit _socket
 pub fn socket_mod_init(w: World, mut t: Thread, d: u64)
     needs { Sys } fails { PyErr } {
-    if ld(w, G_SOCKET_DEFAULT_TIMEOUT) == 0 {
-        st(w, G_SOCKET_DEFAULT_TIMEOUT, (-1.0f64).to_bits())
-    }
     dict_put_text(w, mut t, d, "socket", ptr(T_SOCKET))
     dict_put_text(w, mut t, d, "SocketType", ptr(T_SOCKET))
     dict_put_text(w, mut t, d, "error", ptr(T_OS_ERROR))
@@ -504,7 +501,7 @@ fn sock_parse_timeout(w: World, mut t: Thread, v: Val) -> f64
 pub fn socket_setdefaulttimeout_f(w: World, mut t: Thread, slf: Val, v: Val)
     -> Val needs { Sys } fails { PyErr } {
     let to = sock_parse_timeout(w, mut t, v)?
-    st(w, G_SOCKET_DEFAULT_TIMEOUT, to.to_bits())
+    st_rel(w, G_SOCKET_DEFAULT_TIMEOUT, to.to_bits() ^ SOCK_DEFAULT_TO_MASK)
     NONE
 }
 
@@ -1029,16 +1026,29 @@ fn sock_wait_ready(w: World, mut t: Thread, fd: i32, want_write: bool,
     }
     if !ok { return }
     let evs: Vec<std.sys.PollEvent> = []
-    let ns = (timeout * 1_000_000_000.0).to_u64()
-    let got = try {
-        std.sys.Poll.wait(mut poller, mut evs, .Some(ns))?
-    } catch {
-        std.sys.IoError { kind, path } => {
-            let _ = try { std.sys.Poll.close(mut poller)? } catch {
-                std.sys.IoError { .. } => ()
+    let total_ns: u64 = if timeout > 9_000_000_000.0 {
+        9_000_000_000_000_000_000u64
+    } else {
+        (timeout * 1_000_000_000.0).to_u64()
+    }
+    let deadline = std.sys.Clock.now() + total_ns
+    let got: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        let rem = if now >= deadline { 0u64 } else { deadline - now }
+        evs.clear()
+        got = try {
+            std.sys.Poll.wait(mut poller, mut evs, .Some(rem))?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                let _ = try { std.sys.Poll.close(mut poller)? } catch {
+                    std.sys.IoError { .. } => ()
+                }
+                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
             }
-            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
         }
+        if got > 0 || !std.sys.Poller.was_interrupted(poller) { break }
+        if std.sys.Clock.now() >= deadline { break }
     }
     let _ = try { std.sys.Poll.close(mut poller)? } catch {
         std.sys.IoError { .. } => ()
@@ -1055,11 +1065,32 @@ fn sock_set_nb_raw(raw: i32, on: bool) needs { Sys } {
 }
 
 fn sock_close_raw(w: World, a: u64) needs { Sys } {
-    let raw = ld(w, a + SOCK_FD).to_i64()
-    if raw >= 0 {
-        st(w, a + SOCK_FD, (-1i64).to_u64())
-        std.sys.Net.close_quiet(move std.os.from_raw(raw.to_i32()))
+    loop {
+        let cur = ld_acq(w, a + SOCK_FD)
+        let raw = cur.to_i64()
+        if raw < 0 { return }
+        if mem_cas(w, a + SOCK_FD, cur, (-1i64).to_u64()) {
+            std.sys.Net.close_quiet(move std.os.from_raw(raw.to_i32()))
+            return
+        }
     }
+}
+
+fn sock_get_addr_slot(w: World, mut t: Thread, a: u64, off: u64) -> Val
+    needs { Sys } {
+    let lk = obj_lock(w, mut t, a)
+    let v = newref(w, t, ldv(w, a + off))
+    obj_unlock(w, mut t, a, lk)
+    v
+}
+
+fn sock_set_addr_slot(w: World, mut t: Thread, a: u64, off: u64, val: Val)
+    needs { Sys } {
+    let lk = obj_lock(w, mut t, a)
+    let old = ldv(w, a + off)
+    stv(w, a + off, val)
+    obj_unlock(w, mut t, a, lk)
+    decref(w, mut t, old)
 }
 
 fn sock_require_fd(w: World, mut t: Thread, a: u64) -> i32
@@ -1091,6 +1122,7 @@ fn sock_alloc_with_fd(w: World, mut t: Thread, tp: u64, fam: i64, stype: i64,
 // @func _socket.socketpair
 pub fn socket_socketpair_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "socketpair")?
     if args.n > 3 {
         fail type_error(w, mut t,
             "socketpair() takes at most 3 arguments (${args.n} given)")
@@ -1101,6 +1133,11 @@ pub fn socket_socketpair_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     if fam != AF_UNIX {
         fail io_os_error_errno(w, mut t, 95, "Operation not supported", NULL)
     }
+    let base_type = stype & 0xff
+    if base_type != SOCK_STREAM {
+        fail io_os_error_errno(w, mut t, 94, "Socket type not supported", NULL)
+    }
+    let nonblock = (stype & SOCK_NONBLOCK) != 0
     let (fd1, fd2) = provide { std.sys.Unix.Live } {
         try { std.sys.Unix.pair()? } catch {
             std.sys.IoError { kind, path } => {
@@ -1110,7 +1147,7 @@ pub fn socket_socketpair_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     }
     let r1 = std.os.into_raw(move fd1)
     let r2 = std.os.into_raw(move fd2)
-    let to = sock_default_timeout(w)
+    let to = if nonblock { 0.0 } else { sock_default_timeout(w) }
     if to == 0.0 {
         sock_set_nb_raw(r1, true)
         sock_set_nb_raw(r2, true)
@@ -1175,6 +1212,10 @@ pub fn sock_init(w: World, mut t: Thread, slf: Val, args: Args)
         if fdi < 0 {
             fail value_error(w, mut t, "invalid file descriptor")
         }
+        if fdi > 2147483647 {
+            fail overflow_error(w, mut t,
+                "Python int too large to convert to C int")
+        }
         raw = fdi.to_i32()
     } else if fam == AF_INET || fam == AF_INET6 {
         let ipf = if fam == AF_INET { std.sys.IpFamily.V4 }
@@ -1215,28 +1256,35 @@ pub fn sock_init(w: World, mut t: Thread, slf: Val, args: Args)
     st(w, a + SOCK_FAMILY, fam.to_u64())
     st(w, a + SOCK_TYPE, stype.to_u64())
     st(w, a + SOCK_PROTO, proto.to_u64())
+    st(w, a + SOCK_FLAGS, 0)
+    sock_set_addr_slot(w, mut t, a, SOCK_LADDR, NULL)
+    sock_set_addr_slot(w, mut t, a, SOCK_PADDR, NULL)
     let to = if nonblock { 0.0 } else { sock_default_timeout(w) }
     st(w, a + SOCK_TIMEOUT, to.to_bits())
     if to == 0.0 { sock_set_nb_raw(raw, true) }
-    // If wrapping an accepted/existing AF_INET(6) fd, query local port
-    if fd_v.bits != 0 && fd_v.bits != NONE.bits
-        && (fam == AF_INET || fam == AF_INET6) {
-        let fd = std.os.from_raw(raw)
-        let lp: Option<u16> = try { .Some(std.sys.Net.local_port(fd)?) } catch {
-            std.sys.IoError { .. } => .None
+    // If wrapping an accepted/existing fd, mark stream connected & query local port
+    if fd_v.bits != 0 && fd_v.bits != NONE.bits {
+        if base_type == SOCK_STREAM {
+            st(w, a + SOCK_FLAGS, SF_CONNECTED)
         }
-        let _ = std.os.into_raw(move fd)
-        match lp {
-            .Some(port) => {
-                let sa = if fam == AF_INET {
-                    std.sys.SocketAddr.localhost(port)
-                } else {
-                    std.sys.SocketAddr.localhost_v6(port)
-                }
-                let py_sa = sock_addr_to_py(w, mut t, sa)
-                set_slot(w, mut t, a + SOCK_LADDR, py_sa)
-            },
-            .None => (),
+        if fam == AF_INET || fam == AF_INET6 {
+            let fd = std.os.from_raw(raw)
+            let lp: Option<u16> = try { .Some(std.sys.Net.local_port(fd)?) } catch {
+                std.sys.IoError { .. } => .None
+            }
+            let _ = std.os.into_raw(move fd)
+            match lp {
+                .Some(port) => {
+                    let sa = if fam == AF_INET {
+                        std.sys.SocketAddr.localhost(port)
+                    } else {
+                        std.sys.SocketAddr.localhost_v6(port)
+                    }
+                    let py_sa = sock_addr_to_py(w, mut t, sa)
+                    sock_set_addr_slot(w, mut t, a, SOCK_LADDR, py_sa)
+                },
+                .None => (),
+            }
         }
     }
 }
@@ -1311,9 +1359,14 @@ pub fn sock_fileno_m(w: World, mut t: Thread, slf: Val) -> Val
 // @meth0 T_SOCKET.detach
 pub fn sock_detach_m(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
-    let raw = ld(w, slf.bits + SOCK_FD).to_i64()
-    st(w, slf.bits + SOCK_FD, (-1i64).to_u64())
-    int_from_i64(w, mut t, raw)
+    loop {
+        let cur = ld_acq(w, slf.bits + SOCK_FD)
+        let raw = cur.to_i64()
+        if raw < 0 { return int_from_i64(w, mut t, raw) }
+        if mem_cas(w, slf.bits + SOCK_FD, cur, (-1i64).to_u64()) {
+            return int_from_i64(w, mut t, raw)
+        }
+    }
 }
 
 // @meth0 T_SOCKET.close
@@ -1409,7 +1462,7 @@ pub fn sock_bind_m(w: World, mut t: Thread, slf: Val, addr_v: Val) -> Val
         if to == 0.0 { sock_set_nb_raw(new_raw, true) }
         st(w, a + SOCK_FLAGS, fl | SF_BOUND | SF_LISTENING)
         let ps = str_new(w, mut t, path)
-        set_slot(w, mut t, a + SOCK_LADDR, ps)
+        sock_set_addr_slot(w, mut t, a, SOCK_LADDR, ps)
         return NONE
     }
 
@@ -1441,7 +1494,7 @@ pub fn sock_bind_m(w: World, mut t: Thread, slf: Val, addr_v: Val) -> Val
         }
         st(w, a + SOCK_FLAGS, fl | SF_BOUND | SF_LISTENING)
         let py_sa = sock_addr_to_py(w, mut t, actual_sa)
-        set_slot(w, mut t, a + SOCK_LADDR, py_sa)
+        sock_set_addr_slot(w, mut t, a, SOCK_LADDR, py_sa)
         return NONE
     }
 
@@ -1466,7 +1519,7 @@ pub fn sock_bind_m(w: World, mut t: Thread, slf: Val, addr_v: Val) -> Val
     if ok {
         st(w, a + SOCK_FLAGS, fl | SF_BOUND)
         let py_sa = sock_addr_to_py(w, mut t, actual_sa)
-        set_slot(w, mut t, a + SOCK_LADDR, py_sa)
+        sock_set_addr_slot(w, mut t, a, SOCK_LADDR, py_sa)
     }
     NONE
 }
@@ -1503,6 +1556,9 @@ pub fn sock_listen_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         let new_raw = std.os.into_raw(move lfd)
         sock_close_raw(w, a)
         st(w, a + SOCK_FD, new_raw.to_i64().to_u64())
+        if f64.from_bits(ld(w, a + SOCK_TIMEOUT)) == 0.0 {
+            sock_set_nb_raw(new_raw, true)
+        }
         let actual_sa = if fam == AF_INET {
             std.sys.SocketAddr.unspecified(actual_port)
         } else {
@@ -1510,7 +1566,7 @@ pub fn sock_listen_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         }
         st(w, a + SOCK_FLAGS, fl | SF_BOUND | SF_LISTENING)
         let py_sa = sock_addr_to_py(w, mut t, actual_sa)
-        set_slot(w, mut t, a + SOCK_LADDR, py_sa)
+        sock_set_addr_slot(w, mut t, a, SOCK_LADDR, py_sa)
     }
     NONE
 }
@@ -1604,7 +1660,7 @@ fn sock_connect_core(w: World, mut t: Thread, a: u64, addr_v: Val)
         if to == 0.0 { sock_set_nb_raw(new_raw, true) }
         st(w, a + SOCK_FLAGS, fl | SF_CONNECTED)
         let ps = str_new(w, mut t, path)
-        set_slot(w, mut t, a + SOCK_PADDR, ps)
+        sock_set_addr_slot(w, mut t, a, SOCK_PADDR, ps)
         return 0
     }
 
@@ -1613,7 +1669,7 @@ fn sock_connect_core(w: World, mut t: Thread, a: u64, addr_v: Val)
         // Record default remote peer for UDP send()/recv()
         st(w, a + SOCK_FLAGS, fl | SF_CONNECTED)
         let py_sa = sock_addr_to_py(w, mut t, sa)
-        set_slot(w, mut t, a + SOCK_PADDR, py_sa)
+        sock_set_addr_slot(w, mut t, a, SOCK_PADDR, py_sa)
         return 0
     }
 
@@ -1636,9 +1692,9 @@ fn sock_connect_core(w: World, mut t: Thread, a: u64, addr_v: Val)
         let lsa = if fam == AF_INET { std.sys.SocketAddr.localhost(lp) }
             else { std.sys.SocketAddr.localhost_v6(lp) }
         let py_lsa = sock_addr_to_py(w, mut t, lsa)
-        set_slot(w, mut t, a + SOCK_LADDR, py_lsa)
+        sock_set_addr_slot(w, mut t, a, SOCK_LADDR, py_lsa)
         let py_sa = sock_addr_to_py(w, mut t, sa)
-        set_slot(w, mut t, a + SOCK_PADDR, py_sa)
+        sock_set_addr_slot(w, mut t, a, SOCK_PADDR, py_sa)
         if done {
             st(w, a + SOCK_FLAGS, fl | SF_CONNECTED)
             return 0
@@ -1648,8 +1704,11 @@ fn sock_connect_core(w: World, mut t: Thread, a: u64, addr_v: Val)
     }
 
     let ts: Option<std.os.Timespec> = if to > 0.0 {
-        let sec = std.f64.floor(to).to_i64()
-        let nsec = ((to - sec.to_f64()) * 1_000_000_000.0).to_i64()
+        let clamped = if to > 1_000_000_000.0 { 1_000_000_000.0 } else { to }
+        let sec = std.f64.floor(clamped).to_i64()
+        let nsec = ((clamped - sec.to_f64()) * 1_000_000_000.0).to_i64()
+        if nsec < 0 { nsec = 0 }
+        if nsec > 999_999_999 { nsec = 999_999_999 }
         .Some(std.os.Timespec { sec: sec, nsec: nsec })
     } else { .None }
     let cfd = try { std.sys.Net.connect(sa, ts)? } catch {
@@ -1667,9 +1726,9 @@ fn sock_connect_core(w: World, mut t: Thread, a: u64, addr_v: Val)
     let lsa = if fam == AF_INET { std.sys.SocketAddr.localhost(lp) }
         else { std.sys.SocketAddr.localhost_v6(lp) }
     let py_lsa = sock_addr_to_py(w, mut t, lsa)
-    set_slot(w, mut t, a + SOCK_LADDR, py_lsa)
+    sock_set_addr_slot(w, mut t, a, SOCK_LADDR, py_lsa)
     let py_sa = sock_addr_to_py(w, mut t, sa)
-    set_slot(w, mut t, a + SOCK_PADDR, py_sa)
+    sock_set_addr_slot(w, mut t, a, SOCK_PADDR, py_sa)
     st(w, a + SOCK_FLAGS, fl | SF_CONNECTED)
     0
 }
@@ -1689,6 +1748,10 @@ pub fn sock_connect_ex_m(w: World, mut t: Thread, slf: Val, addr_v: Val) -> Val
     needs { Sys } fails { PyErr } {
     let rc = try { sock_connect_core(w, mut t, slf.bits, addr_v)? } catch {
         PyErr { .. } => {
+            if err_is(w, t, T_TIMEOUT_ERROR) {
+                err_clear(w, mut t)
+                return imm(11) // EAGAIN
+            }
             if err_is(w, t, T_OS_ERROR) && !err_is(w, t, T_SOCKET_GAIERROR) {
                 let exc = err_take(mut t)
                 let ev = try { getattr_id(w, mut t, exc, S_ERRNO)? } catch {
@@ -1715,6 +1778,7 @@ pub fn sock_connect_ex_m(w: World, mut t: Thread, slf: Val, addr_v: Val) -> Val
 pub fn sock_send_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "send", 1, 2)?
+    if args.n == 2 { let _ = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)? }
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
     let data = buf_to_bytes_simple(w, mut t, arg(w, args, 0))?
@@ -1722,7 +1786,8 @@ pub fn sock_send_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     if to > 0.0 { sock_wait_ready(w, mut t, raw, true, to)? }
     let base_type = ld(w, a + SOCK_TYPE).to_i64() & 0xff
     if base_type == SOCK_DGRAM {
-        let paddr = ldv(w, a + SOCK_PADDR)
+        let paddr = sock_get_addr_slot(w, mut t, a, SOCK_PADDR)
+        defer decref(w, mut t, paddr)
         if paddr.bits == 0 {
             fail io_os_error_errno(w, mut t, 89, "Destination address required", NULL)
         }
@@ -1753,12 +1818,34 @@ pub fn sock_send_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn sock_sendall_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "sendall", 1, 2)?
+    if args.n == 2 { let _ = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)? }
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
     let data = buf_to_bytes_simple(w, mut t, arg(w, args, 0))?
     let total = data.len()
     if total == 0 { return NONE }
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
+    let base_type = ld(w, a + SOCK_TYPE).to_i64() & 0xff
+    if base_type == SOCK_DGRAM {
+        let paddr = sock_get_addr_slot(w, mut t, a, SOCK_PADDR)
+        defer decref(w, mut t, paddr)
+        if paddr.bits == 0 {
+            fail io_os_error_errno(w, mut t, 89,
+                "Destination address required", NULL)
+        }
+        let sa = sock_parse_ip_addr(w, mut t, ld(w, a + SOCK_FAMILY).to_i64(),
+            paddr)?
+        if to > 0.0 { sock_wait_ready(w, mut t, raw, true, to)? }
+        let fd = std.os.from_raw(raw)
+        let _ = try { std.sys.Net.send_to(fd, sa, data.view_of())? } catch {
+            std.sys.IoError { kind, path } => {
+                let _ = std.os.into_raw(move fd)
+                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        return NONE
+    }
     let tx = std.bytes.Bytes.from_vec(move data)
     let sent: u64 = 0
     while sent < total {
@@ -1786,9 +1873,12 @@ pub fn sock_sendto_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
     let data = buf_to_bytes_simple(w, mut t, arg(w, args, 0))?
+    if args.n == 3 { let _ = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)? }
     let addr_v = if args.n == 3 { arg(w, args, 2) } else { arg(w, args, 1) }
     let sa = sock_parse_ip_addr(w, mut t, ld(w, a + SOCK_FAMILY).to_i64(),
         addr_v)?
+    let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
+    if to > 0.0 { sock_wait_ready(w, mut t, raw, true, to)? }
     let fd = std.os.from_raw(raw)
     let n = try { std.sys.Net.send_to(fd, sa, data.view_of())? } catch {
         std.sys.IoError { kind, path } => {
@@ -1804,6 +1894,7 @@ pub fn sock_sendto_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn sock_recv_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "recv", 1, 2)?
+    if args.n == 2 { let _ = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)? }
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
     let n_i = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
@@ -1840,37 +1931,28 @@ pub fn sock_recv_into_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let raw = sock_require_fd(w, mut t, a)?
     let target = arg(w, args, 0)
     let pbuf = buffer_get(w, mut t, target, PYBUF_WRITABLE)?
+    defer buffer_release(w, mut t, mut pbuf)
     let max_len = pbuf.len
     let req: i64 = if args.n >= 2 {
         as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
     } else { 0 }
+    if args.n >= 3 { let _ = as_ssize(w, mut t, arg(w, args, 2), T_OVERFLOW_ERROR)? }
     if req < 0 {
-        buffer_release(w, mut t, mut pbuf)
         fail value_error(w, mut t, "negative buffersize in recv_into")
     }
     let n: u64 = if req == 0 { max_len } else { req.to_u64() }
     if n > max_len {
-        buffer_release(w, mut t, mut pbuf)
         fail value_error(w, mut t,
             "buffer too small for requested bytes")
     }
-    if n == 0 {
-        buffer_release(w, mut t, mut pbuf)
-        return imm(0)
-    }
+    if n == 0 { return imm(0) }
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-    if to > 0.0 {
-        let ok = try { sock_wait_ready(w, mut t, raw, false, to)?; true } catch {
-            PyErr { .. } => { buffer_release(w, mut t, mut pbuf); fail PyErr {} }
-        }
-        if !ok { return imm(0) }
-    }
+    if to > 0.0 { sock_wait_ready(w, mut t, raw, false, to)? }
     let tmp = std.bytes.Bytes.new()
     let fd = std.os.from_raw(raw)
     let got = try { std.sys.Net.recv_upto(fd, mut tmp, n)? } catch {
         std.sys.IoError { kind, path } => {
             let _ = std.os.into_raw(move fd)
-            buffer_release(w, mut t, mut pbuf)
             fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
         }
     }
@@ -1879,7 +1961,6 @@ pub fn sock_recv_into_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     for i in 0..got {
         stb(w, pbuf.base, pbuf.off.to_u64() + i, view[i])
     }
-    buffer_release(w, mut t, mut pbuf)
     int_from_u64(w, mut t, got)
 }
 
@@ -1887,6 +1968,7 @@ pub fn sock_recv_into_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn sock_recvfrom_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "recvfrom", 1, 2)?
+    if args.n == 2 { let _ = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)? }
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
     let n_i = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
@@ -1924,34 +2006,32 @@ pub fn sock_recvfrom_into_m(w: World, mut t: Thread, slf: Val, args: Args)
     let raw = sock_require_fd(w, mut t, a)?
     let target = arg(w, args, 0)
     let pbuf = buffer_get(w, mut t, target, PYBUF_WRITABLE)?
+    defer buffer_release(w, mut t, mut pbuf)
     let max_len = pbuf.len
     let req: i64 = if args.n >= 2 {
         as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
     } else { 0 }
+    if args.n >= 3 { let _ = as_ssize(w, mut t, arg(w, args, 2), T_OVERFLOW_ERROR)? }
+    if req < 0 {
+        fail value_error(w, mut t, "negative buffersize in recvfrom_into")
+    }
     let n: u64 = if req == 0 { max_len } else { req.to_u64() }
     if n > max_len {
-        buffer_release(w, mut t, mut pbuf)
         fail value_error(w, mut t, "buffer too small for requested bytes")
     }
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-    if to > 0.0 {
-        let _ = try { sock_wait_ready(w, mut t, raw, false, to)?; true } catch {
-            PyErr { .. } => { buffer_release(w, mut t, mut pbuf); fail PyErr {} }
-        }
-    }
+    if to > 0.0 { sock_wait_ready(w, mut t, raw, false, to)? }
     let tmp = std.bytes.Bytes.new()
     let fd = std.os.from_raw(raw)
     let info = try { std.sys.Net.recv_from(fd, mut tmp, n)? } catch {
         std.sys.IoError { kind, path } => {
             let _ = std.os.into_raw(move fd)
-            buffer_release(w, mut t, mut pbuf)
             fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
         }
     }
     let _ = std.os.into_raw(move fd)
     let view: [u8] = tmp.view_of()
     for i in 0..info.len { stb(w, pbuf.base, pbuf.off.to_u64() + i, view[i]) }
-    buffer_release(w, mut t, mut pbuf)
     let tup = tuple_alloc(w, mut t, 2)
     tuple_put(w, tup, 0, int_from_u64(w, mut t, info.len))
     tuple_put(w, tup, 1, sock_addr_to_py(w, mut t, info.addr))
@@ -1966,6 +2046,9 @@ pub fn sock_shutdown_m(w: World, mut t: Thread, slf: Val, how_v: Val) -> Val
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
     let how = as_ssize(w, mut t, how_v, T_OVERFLOW_ERROR)?
+    if how < 0 || how > 2 {
+        fail io_os_error_errno(w, mut t, 22, "Invalid argument", NULL)
+    }
     let fl = ld(w, a + SOCK_FLAGS)
     if how == SHUT_WR || how == SHUT_RDWR {
         let fd = std.os.from_raw(raw)
@@ -1988,8 +2071,8 @@ pub fn sock_getsockname_m(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
-    let la = ldv(w, a + SOCK_LADDR)
-    if la.bits != 0 { return newref(w, t, la) }
+    let la = sock_get_addr_slot(w, mut t, a, SOCK_LADDR)
+    if la.bits != 0 { return la }
     let fam = ld(w, a + SOCK_FAMILY).to_i64()
     if fam == AF_UNIX { return str_new(w, mut t, "") }
     let fd = std.os.from_raw(raw)
@@ -2007,8 +2090,8 @@ pub fn sock_getpeername_m(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
     let _ = sock_require_fd(w, mut t, a)?
-    let pa = ldv(w, a + SOCK_PADDR)
-    if pa.bits != 0 { return newref(w, t, pa) }
+    let pa = sock_get_addr_slot(w, mut t, a, SOCK_PADDR)
+    if pa.bits != 0 { return pa }
     if (ld(w, a + SOCK_FLAGS) & SF_CONNECTED) == 0 {
         fail io_os_error_errno(w, mut t, 107,
             "Transport endpoint is not connected", NULL)
@@ -2105,7 +2188,7 @@ pub fn sock_getsockopt_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     } else if level == SOL_TCP && opt == TCP_NODELAY {
         iv = if (fl & SF_NODELAY) != 0 { 1 } else { 0 }
     }
-    if args.n == 3 {
+    if buflen != 0 {
         let out: Vec<u8> = Vec.with_capacity(buflen.to_u64())
         let u = iv.to_u64()
         for i in 0..buflen.to_u64() {

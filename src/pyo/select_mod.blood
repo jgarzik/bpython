@@ -112,15 +112,23 @@ pub fn sel_obj_fd(w: World, mut t: Thread, v: Val) -> i32
     fd.to_i32()
 }
 
-fn sel_mask_to_interest(mask: i64) -> std.sys.Interest {
+fn sel_mask_to_interest(mask: i64) -> (std.sys.Interest, bool) {
     let it = std.sys.Interest.empty()
-    if (mask & (SEL_POLLIN | SEL_POLLPRI | SEL_POLLRDNORM | SEL_POLLRDBAND)) != 0 {
+    let any = false
+    if (mask & (SEL_POLLIN | SEL_POLLRDNORM | SEL_POLLRDBAND)) != 0 {
         it = std.sys.Interest.with(it, .Readable)
+        any = true
     }
     if (mask & (SEL_POLLOUT | SEL_POLLWRNORM | SEL_POLLWRBAND)) != 0 {
         it = std.sys.Interest.with(it, .Writable)
+        any = true
     }
-    it
+    (it, any)
+}
+
+fn sel_clamp_sleep_ns(ns: u64) -> i64 {
+    if ns > 9_000_000_000_000_000_000u64 { 9_000_000_000_000_000_000i64 }
+    else { ns.to_i64() }
 }
 
 fn sel_event_to_mask(ev: std.sys.PollEvent, req: i64) -> i64 {
@@ -157,7 +165,9 @@ fn sel_run_poll(w: World, mut t: Thread, fds: [i32], masks: [i64],
         match timeout_ns {
             .Some(ns) => {
                 if ns > 0 {
-                    std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() })
+                    std.sys.Clock.sleep(std.time.Duration {
+                        ns: sel_clamp_sleep_ns(ns)
+                    })
                 }
             },
             .None => (),
@@ -172,7 +182,27 @@ fn sel_run_poll(w: World, mut t: Thread, fds: [i32], masks: [i64],
     let registered: u64 = 0
     for i in 0..n {
         let fd = fds[i]
-        let interest = sel_mask_to_interest(masks[i])
+        let (interest, has_interest) = sel_mask_to_interest(masks[i])
+        if !has_interest {
+            // No watchable R/W interest bits: validate fd is open without
+            // passing Interest.empty() (which raises EINVAL in Poll.register).
+            let f = std.os.from_raw(fd)
+            let err_no: i64 = try { let _ = std.sys.Fs.stat_fd(f)?; 0 } catch {
+                std.sys.IoError { kind, .. } => io_kind_errno(kind),
+            }
+            let _ = std.os.into_raw(move f)
+            if err_no == 9 {
+                if raise_ebadf {
+                    let _ = try { std.sys.Poll.close(mut poller)? } catch {
+                        std.sys.IoError { .. } => ()
+                    }
+                    fail io_os_error_errno(w, mut t, 9,
+                        "Bad file descriptor", NULL)
+                }
+                ready.push((fd, SEL_POLLNVAL))
+            }
+            continue
+        }
         let tok = std.sys.Token { raw: i }
         let ok = try {
             std.sys.Poll.register(mut poller, fd, tok, interest)?
@@ -228,6 +258,17 @@ fn sel_run_poll(w: World, mut t: Thread, fds: [i32], masks: [i64],
                 let rev = sel_event_to_mask(ev, masks[idx])
                 if rev != 0 { ready.push((fds[idx], rev)) }
             }
+        }
+    } else if ready.len() == 0 {
+        match timeout_ns {
+            .Some(ns) => {
+                if ns > 0 {
+                    std.sys.Clock.sleep(std.time.Duration {
+                        ns: sel_clamp_sleep_ns(ns)
+                    })
+                }
+            },
+            .None => (),
         }
     }
     let _ = try { std.sys.Poll.close(mut poller)? } catch {
@@ -455,7 +496,8 @@ pub fn poll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         let ms = if is_int(w, tv) { int_to_f64(w, mut t, tv)? }
             else if has_flag(w, tv, TPF_FLOAT) { float_val(w, tv) }
             else { fail type_error(w, mut t, "timeout must be a float or None") }
-        if ms < 0.0 || ms.is_infinite() { .None }
+        if ms.is_nan() { fail value_error(w, mut t, "timeout cannot be NaN") }
+        if ms < 0.0 || ms.is_infinite() || ms > 9_000_000_000_000.0 { .None }
         else { .Some((ms * 1_000_000.0).to_u64()) }
     }
     let d = ldv(w, slf.bits + POLL_FDS)
@@ -498,12 +540,16 @@ fn ep_check_open(w: World, mut t: Thread, a: u64) -> i64
 }
 
 fn ep_close_raw(w: World, a: u64) needs { Sys } {
-    let fd = ld(w, a + EP_FD).to_i64()
-    if fd >= 0 {
-        st(w, a + EP_FD, (-1i64).to_u64())
-        let _ = try {
-            std.sys.Fs.close(move std.os.from_raw(fd.to_i32()))?
-        } catch { std.sys.IoError { .. } => () }
+    loop {
+        let cur = ld_acq(w, a + EP_FD)
+        let fd = cur.to_i64()
+        if fd < 0 { return }
+        if mem_cas(w, a + EP_FD, cur, (-1i64).to_u64()) {
+            let _ = try {
+                std.sys.Fs.close(move std.os.from_raw(fd.to_i32()))?
+            } catch { std.sys.IoError { .. } => () }
+            return
+        }
     }
 }
 
@@ -697,14 +743,9 @@ pub fn epoll_modify_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn epoll_unregister_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     let _ = ep_check_open(w, mut t, slf.bits)?
-    let fd_v = if args.n >= 1 { arg(w, args, 0) } else { NULL }
-    if fd_v.bits == 0 && args_nkw(w, args) == 1 {
-        fd_v = ldv(w, args.base)
-    }
-    if fd_v.bits == 0 {
-        fail type_error(w, mut t, "unregister() missing required argument 'fd'")
-    }
-    let fd = sel_obj_fd(w, mut t, fd_v)?
+    let out_args: [Val; 1] = [NULL]
+    unpack_args(w, mut t, args, "unregister", [S_FD], 0, 1, 1, mut out_args)?
+    let fd = sel_obj_fd(w, mut t, out_args[0])?
     let d = ldv(w, slf.bits + EP_FDS)
     let k = int_from_i64(w, mut t, fd.to_i64())
     defer decref(w, mut t, k)
@@ -719,31 +760,19 @@ pub fn epoll_unregister_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn epoll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     let _ = ep_check_open(w, mut t, slf.bits)?
-    if args.n > 2 {
-        fail type_error(w, mut t,
-            "poll() takes at most 2 arguments (${args.n} given)")
-    }
-    let to_v = if args.n >= 1 { arg(w, args, 0) } else { NULL }
-    let max_v = if args.n >= 2 { arg(w, args, 1) } else { NULL }
-    let nkw = args_nkw(w, args)
-    for j in 0..nkw {
-        let kn = tuple_get(w, args.kw.bits, j)
-        let kv = ldv(w, args.base + args.n + j)
-        let ks = str_text(w, kn.bits)
-        if ks == "timeout" { to_v = kv }
-        else if ks == "maxevents" { max_v = kv }
-        else {
-            fail type_error(w, mut t,
-                "'$ks' is an invalid keyword argument for poll()")
-        }
-    }
+    let out_args: [Val; 2] = [NULL, NULL]
+    unpack_args(w, mut t, args, "poll", [S_TIMEOUT, S_MAXEVENTS], 0, 2, 0,
+        mut out_args)?
+    let to_v = out_args[0]
+    let max_v = out_args[1]
     let timeout_ns: Option<u64> = if to_v.bits == 0 || to_v.bits == NONE.bits {
         .None
     } else {
         let sec = if is_int(w, to_v) { int_to_f64(w, mut t, to_v)? }
             else if has_flag(w, to_v, TPF_FLOAT) { float_val(w, to_v) }
             else { fail type_error(w, mut t, "timeout must be a float or None") }
-        if sec < 0.0 || sec.is_infinite() { .None }
+        if sec.is_nan() { fail value_error(w, mut t, "timeout cannot be NaN") }
+        if sec < 0.0 || sec.is_infinite() || sec > 9_000_000_000.0 { .None }
         else { .Some((sec * 1_000_000_000.0).to_u64()) }
     }
     let maxevents: i64 = if max_v.bits == 0 { -1 } else {
@@ -763,8 +792,11 @@ pub fn epoll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         if e == 0 { break }
         let (fd_i, _) = int_as_i64(w, ldv(w, e + E_KEY))
         let (m_i, _) = int_as_i64(w, ldv(w, e + E_VALUE))
-        fds.push(fd_i.to_i32())
-        masks.push(m_i)
+        // Skip entries disarmed by EPOLLONESHOT (mask == 0)
+        if m_i != 0 {
+            fds.push(fd_i.to_i32())
+            masks.push(m_i)
+        }
         p = np
     }
     obj_unlock(w, mut t, d.bits, lk)
@@ -772,15 +804,16 @@ pub fn epoll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let events = sel_run_poll(w, mut t, fds.view_of(), masks.view_of(),
         timeout_ns, false)?
     let out = list_new(w, mut t)
+    errdefer decref(w, mut t, out)
     let count: i64 = 0
     for (efd, rev) in events {
         if maxevents > 0 && count >= maxevents { break }
-        // Disable EPOLLONESHOT entries once fired (matching Linux epoll)
+        // Disarm (keep registered with mask 0) EPOLLONESHOT entries once fired
         for j in 0..fds.len() {
             if fds[j] == efd && (masks[j] & SEL_EPOLLONESHOT) != 0 {
                 let k = int_from_i64(w, mut t, efd.to_i64())
                 defer decref(w, mut t, k)
-                let _ = dict_del(w, mut t, d.bits, k)?
+                dict_set(w, mut t, d.bits, k, imm(0))?
                 break
             }
         }
