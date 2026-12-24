@@ -1,0 +1,668 @@
+/// Native `binascii` module (`Modules/binascii.c`): hex, base64, uu,
+/// quoted-printable, CRC-32, and CRC-HQX conversions over C-contiguous
+/// Python buffers and ASCII strings.
+namespace bpython
+
+// @setup
+pub fn binascii_mod_setup(w: World) {
+    type_spec(w, T_BINASCII_ERROR, EXC_WORDS, PRE_GC_DICT,
+        TPF_BASETYPE | TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_BINASCII_INCOMPLETE, EXC_WORDS, PRE_GC_DICT,
+        TPF_BASETYPE | TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_DOTTED)
+}
+
+// @modinit binascii
+pub fn binascii_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    dict_put_text(w, mut t, d, "Error", ptr(T_BINASCII_ERROR))
+    dict_put_text(w, mut t, d, "Incomplete", ptr(T_BINASCII_INCOMPLETE))
+}
+
+fn ba_err(w: World, mut t: Thread, msg: str) -> PyErr needs { Sys } {
+    raise_msg(w, mut t, T_BINASCII_ERROR, msg)
+}
+
+/// Extracts bytes from a C-contiguous buffer (`PYBUF_SIMPLE`). Rejects `str`.
+pub fn buf_to_bytes_simple(w: World, mut t: Thread, v: Val) -> Vec<u8>
+    needs { Sys } fails { PyErr } {
+    let buf = buffer_get(w, mut t, v, PYBUF_SIMPLE)?
+    let out = std.bytes.Bytes.new()
+    buffer_copy_bytes(w, buf, 'C', mut out)
+    buffer_release(w, mut t, mut buf)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Extracts bytes from either an ASCII `str` or a C-contiguous buffer.
+fn ba_ascii_or_buf(w: World, mut t: Thread, v: Val) -> Vec<u8>
+    needs { Sys } fails { PyErr } {
+    if is_str(w, v) {
+        let n = str_len(w, v.bits)
+        let kind = str_kind(w, v.bits)
+        let data = v.bits + STR_DATA
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n {
+            let ch = str_unit(w, data, kind, i)
+            if ch > 127 {
+                fail value_error(w, mut t,
+                    "string argument should contain only ASCII characters")
+            }
+            out.push(ch.to_u8())
+        }
+        return out
+    }
+    buf_to_bytes_simple(w, mut t, v)?
+}
+
+/// Extracts the low `bits` of any Python int (handles negative & >64-bit).
+fn ba_seed_u64(w: World, mut t: Thread, v: Val, mask: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    if !is_int(w, v) && !has_index(w, v) {
+        fail type_error(w, mut t,
+            "'${tname(w, v)}' object cannot be interpreted as an integer")
+    }
+    let iv = if is_int(w, v) { newref(w, t, v) } else { number_index(w, mut t, v)? }
+    defer decref(w, mut t, iv)
+    let b = int_big(w, iv)
+    if b.mag.len() == 0 { return 0 }
+    let lo = b.mag[0]
+    let u = if b.neg { (0u64 - lo) } else { lo }
+    u & mask
+}
+
+@overflow(wrap)
+fn ba_seed_u32(w: World, mut t: Thread, v: Val) -> u32
+    needs { Sys } fails { PyErr } {
+    if !is_int(w, v) && !has_index(w, v) {
+        fail type_error(w, mut t,
+            "'${tname(w, v)}' object cannot be interpreted as an integer")
+    }
+    let iv = if is_int(w, v) { newref(w, t, v) } else { number_index(w, mut t, v)? }
+    defer decref(w, mut t, iv)
+    let b = int_big(w, iv)
+    if b.mag.len() == 0 { return 0u32 }
+    let lo = b.mag[0].to_u32()
+    if b.neg { 0u32 - lo } else { lo }
+}
+
+// ---- CRC-32 & CRC-HQX --------------------------------------------------
+
+/// Computes IEEE 802.3 CRC-32 over `data` starting from `crc0`.
+@overflow(wrap)
+pub fn py_crc32_compute(data: [u8], crc0: u32) -> u32 {
+    std.crc32_ieee_update(crc0, data)
+}
+
+// @func binascii.crc32
+pub fn binascii_crc32_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "crc32", 1, 2)?
+    let data = buf_to_bytes_simple(w, mut t, arg(w, args, 0))?
+    let seed: u32 = if args.n == 2 {
+        ba_seed_u32(w, mut t, arg(w, args, 1))?
+    } else {
+        0u32
+    }
+    let crc = py_crc32_compute(data.view_of(), seed)
+    int_from_u64(w, mut t, crc.to_u64())
+}
+
+// @func binascii.crc_hqx
+pub fn binascii_crc_hqx_f(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "crc_hqx", 2, 2)?
+    let data = buf_to_bytes_simple(w, mut t, arg(w, args, 0))?
+    let crc: u32 = (ba_seed_u32(w, mut t, arg(w, args, 1))? & 0xffffu32)
+    for b in data {
+        crc ^= (b.to_u32() << 8)
+        for _ in 0..8 {
+            if (crc & 0x8000u32) != 0 {
+                crc = ((crc << 1) ^ 0x1021u32) & 0xffffu32
+            } else {
+                crc = (crc << 1) & 0xffffu32
+            }
+        }
+    }
+    int_from_u64(w, mut t, crc.to_u64())
+}
+
+// ---- hex (b2a_hex / hexlify, a2b_hex / unhexlify) ----------------------
+
+fn ba_hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+fn ba_hex_nibble(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10).to_i32() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10).to_i32() }
+    -1
+}
+
+fn ba_parse_sep(w: World, mut t: Thread, sep_v: Val) -> u8
+    needs { Sys } fails { PyErr } {
+    if is_str(w, sep_v) {
+        if str_len(w, sep_v.bits) != 1 {
+            fail value_error(w, mut t, "sep must be length 1.")
+        }
+        let ch = str_char(w, sep_v.bits, 0)
+        if ch > 255 {
+            fail value_error(w, mut t, "sep must be ASCII.")
+        }
+        return ch.to_u8()
+    }
+    if is_bytes(w, sep_v) || is_bytearray(w, sep_v) {
+        let bv = bytes_like_view(w, sep_v)
+        if bv.len != 1 {
+            fail value_error(w, mut t, "sep must be length 1.")
+        }
+        return bv_get(w, bv, 0)
+    }
+    fail type_error(w, mut t, "sep must be str or bytes.")
+}
+
+fn ba_b2a_hex_impl(w: World, mut t: Thread, args: Args, name: str) -> Val
+    needs { Sys } fails { PyErr } {
+    let out_args: [Val; 3] = [NULL, NULL, NULL]
+    unpack_args(w, mut t, args, name, [S_DATA, S_SEP, S_BYTES_PER_SEP],
+        0, 3, 1, mut out_args)?
+    let data = buf_to_bytes_simple(w, mut t, out_args[0])?
+    let has_sep = out_args[1].bits != 0
+    let sep_b: u8 = if has_sep { ba_parse_sep(w, mut t, out_args[1])? }
+        else { 0 }
+    let bps: i64 = if out_args[2].bits == 0 { 1 }
+        else { as_ssize(w, mut t, out_args[2], T_OVERFLOW_ERROR)? }
+    let n = data.len()
+    if n == 0 { return bytes_empty(w) }
+    if !has_sep || bps == 0 {
+        let out: Vec<u8> = Vec.with_capacity(n * 2)
+        for b in data {
+            out.push(ba_hex_digit(b >> 4))
+            out.push(ba_hex_digit(b & 15))
+        }
+        return bytes_new(w, mut t, out.view_of())
+    }
+    let step = if bps > 0 { bps.to_u64() } else { (-bps).to_u64() }
+    let nseps = if step >= n { 0 } else { (n - 1) / step }
+    let out: Vec<u8> = Vec.with_capacity(n * 2 + nseps)
+    if bps > 0 {
+        let rem = n % step
+        let first = if rem == 0 { step } else { rem }
+        for i in 0..n {
+            if i > 0 && (i == first || (i > first && (i - first) % step == 0)) {
+                out.push(sep_b)
+            }
+            let b = data[i]
+            out.push(ba_hex_digit(b >> 4))
+            out.push(ba_hex_digit(b & 15))
+        }
+    } else {
+        for i in 0..n {
+            if i > 0 && i % step == 0 { out.push(sep_b) }
+            let b = data[i]
+            out.push(ba_hex_digit(b >> 4))
+            out.push(ba_hex_digit(b & 15))
+        }
+    }
+    bytes_new(w, mut t, out.view_of())
+}
+
+// @func binascii.b2a_hex
+pub fn binascii_b2a_hex_f(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    ba_b2a_hex_impl(w, mut t, args, "b2a_hex")?
+}
+
+// @func binascii.hexlify
+pub fn binascii_hexlify_f(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    ba_b2a_hex_impl(w, mut t, args, "hexlify")?
+}
+
+fn ba_a2b_hex_impl(w: World, mut t: Thread, data_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let raw = ba_ascii_or_buf(w, mut t, data_v)?
+    let n = raw.len()
+    if (n & 1) != 0 { fail ba_err(w, mut t, "Odd-length string") }
+    let out: Vec<u8> = Vec.with_capacity(n / 2)
+    let i: u64 = 0
+    while i < n {
+        let hi = ba_hex_nibble(raw[i])
+        let lo = ba_hex_nibble(raw[i + 1])
+        if hi < 0 || lo < 0 {
+            fail ba_err(w, mut t, "Non-hexadecimal digit found")
+        }
+        out.push(((hi << 4) | lo).to_u8())
+        i += 2
+    }
+    bytes_new(w, mut t, out.view_of())
+}
+
+// @func1 binascii.a2b_hex
+pub fn binascii_a2b_hex_f(w: World, mut t: Thread, slf: Val, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ba_a2b_hex_impl(w, mut t, v)?
+}
+
+// @func1 binascii.unhexlify
+pub fn binascii_unhexlify_f(w: World, mut t: Thread, slf: Val, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ba_a2b_hex_impl(w, mut t, v)?
+}
+
+// ---- base64 ------------------------------------------------------------
+
+fn ba_b64_char(v: u8) -> u8 {
+    if v < 26 { 'A' + v }
+    else if v < 52 { 'a' + (v - 26) }
+    else if v < 62 { '0' + (v - 52) }
+    else if v == 62 { '+' }
+    else { '/' }
+}
+
+fn ba_b64_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a' + 26).to_i32() }
+    if b >= '0' && b <= '9' { return (b - '0' + 52).to_i32() }
+    if b == '+' { return 62 }
+    if b == '/' { return 63 }
+    -1
+}
+
+// @func binascii.b2a_base64
+pub fn binascii_b2a_base64_f(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let out_args: [Val; 2] = [NULL, NULL]
+    unpack_args(w, mut t, args, "b2a_base64", [S_DATA, S_NEWLINE],
+        1, 1, 1, mut out_args)?
+    let data = buf_to_bytes_simple(w, mut t, out_args[0])?
+    let newline = if out_args[1].bits == 0 { true }
+        else { obj_truth(w, mut t, out_args[1])? }
+    let n = data.len()
+    let cap = ((n + 2) / 3) * 4 + (if newline { 1 } else { 0 })
+    let out: Vec<u8> = Vec.with_capacity(cap)
+    let i: u64 = 0
+    while i + 3 <= n {
+        let a = data[i].to_u32()
+        let b = data[i + 1].to_u32()
+        let c = data[i + 2].to_u32()
+        let triple = (a << 16) | (b << 8) | c
+        out.push(ba_b64_char(((triple >> 18) & 63).to_u8()))
+        out.push(ba_b64_char(((triple >> 12) & 63).to_u8()))
+        out.push(ba_b64_char(((triple >> 6) & 63).to_u8()))
+        out.push(ba_b64_char((triple & 63).to_u8()))
+        i += 3
+    }
+    let rem = n - i
+    if rem == 1 {
+        let a = data[i].to_u32()
+        out.push(ba_b64_char((a >> 2).to_u8()))
+        out.push(ba_b64_char(((a & 3) << 4).to_u8()))
+        out.push('=')
+        out.push('=')
+    } else if rem == 2 {
+        let a = data[i].to_u32()
+        let b = data[i + 1].to_u32()
+        let pair = (a << 8) | b
+        out.push(ba_b64_char(((pair >> 10) & 63).to_u8()))
+        out.push(ba_b64_char(((pair >> 4) & 63).to_u8()))
+        out.push(ba_b64_char(((pair & 15) << 2).to_u8()))
+        out.push('=')
+    }
+    if newline { out.push('\n') }
+    bytes_new(w, mut t, out.view_of())
+}
+
+// @func binascii.a2b_base64
+pub fn binascii_a2b_base64_f(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let out_args: [Val; 2] = [NULL, NULL]
+    unpack_args(w, mut t, args, "a2b_base64", [S_DATA, S_STRICT_MODE],
+        1, 1, 1, mut out_args)?
+    let raw = ba_ascii_or_buf(w, mut t, out_args[0])?
+    let strict = if out_args[1].bits == 0 { false }
+        else { obj_truth(w, mut t, out_args[1])? }
+    let n = raw.len()
+    if strict && n > 0 && raw[0] == '=' {
+        fail ba_err(w, mut t, "Leading padding not allowed")
+    }
+    let out: Vec<u8> = Vec.with_capacity((n / 4) * 3 + 3)
+    let quad_pos: u64 = 0
+    let data_chars: u64 = 0
+    let acc: u32 = 0
+    let pads: u64 = 0
+    let done = false
+    for i in 0..n {
+        let ch = raw[i]
+        if ch == '=' {
+            if done {
+                if strict { fail ba_err(w, mut t, "Excess padding not allowed") }
+                continue
+            }
+            if quad_pos < 2 {
+                if strict {
+                    fail ba_err(w, mut t, "Invalid base64-encoded string")
+                }
+                continue
+            }
+            pads += 1
+            if quad_pos == 2 {
+                if pads == 2 {
+                    if strict && (acc & 15u32) != 0 {
+                        fail ba_err(w, mut t, "Non-zero padding bits")
+                    }
+                    out.push((acc >> 4).to_u8())
+                    quad_pos = 0
+                    acc = 0
+                    pads = 0
+                    done = true
+                    if !strict { break }
+                }
+            } else {
+                // quad_pos == 3
+                if strict && (acc & 3u32) != 0 {
+                    fail ba_err(w, mut t, "Non-zero padding bits")
+                }
+                out.push(((acc >> 10) & 255u32).to_u8())
+                out.push(((acc >> 2) & 255u32).to_u8())
+                quad_pos = 0
+                acc = 0
+                pads = 0
+                done = true
+                if !strict { break }
+            }
+            continue
+        }
+        if done {
+            if strict { fail ba_err(w, mut t, "Excess data after padding") }
+            break
+        }
+        let v = ba_b64_val(ch)
+        if v < 0 {
+            if strict {
+                fail ba_err(w, mut t, "Only base64 data is allowed")
+            }
+            continue
+        }
+        if pads > 0 {
+            if strict { fail ba_err(w, mut t, "Discontinuous padding not allowed") }
+            pads = 0
+        }
+        acc = (acc << 6) | v.to_u32()
+        quad_pos += 1
+        data_chars += 1
+        if quad_pos == 4 {
+            out.push(((acc >> 16) & 255u32).to_u8())
+            out.push(((acc >> 8) & 255u32).to_u8())
+            out.push((acc & 255u32).to_u8())
+            quad_pos = 0
+            acc = 0
+        }
+    }
+    if quad_pos == 1 {
+        fail ba_err(w, mut t,
+            "Invalid base64-encoded string: number of data characters ($data_chars) cannot be 1 more than a multiple of 4")
+    }
+    if quad_pos != 0 {
+        fail ba_err(w, mut t, "Incorrect padding")
+    }
+    bytes_new(w, mut t, out.view_of())
+}
+
+// ---- uu (b2a_uu / a2b_uu) ----------------------------------------------
+
+// @func binascii.b2a_uu
+pub fn binascii_b2a_uu_f(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let out_args: [Val; 2] = [NULL, NULL]
+    unpack_args(w, mut t, args, "b2a_uu", [S_DATA, S_BACKTICK],
+        1, 1, 1, mut out_args)?
+    let data = buf_to_bytes_simple(w, mut t, out_args[0])?
+    let backtick = if out_args[1].bits == 0 { false }
+        else { obj_truth(w, mut t, out_args[1])? }
+    let n = data.len()
+    if n > 45 {
+        fail ba_err(w, mut t, "At most 45 bytes at once")
+    }
+    let out: Vec<u8> = Vec.with_capacity(2 + ((n + 2) / 3) * 4)
+    let len_ch = if backtick && n == 0 { '`' } else { (n + 32).to_u8() }
+    out.push(len_ch)
+    let i: u64 = 0
+    while i < n {
+        let a = data[i].to_u32()
+        let b = if i + 1 < n { data[i + 1].to_u32() } else { 0u32 }
+        let c = if i + 2 < n { data[i + 2].to_u32() } else { 0u32 }
+        let triple = (a << 16) | (b << 8) | c
+        let shifts: [u32; 4] = [18, 12, 6, 0]
+        for sh in shifts {
+            let v = ((triple >> sh) & 63u32).to_u8()
+            out.push(if backtick && v == 0 { '`' } else { v + 32 })
+        }
+        i += 3
+    }
+    out.push('\n')
+    bytes_new(w, mut t, out.view_of())
+}
+
+// @func1 binascii.a2b_uu
+@overflow(wrap)
+pub fn binascii_a2b_uu_f(w: World, mut t: Thread, slf: Val, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let raw = ba_ascii_or_buf(w, mut t, v)?
+    let n = raw.len()
+    if n == 0 { return bytes_empty(w) }
+    let bin_len = ((raw[0] - 32u8) & 0x3fu8).to_u64()
+    let out: Vec<u8> = Vec.with_capacity(bin_len)
+    let idx: u64 = 1
+    let left_bits: u64 = 0
+    let left_char: u32 = 0
+    let produced: u64 = 0
+    while produced < bin_len {
+        if idx >= n {
+            // CPython pads truncated uu lines with zero bytes.
+            out.push(0)
+            produced += 1
+            continue
+        }
+        let ch = raw[idx]
+        idx += 1
+        if ch == '\n' || ch == '\r' {
+            out.push(0)
+            produced += 1
+            continue
+        }
+        if ch < 32 || ch > 96 {
+            fail ba_err(w, mut t, "Illegal char")
+        }
+        let dv = ((ch - 32u8) & 0x3fu8).to_u32()
+        left_char = (left_char << 6) | dv
+        left_bits += 6
+        if left_bits >= 8 {
+            left_bits -= 8
+            out.push(((left_char >> left_bits.to_u32()) & 255u32).to_u8())
+            produced += 1
+        }
+    }
+    // Check trailing characters after all required bytes are decoded.
+    let trailing_pad: u64 = (4 - ((idx - 1) % 4)) % 4
+    let pad_seen: u64 = 0
+    while idx < n {
+        let ch = raw[idx]
+        idx += 1
+        if ch == '\n' || ch == '\r' || ch == ' ' { continue }
+        if ch == '`' && pad_seen < trailing_pad {
+            pad_seen += 1
+            continue
+        }
+        if ch >= 32 && ch <= 96 && ((ch - 32u8) & 0x3fu8) == 0
+            && pad_seen < trailing_pad {
+            pad_seen += 1
+            continue
+        }
+        fail ba_err(w, mut t, "Trailing garbage")
+    }
+    bytes_new(w, mut t, out.view_of())
+}
+
+// ---- quoted-printable (b2a_qp / a2b_qp) --------------------------------
+
+fn ba_qp_hex(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+// @func binascii.a2b_qp
+pub fn binascii_a2b_qp_f(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let out_args: [Val; 2] = [NULL, NULL]
+    unpack_args(w, mut t, args, "a2b_qp", [S_DATA, S_HEADER],
+        0, 2, 1, mut out_args)?
+    let raw = ba_ascii_or_buf(w, mut t, out_args[0])?
+    let header = if out_args[1].bits == 0 { false }
+        else { obj_truth(w, mut t, out_args[1])? }
+    let n = raw.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let ch = raw[i]
+        if ch == '=' {
+            i += 1
+            if i >= n { break }
+            // Soft line break: `=` followed by optional spaces/tabs then `\r`/`\n`
+            if raw[i] == '\n' || raw[i] == '\r' {
+                if raw[i] == '\r' {
+                    i += 1
+                    while i < n && raw[i] != '\n' { i += 1 }
+                }
+                if i < n && raw[i] == '\n' { i += 1 }
+                continue
+            }
+            if raw[i] == '=' {
+                out.push('=')
+                i += 1
+                continue
+            }
+            if i + 1 < n {
+                let hi = ba_hex_nibble(raw[i])
+                let lo = ba_hex_nibble(raw[i + 1])
+                if hi >= 0 && lo >= 0 {
+                    out.push(((hi << 4) | lo).to_u8())
+                    i += 2
+                    continue
+                }
+            }
+            out.push('=')
+            out.push(raw[i])
+            i += 1
+        } else if header && ch == '_' {
+            out.push(' ')
+            i += 1
+        } else {
+            out.push(ch)
+            i += 1
+        }
+    }
+    bytes_new(w, mut t, out.view_of())
+}
+
+// @func binascii.b2a_qp
+pub fn binascii_b2a_qp_f(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let out_args: [Val; 4] = [NULL, NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "b2a_qp",
+        [S_DATA, S_QUOTETABS, S_ISTEXT, S_HEADER], 0, 4, 1, mut out_args)?
+    let raw = buf_to_bytes_simple(w, mut t, out_args[0])?
+    let quotetabs = if out_args[1].bits == 0 { false }
+        else { obj_truth(w, mut t, out_args[1])? }
+    let istext = if out_args[2].bits == 0 { true }
+        else { obj_truth(w, mut t, out_args[2])? }
+    let header = if out_args[3].bits == 0 { false }
+        else { obj_truth(w, mut t, out_args[3])? }
+
+    let n = raw.len()
+    // CPython scans the whole input to detect whether CRLF is used.
+    let crlf = false
+    for k in 0..n {
+        if raw[k] == '\r' && k + 1 < n && raw[k + 1] == '\n' {
+            crlf = true
+            break
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(n + n / 8 + 16)
+    let linelen: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = raw[i]
+        // Handle line breaks in text mode.
+        if istext && (ch == '\n' || (ch == '\r' && i + 1 < n
+            && raw[i + 1] == '\n')) {
+            if crlf {
+                out.push('\r')
+                out.push('\n')
+            } else {
+                out.push('\n')
+            }
+            linelen = 0
+            if ch == '\r' { i += 2 } else { i += 1 }
+            continue
+        }
+        // Determine whether this byte must be hex-encoded.
+        let next_is_eol = if i + 1 >= n { true }
+            else if !istext { false }
+            else {
+                raw[i + 1] == '\n'
+                    || (raw[i + 1] == '\r' && i + 2 < n && raw[i + 2] == '\n')
+            }
+        let encode = false
+        if ch == '=' || ch < 32 || ch > 126 {
+            if (ch == '\t' || ch == ' ') && !quotetabs && !next_is_eol {
+                encode = false
+            } else {
+                encode = true
+            }
+        } else if ch == ' ' || ch == '\t' {
+            if quotetabs || next_is_eol { encode = true }
+        } else if header && ch == '_' {
+            encode = true
+        } else if ch == '.' && linelen == 0 {
+            if i + 1 >= n || raw[i + 1] == '\n' || raw[i + 1] == '\r'
+                || raw[i + 1] == 0 {
+                encode = true
+            }
+        }
+        // Special case: bare `\r` in text mode is preserved? Check CPython:
+        // `b2a_qp(b"x \ry\t\r") == b"x \ry\t\r"`! In CPython `b2a_qp`,
+        // `\r` NOT followed by `\n` when `istext=True` is NOT encoded!
+        if istext && ch == '\r' && !(i + 1 < n && raw[i + 1] == '\n') {
+            encode = false
+        }
+        let need: u64 = if encode { 3 } else { 1 }
+        // Wrap at 76 columns (reserving 1 column for `=` soft break).
+        if linelen + need >= 76 {
+            out.push('=')
+            if crlf {
+                out.push('\r')
+                out.push('\n')
+            } else {
+                out.push('\n')
+            }
+            linelen = 0
+            if ch == '.' && (i + 1 >= n || raw[i + 1] == '\n'
+                || raw[i + 1] == '\r' || raw[i + 1] == 0) {
+                encode = true
+            }
+        }
+        if encode {
+            out.push('=')
+            out.push(ba_qp_hex(ch >> 4))
+            out.push(ba_qp_hex(ch & 15))
+            linelen += 3
+        } else if header && ch == ' ' {
+            out.push('_')
+            linelen += 1
+        } else {
+            out.push(ch)
+            linelen += 1
+        }
+        i += 1
+    }
+    bytes_new(w, mut t, out.view_of())
+}
