@@ -112,11 +112,7 @@ fn csv_lookup_dialect(w: World, mut t: Thread, name_v: Val) -> Val
     needs { Sys } fails { PyErr } {
     csv_ensure_globals(w, mut t)
     let tbl = ld(w, G_CSV_DIALECTS)
-    spin_lock(w, G_CSV_LOCK)
-    let found = try { dict_get(w, mut t, tbl, name_v)? } catch {
-        PyErr { .. } => { spin_unlock(w, G_CSV_LOCK); fail PyErr {} }
-    }
-    spin_unlock(w, G_CSV_LOCK)
+    let found = dict_get(w, mut t, tbl, name_v)?
     if found.bits == 0 {
         fail csv_err(w, mut t, "unknown dialect")
     }
@@ -128,8 +124,11 @@ fn csv_get_opt_attr(w: World, mut t: Thread, obj: Val, name: u64) -> Val
     if obj.bits == 0 || obj.bits == NONE.bits { return NULL }
     try { getattr_id(w, mut t, obj, name)? } catch {
         PyErr { .. } => {
-            err_clear(w, mut t)
-            return NULL
+            if err_is(w, t, T_ATTRIBUTE_ERROR) {
+                err_clear(w, mut t)
+                return NULL
+            }
+            fail PyErr {}
         }
     }
 }
@@ -449,12 +448,7 @@ pub fn csv_register_dialect_f(w: World, mut t: Thread, slf: Val, args: Args)
     let dial = csv_build_dialect(w, mut t, T_CSV_DIALECT, base, args, 1, false)?
     defer decref(w, mut t, dial)
     let tbl = ld(w, G_CSV_DIALECTS)
-    spin_lock(w, G_CSV_LOCK)
-    let ok = try { dict_set(w, mut t, tbl, name_v, dial)?; true } catch {
-        PyErr { .. } => false
-    }
-    spin_unlock(w, G_CSV_LOCK)
-    if !ok { fail PyErr {} }
+    dict_set(w, mut t, tbl, name_v, dial)?
     NONE
 }
 
@@ -481,11 +475,7 @@ pub fn csv_unregister_dialect_f(w: World, mut t: Thread, slf: Val, args: Args)
             "unregister_dialect() takes exactly one argument")
     }
     let tbl = ld(w, G_CSV_DIALECTS)
-    spin_lock(w, G_CSV_LOCK)
-    let removed = try { dict_del(w, mut t, tbl, name_v)? } catch {
-        PyErr { .. } => { spin_unlock(w, G_CSV_LOCK); fail PyErr {} }
-    }
-    spin_unlock(w, G_CSV_LOCK)
+    let removed = dict_del(w, mut t, tbl, name_v)?
     if !removed { fail csv_err(w, mut t, "unknown dialect") }
     NONE
 }
@@ -517,7 +507,7 @@ pub fn csv_list_dialects_f(w: World, mut t: Thread, slf: Val) -> Val
     csv_ensure_globals(w, mut t)
     let tbl = ld(w, G_CSV_DIALECTS)
     let lst = list_new(w, mut t)
-    spin_lock(w, G_CSV_LOCK)
+    let lk = obj_lock(w, mut t, tbl)
     let p: u64 = 0
     loop {
         let (e, np) = dict_next(w, tbl, p)
@@ -525,7 +515,7 @@ pub fn csv_list_dialects_f(w: World, mut t: Thread, slf: Val) -> Val
         list_append(w, mut t, lst.bits, ldv(w, e + E_KEY))
         p = np
     }
-    spin_unlock(w, G_CSV_LOCK)
+    obj_unlock(w, mut t, tbl, lk)
     lst
 }
 
@@ -556,14 +546,13 @@ pub fn csv_field_size_limit_f(w: World, mut t: Thread, slf: Val, args: Args)
         fail type_error(w, mut t,
             "field_size_limit() takes at most 1 argument ($nkw given)")
     }
-    spin_lock(w, G_CSV_LOCK)
-    let old = ld(w, G_CSV_FIELD_LIMIT)
-    if lim_v.bits != 0 {
-        spin_unlock(w, G_CSV_LOCK)
+    let has_new = lim_v.bits != 0
+    let nv: i64 = 0
+    if has_new {
         if !is_int(w, lim_v) || is_exact(w, lim_v, T_BOOL) {
             fail type_error(w, mut t, "limit must be an integer")
         }
-        let nv = try { as_ssize(w, mut t, lim_v, T_OVERFLOW_ERROR)? } catch {
+        nv = try { as_ssize(w, mut t, lim_v, T_OVERFLOW_ERROR)? } catch {
             PyErr { .. } => {
                 if err_is(w, t, T_OVERFLOW_ERROR) {
                     err_clear(w, mut t)
@@ -574,7 +563,10 @@ pub fn csv_field_size_limit_f(w: World, mut t: Thread, slf: Val, args: Args)
             }
         }
         if nv < 0 { fail value_error(w, mut t, "limit must be an integer") }
-        spin_lock(w, G_CSV_LOCK)
+    }
+    spin_lock(w, G_CSV_LOCK)
+    let old = ld(w, G_CSV_FIELD_LIMIT)
+    if has_new {
         st(w, G_CSV_FIELD_LIMIT, nv.to_u64())
     }
     spin_unlock(w, G_CSV_LOCK)
@@ -709,7 +701,8 @@ pub fn csv_reader_next(w: World, mut t: Thread, slf: Val) -> Val
                 return NULL
             }
             if state == ST_START_FIELD || state == ST_IN_FIELD
-                || state == ST_QUOTE_IN_QUOTED || state == ST_ESCAPED_CHAR {
+                || state == ST_QUOTE_IN_QUOTED || state == ST_ESCAPED_CHAR
+                || state == ST_AFTER_ESC_CRNL {
                 csv_save_field(w, mut t, row.bits, mut field, numeric,
                     quoting, was_quoted)?
             }
@@ -845,7 +838,15 @@ pub fn csv_reader_next(w: World, mut t: Thread, slf: Val) -> Val
                     field.push(c.to_u32())
                 }
             } else if state == ST_ESCAPE_IN_QUOTED {
-                if eol { break }
+                if eol {
+                    if field.len() >= flimit {
+                        fail csv_err(w, mut t,
+                            "field larger than field limit ($flimit)")
+                    }
+                    field.push(10u32)
+                    state = ST_IN_QUOTED_FIELD
+                    break
+                }
                 if field.len() >= flimit {
                     fail csv_err(w, mut t,
                         "field larger than field limit ($flimit)")
@@ -869,6 +870,10 @@ pub fn csv_reader_next(w: World, mut t: Thread, slf: Val) -> Val
                         quoting, true)?
                     state = if eol { ST_START_RECORD } else { ST_EAT_CRNL }
                 } else if !strict {
+                    if field.len() >= flimit {
+                        fail csv_err(w, mut t,
+                            "field larger than field limit ($flimit)")
+                    }
                     field.push(c.to_u32())
                     state = ST_IN_FIELD
                 } else {
@@ -907,9 +912,12 @@ pub fn csv_writer_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let out_obj = arg(w, args, 0)
     let write_fn = try { getattr_id(w, mut t, out_obj, S_WRITE)? } catch {
         PyErr { .. } => {
-            err_clear(w, mut t)
-            fail type_error(w, mut t,
-                "argument 1 must have a \"write\" method")
+            if err_is(w, t, T_ATTRIBUTE_ERROR) {
+                err_clear(w, mut t)
+                fail type_error(w, mut t,
+                    "argument 1 must have a \"write\" method")
+            }
+            fail PyErr {}
         }
     }
     errdefer decref(w, mut t, write_fn)
@@ -1008,6 +1016,8 @@ fn csv_format_row(w: World, mut t: Thread, d: u64, row_v: Val) -> Val
             if flen == 0 && (nfields == 1 || (delim == 32u64 && skip)) {
                 quote = true
             }
+        }
+        if quoting != CSV_QUOTE_NONE && !quote {
             for k in 0..flen {
                 let c = str_unit(w, fdata, fkind, k).to_u64()
                 let in_lt = false
