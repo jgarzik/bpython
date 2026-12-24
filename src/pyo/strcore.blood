@@ -1,0 +1,308 @@
+/// The str object: storage, construction, hashing and interning.
+///
+/// A str stores code points in the narrowest of 1, 2 or 4 bytes that holds
+/// its widest one, as CPython does, so indexing is constant time and a lone
+/// surrogate is just another code point. Every str is canonical: equal
+/// strings have the same width and the same words, padding included.
+namespace bpython
+
+pub const STR_HASH: u64 = 3
+pub const STR_LEN: u64 = 4
+pub const STR_INFO: u64 = 5
+pub const STR_DATA: u64 = 6
+
+pub const STR_KIND_MASK: u64 = 7
+pub const STR_ASCII: u64 = 8
+pub const STR_INTERNED: u64 = 16
+pub const STR_HASHED: u64 = 32
+
+@inline(always)
+pub fn str_len(w: World, a: u64) -> u64 { ld(w, a + STR_LEN) }
+
+@inline(always)
+pub fn str_kind(w: World, a: u64) -> u64 { ld(w, a + STR_INFO) & STR_KIND_MASK }
+
+@inline(always)
+pub fn str_is_ascii(w: World, a: u64) -> bool {
+    (ld(w, a + STR_INFO) & STR_ASCII) != 0
+}
+
+@inline(always)
+pub fn str_data_words(len: u64, kind: u64) -> u64 { words_for_bytes(len * kind) }
+
+/// The width that holds every code point up to `max`.
+@inline
+pub fn kind_for(max: u32) -> u64 {
+    if max < 0x100 { 1 } else if max < 0x1_0000 { 2 } else { 4 }
+}
+
+/// A new str of `len` code points, all zero, for the caller to fill.
+pub fn str_alloc(w: World, mut t: Thread, len: u64, max: u32) -> u64
+    needs { Sys } {
+    let kind = kind_for(max)
+    let n = STR_DATA + str_data_words(len, kind)
+    let a = alloc_words(w, mut t, PRE_PLAIN, n)
+    obj_init(w, t, a, T_STR)
+    st(w, a + STR_LEN, len)
+    st(w, a + STR_INFO, kind | (if max < 0x80 { STR_ASCII } else { 0 }))
+    a
+}
+
+@inline
+pub fn str_char(w: World, a: u64, i: u64) -> u32 {
+    let kind = str_kind(w, a)
+    if kind == 1 { return ldb(w, a + STR_DATA, i).to_u32() }
+    if kind == 2 { ld16(w, a + STR_DATA, i) } else { ld32(w, a + STR_DATA, i) }
+}
+
+@inline
+pub fn str_put(w: World, a: u64, i: u64, c: u32) {
+    let kind = str_kind(w, a)
+    if kind == 1 {
+        stb(w, a + STR_DATA, i, c.to_u8())
+    } else if kind == 2 {
+        st16(w, a + STR_DATA, i, c)
+    } else {
+        st32(w, a + STR_DATA, i, c)
+    }
+}
+
+// ---- UTF-8 -------------------------------------------------------------
+
+/// Decodes one code point of well-formed UTF-8 at `i`, returning it and
+/// the offset after it. Surrogates encoded as three bytes pass through.
+@inline
+pub fn utf8_next(s: [u8], i: u64) -> (u32, u64) {
+    let b0 = s[i].to_u32()
+    if b0 < 0x80 { return (b0, i + 1) }
+    if b0 < 0xE0 {
+        return (((b0 & 0x1F) << 6) | (s[i + 1].to_u32() & 0x3F), i + 2)
+    }
+    if b0 < 0xF0 {
+        let c = ((b0 & 0x0F) << 12) | ((s[i + 1].to_u32() & 0x3F) << 6)
+            | (s[i + 2].to_u32() & 0x3F)
+        return (c, i + 3)
+    }
+    let c = ((b0 & 0x07) << 18) | ((s[i + 1].to_u32() & 0x3F) << 12)
+        | ((s[i + 2].to_u32() & 0x3F) << 6) | (s[i + 3].to_u32() & 0x3F)
+    (c, i + 4)
+}
+
+/// Code point count and widest code point of well-formed UTF-8.
+pub fn utf8_measure(s: [u8]) -> (u64, u32) {
+    let n: u64 = 0
+    let max: u32 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let (c, next) = utf8_next(s, i)
+        if c > max { max = c }
+        n += 1
+        i = next
+    }
+    (n, max)
+}
+
+pub fn utf8_push(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xC0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else if c < 0x1_0000 {
+        out.push_byte((0xE0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    }
+}
+
+/// A new str from well-formed UTF-8.
+pub fn str_from_utf8(w: World, mut t: Thread, s: [u8]) -> Val needs { Sys } {
+    let (n, max) = utf8_measure(s)
+    let a = str_alloc(w, mut t, n, max)
+    if max < 0x80 {
+        bytes_in(w, a + STR_DATA, 0, s)
+        return ptr(a)
+    }
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < s.len() {
+        let (c, next) = utf8_next(s, i)
+        str_put(w, a, k, c)
+        k += 1
+        i = next
+    }
+    ptr(a)
+}
+
+/// A new str from a Blood string.
+pub fn str_new(w: World, mut t: Thread, s: str) -> Val needs { Sys } {
+    str_from_utf8(w, mut t, s)
+}
+
+/// A new str from code points.
+pub fn str_from_chars(w: World, mut t: Thread, cs: [u32]) -> Val
+    needs { Sys } {
+    let max: u32 = 0
+    for c in cs { if c > max { max = c } }
+    let a = str_alloc(w, mut t, cs.len(), max)
+    for i in 0..cs.len() { str_put(w, a, i, cs[i]) }
+    ptr(a)
+}
+
+/// Appends the str as UTF-8. A lone surrogate is written as three bytes.
+pub fn str_utf8(w: World, a: u64, mut out: std.bytes.Bytes) {
+    let n = str_len(w, a)
+    if str_is_ascii(w, a) {
+        bytes_out(w, a + STR_DATA, 0, n, mut out)
+        return
+    }
+    for i in 0..n { utf8_push(mut out, str_char(w, a, i)) }
+}
+
+/// The str as Blood text. A lone surrogate becomes U+FFFD.
+pub fn str_text(w: World, a: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(str_len(w, a))
+    str_utf8(w, a, mut out)
+    out.to_str() ?? std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Appends the code points of a str.
+pub fn str_chars(w: World, a: u64, mut out: Vec<u32>) {
+    for i in 0..str_len(w, a) { out.push(str_char(w, a, i)) }
+}
+
+// ---- comparison and hashing --------------------------------------------
+
+pub fn str_eq(w: World, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    let n = str_len(w, a)
+    if n != str_len(w, b) { return false }
+    let kind = str_kind(w, a)
+    if kind != str_kind(w, b) { return false }
+    for i in 0..str_data_words(n, kind) {
+        if ld(w, a + STR_DATA + i) != ld(w, b + STR_DATA + i) { return false }
+    }
+    true
+}
+
+/// True when the str equals ASCII text.
+pub fn str_is(w: World, a: u64, lit: str) -> bool {
+    let s: [u8] = lit
+    if str_len(w, a) != s.len() || !str_is_ascii(w, a) { return false }
+    for i in 0..s.len() {
+        if ldb(w, a + STR_DATA, i) != s[i] { return false }
+    }
+    true
+}
+
+/// True when `v` is a str (of any str type) equal to ASCII text.
+pub fn val_is_str(w: World, v: Val, lit: str) -> bool {
+    v.is_ptr() && has_flag(w, v, TPF_STR) && str_is(w, v.bits, lit)
+}
+
+@inline(always)
+@overflow(wrap)
+fn hash_mix(a: u64, b: u64) -> u64 {
+    let m = a.mul_wide(b)
+    m.hi ^ m.lo
+}
+
+/// Hashes `n` data words. str and bytes share this, so equal ASCII text
+/// and bytes hash alike, as CPython's do.
+@overflow(wrap)
+pub fn hash_words(w: World, at: u64, n: u64, len: u64) -> i64 {
+    let h = ld(w, G_HASH_SEED) ^ (len * 0x9E37_79B9_7F4A_7C15)
+    for i in 0..n {
+        h = hash_mix(h ^ ld(w, at + i), 0xA076_1D64_78BD_642F)
+    }
+    let r = hash_mix(h, 0xE703_7ED1_A0B4_28DB).to_i64()
+    if r == -1 { -2 } else { r }
+}
+
+pub fn str_hash(w: World, a: u64) -> i64 {
+    let info = ld(w, a + STR_INFO)
+    if (info & STR_HASHED) != 0 { return ldi(w, a + STR_HASH) }
+    let n = str_len(w, a)
+    let words = str_data_words(n, info & STR_KIND_MASK)
+    let h = if n == 0 { 0 } else { hash_words(w, a + STR_DATA, words, n) }
+    sti(w, a + STR_HASH, h)
+    st(w, a + STR_INFO, info | STR_HASHED)
+    h
+}
+
+// ---- interning ---------------------------------------------------------
+
+fn intern_probe(w: World, a: u64) -> (u64, bool) {
+    let tab = ld(w, G_INTERN_TAB)
+    let mask = ld(w, G_INTERN_CAP) - 1
+    let i = str_hash(w, a).to_u64() & mask
+    loop {
+        let e = ld(w, tab + i)
+        if e == 0 { return (i, false) }
+        if str_eq(w, e, a) { return (i, true) }
+        i = (i + 1) & mask
+    }
+}
+
+fn intern_grow(w: World, mut t: Thread) needs { Sys } {
+    let old = ld(w, G_INTERN_TAB)
+    let cap = ld(w, G_INTERN_CAP)
+    let bigger = if cap == 0 { 4096 } else { cap * 2 }
+    let tab = alloc_words(w, mut t, PRE_PLAIN, bigger)
+    st(w, G_INTERN_TAB, tab)
+    st(w, G_INTERN_CAP, bigger)
+    for i in 0..cap {
+        let e = ld(w, old + i)
+        if e != 0 {
+            let (slot, _) = intern_probe(w, e)
+            st(w, tab + slot, e)
+        }
+    }
+    if old != 0 { free_words(w, mut t, old) }
+}
+
+/// The canonical copy of a str. Consumes the reference to `v` and returns
+/// an immortal str, so an interned name compares by address.
+pub fn intern(w: World, mut t: Thread, v: Val) -> Val needs { Sys } {
+    let a = v.bits
+    if (ld(w, a + STR_INFO) & STR_INTERNED) != 0 { return v }
+    if (ld(w, G_INTERN_USED) + 1) * 2 > ld(w, G_INTERN_CAP) {
+        intern_grow(w, mut t)
+    }
+    let (slot, found) = intern_probe(w, a)
+    if found {
+        decref(w, mut t, v)
+        return ldv(w, ld(w, G_INTERN_TAB) + slot)
+    }
+    st(w, a + STR_INFO, ld(w, a + STR_INFO) | STR_INTERNED)
+    obj_immortalize(w, a)
+    st(w, ld(w, G_INTERN_TAB) + slot, a)
+    st(w, G_INTERN_USED, ld(w, G_INTERN_USED) + 1)
+    v
+}
+
+pub fn intern_new(w: World, mut t: Thread, s: str) -> Val needs { Sys } {
+    let v = str_new(w, mut t, s)
+    intern(w, mut t, v)
+}
+
+/// A static name: an interned str created at startup.
+@inline(always)
+pub fn nm(w: World, name: u64) -> Val { ldv(w, ld(w, G_NAMES) + name) }
+
+pub fn names_init(w: World, mut t: Thread) needs { Sys } {
+    let block = alloc_words(w, mut t, PRE_PLAIN, N_STATIC_NAMES + 1)
+    st(w, G_NAMES, block)
+    for i in 0..N_STATIC_NAMES {
+        stv(w, block + i, intern_new(w, mut t, static_name_text(i)))
+    }
+}
+
+pub fn str_dealloc_words(w: World, mut t: Thread, a: u64) needs { Sys } {
+    free_words(w, mut t, a)
+}
