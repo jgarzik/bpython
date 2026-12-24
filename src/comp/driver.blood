@@ -1,0 +1,411 @@
+/// High-level compiler driver and the `compile`, `eval`, `exec` built-ins.
+namespace bpython
+
+const COMPILE_VALID_FLAGS: u64 = CO_FUTURE_MASK | 0x400 | 0x1000 | 0x2000
+
+/// Rejects embedded NUL bytes in a source string with CPython 3.12's
+/// exact `SyntaxError` message.
+fn check_no_nul_str(w: World, mut t: Thread, s: str, filename: str)
+    needs { Sys } fails { PyErr } {
+    let b: [u8] = s
+    for c in b {
+        if c == 0u8 {
+            fail comp_syntax_error(w, mut t, T_SYNTAX_ERROR,
+                "source code string cannot contain null bytes",
+                filename, span_empty(), "")
+        }
+    }
+}
+
+/// Compiles UTF-8 source text into a `T_CODE` object (or Python `_ast`
+/// tree when `PYCF_ONLY_AST` is set in `flags`).
+pub fn compile_str(w: World, mut t: Thread, src: str, filename: str,
+    mode: u8, flags: u64, optimize: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    check_no_nul_str(w, mut t, src, filename)?
+    let arena = parse_source(w, mut t, src, filename, mode)?
+    if (flags & PYCF_ONLY_AST.to_u64()) != 0 {
+        return ast_to_py(w, mut t, arena)?
+    }
+    compile_ast(w, mut t, arena, optimize, flags)?
+}
+
+/// Decodes raw source bytes (BOM + PEP 263 cookie) and compiles them.
+pub fn compile_bytes(w: World, mut t: Thread, raw: [u8], filename: str,
+    mode: u8, flags: u64, optimize: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let src = lex_decode_source(w, mut t, raw, filename)?
+    compile_str(w, mut t, src, filename, mode, flags, optimize)?
+}
+
+/// Evaluates `code` in `(globals, locals)` with an optional `closure`
+/// tuple of cells (or `NULL`).
+fn eval_code_closure(w: World, mut t: Thread, code: Val, globals: Val,
+    locals: Val, closure: Val) -> Val needs { Sys } fails { PyErr } {
+    let func = func_new(w, mut t, code, globals)
+    defer decref(w, mut t, func)
+    if closure.bits != 0 {
+        stv(w, func.bits + FN_CLOSURE, newref(w, t, closure))
+    }
+    let f = frame_new(w, mut t, func, locals)
+    eval_frame(w, mut t, f)?
+}
+
+/// Extracts `filename` for `compile()` from a `str`, `bytes`, or `os.PathLike`.
+fn compile_filename(w: World, mut t: Thread, v: Val) -> str
+    needs { Sys } fails { PyErr } {
+    let p = io_fspath(w, mut t, v)?
+    defer decref(w, mut t, p)
+    if has_flag(w, p, TPF_STR) { return str_text(w, p.bits) }
+    if has_flag(w, p, TPF_BYTES) {
+        let out = std.bytes.Bytes.new()
+        bytes_out_all(w, p.bits, mut out)
+        return out.to_str() ?? std.text.from_utf8_lossy(out.view_of())
+    }
+    fail type_error(w, mut t, "compile() filename must be str or bytes")
+}
+
+/// Parses `mode` string for `compile()`.
+fn compile_parse_mode(w: World, mut t: Thread, v: Val, flags: u64) -> u8
+    needs { Sys } fails { PyErr } {
+    if !has_flag(w, v, TPF_STR) {
+        fail type_error2(w, mut t, "compile() argument 3 must be str, not ",
+            tname(w, v))
+    }
+    let s = str_text(w, v.bits)
+    if s == "exec" { return PARSE_EXEC }
+    if s == "eval" { return PARSE_EVAL }
+    if s == "single" { return PARSE_SINGLE }
+    if s == "func_type" {
+        if (flags & PYCF_ONLY_AST.to_u64()) == 0 {
+            fail value_error(w, mut t,
+                "compile() mode 'func_type' requires flag PyCF_ONLY_AST")
+        }
+        return PARSE_FUNC_TYPE
+    }
+    fail value_error(w, mut t,
+        "compile() mode must be 'exec', 'eval' or 'single'")
+}
+
+/// Returns the caller frame's future flags (`co_flags & CO_FUTURE_MASK`).
+fn caller_future_flags(w: World, t: Thread) -> u64 {
+    if t.frame == 0 { return 0 }
+    let fcode = ld(w, t.frame + F_CODE)
+    if fcode == 0 { return 0 }
+    ld(w, fcode + CODE_FLAGS) & CO_FUTURE_MASK
+}
+
+/// Checks whether `v` is an instance of `_ast.AST` (when `_ast` is loaded).
+fn is_ast_instance(w: World, mut t: Thread, v: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    if !v.is_ptr() { return false }
+    let mods = ld(w, G_SYS_MODULES)
+    let k = str_new(w, mut t, "_ast")
+    let m = dict_get_str(w, t, mods, k)
+    decref(w, mut t, k)
+    if m.bits == 0 { return false }
+    defer decref(w, mut t, m)
+    if obj_type(w, m.bits) != T_MODULE { return false }
+    let md = module_dict(w, mut t, m.bits)
+    let ak = str_new(w, mut t, "AST")
+    let ast_cls = dict_get_str(w, t, md, ak)
+    decref(w, mut t, ak)
+    if ast_cls.bits == 0 { return false }
+    defer decref(w, mut t, ast_cls)
+    obj_is_instance(w, mut t, v, ast_cls)?
+}
+
+/// Validates that an AST root kind matches the requested `compile()` mode.
+fn check_ast_mode(w: World, mut t: Thread, root: AstMod, mode: u8)
+    needs { Sys } fails { PyErr } {
+    let ok = match mode {
+        PARSE_EXEC => match root { AstMod.Module { .. } => true, _ => false },
+        PARSE_EVAL =>
+            match root { AstMod.Expression { .. } => true, _ => false },
+        PARSE_SINGLE =>
+            match root { AstMod.Interactive { .. } => true, _ => false },
+        PARSE_FUNC_TYPE =>
+            match root { AstMod.FunctionType { .. } => true, _ => false },
+        _ => false,
+    }
+    if !ok {
+        let want = match mode {
+            PARSE_EXEC => "Module",
+            PARSE_EVAL => "Expression",
+            PARSE_SINGLE => "Interactive",
+            _ => "FunctionType",
+        }
+        fail type_error(w, mut t, "expected $want node")
+    }
+}
+
+/// Extracts raw bytes from `bytes`, `bytearray`, or `memoryview`, or
+/// returns `(_, false)` when `v` is not bytes-like.
+fn source_bytes_like(w: World, mut t: Thread, v: Val) -> (Vec<u8>, bool)
+    needs { Sys } fails { PyErr } {
+    if has_flag(w, v, TPF_BYTES) {
+        let out = std.bytes.Bytes.new()
+        bytes_out_all(w, v.bits, mut out)
+        let vec: Vec<u8> = []
+        let view: [u8] = out.view_of()
+        for b in view { vec.push(b) }
+        return (vec, true)
+    }
+    if is_bytearray(w, v) {
+        let bv = bytearray_view(w, v.bits)
+        let out = std.bytes.Bytes.new()
+        bytes_out(w, bv.base, bv.off, bv.len, mut out)
+        let vec: Vec<u8> = []
+        let view: [u8] = out.view_of()
+        for b in view { vec.push(b) }
+        return (vec, true)
+    }
+    if is_exact(w, v, T_MEMORYVIEW) {
+        let b = call_method0(w, mut t, v, S_TOBYTES)?
+        defer decref(w, mut t, b)
+        return source_bytes_like(w, mut t, b)?
+    }
+    ([], false)
+}
+
+// @func builtins.compile
+pub fn bi_compile(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let out: Vec<Val> = [NULL, NULL, NULL, NULL, NULL, NULL]
+    let names: Vec<u64> = [S_SOURCE, S_FILENAME, S_MODE, S_FLAGS,
+        S_DONT_INHERIT, S_OPTIMIZE]
+    unpack_args(w, mut t, args, "compile", names, 0, 6, 3, mut out)?
+    let source = out[0]
+    let filename = compile_filename(w, mut t, out[1])?
+    let raw_flags: i64 = if out[3].bits == 0 {
+        0
+    } else {
+        as_ssize(w, mut t, out[3], T_OVERFLOW_ERROR)?
+    }
+    let dont_inherit = if out[4].bits == 0 {
+        false
+    } else {
+        obj_truth(w, mut t, out[4])?
+    }
+    let opt: i64 = if out[5].bits == 0 {
+        -1
+    } else {
+        as_ssize(w, mut t, out[5], T_OVERFLOW_ERROR)?
+    }
+    if opt < -1 || opt > 2 {
+        fail value_error(w, mut t, "compile(): invalid optimize value")
+    }
+    let eff_opt = if opt == -1 { ld(w, G_OPTIMIZE).to_i64() } else { opt }
+    if raw_flags < 0 || (raw_flags.to_u64() & ~COMPILE_VALID_FLAGS) != 0 {
+        fail value_error(w, mut t, "compile(): unrecognised flags")
+    }
+    let flags = raw_flags.to_u64()
+    if !dont_inherit { flags = flags | caller_future_flags(w, t) }
+    let mode = compile_parse_mode(w, mut t, out[2], flags)?
+
+    if is_ast_instance(w, mut t, source)? {
+        let arena = py_to_ast(w, mut t, source, filename)?
+        let ok = try { check_ast_mode(w, mut t, arena.root, mode)?; true }
+            catch { PyErr { .. } => false }
+        if !ok {
+            AstArena.release_pyvals(w, mut t, arena)
+            fail PyErr {}
+        }
+        if (flags & PYCF_ONLY_AST.to_u64()) != 0 {
+            AstArena.release_pyvals(w, mut t, arena)
+            return newref(w, t, source)
+        }
+        let code = try { compile_ast(w, mut t, arena, eff_opt, flags)? }
+            catch {
+                PyErr { .. } => {
+                    AstArena.release_pyvals(w, mut t, arena)
+                    fail PyErr {}
+                }
+            }
+        AstArena.release_pyvals(w, mut t, arena)
+        return code
+    }
+    if has_flag(w, source, TPF_STR) {
+        let src_s = str_text(w, source.bits)
+        return compile_str(w, mut t, src_s, filename, mode, flags, eff_opt)?
+    }
+    let (raw, is_bytes) = source_bytes_like(w, mut t, source)?
+    if is_bytes {
+        return compile_bytes(w, mut t, raw, filename, mode, flags, eff_opt)?
+    }
+    fail type_error(w, mut t,
+        "compile() arg 1 must be a string, bytes or AST object")
+}
+
+/// Resolves `(globals, locals)` for `eval()` and `exec()` matching CPython
+/// 3.12 semantics, ensuring `globals['__builtins__']` is set.
+fn resolve_eval_env(w: World, mut t: Thread, g_in: Val, l_in: Val,
+    fn_name: str) -> (Val, Val) needs { Sys } fails { PyErr } {
+    let g_none = g_in.bits == 0 || g_in.bits == NONE.bits
+    let l_none = l_in.bits == 0 || l_in.bits == NONE.bits
+    let globals: Val = NULL
+    let locals: Val = NULL
+    if g_none {
+        if t.frame == 0 {
+            fail system_error(w, mut t, "$fn_name(): no current frame")
+        }
+        globals = newref(w, t, ldv(w, t.frame + F_GLOBALS))
+        errdefer decref(w, mut t, globals)
+        if l_none {
+            locals = frame_locals_dict(w, mut t, t.frame)?
+        } else {
+            if !has_flag(w, l_in, TPF_DICT)
+                && ld(w, type_of(w, l_in) + MP_SUBSCRIPT) == 0 {
+                fail type_error(w, mut t, "locals must be a mapping")
+            }
+            locals = newref(w, t, l_in)
+        }
+    } else {
+        if !has_flag(w, g_in, TPF_DICT) {
+            fail type_error(w, mut t,
+                "globals must be a real dict; try $fn_name passed a mapping")
+        }
+        globals = newref(w, t, g_in)
+        errdefer decref(w, mut t, globals)
+        if l_none {
+            locals = newref(w, t, g_in)
+        } else {
+            if !has_flag(w, l_in, TPF_DICT)
+                && ld(w, type_of(w, l_in) + MP_SUBSCRIPT) == 0 {
+                fail type_error(w, mut t, "locals must be a mapping")
+            }
+            locals = newref(w, t, l_in)
+        }
+    }
+    if !dict_has_str(w, globals.bits, nm(w, SD_BUILTINS)) {
+        dict_set_str(w, mut t, globals.bits, nm(w, SD_BUILTINS),
+            ldv(w, G_BUILTINS))
+    }
+    (globals, locals)
+}
+
+/// Strips leading `' '` and `'\t'` for `eval()` string/bytes inputs.
+fn strip_leading_ws(s: str) -> str {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+    if i == 0 { return s.clone() }
+    let sub: view str = s[i..]
+    "$sub"
+}
+
+// @func builtins.eval
+pub fn bi_eval(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "eval")?
+    if args.n < 1 || args.n > 3 {
+        fail type_error(w, mut t,
+            "eval expected 1 to 3 arguments, got ${args.n}")
+    }
+    let source = arg(w, args, 0)
+    let g_in = if args.n >= 2 { arg(w, args, 1) } else { NONE }
+    let l_in = if args.n >= 3 { arg(w, args, 2) } else { NONE }
+    let (globals, locals) = resolve_eval_env(w, mut t, g_in, l_in, "eval")?
+    defer decref(w, mut t, globals)
+    defer decref(w, mut t, locals)
+
+    if is_exact(w, source, T_CODE) {
+        if ld(w, source.bits + CODE_NFREE) != 0 {
+            fail type_error(w, mut t,
+                "code object passed to eval() may not contain free variables")
+        }
+        return eval_code_closure(w, mut t, source, globals, locals, NULL)?
+    }
+    let flags = caller_future_flags(w, t)
+    let opt = ld(w, G_OPTIMIZE).to_i64()
+    let code: Val = NULL
+    if has_flag(w, source, TPF_STR) {
+        let s = strip_leading_ws(str_text(w, source.bits))
+        code = compile_str(w, mut t, s, "<string>", PARSE_EVAL, flags, opt)?
+    } else {
+        let (raw, is_bytes) = source_bytes_like(w, mut t, source)?
+        if !is_bytes {
+            fail type_error(w, mut t,
+                "eval() arg 1 must be a string, bytes or code object")
+        }
+        let decoded = lex_decode_source(w, mut t, raw, "<string>")?
+        let s = strip_leading_ws(decoded)
+        code = compile_str(w, mut t, s, "<string>", PARSE_EVAL, flags, opt)?
+    }
+    defer decref(w, mut t, code)
+    eval_code_closure(w, mut t, code, globals, locals, NULL)?
+}
+
+/// Validates the optional `closure` keyword argument to `exec()`.
+fn validate_exec_closure(w: World, mut t: Thread, code: Val, closure: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let nfree = ld(w, code.bits + CODE_NFREE)
+    let has_c = closure.bits != 0 && closure.bits != NONE.bits
+    if !has_c {
+        if nfree != 0 {
+            fail type_error(w, mut t,
+                "code object requires a closure of exactly length $nfree")
+        }
+        return NULL
+    }
+    if !is_exact(w, closure, T_TUPLE) {
+        fail type_error(w, mut t, "closure must be a tuple of cell objects")
+    }
+    let got = tuple_len(w, closure.bits)
+    if got != nfree {
+        fail value_error2(w, mut t,
+            "code object requires a closure of exactly length $nfree ",
+            "(got $got)")
+    }
+    for i in 0..got {
+        if !is_exact(w, tuple_get(w, closure.bits, i), T_CELL) {
+            fail type_error(w, mut t,
+                "closure must be a tuple of cell objects")
+        }
+    }
+    closure
+}
+
+// @func builtins.exec
+pub fn bi_exec(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let out: Vec<Val> = [NULL, NULL, NULL, NULL]
+    let names: Vec<u64> = [S_SOURCE, S_GLOBALS, S_LOCALS, S_CLOSURE]
+    unpack_args(w, mut t, args, "exec", names, 3, 3, 1, mut out)?
+    let source = out[0]
+    let g_in = if out[1].bits == 0 { NONE } else { out[1] }
+    let l_in = if out[2].bits == 0 { NONE } else { out[2] }
+    let closure_in = if out[3].bits == 0 { NONE } else { out[3] }
+    let (globals, locals) = resolve_eval_env(w, mut t, g_in, l_in, "exec")?
+    defer decref(w, mut t, globals)
+    defer decref(w, mut t, locals)
+
+    if is_exact(w, source, T_CODE) {
+        let clos = validate_exec_closure(w, mut t, source, closure_in)?
+        let r = eval_code_closure(w, mut t, source, globals, locals, clos)?
+        decref(w, mut t, r)
+        return NONE
+    }
+    if closure_in.bits != NONE.bits {
+        fail type_error(w, mut t,
+            "closure can only be used when source is a code object")
+    }
+    let flags = caller_future_flags(w, t)
+    let opt = ld(w, G_OPTIMIZE).to_i64()
+    let code: Val = NULL
+    if has_flag(w, source, TPF_STR) {
+        let s = str_text(w, source.bits)
+        code = compile_str(w, mut t, s, "<string>", PARSE_EXEC, flags, opt)?
+    } else {
+        let (raw, is_bytes) = source_bytes_like(w, mut t, source)?
+        if !is_bytes {
+            fail type_error(w, mut t,
+                "exec() arg 1 must be a string, bytes or code object")
+        }
+        code = compile_bytes(w, mut t, raw, "<string>", PARSE_EXEC, flags, opt)?
+    }
+    defer decref(w, mut t, code)
+    let r = eval_code_closure(w, mut t, code, globals, locals, NULL)?
+    decref(w, mut t, r)
+    NONE
+}

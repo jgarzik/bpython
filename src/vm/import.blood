@@ -190,24 +190,37 @@ fn import_describe(w: World, mut t: Thread, d: u64, key: Val, name: str,
     spec
 }
 
-/// The code object of a found module. Until the source compiler exists
-/// a module needs a compiled file that matches its source.
+/// The code object of a found module. Uses a current `.pyc` cache when
+/// present (and `optimize == 0`), otherwise compiles `.py` source in
+/// memory without writing `.pyc` files.
 fn import_code(w: World, mut t: Thread, key: Val, found: Found) -> Val
     needs { Sys } fails { PyErr } {
     let shown = if found.source.len() > 0 { found.source } else { found.pyc }
     let path = str_new(w, mut t, shown)
     defer decref(w, mut t, path)
-    let data = try { std.sys.Fs.read(found.pyc)? } catch {
-        std.sys.IoError { .. } => {
-            fail import_error(w, mut t, T_IMPORT_ERROR,
-                "no compiled file '${found.pyc}' for '$shown'", key, path)
+    let opt = ld(w, G_OPTIMIZE).to_i64()
+    if opt == 0 && found.pyc.len() > 0 {
+        let cached: (Vec<u8>, bool) = try {
+            let d = std.sys.Fs.read(found.pyc)?
+            (d, true)
+        } catch { std.sys.IoError { .. } => ([], false) }
+        let (data, ok) = cached
+        if ok && (found.source.len() == 0
+            || pyc_is_current(data, found.source)) {
+            return pyc_load(w, mut t, data)?
         }
     }
-    if found.source.len() > 0 && !pyc_is_current(data, found.source) {
-        fail import_error(w, mut t, T_IMPORT_ERROR,
-            "compiled file '${found.pyc}' is out of date", key, path)
+    if found.source.len() > 0 {
+        let raw = try { std.sys.Fs.read(found.source)? } catch {
+            std.sys.IoError { .. } => {
+                fail import_error(w, mut t, T_IMPORT_ERROR,
+                    "can't open source file '${found.source}'", key, path)
+            }
+        }
+        return compile_bytes(w, mut t, raw, found.source, PARSE_EXEC, 0, opt)?
     }
-    pyc_load(w, mut t, data)?
+    fail import_error(w, mut t, T_IMPORT_ERROR,
+        "no compiled file '${found.pyc}' for '$shown'", key, path)
 }
 
 /// Runs a module body with its spec marked as initializing. A failure
@@ -346,6 +359,80 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
     let again = import_loaded(w, mut t, key)?
     if again.bits != 0 { return again }
     import_child(w, mut t, key, name, parent, parent_name)?
+}
+
+/// Runs a module or package (`-m mod`) as `__main__`, matching `runpy`
+/// basics: imports parent packages, executes `mod` or `mod.__main__` in
+/// the `__main__` module dict, and updates `sys.argv[0]` to its file path.
+pub fn run_module_as_main(w: World, mut t: Thread, name: str)
+    needs { Sys } fails { PyErr } {
+    let key = str_new(w, mut t, name)
+    defer decref(w, mut t, key)
+    let parent_name = mod_parent(name)
+    let search_path: Val = NULL
+    if parent_name.len() > 0 {
+        let parent = import_module(w, mut t, parent_name)?
+        defer decref(w, mut t, parent)
+        search_path = lookup_attr_id(w, mut t, parent, SD_PATH)?
+        if search_path.bits == 0 {
+            let r = repr_text(w, mut t, key)?
+            fail import_error(w, mut t, T_MODULE_NOT_FOUND_ERROR,
+                "No module named $r; '$parent_name' is not a package",
+                key, NULL)
+        }
+    } else {
+        search_path = sys_get(w, mut t, S_PATH)
+    }
+    defer decref(w, mut t, search_path)
+    if search_path.bits == 0 { fail no_module(w, mut t, key) }
+    let found = import_search(w, mut t, mod_tail(name), search_path)?
+    if found.kind == FOUND_NONE { fail no_module(w, mut t, key) }
+    let pkg_name = parent_name
+    let exec_found = move found
+    if exec_found.kind != FOUND_MODULE {
+        // Package: import the package first, then locate `__main__`.
+        let pkg = import_module(w, mut t, name)?
+        defer decref(w, mut t, pkg)
+        let ppath = lookup_attr_id(w, mut t, pkg, SD_PATH)?
+        defer decref(w, mut t, ppath)
+        let sub = import_search(w, mut t, "__main__", ppath)?
+        if sub.kind == FOUND_NONE {
+            let msg = "No module named $name.__main__; "
+            let tail = "'$name' is a package and cannot be directly executed"
+            fail import_error(w, mut t, T_IMPORT_ERROR, "$msg$tail",
+                key, NULL)
+        }
+        pkg_name = name.clone()
+        exec_found = move sub
+    }
+    let code = import_code(w, mut t, key, exec_found)?
+    defer decref(w, mut t, code)
+    let origin = if exec_found.source.len() > 0 {
+        exec_found.source.clone()
+    } else {
+        exec_found.pyc.clone()
+    }
+    let argv = sys_get(w, mut t, S_ARGV)
+    if argv.bits != 0 && list_len(w, argv.bits) > 0 {
+        let ov = str_new(w, mut t, origin)
+        list_ass_item(w, mut t, argv, 0, ov)?
+        decref(w, mut t, ov)
+    }
+    decref(w, mut t, argv)
+    let m = module_new_text(w, mut t, "__main__")
+    let d = module_dict(w, mut t, m.bits)
+    dict_put_text(w, mut t, ld(w, G_SYS_MODULES), "__main__", m)
+    let fv = str_new(w, mut t, origin)
+    dict_put_text(w, mut t, d, "__file__", fv)
+    let pv = str_new(w, mut t, pkg_name)
+    dict_put_text(w, mut t, d, "__package__", pv)
+    dict_put_text(w, mut t, d, "__cached__", NONE)
+    let builtins = dict_get_str(w, t, ld(w, G_SYS_MODULES),
+        nm(w, S_BUILTINS))
+    dict_set_str(w, mut t, d, nm(w, SD_BUILTINS), builtins)
+    decref(w, mut t, builtins)
+    let r = eval_code(w, mut t, code, ptr(d), ptr(d))?
+    decref(w, mut t, r)
 }
 
 // ---- from lists ------------------------------------------------------------
