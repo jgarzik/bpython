@@ -267,8 +267,8 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   - `+ stdio TextIOWrapper rewire` (`502456b`): 452 unit, 827 / 1401
   - `+ select & _socket` (`6430fcf`, `b35d577`): 452 unit, 832 / 1401
   - `+ _posixsubprocess, posix.pipe/waitpid, sys.executable` (`39bc834`):
-    452 unit, 864 / 1401 (+33 including 22 `asyncio` tests and 11
-    subprocess/unittest/CLI tests)
+    452 unit, 864 / 1401 (+32 net; 33 newly added to `tests/passing.txt`:
+    22 `asyncio` tests and 11 subprocess/unittest/CLI tests)
   - `+ importlib._bootstrap & _bootstrap_external startup` (`ac709c9`):
     452 unit, 869 / 1401 (62.0% of eligible; +63 over Milestone 3,
     0 regressions)

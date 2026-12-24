@@ -52,7 +52,7 @@ Completed in Milestone 4:
 
 Remaining (Milestone 5+):
 - Remaining stdlib native modules: `_ssl` (over `std.tls`), `unicodedata`,
-  `fcntl`, `mmap`, `zlib`/`_bz2`/`_lzma`, `_sqlite3`, `_decimal`,
+  `fcntl`, `mmap`, `_bz2`/`_lzma`, `_sqlite3`, `_decimal`,
   `_sysconfigdata` shim.
 - CPython's own `Lib/test/` suite as the primary conformance gate.
 
