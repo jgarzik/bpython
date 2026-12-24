@@ -15,6 +15,9 @@ only what bpython code trips over.
   works for `u8` and `u32`.
 - Integer arithmetic traps on overflow. Mark a function `@overflow(wrap)`
   when wrapping is intended; division stays checked.
+- A float literal with no type from its context is refused, as an `if`
+  branch or a method receiver: write `let z: f64 = if neg { -0.0 } else
+  { 0.0 }`. `0.0 - r` loses the sign of zero; use `-r`.
 - `~x` is bitwise not. Shifts by the width or more trap.
 - Strings have no `+`. Interpolate: `"$name: ${expr}"`. `$$` is a dollar.
   A string literal cannot continue across lines.
@@ -55,6 +58,7 @@ only what bpython code trips over.
   propagate it.
 - A function with no result cannot end with a call that returns a value,
   even with `?`. Write `let _ = f(...)?`.
+- `expr ?? default` on a call that cannot fail is a type error.
 - Every runtime function needs `needs { Sys }`. A test wraps its body in
   `provide { Sys } { ... }`.
 

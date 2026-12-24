@@ -495,10 +495,34 @@ fn radix_chunk(radix: u64) -> (u64, u64) {
     (p, k)
 }
 
+/// The `k` bits of a magnitude that start at bit `at`.
+@inline
+fn mag_bits_at(a: [u64], at: u64, k: u64) -> u64 {
+    let limb = at >> 6
+    let off = at & 63
+    let v = a[limb] >> off
+    if off + k > 64 && limb + 1 < a.len() { v |= a[limb + 1] << (64 - off) }
+    v & ((1 << k) - 1)
+}
+
+/// Appends the digits of a nonzero magnitude in radix `2**k`, in time
+/// linear in its size.
+fn mag_digits_pow2(a: [u64], k: u64, mut out: std.bytes.Bytes) {
+    let i = (mag_bits(a) + k - 1) / k
+    while i > 0 {
+        i -= 1
+        out.push_byte(digit_char(mag_bits_at(a, i * k, k)))
+    }
+}
+
 /// Appends the digits of a magnitude, most significant first.
 pub fn mag_digits(a: [u64], radix: u64, mut out: std.bytes.Bytes) {
     if a.len() == 0 {
         out.push_byte('0')
+        return
+    }
+    if (radix & (radix - 1)) == 0 {
+        mag_digits_pow2(a, radix.trailing_zeros(), mut out)
         return
     }
     let (chunk, width) = radix_chunk(radix)
@@ -534,8 +558,27 @@ pub fn digit_value(c: u32) -> u64 {
     99
 }
 
+/// The magnitude spelled by digits of radix `2**k`, in linear time.
+fn mag_from_digits_pow2(digits: [u8], k: u64) -> Vec<u64> {
+    let n = digits.len()
+    let out: Vec<u64> = Vec.filled((n * k + 63) >> 6, 0)
+    for i in 0..n {
+        let at = (n - 1 - i) * k
+        let limb = at >> 6
+        let off = at & 63
+        let d = digits[i].to_u64()
+        out[limb] = out[limb] | (d << off)
+        if off + k > 64 { out[limb + 1] = out[limb + 1] | (d >> (64 - off)) }
+    }
+    mag_trim(mut out)
+    out
+}
+
 /// The magnitude spelled by digit values, most significant first.
 pub fn mag_from_digits(digits: [u8], radix: u64) -> Vec<u64> {
+    if (radix & (radix - 1)) == 0 {
+        return mag_from_digits_pow2(digits, radix.trailing_zeros())
+    }
     let (chunk, width) = radix_chunk(radix)
     let out: Vec<u64> = []
     let i: u64 = 0
@@ -558,6 +601,149 @@ pub fn mag_from_digits(digits: [u8], radix: u64) -> Vec<u64> {
 
 pub fn big_from_digits(neg: bool, digits: [u8], radix: u64) -> Big {
     big_of(neg, mag_from_digits(digits, radix))
+}
+
+// ---- true division -----------------------------------------------------
+
+/// `a / b` as the nearest float, ties to even. The divisor is not zero.
+/// Returns false when the quotient is too large for a float.
+pub fn big_true_div(a: Big, b: Big) -> (f64, bool) {
+    let neg = a.neg != b.neg
+    let zero: f64 = if neg { -0.0 } else { 0.0 }
+    if a.mag.len() == 0 { return (zero, true) }
+    let diff = mag_bits(a.mag).to_i64() - mag_bits(b.mag).to_i64()
+    if diff > 1024 { return (0.0, false) }
+    if diff < -1075 { return (zero, true) }
+
+    // Scale so the integer quotient keeps two or three bits beyond the 53
+    // a float holds, or beyond the last bit a subnormal result can hold.
+    let shift = (if diff > -1021 { diff } else { -1021 }) - 55
+    let (x, inexact) = mag_scaled_quot(a.mag, b.mag, shift)
+    let x_bits = 64 - x.leading_zeros().to_i64()
+    let floor_bits = -1021 - shift
+    let extra = (if x_bits > floor_bits { x_bits } else { floor_bits }) - 53
+
+    let mask: u64 = 1 << (extra - 1).to_u64()
+    let low = x | b2u(inexact)
+    let rounded = x
+    if (low & mask) != 0 && (low & (3 * mask - 1)) != 0 { rounded += mask }
+    rounded = rounded & ~(2 * mask - 1)
+    let dx = rounded.to_f64()
+
+    let top = shift + x_bits
+    let carried = dx == f64_scale(1.0, x_bits)
+    if top > 1024 || (top == 1024 && carried) { return (0.0, false) }
+    let r = f64_scale(dx, shift)
+    (if neg { -r } else { r }, true)
+}
+
+/// `floor(a / (b * 2**shift))` for a quotient known to fit in one limb,
+/// and whether anything was discarded.
+fn mag_scaled_quot(a: [u64], b: [u64], shift: i64) -> (u64, bool) {
+    if shift <= 0 {
+        let (q, r) = mag_divmod(mag_shl(a, (-shift).to_u64()), b)
+        return (if q.len() == 0 { 0 } else { q[0] }, r.len() != 0)
+    }
+    let (top, lost) = mag_shr(a, shift.to_u64())
+    let (q, r) = mag_divmod(top, b)
+    (if q.len() == 0 { 0 } else { q[0] }, lost || r.len() != 0)
+}
+
+// ---- modular arithmetic ------------------------------------------------
+
+@inline
+fn mag_bit(a: [u64], i: u64) -> bool { ((a[i >> 6] >> (i & 63)) & 1) != 0 }
+
+@inline
+fn mag_mulmod_limb(a: u64, b: u64, m: u64) -> u64 {
+    let p = a.mul_wide(b)
+    wide_div(p.hi, p.lo, m).1
+}
+
+/// `a ** e mod m` for `a < m`, with the exponent given as a magnitude.
+pub fn mag_powmod_limb(a: u64, e: [u64], m: u64) -> u64 {
+    let r: u64 = 1 % m
+    let i = mag_bits(e)
+    while i > 0 {
+        i -= 1
+        r = mag_mulmod_limb(r, r, m)
+        if mag_bit(e, i) { r = mag_mulmod_limb(r, a, m) }
+    }
+    r
+}
+
+/// The magnitude `a` reduced modulo a nonzero limb.
+pub fn mag_rem_small(a: [u64], d: u64) -> u64 {
+    let rem: u64 = 0
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        rem = wide_div(rem, a[i], d).1
+    }
+    rem
+}
+
+/// `a ** e mod m` for `0 <= a < m` and `e >= 0`.
+pub fn big_powmod(a: Big, e: Big, m: Big) -> Big {
+    let one: Vec<u64> = [1]
+    let r = mag_divmod(one, m.mag).1
+    let i = mag_bits(e.mag)
+    while i > 0 {
+        i -= 1
+        r = mag_divmod(mag_mul(r, r), m.mag).1
+        if mag_bit(e.mag, i) { r = mag_divmod(mag_mul(r, a.mag), m.mag).1 }
+    }
+    big_of(false, move r)
+}
+
+/// The inverse of `a` modulo `m > 0`, in `[0, m)`. Returns false when
+/// `a` and `m` share a factor, so no inverse exists.
+pub fn big_invmod(a: Big, m: Big) -> (Big, bool) {
+    // Extended Euclid, keeping only the coefficient of `a`.
+    let x = Big { neg: a.neg, mag: a.mag.clone() }
+    let n = Big { neg: false, mag: m.mag.clone() }
+    let b = big_from_u64(1)
+    let c = big_zero()
+    while !big_is_zero(n) {
+        let (q, r) = big_divmod(x, n)
+        x = n
+        n = r
+        let s = big_sub(b, big_mul(q, c))
+        b = c
+        c = s
+    }
+    if x.neg || x.mag.len() != 1 || x.mag[0] != 1 { return (big_zero(), false) }
+    (big_divmod(b, m).1, true)
+}
+
+// ---- bytes -------------------------------------------------------------
+
+/// The low `n` bytes of a magnitude, least significant first.
+pub fn mag_to_le_bytes(a: [u64], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        let limb = i >> 3
+        let x = if limb < a.len() { a[limb] >> ((i & 7) << 3) } else { 0 }
+        out.push(x.to_u8())
+    }
+    out
+}
+
+/// The magnitude whose bytes are given least significant first.
+pub fn mag_from_le_bytes(bytes: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled((bytes.len() + 7) >> 3, 0)
+    for i in 0..bytes.len() {
+        let limb = i >> 3
+        out[limb] = out[limb] | (bytes[i].to_u64() << ((i & 7) << 3))
+    }
+    mag_trim(mut out)
+    out
+}
+
+/// A value from a sign and a magnitude that may have high zero limbs.
+pub fn big_from_mag(neg: bool, move mag: Vec<u64>) -> Big {
+    mag_trim(mut mag)
+    big_of(neg, move mag)
 }
 
 // ---- tests -------------------------------------------------------------
@@ -591,6 +777,24 @@ test "bigint multiply and divide agree" {
     let (q2, r2) = big_divmod(big_add(p, big_from_i64(17)), b)
     assert big_cmp(q2, a) == 0
     assert big_to_str(r2, 10) == "17"
+}
+
+test "bigint remainder is trimmed when the divisor needs no shift" {
+    // 2**192 - 1 and 2**127 + 3 have the top bit of their top limb set.
+    let d = big_sub(big_shl(big_from_i64(1), 192), big_from_i64(1))
+    let (q, r) = big_divmod(d, d)
+    assert big_cmp(q, big_from_i64(1)) == 0
+    assert big_is_zero(r)
+    let a = big_add(big_shl(big_from_i64(1), 200), big_from_i64(12345))
+    let (q2, r2) = big_divmod(a, d)
+    assert big_cmp(q2, big_from_i64(256)) == 0
+    assert r2.mag.len() == 1 && r2.mag[0] == 12601
+    let e = big_add(big_shl(big_from_i64(1), 127), big_from_i64(3))
+    let n = big_add(big_mul(e, big_from_i64(7)), big_from_i64(5))
+    let (q3, r3) = big_divmod(n, e)
+    assert big_cmp(q3, big_from_i64(7)) == 0
+    assert big_cmp(r3, big_from_i64(5)) == 0
+    assert r3.mag.len() == 1
 }
 
 test "bigint floor division signs" {
@@ -631,4 +835,80 @@ test "bigint float conversion" {
     let (_, fits) = big_to_f64(big_shl(big_from_i64(1), 1024))
     assert !fits
     assert big_to_str(big_from_f64(-2.9), 10) == "-2"
+}
+
+test "bigint digits in power-of-two radices" {
+    let a = big_add(big_shl(big_from_i64(0x1234_5678), 64),
+        big_from_u64(0x9ABC_DEF0_0FED_CBA9))
+    assert big_to_str(a, 16) == "123456789abcdef00fedcba9"
+    assert big_to_str(a, 2).len() == 93
+    assert big_to_str(a, 8) == "4432126361152746757001773345651"
+    assert big_to_str(a, 32) == "4hkaps9lf6uu07urit9"
+    assert big_to_str(big_from_i64(-8), 8) == "-10"
+    let digits: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        0, 0, 15, 14, 13, 12, 11, 10, 9]
+    assert big_to_str(big_from_digits(false, digits, 16), 16)
+        == "123456789abcdef00fedcba9"
+    let oct: Vec<u8> = [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 1]
+    assert big_to_str(big_from_digits(false, oct, 8), 8)
+        == "77777777777777777777771"
+}
+
+test "bigint true division rounds to nearest even" {
+    let (x, ok) = big_true_div(big_from_i64(1), big_from_i64(3))
+    assert ok && x == 0.3333333333333333
+    let (y, _) = big_true_div(big_from_i64(-7), big_from_i64(2))
+    assert y == -3.5
+    // 2**53 + 1 is a tie between two floats; the even one wins.
+    let tie = big_add(big_shl(big_from_i64(1), 53), big_from_i64(1))
+    let (z, _) = big_true_div(tie, big_from_i64(1))
+    assert z == 9007199254740992.0
+    let above = big_add(big_shl(big_from_i64(1), 53), big_from_i64(3))
+    let (z2, _) = big_true_div(above, big_from_i64(1))
+    assert z2 == 9007199254740996.0
+    let huge = big_shl(big_from_i64(1), 2000)
+    let (h, _) = big_true_div(huge, big_shl(big_from_i64(3), 1990))
+    assert h == 341.3333333333333
+    let (_, fits) = big_true_div(huge, big_from_i64(1))
+    assert !fits
+    let p1074 = big_shl(big_from_i64(1), 1074)
+    let (tiny, _) = big_true_div(big_from_i64(1), p1074)
+    assert tiny.to_bits() == 1
+    let (gone, _) = big_true_div(big_from_i64(-1),
+        big_shl(big_from_i64(1), 1076))
+    assert gone.to_bits() == 0x8000_0000_0000_0000
+    let (half, _) = big_true_div(big_from_i64(3),
+        big_shl(big_from_i64(1), 1075))
+    assert half.to_bits() == 2
+}
+
+test "bigint modular power and inverse" {
+    let m = dec("1000000007")
+    let e = dec("123456789012345678901234567890")
+    let r = big_powmod(big_from_i64(3), e, m)
+    assert big_to_str(r, 10) == "974471539"
+    assert mag_powmod_limb(3, e.mag, 1000000007) == 974471539
+    let big_m = dec("340282366920938463463374607431768211507")
+    let r2 = big_powmod(big_from_i64(2), e, big_m)
+    assert big_to_str(r2, 10) == "72042123341566634315470932352011435795"
+    let (inv, ok) = big_invmod(big_from_i64(3), big_from_i64(7))
+    assert ok && big_to_str(inv, 10) == "5"
+    let (inv2, ok2) = big_invmod(big_from_i64(-3), big_from_i64(7))
+    assert ok2 && big_to_str(inv2, 10) == "2"
+    let (_, ok3) = big_invmod(big_from_i64(4), big_from_i64(8))
+    assert !ok3
+    let (inv4, ok4) = big_invmod(e, big_m)
+    assert ok4
+    assert big_to_str(inv4, 10) == "57979854317573800645191102008557089858"
+    assert mag_rem_small(e.mag, 97) == 52
+}
+
+test "bigint bytes round trip" {
+    let a = dec("1234567890123456789012345678901234567890")
+    let bytes = mag_to_le_bytes(a.mag, 20)
+    assert bytes.len() == 20 && bytes[0] == 0xD2 && bytes[19] == 0
+    assert mag_cmp(mag_from_le_bytes(bytes), a.mag) == 0
+    let none: Vec<u8> = []
+    assert mag_from_le_bytes(none).len() == 0
 }
