@@ -5,6 +5,11 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <unistd.h>
+
+int64_t bp_lseek(int32_t fd, int64_t offset, int32_t whence) {
+    return (int64_t)lseek((int)fd, (off_t)offset, (int)whence);
+}
 
 int32_t bp_fcntl_int(int32_t fd, int32_t cmd, int32_t arg) {
     return (int32_t)fcntl((int)fd, (int)cmd, (int)arg);
