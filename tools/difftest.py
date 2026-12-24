@@ -16,6 +16,7 @@ import concurrent.futures
 import difflib
 import os
 import py_compile
+import signal
 import subprocess
 import sys
 
@@ -28,12 +29,24 @@ TIMEOUT = 60
 def run(argv):
     """Standard output and exit status of a command, or the reason it
     could not finish."""
+    p = subprocess.Popen(argv, cwd=TESTS, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                         start_new_session=True)
     try:
-        p = subprocess.run(argv, cwd=TESTS, capture_output=True,
-                           timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+        out, err = p.communicate(timeout=TIMEOUT)
+        return out, p.returncode, err
     except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            p.kill()
+        p.communicate()
         return b"", "timeout", b""
-    return p.stdout, p.returncode, p.stderr
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 def run_case(name, bpython):
