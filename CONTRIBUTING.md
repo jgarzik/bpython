@@ -155,9 +155,10 @@ Slot rules:
 - `tp_dealloc` untracks the object, releases what it owns, then calls
   `obj_free`. `tp_traverse` pushes the address of every object the
   instance refers to.
-- A type that must not be hashed sets `tp_hash` to
-  `hash_not_implemented` by stacking `// @slot T_X.tp_hash` on a
-  one-line native that calls it.
+- A type that must not be hashed calls `coll_unhashable(w, T_X)` in its
+  `// @setup` function. That stores the id of `hash_not_implemented`
+  itself in `tp_hash`, which is what makes `__hash__` None in the class
+  dict; a native that merely calls it would get a slot wrapper instead.
 
 A type's instance layout is declared in a `// @setup` function with
 `type_spec(w, T_X, words, prefix, flags)`. New built-in types are appended
@@ -190,6 +191,15 @@ test "list append grows the list" {
 
 `test_repr` gives a value's repr as text, and `test_error` the pending
 exception as `"TypeError: message"`.
+
+All files share one namespace, so prefix the helpers of a test file
+(`tdict_`, `tset_`). A native that a test binds as a method of a class it
+builds goes in `src/pyo/testsupport.blood`, not in the test file: the
+dispatch tables are generated for the whole package and a normal build
+leaves test files out. `tools/gen.py` refuses a native in a test file.
+
+Behaviour that Python code can observe is better covered by a
+differential test in `tests/`.
 
 ## Commits
 

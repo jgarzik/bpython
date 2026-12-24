@@ -19,6 +19,9 @@ only what bpython code trips over.
 - Strings have no `+`. Interpolate: `"$name: ${expr}"`. `$$` is a dollar.
   A string literal cannot continue across lines.
 - A slice of a `str` kept in a local needs `let s: view str = x[a..b]`.
+- A `for k in a..b` variable is `u64`; convert with `k.to_i64()` where
+  a signed value is needed.
+- `let (a, _) = f()` discards a tuple field.
 - `match` works on integer `const`s. An enum payload cannot be mutated in
   place.
 
@@ -46,6 +49,12 @@ only what bpython code trips over.
   `try` block is an expression; bind it with `let` before using it.
 - `defer call(...)` runs at scope exit, including when a failure
   propagates, and once per iteration inside a loop body.
+- `errdefer call(...)` runs only when a failure propagates.
+- Inside a `catch` arm the Python exception is still pending. Call
+  `err_clear` before raising a replacement, or `fail PyErr {}` to
+  propagate it.
+- A function with no result cannot end with a call that returns a value,
+  even with `?`. Write `let _ = f(...)?`.
 - Every runtime function needs `needs { Sys }`. A test wraps its body in
   `provide { Sys } { ... }`.
 

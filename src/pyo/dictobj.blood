@@ -1,0 +1,544 @@
+/// The dict type as Python sees it: construction, the mapping protocol,
+/// merging, and the methods. Storage is in `dictcore.blood`; iterators
+/// and views are in `dictviews.blood`.
+namespace bpython
+
+// ---- helpers shared by the collection types ------------------------------
+
+/// Appends ASCII text to the code points of a str being built.
+pub fn coll_push(mut out: Vec<u32>, s: str) {
+    let b: [u8] = s
+    for i in 0..b.len() { out.push(b[i].to_u32()) }
+}
+
+/// Appends the repr of `v` to the code points of a str being built.
+pub fn coll_push_repr(w: World, mut t: Thread, mut out: Vec<u32>, v: Val)
+    needs { Sys } fails { PyErr } {
+    let r = obj_repr(w, mut t, v)?
+    str_chars(w, r.bits, mut out)
+    decref(w, mut t, r)
+}
+
+/// Appends the name of the type of `v`.
+pub fn coll_push_tname(w: World, mut out: Vec<u32>, v: Val) {
+    let name = ld(w, type_of(w, v) + TP_NAME)
+    if name == 0 { return coll_push(mut out, "?") }
+    str_chars(w, name, mut out)
+}
+
+/// Checks a method call that takes `min` to `max` positional arguments
+/// and no keywords. CPython names the type only in the keyword message.
+pub fn coll_check_args(w: World, mut t: Thread, args: Args, owner: str,
+    name: str, min: u64, max: u64) needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "$owner.$name")?
+    check_args(w, mut t, args, name, min, max)?
+}
+
+/// A new list of the items an iterator has left.
+pub fn coll_drain(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let l = list_new(w, mut t)
+    errdefer decref(w, mut t, l)
+    loop {
+        let x = iter_next(w, mut t, it)?
+        if x.bits == 0 { return l }
+        list_push(w, mut t, l.bits, x)
+    }
+}
+
+/// A new list of the items of any iterable.
+pub fn coll_list(w: World, mut t: Thread, iterable: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let it = obj_iter(w, mut t, iterable)?
+    defer decref(w, mut t, it)
+    coll_drain(w, mut t, it)?
+}
+
+/// Makes a static type unhashable, with `__hash__` set to None. For a
+/// `@setup` function: the slot must hold `hash_not_implemented` itself
+/// when the type is readied, and a native that calls it is not that.
+pub fn coll_unhashable(w: World, tp: u64) {
+    st(w, tp + TP_HASH, N_HASH_NOT_IMPLEMENTED)
+}
+
+// ---- construction --------------------------------------------------------
+
+// @slot T_DICT.tp_new
+pub fn dict_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    ptr(type_alloc(w, mut t, tv.bits, 0))
+}
+
+/// `dict.update` and `dict.__init__`: at most one positional argument,
+/// then each keyword argument as an item.
+fn dict_update_common(w: World, mut t: Thread, d: u64, args: Args, name: str)
+    needs { Sys } fails { PyErr } {
+    if args.n > 1 {
+        fail type_error(w, mut t,
+            "$name expected at most 1 argument, got ${args.n}")
+    }
+    if args.n == 1 { dict_update(w, mut t, d, arg(w, args, 0))? }
+    for j in 0..args_nkw(w, args) {
+        dict_set(w, mut t, d, tuple_get(w, args.kw.bits, j),
+            ldv(w, args.base + args.n + j))?
+    }
+}
+
+// @slot T_DICT.tp_init
+pub fn dict_tp_init(w: World, mut t: Thread, v: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    dict_update_common(w, mut t, v.bits, args, "dict")?
+}
+
+// ---- merging -------------------------------------------------------------
+
+/// Copies the items of a dict whose iteration is the built-in one,
+/// reading its entries directly.
+fn dict_merge_dict(w: World, mut t: Thread, a: u64, b: u64)
+    needs { Sys } fails { PyErr } {
+    if a == b || dict_len(w, b) == 0 { return }
+    dict_reserve(w, mut t, a, dict_len(w, b))
+    let entries = dict_nentries(w, b)
+    let pos: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, b, pos)
+        if e == 0 { return }
+        pos = next
+        let key = newref(w, t, ldv(w, e + E_KEY))
+        defer decref(w, mut t, key)
+        let value = newref(w, t, ldv(w, e + E_VALUE))
+        defer decref(w, mut t, value)
+        dict_set_hashed(w, mut t, a, key, ldi(w, e + E_HASH), value)?
+        if dict_nentries(w, b) != entries {
+            fail runtime_error(w, mut t, "dict mutated during update")
+        }
+    }
+}
+
+/// `list(b.keys())`, with the error `PyMapping_Keys` gives for a result
+/// that cannot be iterated.
+fn dict_mapping_keys(w: World, mut t: Thread, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let ks = call_method0(w, mut t, b, S_KEYS)?
+    defer decref(w, mut t, ks)
+    let it = try { obj_iter(w, mut t, ks)? } catch {
+        PyErr { .. } => {
+            if !err_is(w, t, T_TYPE_ERROR) { fail PyErr {} }
+            err_clear(w, mut t)
+            fail type_error2(w, mut t, "${tname(w, b)}.keys() returned a ",
+                "non-iterable (type ${tname(w, ks)})")
+        }
+    }
+    defer decref(w, mut t, it)
+    coll_drain(w, mut t, it)?
+}
+
+/// Copies the items of any object with `keys()` and `__getitem__`.
+fn dict_merge_mapping(w: World, mut t: Thread, a: u64, b: Val)
+    needs { Sys } fails { PyErr } {
+    let keys = dict_mapping_keys(w, mut t, b)?
+    defer decref(w, mut t, keys)
+    let i: u64 = 0
+    while i < list_len(w, keys.bits) {
+        let key = newref(w, t, list_get(w, keys.bits, i))
+        defer decref(w, mut t, key)
+        let value = obj_getitem(w, mut t, b, key)?
+        defer decref(w, mut t, value)
+        dict_set(w, mut t, a, key, value)?
+        i += 1
+    }
+}
+
+fn dict_merge(w: World, mut t: Thread, a: u64, b: Val)
+    needs { Sys } fails { PyErr } {
+    if has_flag(w, b, TPF_DICT)
+        && ld(w, type_of(w, b) + TP_ITER) == N_DICT_ITER {
+        return dict_merge_dict(w, mut t, a, b.bits)?
+    }
+    dict_merge_mapping(w, mut t, a, b)?
+}
+
+/// Element `i` of an iterable of pairs as an exact list or tuple.
+fn dict_pair_seq(w: World, mut t: Thread, item: Val, i: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if is_exact(w, item, T_LIST) || is_exact(w, item, T_TUPLE) {
+        return newref(w, t, item)
+    }
+    let seq = try { coll_list(w, mut t, item)? } catch {
+        PyErr { .. } => {
+            if !err_is(w, t, T_TYPE_ERROR) { fail PyErr {} }
+            err_clear(w, mut t)
+            fail type_error2(w, mut t, "cannot convert dictionary update ",
+                "sequence element #$i to a sequence")
+        }
+    }
+    seq
+}
+
+fn dict_seq_len(w: World, seq: Val) -> u64 {
+    if is_exact(w, seq, T_TUPLE) { return tuple_len(w, seq.bits) }
+    list_len(w, seq.bits)
+}
+
+/// Item `i` of an exact list or tuple, borrowed.
+fn dict_seq_get(w: World, seq: Val, i: u64) -> Val {
+    if is_exact(w, seq, T_TUPLE) { return tuple_get(w, seq.bits, i) }
+    list_get(w, seq.bits, i)
+}
+
+/// Stores each (key, value) pair an iterable yields.
+fn dict_merge_pairs(w: World, mut t: Thread, d: u64, pairs: Val)
+    needs { Sys } fails { PyErr } {
+    let it = obj_iter(w, mut t, pairs)?
+    defer decref(w, mut t, it)
+    let i: u64 = 0
+    loop {
+        let item = iter_next(w, mut t, it)?
+        if item.bits == 0 { return }
+        defer decref(w, mut t, item)
+        let seq = dict_pair_seq(w, mut t, item, i)?
+        defer decref(w, mut t, seq)
+        let n = dict_seq_len(w, seq)
+        if n != 2 {
+            fail value_error2(w, mut t, "dictionary update sequence element ",
+                "#$i has length $n; 2 is required")
+        }
+        let key = newref(w, t, dict_seq_get(w, seq, 0))
+        defer decref(w, mut t, key)
+        let value = newref(w, t, dict_seq_get(w, seq, 1))
+        defer decref(w, mut t, value)
+        dict_set(w, mut t, d, key, value)?
+        i += 1
+    }
+}
+
+/// Merges a dict, or any object with `keys()`, or an iterable of pairs,
+/// into a dict, as `dict.update` does with one positional argument.
+pub fn dict_update(w: World, mut t: Thread, d: u64, other: Val)
+    needs { Sys } fails { PyErr } {
+    if is_exact(w, other, T_DICT) {
+        return dict_merge_dict(w, mut t, d, other.bits)?
+    }
+    let keys = lookup_attr_id(w, mut t, other, S_KEYS)?
+    if keys.bits != 0 {
+        decref(w, mut t, keys)
+        return dict_merge(w, mut t, d, other)?
+    }
+    dict_merge_pairs(w, mut t, d, other)?
+}
+
+// ---- slots ---------------------------------------------------------------
+
+// @slot T_DICT.tp_repr
+pub fn dict_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = v.bits
+    if !repr_enter(mut t, d) { return str_new(w, mut t, "{...}") }
+    defer repr_leave(mut t, d)
+    if dict_len(w, d) == 0 { return str_new(w, mut t, "{}") }
+    let out: Vec<u32> = []
+    out.push('{')
+    let pos: u64 = 0
+    loop {
+        // A repr may change the dict, so each step reads it afresh.
+        let (e, next) = dict_next(w, d, pos)
+        if e == 0 { break }
+        let key = newref(w, t, ldv(w, e + E_KEY))
+        defer decref(w, mut t, key)
+        let value = newref(w, t, ldv(w, e + E_VALUE))
+        defer decref(w, mut t, value)
+        if out.len() > 1 { coll_push(mut out, ", ") }
+        pos = next
+        coll_push_repr(w, mut t, mut out, key)?
+        coll_push(mut out, ": ")
+        coll_push_repr(w, mut t, mut out, value)?
+    }
+    out.push('}')
+    str_from_chars(w, mut t, out)
+}
+
+/// True when both dicts have the same keys with equal values.
+fn dict_equal(w: World, mut t: Thread, a: u64, b: u64) -> bool
+    needs { Sys } fails { PyErr } {
+    if dict_len(w, a) != dict_len(w, b) { return false }
+    let i: u64 = 0
+    // A comparison may change either dict, so the bound is read each time.
+    while i < dict_nentries(w, a) {
+        let e = dict_entry_at(w, a, i)
+        i += 1
+        if e == 0 { continue }
+        let key = newref(w, t, ldv(w, e + E_KEY))
+        defer decref(w, mut t, key)
+        let aval = newref(w, t, ldv(w, e + E_VALUE))
+        defer decref(w, mut t, aval)
+        let other = dict_find(w, mut t, b, key, ldi(w, e + E_HASH))?
+        if other == 0 { return false }
+        let bval = newref(w, t, ldv(w, other + E_VALUE))
+        defer decref(w, mut t, bval)
+        if !obj_eq(w, mut t, aval, bval)? { return false }
+    }
+    true
+}
+
+// @slot T_DICT.tp_richcompare
+pub fn dict_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if !has_flag(w, a, TPF_DICT) || !has_flag(w, b, TPF_DICT) {
+        return NOTIMPL
+    }
+    if op != CMP_EQ && op != CMP_NE { return NOTIMPL }
+    let same = dict_equal(w, mut t, a.bits, b.bits)?
+    bool_val(same == (op == CMP_EQ))
+}
+
+// @slot T_DICT.mp_length
+pub fn dict_length(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    dict_len(w, v.bits).to_i64()
+}
+
+/// `d[key]`. A subclass's `__missing__` answers for an absent key.
+// @slot T_DICT.mp_subscript
+pub fn dict_subscript(w: World, mut t: Thread, v: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let r = dict_get(w, mut t, v.bits, key)?
+    if r.bits != 0 { return r }
+    if obj_type(w, v.bits) != T_DICT {
+        let missing = lookup_special(w, mut t, v, SD_MISSING)?
+        if missing.bits != 0 {
+            defer decref(w, mut t, missing)
+            return call1(w, mut t, missing, key)?
+        }
+    }
+    fail key_error(w, mut t, key)
+}
+
+// @slot T_DICT.mp_ass_subscript
+pub fn dict_ass_subscript(w: World, mut t: Thread, v: Val, key: Val,
+    value: Val) needs { Sys } fails { PyErr } {
+    if value.bits != 0 { return dict_set(w, mut t, v.bits, key, value)? }
+    if !dict_del(w, mut t, v.bits, key)? { fail key_error(w, mut t, key) }
+}
+
+// @slot T_DICT.sq_contains
+pub fn dict_sq_contains(w: World, mut t: Thread, v: Val, key: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    dict_contains(w, mut t, v.bits, key)?
+}
+
+// @slot T_DICT.tp_iter
+pub fn dict_iter(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dictiter_new(w, mut t, v, T_DICT_KEYITER)
+}
+
+// @slot T_DICT.nb_or
+pub fn dict_or(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !has_flag(w, a, TPF_DICT) || !has_flag(w, b, TPF_DICT) {
+        return NOTIMPL
+    }
+    let out = dict_copy(w, mut t, a.bits)
+    errdefer decref(w, mut t, out)
+    dict_update(w, mut t, out.bits, b)?
+    out
+}
+
+// @slot T_DICT.nb_inplace_or
+pub fn dict_ior(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dict_update(w, mut t, a.bits, b)?
+    newref(w, t, a)
+}
+
+// ---- methods -------------------------------------------------------------
+
+// @meth1 T_DICT.__contains__
+pub fn dict_contains_m(w: World, mut t: Thread, slf: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(dict_contains(w, mut t, slf.bits, key)?)
+}
+
+// @meth1 T_DICT.__getitem__
+pub fn dict_getitem_m(w: World, mut t: Thread, slf: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dict_subscript(w, mut t, slf, key)?
+}
+
+// @meth T_DICT.get
+pub fn dict_get_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    coll_check_args(w, mut t, args, "dict", "get", 1, 2)?
+    let r = dict_get(w, mut t, slf.bits, arg(w, args, 0))?
+    if r.bits != 0 { return r }
+    if args.n > 1 { newref(w, t, arg(w, args, 1)) } else { NONE }
+}
+
+// @meth T_DICT.setdefault
+pub fn dict_setdefault_m(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    coll_check_args(w, mut t, args, "dict", "setdefault", 1, 2)?
+    let value = if args.n > 1 { arg(w, args, 1) } else { NONE }
+    dict_setdefault(w, mut t, slf.bits, arg(w, args, 0), value)?
+}
+
+// @meth T_DICT.pop
+pub fn dict_pop_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    coll_check_args(w, mut t, args, "dict", "pop", 1, 2)?
+    let key = arg(w, args, 0)
+    // An empty dict answers without hashing the key, as CPython's does.
+    let r = if dict_len(w, slf.bits) == 0 { NULL } else {
+        dict_pop(w, mut t, slf.bits, key)?
+    }
+    if r.bits != 0 { return r }
+    if args.n > 1 { return newref(w, t, arg(w, args, 1)) }
+    fail key_error(w, mut t, key)
+}
+
+// @meth0 T_DICT.popitem
+pub fn dict_popitem_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let (key, value) = dict_pop_last(w, mut t, slf.bits)
+    if key.bits == 0 {
+        fail raise_msg(w, mut t, T_KEY_ERROR,
+            "popitem(): dictionary is empty")
+    }
+    let r = tuple_alloc(w, mut t, 2)
+    tuple_put(w, r, 0, key)
+    tuple_put(w, r, 1, value)
+    ptr(r)
+}
+
+// @meth0 T_DICT.keys
+pub fn dict_keys_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dictview_new(w, mut t, slf, T_DICT_KEYS)
+}
+
+// @meth0 T_DICT.values
+pub fn dict_values_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dictview_new(w, mut t, slf, T_DICT_VALUES)
+}
+
+// @meth0 T_DICT.items
+pub fn dict_items_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dictview_new(w, mut t, slf, T_DICT_ITEMS)
+}
+
+// @meth T_DICT.update
+pub fn dict_update_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    dict_update_common(w, mut t, slf.bits, args, "update")?
+    NONE
+}
+
+fn dict_fromkeys_dict(w: World, mut t: Thread, d: u64, src: u64, value: Val)
+    needs { Sys } fails { PyErr } {
+    dict_reserve(w, mut t, d, dict_len(w, src))
+    let pos: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, src, pos)
+        if e == 0 { return }
+        pos = next
+        let key = newref(w, t, ldv(w, e + E_KEY))
+        defer decref(w, mut t, key)
+        dict_set_hashed(w, mut t, d, key, ldi(w, e + E_HASH), value)?
+    }
+}
+
+fn dict_fromkeys_set(w: World, mut t: Thread, d: u64, src: u64, value: Val)
+    needs { Sys } fails { PyErr } {
+    dict_reserve(w, mut t, d, set_len(w, src))
+    let pos: u64 = 0
+    loop {
+        let (e, next) = set_next_entry(w, src, pos)
+        if e == 0 { return }
+        pos = next
+        let key = newref(w, t, ldv(w, e + SE_KEY))
+        defer decref(w, mut t, key)
+        dict_set_hashed(w, mut t, d, key, ldi(w, e + SE_HASH), value)?
+    }
+}
+
+/// Fills an exact dict from the keys of an exact dict or set without
+/// hashing them again. Returns false for any other iterable.
+fn dict_fromkeys_fast(w: World, mut t: Thread, d: u64, iterable: Val,
+    value: Val) -> bool needs { Sys } fails { PyErr } {
+    if is_exact(w, iterable, T_DICT) {
+        dict_fromkeys_dict(w, mut t, d, iterable.bits, value)?
+        return true
+    }
+    if is_exact(w, iterable, T_SET) || is_exact(w, iterable, T_FROZENSET) {
+        dict_fromkeys_set(w, mut t, d, iterable.bits, value)?
+        return true
+    }
+    false
+}
+
+fn dict_fromkeys_fill(w: World, mut t: Thread, d: Val, iterable: Val,
+    value: Val) needs { Sys } fails { PyErr } {
+    let exact = is_exact(w, d, T_DICT)
+    if exact && dict_fromkeys_fast(w, mut t, d.bits, iterable, value)? {
+        return
+    }
+    let it = obj_iter(w, mut t, iterable)?
+    defer decref(w, mut t, it)
+    loop {
+        let key = iter_next(w, mut t, it)?
+        if key.bits == 0 { return }
+        defer decref(w, mut t, key)
+        if exact {
+            dict_set(w, mut t, d.bits, key, value)?
+        } else {
+            obj_setitem(w, mut t, d, key, value)?
+        }
+    }
+}
+
+// @meth T_DICT.fromkeys class
+pub fn dict_fromkeys(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    coll_check_args(w, mut t, args, "dict", "fromkeys", 1, 2)?
+    let value = if args.n > 1 { arg(w, args, 1) } else { NONE }
+    let d = call0(w, mut t, cls)?
+    errdefer decref(w, mut t, d)
+    dict_fromkeys_fill(w, mut t, d, arg(w, args, 0), value)?
+    d
+}
+
+// @meth0 T_DICT.clear
+pub fn dict_clear_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dict_clear(w, mut t, slf.bits)
+    NONE
+}
+
+// @meth0 T_DICT.copy
+pub fn dict_copy_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dict_copy(w, mut t, slf.bits)
+}
+
+// @meth0 T_DICT.__reversed__
+pub fn dict_reversed(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dictiter_new(w, mut t, slf, T_DICT_REVKEYITER)
+}
+
+// @meth0 T_DICT.__sizeof__
+pub fn dict_sizeof(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let words = block_capacity(w, slf.bits)
+    let keys = ld(w, slf.bits + DICT_KEYS)
+    if keys != 0 { words += block_capacity(w, keys) }
+    imm((words * 8).to_i64())
+}
+
+// @meth1 T_DICT.__class_getitem__ class
+pub fn dict_class_getitem(w: World, mut t: Thread, cls: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    type_subscript(w, mut t, cls, key)?
+}

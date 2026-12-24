@@ -1,0 +1,531 @@
+/// The hash table behind set and frozenset. It is CPython's, slot for
+/// slot: open addressing with a run of linear probes before each
+/// perturbed jump, the same growth rule, and dummies left by removals.
+/// Iteration walks the table, so an equal sequence of operations gives
+/// the element order python3.12 gives.
+namespace bpython
+
+pub const SET_USED: u64 = 3     // active entries
+pub const SET_FILL: u64 = 4     // active and dummy entries
+pub const SET_MASK: u64 = 5     // table size - 1
+pub const SET_TABLE: u64 = 6    // the small table below, or a block
+pub const SET_FINGER: u64 = 7   // where `pop` searches from
+pub const SET_HASH: u64 = 8     // cached frozenset hash, -1 when unset
+pub const SET_SMALL: u64 = 9    // SET_MINSIZE entries inside the object
+pub const SET_MINSIZE: u64 = 8
+pub const SET_WORDS: u64 = SET_SMALL + SET_MINSIZE * SE_WORDS
+
+// A table entry. A slot never used has key 0 and hash 0.
+pub const SE_KEY: u64 = 0
+pub const SE_HASH: u64 = 1
+pub const SE_WORDS: u64 = 2
+
+pub const SET_LINEAR_PROBES: u64 = 9
+pub const SET_PERTURB_SHIFT: u64 = 5
+
+/// The key word of a removed entry, whose hash is -1. The pattern is no
+/// pointer, float or integer, so reference counting passes over it.
+pub const SET_DUMMY: u64 = 0xFFF4_0000_0000_0000
+
+/// What `set_add_probe` returns for a key the set already holds.
+const SET_PRESENT: u64 = 1
+
+@inline
+pub fn set_len(w: World, s: u64) -> u64 { ld(w, s + SET_USED) }
+
+@inline
+fn set_slot_live(key: u64) -> bool { key != 0 && key != SET_DUMMY }
+
+/// Points a set at its small table, empty. The caller owns whatever the
+/// set held before.
+fn set_empty_to_minsize(w: World, s: u64) {
+    mem_fill(w, s + SET_SMALL, SET_MINSIZE * SE_WORDS, 0)
+    st(w, s + SET_FILL, 0)
+    st(w, s + SET_USED, 0)
+    st(w, s + SET_MASK, SET_MINSIZE - 1)
+    st(w, s + SET_TABLE, s + SET_SMALL)
+    sti(w, s + SET_HASH, -1)
+}
+
+/// Gives a newly allocated set or frozenset object its empty table.
+pub fn set_init_empty(w: World, s: u64) {
+    set_empty_to_minsize(w, s)
+    st(w, s + SET_FINGER, 0)
+}
+
+// ---- probing -------------------------------------------------------------
+
+/// Compares a stored key with the key searched for. The stored key is
+/// held across the call because `__eq__` may remove it from the set.
+fn set_key_eq(w: World, mut t: Thread, stored: u64, key: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let held = newref(w, t, ptr(stored))
+    defer decref(w, mut t, held)
+    obj_eq(w, mut t, held, key)?
+}
+
+/// One pass of `set_lookkey`. Returns 0 when a comparison changed the
+/// table and the search must start again.
+@overflow(wrap)
+fn set_look_probe(w: World, mut t: Thread, s: u64, key: Val, h: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    let perturb = h
+    let mask = ld(w, s + SET_MASK)
+    let i = h & mask
+    loop {
+        let e = ld(w, s + SET_TABLE) + i * SE_WORDS
+        let probes: u64 = 0
+        if i + SET_LINEAR_PROBES <= mask { probes = SET_LINEAR_PROBES }
+        for j in 0..probes + 1 {
+            let k = ld(w, e + SE_KEY)
+            let eh = ld(w, e + SE_HASH)
+            if eh == 0 && k == 0 { return e }
+            if eh == h && k != SET_DUMMY {
+                if k == key.bits { return e }
+                let table = ld(w, s + SET_TABLE)
+                let same = set_key_eq(w, mut t, k, key)?
+                if table != ld(w, s + SET_TABLE) { return 0 }
+                if ld(w, e + SE_KEY) != k { return 0 }
+                if same { return e }
+                mask = ld(w, s + SET_MASK)
+            }
+            e += SE_WORDS
+        }
+        perturb >>= SET_PERTURB_SHIFT
+        i = (i * 5 + 1 + perturb) & mask
+    }
+}
+
+/// The entry holding `key`, or the unused entry that ends its probe
+/// sequence, whose key word is 0.
+pub fn set_lookkey(w: World, mut t: Thread, s: u64, key: Val, hash: i64)
+    -> u64 needs { Sys } fails { PyErr } {
+    loop {
+        let e = set_look_probe(w, mut t, s, key, hash.to_u64())?
+        if e != 0 { return e }
+    }
+}
+
+/// One pass of `set_add_entry`. Returns the entry to fill, a dummy
+/// passed on the way when there was one; `SET_PRESENT` for a key the
+/// set holds; or 0 when a comparison changed the table.
+@overflow(wrap)
+fn set_add_probe(w: World, mut t: Thread, s: u64, key: Val, h: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    let perturb = h
+    let mask = ld(w, s + SET_MASK)
+    let i = h & mask
+    let free: u64 = 0
+    loop {
+        let e = ld(w, s + SET_TABLE) + i * SE_WORDS
+        let probes: u64 = 0
+        if i + SET_LINEAR_PROBES <= mask { probes = SET_LINEAR_PROBES }
+        for j in 0..probes + 1 {
+            let k = ld(w, e + SE_KEY)
+            let eh = ld(w, e + SE_HASH)
+            if eh == 0 && k == 0 { return if free != 0 { free } else { e } }
+            if k == SET_DUMMY {
+                free = e
+            } else if eh == h {
+                if k == key.bits { return SET_PRESENT }
+                let table = ld(w, s + SET_TABLE)
+                if set_key_eq(w, mut t, k, key)? { return SET_PRESENT }
+                if table != ld(w, s + SET_TABLE) { return 0 }
+                if ld(w, e + SE_KEY) != k { return 0 }
+                mask = ld(w, s + SET_MASK)
+            }
+            e += SE_WORDS
+        }
+        perturb >>= SET_PERTURB_SHIFT
+        i = (i * 5 + 1 + perturb) & mask
+    }
+}
+
+/// Adds a key whose hash is known. The set takes its own reference.
+pub fn set_add_entry(w: World, mut t: Thread, s: u64, key: Val, hash: i64)
+    needs { Sys } fails { PyErr } {
+    // Held from the start: a comparison may drop the caller's reference.
+    incref(w, t, key)
+    errdefer decref(w, mut t, key)
+    let e: u64 = 0
+    while e == 0 { e = set_add_probe(w, mut t, s, key, hash.to_u64())? }
+    if e == SET_PRESENT { return decref(w, mut t, key) }
+    let unused = ld(w, e + SE_KEY) == 0
+    st(w, e + SE_KEY, key.bits)
+    sti(w, e + SE_HASH, hash)
+    let used = ld(w, s + SET_USED) + 1
+    st(w, s + SET_USED, used)
+    if !unused { return }
+    let fill = ld(w, s + SET_FILL) + 1
+    st(w, s + SET_FILL, fill)
+    if fill * 5 < ld(w, s + SET_MASK) * 3 { return }
+    set_table_resize(w, mut t, s, set_roomy_size(used))
+}
+
+/// The size to ask `set_table_resize` for when a table has filled up
+/// or is to shed its dummies: room to quadruple, or to double once large.
+pub fn set_roomy_size(used: u64) -> u64 {
+    if used > 50000 { used * 2 } else { used * 4 }
+}
+
+/// Stores a key known to be absent into a table with no dummies. No
+/// Python code runs, so this is safe in the middle of a resize.
+@overflow(wrap)
+fn set_insert_clean(w: World, table: u64, mask: u64, key: u64, hash: u64) {
+    let perturb = hash
+    let i = hash & mask
+    loop {
+        let e = table + i * SE_WORDS
+        let probes: u64 = 0
+        if i + SET_LINEAR_PROBES <= mask { probes = SET_LINEAR_PROBES }
+        for j in 0..probes + 1 {
+            if ld(w, e + SE_KEY) == 0 {
+                st(w, e + SE_KEY, key)
+                st(w, e + SE_HASH, hash)
+                return
+            }
+            e += SE_WORDS
+        }
+        perturb >>= SET_PERTURB_SHIFT
+        i = (i * 5 + 1 + perturb) & mask
+    }
+}
+
+// ---- resizing ------------------------------------------------------------
+
+/// Reinserts the live entries of `n` slots at `old` into the set's
+/// current, empty table.
+fn set_rehash(w: World, s: u64, old: u64, n: u64) {
+    let table = ld(w, s + SET_TABLE)
+    let mask = ld(w, s + SET_MASK)
+    for i in 0..n {
+        let e = old + i * SE_WORDS
+        let k = ld(w, e + SE_KEY)
+        if set_slot_live(k) {
+            set_insert_clean(w, table, mask, k, ld(w, e + SE_HASH))
+        }
+    }
+    st(w, s + SET_FILL, ld(w, s + SET_USED))
+}
+
+/// Rebuilds the small table in place to drop its dummies. A search
+/// needs one unused slot to stop at, so this is required once the
+/// table fills with them.
+fn set_purge_small(w: World, s: u64) {
+    let saved: Vec<u64> = []
+    for i in 0..SET_MINSIZE * SE_WORDS { saved.push(ld(w, s + SET_SMALL + i)) }
+    mem_fill(w, s + SET_SMALL, SET_MINSIZE * SE_WORDS, 0)
+    for i in 0..SET_MINSIZE {
+        let k = saved[(i * SE_WORDS + SE_KEY)]
+        let h = saved[(i * SE_WORDS + SE_HASH)]
+        if set_slot_live(k) {
+            set_insert_clean(w, s + SET_SMALL, SET_MINSIZE - 1, k, h)
+        }
+    }
+    st(w, s + SET_FILL, ld(w, s + SET_USED))
+}
+
+/// Moves every key into the smallest table with more than `minused`
+/// slots. The table shrinks when removals have left it mostly empty.
+pub fn set_table_resize(w: World, mut t: Thread, s: u64, minused: u64)
+    needs { Sys } {
+    let newsize = SET_MINSIZE
+    while newsize <= minused { newsize <<= 1 }
+    let old = ld(w, s + SET_TABLE)
+    let oldsize = ld(w, s + SET_MASK) + 1
+    let small = s + SET_SMALL
+    if newsize == SET_MINSIZE && old == small {
+        if ld(w, s + SET_FILL) != ld(w, s + SET_USED) { set_purge_small(w, s) }
+        return
+    }
+    let table = small
+    if newsize == SET_MINSIZE {
+        mem_fill(w, small, SET_MINSIZE * SE_WORDS, 0)
+    } else {
+        table = alloc_words(w, mut t, PRE_PLAIN, newsize * SE_WORDS)
+    }
+    st(w, s + SET_MASK, newsize - 1)
+    st(w, s + SET_TABLE, table)
+    set_rehash(w, s, old, oldsize)
+    if old != small { free_words(w, mut t, old) }
+}
+
+// ---- removal -------------------------------------------------------------
+
+/// Turns a live entry into a dummy and returns its key, with the set's
+/// reference, to the caller.
+fn set_take_entry(w: World, s: u64, e: u64) -> Val {
+    let key = ldv(w, e + SE_KEY)
+    st(w, e + SE_KEY, SET_DUMMY)
+    sti(w, e + SE_HASH, -1)
+    st(w, s + SET_USED, ld(w, s + SET_USED) - 1)
+    key
+}
+
+/// Removes a key whose hash is known. Returns whether it was present.
+pub fn set_discard_entry(w: World, mut t: Thread, s: u64, key: Val, hash: i64)
+    -> bool needs { Sys } fails { PyErr } {
+    let e = set_lookkey(w, mut t, s, key, hash)?
+    if ld(w, e + SE_KEY) == 0 { return false }
+    let old = set_take_entry(w, s, e)
+    decref(w, mut t, old)
+    true
+}
+
+/// Removes and returns an element, with its reference, or NULL when the
+/// set is empty. The search resumes where the last one stopped.
+pub fn set_pop_entry(w: World, s: u64) -> Val {
+    if set_len(w, s) == 0 { return NULL }
+    let table = ld(w, s + SET_TABLE)
+    let mask = ld(w, s + SET_MASK)
+    let i = ld(w, s + SET_FINGER) & mask
+    while !set_slot_live(ld(w, table + i * SE_WORDS + SE_KEY)) {
+        i = if i == mask { 0 } else { i + 1 }
+    }
+    st(w, s + SET_FINGER, i + 1)
+    set_take_entry(w, s, table + i * SE_WORDS)
+}
+
+/// Empties a set. The set is made empty before any reference is
+/// dropped, because dropping one can run code that uses the set.
+pub fn set_clear_internal(w: World, mut t: Thread, s: u64) needs { Sys } {
+    let table = ld(w, s + SET_TABLE)
+    let size = ld(w, s + SET_MASK) + 1
+    if table != s + SET_SMALL {
+        set_empty_to_minsize(w, s)
+        for i in 0..size {
+            let k = ld(w, table + i * SE_WORDS + SE_KEY)
+            if set_slot_live(k) { decref(w, mut t, ptr(k)) }
+        }
+        return free_words(w, mut t, table)
+    }
+    if ld(w, s + SET_FILL) == 0 { return }
+    let keys: Vec<u64> = []
+    for i in 0..size { keys.push(ld(w, table + i * SE_WORDS + SE_KEY)) }
+    set_empty_to_minsize(w, s)
+    for i in 0..keys.len() {
+        if set_slot_live(keys[i]) { decref(w, mut t, ptr(keys[i])) }
+    }
+}
+
+// ---- iteration -----------------------------------------------------------
+
+/// Steps a borrowed iteration over the table: the address of the first
+/// live entry at or after slot `pos` and the position to pass next, or
+/// (0, pos) at the end.
+pub fn set_next_entry(w: World, s: u64, pos: u64) -> (u64, u64) {
+    let table = ld(w, s + SET_TABLE)
+    let mask = ld(w, s + SET_MASK)
+    let i = pos
+    while i <= mask {
+        let e = table + i * SE_WORDS
+        if set_slot_live(ld(w, e + SE_KEY)) { return (e, i + 1) }
+        i += 1
+    }
+    (0, pos)
+}
+
+/// Steps a borrowed iteration over a set's elements. Start with `pos`
+/// 0 and pass back the position returned; the element is NULL at the
+/// end. The set must not change between steps.
+pub fn set_next(w: World, s: u64, pos: u64) -> (Val, u64) {
+    let (e, next) = set_next_entry(w, s, pos)
+    if e == 0 { return (NULL, pos) }
+    (ldv(w, e + SE_KEY), next)
+}
+
+// ---- merging -------------------------------------------------------------
+
+/// Copies `other`'s table into the empty table of `s`, slot for slot.
+/// Both tables have one size and `other` has no dummies.
+fn set_merge_copy(w: World, t: Thread, s: u64, other: u64) {
+    let n = (ld(w, other + SET_MASK) + 1) * SE_WORDS
+    mem_copy(w, ld(w, s + SET_TABLE), ld(w, other + SET_TABLE), n)
+    let pos: u64 = 0
+    loop {
+        let (key, next) = set_next(w, other, pos)
+        if key.bits == 0 { break }
+        pos = next
+        incref(w, t, key)
+    }
+    st(w, s + SET_FILL, ld(w, other + SET_FILL))
+    st(w, s + SET_USED, ld(w, other + SET_USED))
+}
+
+/// Inserts `other`'s keys, in its table order, into the empty table of
+/// `s`.
+fn set_merge_clean(w: World, t: Thread, s: u64, other: u64) {
+    let table = ld(w, s + SET_TABLE)
+    let mask = ld(w, s + SET_MASK)
+    st(w, s + SET_FILL, ld(w, other + SET_USED))
+    st(w, s + SET_USED, ld(w, other + SET_USED))
+    let pos: u64 = 0
+    loop {
+        let (e, next) = set_next_entry(w, other, pos)
+        if e == 0 { return }
+        pos = next
+        let key = newref(w, t, ldv(w, e + SE_KEY))
+        set_insert_clean(w, table, mask, key.bits, ld(w, e + SE_HASH))
+    }
+}
+
+/// Adds every key of the set `other` to the set `s`.
+pub fn set_merge(w: World, mut t: Thread, s: u64, other: u64)
+    needs { Sys } fails { PyErr } {
+    let n = ld(w, other + SET_USED)
+    if other == s || n == 0 { return }
+    // One resize now, expecting few keys in common, not one per growth.
+    if (ld(w, s + SET_FILL) + n) * 5 >= ld(w, s + SET_MASK) * 3 {
+        set_table_resize(w, mut t, s, (ld(w, s + SET_USED) + n) * 2)
+    }
+    if ld(w, s + SET_FILL) == 0 {
+        if ld(w, s + SET_MASK) == ld(w, other + SET_MASK)
+            && ld(w, other + SET_FILL) == n {
+            return set_merge_copy(w, t, s, other)
+        }
+        return set_merge_clean(w, t, s, other)
+    }
+    let i: u64 = 0
+    // An `__eq__` may change `other`, so its table is read on each step.
+    while i <= ld(w, other + SET_MASK) {
+        let e = ld(w, other + SET_TABLE) + i * SE_WORDS
+        let k = ld(w, e + SE_KEY)
+        if set_slot_live(k) {
+            set_add_entry(w, mut t, s, ptr(k), ldi(w, e + SE_HASH))?
+        }
+        i += 1
+    }
+}
+
+/// Adds the keys of an exact dict, with the hashes the dict holds.
+fn set_update_dict(w: World, mut t: Thread, s: u64, d: u64)
+    needs { Sys } fails { PyErr } {
+    let n = dict_len(w, d)
+    if (ld(w, s + SET_FILL) + n) * 5 >= ld(w, s + SET_MASK) * 3 {
+        set_table_resize(w, mut t, s, (ld(w, s + SET_USED) + n) * 2)
+    }
+    let pos: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, d, pos)
+        if e == 0 { return }
+        pos = next
+        set_add_entry(w, mut t, s, ldv(w, e + E_KEY), ldi(w, e + E_HASH))?
+    }
+}
+
+/// Adds every item of an iterable to a set.
+pub fn set_update(w: World, mut t: Thread, s: u64, iterable: Val)
+    needs { Sys } fails { PyErr } {
+    if is_anyset(w, iterable) {
+        return set_merge(w, mut t, s, iterable.bits)?
+    }
+    if is_exact(w, iterable, T_DICT) {
+        return set_update_dict(w, mut t, s, iterable.bits)?
+    }
+    let it = obj_iter(w, mut t, iterable)?
+    defer decref(w, mut t, it)
+    loop {
+        let key = iter_next(w, mut t, it)?
+        if key.bits == 0 { return }
+        defer decref(w, mut t, key)
+        set_add(w, mut t, s, key)?
+    }
+}
+
+// ---- operations by key ---------------------------------------------------
+
+/// True for a set, a frozenset, or an instance of a subclass of either.
+@inline
+pub fn is_anyset(w: World, v: Val) -> bool { has_flag(w, v, TPF_SET) }
+
+/// Adds an element to a set.
+pub fn set_add(w: World, mut t: Thread, s: u64, v: Val)
+    needs { Sys } fails { PyErr } {
+    let hash = obj_hash(w, mut t, v)?
+    set_add_entry(w, mut t, s, v, hash)?
+}
+
+/// True when the set holds an element equal to `v`.
+pub fn set_contains(w: World, mut t: Thread, s: u64, v: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let hash = obj_hash(w, mut t, v)?
+    set_contains_entry(w, mut t, s, v, hash)?
+}
+
+/// True when the set holds a key equal to `key`, whose hash is known.
+pub fn set_contains_entry(w: World, mut t: Thread, s: u64, key: Val,
+    hash: i64) -> bool needs { Sys } fails { PyErr } {
+    let e = set_lookkey(w, mut t, s, key, hash)?
+    ld(w, e + SE_KEY) != 0
+}
+
+/// Removes the element equal to `v`. Returns whether there was one.
+pub fn set_discard(w: World, mut t: Thread, s: u64, v: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let hash = obj_hash(w, mut t, v)?
+    set_discard_entry(w, mut t, s, v, hash)?
+}
+
+// ---- whole-set operations ------------------------------------------------
+
+/// Exchanges the contents of two sets. A cached hash survives only
+/// between two frozensets.
+pub fn set_swap_bodies(w: World, a: u64, b: u64) {
+    let keep = is_anyfrozenset_addr(w, a) && is_anyfrozenset_addr(w, b)
+    let ha = ld(w, a + SET_HASH)
+    let hb = ld(w, b + SET_HASH)
+    let a_small = ld(w, a + SET_TABLE) == a + SET_SMALL
+    let b_small = ld(w, b + SET_TABLE) == b + SET_SMALL
+    for at in SET_USED..SET_WORDS {
+        let x = ld(w, a + at)
+        st(w, a + at, ld(w, b + at))
+        st(w, b + at, x)
+    }
+    // The small tables changed places with the loop above.
+    if b_small { st(w, a + SET_TABLE, a + SET_SMALL) }
+    if a_small { st(w, b + SET_TABLE, b + SET_SMALL) }
+    let none: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    st(w, a + SET_HASH, if keep { hb } else { none })
+    st(w, b + SET_HASH, if keep { ha } else { none })
+    // Each set keeps its own search finger, as CPython's swap does.
+    let fa = ld(w, a + SET_FINGER)
+    st(w, a + SET_FINGER, ld(w, b + SET_FINGER))
+    st(w, b + SET_FINGER, fa)
+}
+
+fn is_anyfrozenset_addr(w: World, a: u64) -> bool {
+    type_is_subtype(w, obj_type(w, a), T_FROZENSET)
+}
+
+@inline
+@overflow(wrap)
+fn set_shuffle_bits(h: u64) -> u64 {
+    ((h ^ 89869747) ^ (h << 16)) * 3644798167
+}
+
+/// CPython's frozenset hash: an order-independent mix of the element
+/// hashes. Every slot is mixed in, used or not, and the unused and
+/// dummy slots are then cancelled by their parity.
+@overflow(wrap)
+pub fn set_frozen_hash(w: World, s: u64) -> i64 {
+    let cached = ldi(w, s + SET_HASH)
+    if cached != -1 { return cached }
+    let table = ld(w, s + SET_TABLE)
+    let size = ld(w, s + SET_MASK) + 1
+    let fill = ld(w, s + SET_FILL)
+    let used = ld(w, s + SET_USED)
+    let hash: u64 = 0
+    for i in 0..size {
+        hash ^= set_shuffle_bits(ld(w, table + i * SE_WORDS + SE_HASH))
+    }
+    if ((size - fill) & 1) != 0 { hash ^= set_shuffle_bits(0) }
+    if ((fill - used) & 1) != 0 {
+        hash ^= set_shuffle_bits(0xFFFF_FFFF_FFFF_FFFF)
+    }
+    hash ^= (used + 1) * 1927868237
+    hash ^= (hash >> 11) ^ (hash >> 25)
+    hash = hash * 69069 + 907133923
+    if hash == 0xFFFF_FFFF_FFFF_FFFF { hash = 590923713 }
+    st(w, s + SET_HASH, hash)
+    hash.to_i64()
+}

@@ -1,0 +1,870 @@
+/// The set and frozenset types and the set iterator. The hash table is
+/// in `setcore.blood`. The algorithms follow CPython's `setobject.c`
+/// branch for branch, because which operand is walked decides the
+/// order of the result.
+namespace bpython
+
+pub const SI_SET: u64 = 3       // NULL once exhausted
+pub const SI_USED: u64 = 4      // the set's size when iteration began
+pub const SI_POS: u64 = 5       // next table slot
+pub const SI_LEN: u64 = 6       // items left to yield
+pub const SI_WORDS: u64 = 7
+
+// @setup
+pub fn set_setup(w: World) {
+    type_spec(w, T_SET, SET_WORDS, PRE_GC, TPF_BASETYPE | TPF_SET)
+    type_spec(w, T_FROZENSET, SET_WORDS, PRE_GC, TPF_BASETYPE | TPF_SET)
+    type_spec(w, T_SET_ITER, SI_WORDS, PRE_GC, 0)
+    coll_unhashable(w, T_SET)
+}
+
+// ---- construction --------------------------------------------------------
+
+fn set_alloc(w: World, mut t: Thread, tp: u64) -> u64 needs { Sys } {
+    let a = type_alloc(w, mut t, tp, 0)
+    set_init_empty(w, a)
+    a
+}
+
+/// A new empty set.
+pub fn set_new(w: World, mut t: Thread) -> Val needs { Sys } {
+    ptr(set_alloc(w, mut t, T_SET))
+}
+
+/// An empty frozenset for the caller to fill before anything else sees it.
+pub fn frozenset_new(w: World, mut t: Thread) -> Val needs { Sys } {
+    ptr(set_alloc(w, mut t, T_FROZENSET))
+}
+
+/// A new instance of the set type `tp` holding the items of `iterable`,
+/// which may be NULL for none.
+pub fn set_make(w: World, mut t: Thread, tp: u64, iterable: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let s = ptr(set_alloc(w, mut t, tp))
+    errdefer decref(w, mut t, s)
+    if iterable.bits != 0 { set_update(w, mut t, s.bits, iterable)? }
+    s
+}
+
+/// True for a set or an instance of a subclass of set, but no frozenset.
+fn set_is_mutable(w: World, v: Val) -> bool {
+    type_is_subtype(w, type_of(w, v), T_SET)
+}
+
+/// The built-in type that results of operations on `v` have: a subclass
+/// instance gives a plain set or frozenset.
+fn set_basetype(w: World, v: Val) -> u64 {
+    if set_is_mutable(w, v) { T_SET } else { T_FROZENSET }
+}
+
+fn set_owner(w: World, v: Val) -> str {
+    if set_is_mutable(w, v) { "set" } else { "frozenset" }
+}
+
+fn set_copy(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    set_make(w, mut t, set_basetype(w, v), v)?
+}
+
+// @slot T_SET.tp_new
+pub fn set_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    ptr(set_alloc(w, mut t, tv.bits))
+}
+
+// @slot T_SET.tp_init
+pub fn set_tp_init(w: World, mut t: Thread, v: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "set")?
+    check_args(w, mut t, args, tname(w, v), 0, 1)?
+    if ld(w, v.bits + SET_FILL) != 0 { set_clear_internal(w, mut t, v.bits) }
+    sti(w, v.bits + SET_HASH, -1)
+    if args.n == 1 { set_update(w, mut t, v.bits, arg(w, args, 0))? }
+}
+
+// @slot T_FROZENSET.tp_new
+pub fn frozenset_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let tp = tv.bits
+    // A subclass with its own __init__ may take keywords there.
+    let own_init = ld(w, tp + TP_INIT) != ld(w, T_FROZENSET + TP_INIT)
+    if tp == T_FROZENSET || !own_init {
+        no_kwargs(w, mut t, args, "frozenset")?
+    }
+    if args.n > 1 {
+        fail type_error(w, mut t,
+            "${type_name(w, tp)} expected at most 1 argument, got ${args.n}")
+    }
+    let iterable = arg_or_null(w, args, 0)
+    if tp == T_FROZENSET && is_exact(w, iterable, T_FROZENSET) {
+        return newref(w, t, iterable)
+    }
+    set_make(w, mut t, tp, iterable)?
+}
+
+// ---- object slots --------------------------------------------------------
+
+// @slot T_SET.tp_dealloc
+// @slot T_FROZENSET.tp_dealloc
+pub fn set_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    set_clear_internal(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_SET.tp_traverse
+// @slot T_FROZENSET.tp_traverse
+pub fn set_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let pos: u64 = 0
+    loop {
+        let (key, next) = set_next(w, a, pos)
+        if key.bits == 0 { return }
+        pos = next
+        out.push(key.bits)
+    }
+}
+
+// @slot T_SET.tp_clear
+// @slot T_FROZENSET.tp_clear
+pub fn set_tp_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    set_clear_internal(w, mut t, a)
+}
+
+// @slot T_SET.tp_repr
+// @slot T_FROZENSET.tp_repr
+pub fn set_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let out: Vec<u32> = []
+    let exact = is_exact(w, v, T_SET)
+    if !repr_enter(mut t, v.bits) {
+        coll_push_tname(w, mut out, v)
+        coll_push(mut out, "(...)")
+        return str_from_chars(w, mut t, out)
+    }
+    defer repr_leave(mut t, v.bits)
+    if set_len(w, v.bits) == 0 {
+        coll_push_tname(w, mut out, v)
+        coll_push(mut out, "()")
+        return str_from_chars(w, mut t, out)
+    }
+    let keys = coll_list(w, mut t, v)?
+    defer decref(w, mut t, keys)
+    if !exact {
+        coll_push_tname(w, mut out, v)
+        out.push('(')
+    }
+    out.push('{')
+    coll_push_items(w, mut t, mut out, keys.bits)?
+    out.push('}')
+    if !exact { out.push(')') }
+    str_from_chars(w, mut t, out)
+}
+
+// @slot T_FROZENSET.tp_hash
+pub fn frozenset_hash(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    set_frozen_hash(w, v.bits)
+}
+
+// @slot T_SET.sq_length
+// @slot T_FROZENSET.sq_length
+pub fn set_length(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    set_len(w, v.bits).to_i64()
+}
+
+// ---- lookups with a set as the key ---------------------------------------
+
+/// A frozenset of the elements of `key`, for the retry after a keyed
+/// operation raised. Only a TypeError about a set key is retried: a
+/// set is unhashable, but the frozenset equal to it may be an element.
+fn set_frozen_key(w: World, mut t: Thread, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !set_is_mutable(w, key) || !err_is(w, t, T_TYPE_ERROR) {
+        fail PyErr {}
+    }
+    err_clear(w, mut t)
+    set_make(w, mut t, T_FROZENSET, key)?
+}
+
+fn set_contains_frozen(w: World, mut t: Thread, s: u64, key: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let frozen = set_frozen_key(w, mut t, key)?
+    defer decref(w, mut t, frozen)
+    set_contains(w, mut t, s, frozen)?
+}
+
+fn set_discard_frozen(w: World, mut t: Thread, s: u64, key: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let frozen = set_frozen_key(w, mut t, key)?
+    defer decref(w, mut t, frozen)
+    set_discard(w, mut t, s, frozen)?
+}
+
+// @slot T_SET.sq_contains
+// @slot T_FROZENSET.sq_contains
+pub fn set_sq_contains(w: World, mut t: Thread, v: Val, key: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let r = try { set_contains(w, mut t, v.bits, key)? } catch {
+        PyErr { .. } => set_contains_frozen(w, mut t, v.bits, key)?
+    }
+    r
+}
+
+/// Removes `key`, looking for an unhashable set as a frozenset.
+fn set_discard_any(w: World, mut t: Thread, s: u64, key: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let r = try { set_discard(w, mut t, s, key)? } catch {
+        PyErr { .. } => set_discard_frozen(w, mut t, s, key)?
+    }
+    r
+}
+
+// ---- iterator ------------------------------------------------------------
+
+// @slot T_SET.tp_iter
+// @slot T_FROZENSET.tp_iter
+pub fn set_iter(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, T_SET_ITER, 0)
+    stv(w, a + SI_SET, newref(w, t, v))
+    st(w, a + SI_USED, set_len(w, v.bits))
+    st(w, a + SI_LEN, set_len(w, v.bits))
+    ptr(a)
+}
+
+// @slot T_SET_ITER.tp_iter
+pub fn setiter_iter(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, it)
+}
+
+// @slot T_SET_ITER.tp_iternext
+pub fn setiter_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let s = ld(w, it.bits + SI_SET)
+    if s == 0 { return NULL }
+    if ld(w, it.bits + SI_USED) != set_len(w, s) {
+        // Sticky: every later step reports the change again.
+        st(w, it.bits + SI_USED, DI_STALE)
+        fail runtime_error(w, mut t, "Set changed size during iteration")
+    }
+    let (key, next) = set_next(w, s, ld(w, it.bits + SI_POS))
+    if key.bits == 0 {
+        clear_slot(w, mut t, it.bits + SI_SET)
+        return NULL
+    }
+    st(w, it.bits + SI_POS, next)
+    let left = ld(w, it.bits + SI_LEN)
+    if left > 0 { st(w, it.bits + SI_LEN, left - 1) }
+    newref(w, t, key)
+}
+
+// @meth0 T_SET_ITER.__length_hint__
+pub fn setiter_length_hint(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let s = ld(w, it.bits + SI_SET)
+    if s == 0 || ld(w, it.bits + SI_USED) != set_len(w, s) { return imm(0) }
+    int_from_u64(w, mut t, ld(w, it.bits + SI_LEN))
+}
+
+// @slot T_SET_ITER.tp_dealloc
+pub fn setiter_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    decref(w, mut t, ldv(w, a + SI_SET))
+    obj_free(w, mut t, a)
+}
+
+// @slot T_SET_ITER.tp_traverse
+pub fn setiter_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + SI_SET))
+}
+
+// ---- subset tests and comparison -----------------------------------------
+
+/// True when every element of the set `a` is in the set `b`.
+fn set_subset_of(w: World, mut t: Thread, a: u64, b: u64) -> bool
+    needs { Sys } fails { PyErr } {
+    if set_len(w, a) > set_len(w, b) { return false }
+    let pos: u64 = 0
+    loop {
+        let (e, next) = set_next_entry(w, a, pos)
+        if e == 0 { return true }
+        pos = next
+        let key = newref(w, t, ldv(w, e + SE_KEY))
+        defer decref(w, mut t, key)
+        let hash = ldi(w, e + SE_HASH)
+        if !set_contains_entry(w, mut t, b, key, hash)? { return false }
+    }
+}
+
+fn set_equal(w: World, mut t: Thread, a: u64, b: u64) -> bool
+    needs { Sys } fails { PyErr } {
+    if set_len(w, a) != set_len(w, b) { return false }
+    let ha = ldi(w, a + SET_HASH)
+    let hb = ldi(w, b + SET_HASH)
+    if ha != -1 && hb != -1 && ha != hb { return false }
+    set_subset_of(w, mut t, a, b)?
+}
+
+// @slot T_SET.tp_richcompare
+// @slot T_FROZENSET.tp_richcompare
+pub fn set_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_anyset(w, b) { return NOTIMPL }
+    let x = a.bits
+    let y = b.bits
+    let r = match op {
+        CMP_EQ => set_equal(w, mut t, x, y)?,
+        CMP_NE => !set_equal(w, mut t, x, y)?,
+        CMP_LE => set_subset_of(w, mut t, x, y)?,
+        CMP_GE => set_subset_of(w, mut t, y, x)?,
+        CMP_LT => set_len(w, x) < set_len(w, y)
+            && set_subset_of(w, mut t, x, y)?,
+        _ => set_len(w, x) > set_len(w, y)
+            && set_subset_of(w, mut t, y, x)?,
+    }
+    bool_val(r)
+}
+
+// ---- intersection --------------------------------------------------------
+
+/// Adds to `result` the elements of the set `small` that `big` holds.
+fn set_intersect_sets(w: World, mut t: Thread, result: u64, big: u64,
+    small: u64) needs { Sys } fails { PyErr } {
+    let pos: u64 = 0
+    loop {
+        let (e, next) = set_next_entry(w, small, pos)
+        if e == 0 { return }
+        pos = next
+        let key = newref(w, t, ldv(w, e + SE_KEY))
+        defer decref(w, mut t, key)
+        let hash = ldi(w, e + SE_HASH)
+        if set_contains_entry(w, mut t, big, key, hash)? {
+            set_add_entry(w, mut t, result, key, hash)?
+        }
+    }
+}
+
+/// Adds to `result` the items of an iterable that the set `s` holds,
+/// stopping once `result` is as large as `s`.
+fn set_intersect_iter(w: World, mut t: Thread, result: u64, s: u64,
+    other: Val) needs { Sys } fails { PyErr } {
+    let it = obj_iter(w, mut t, other)?
+    defer decref(w, mut t, it)
+    loop {
+        let key = iter_next(w, mut t, it)?
+        if key.bits == 0 { return }
+        defer decref(w, mut t, key)
+        let hash = obj_hash(w, mut t, key)?
+        if set_contains_entry(w, mut t, s, key, hash)? {
+            set_add_entry(w, mut t, result, key, hash)?
+            if set_len(w, result) >= set_len(w, s) { return }
+        }
+    }
+}
+
+fn set_intersection(w: World, mut t: Thread, so: Val, other: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if so.bits == other.bits { return set_copy(w, mut t, so)? }
+    let result = set_make(w, mut t, set_basetype(w, so), NULL)?
+    errdefer decref(w, mut t, result)
+    if !is_anyset(w, other) {
+        set_intersect_iter(w, mut t, result.bits, so.bits, other)?
+        return result
+    }
+    // The smaller set is walked, so its table order is the result's.
+    if set_len(w, other.bits) > set_len(w, so.bits) {
+        set_intersect_sets(w, mut t, result.bits, other.bits, so.bits)?
+    } else {
+        set_intersect_sets(w, mut t, result.bits, so.bits, other.bits)?
+    }
+    result
+}
+
+fn set_intersection_multi(w: World, mut t: Thread, so: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    if args.n == 0 { return set_copy(w, mut t, so)? }
+    let result = newref(w, t, so)
+    for i in 0..args.n {
+        let next = try {
+            set_intersection(w, mut t, result, arg(w, args, i))?
+        } catch {
+            PyErr { .. } => NULL
+        }
+        decref(w, mut t, result)
+        if next.bits == 0 { fail PyErr {} }
+        result = next
+    }
+    result
+}
+
+/// Replaces the contents of `s` with those of the temporary set `tmp`
+/// and releases `tmp`.
+fn set_take_bodies(w: World, mut t: Thread, s: u64, tmp: Val) needs { Sys } {
+    set_swap_bodies(w, s, tmp.bits)
+    decref(w, mut t, tmp)
+}
+
+// ---- difference ----------------------------------------------------------
+
+/// Removes from `s` every key of the set `other`.
+fn set_discard_set(w: World, mut t: Thread, s: u64, other: u64)
+    needs { Sys } fails { PyErr } {
+    let pos: u64 = 0
+    loop {
+        let (e, next) = set_next_entry(w, other, pos)
+        if e == 0 { return }
+        pos = next
+        let key = newref(w, t, ldv(w, e + SE_KEY))
+        defer decref(w, mut t, key)
+        let _ = set_discard_entry(w, mut t, s, key, ldi(w, e + SE_HASH))?
+    }
+}
+
+/// Removes from `s` every item an iterable yields.
+fn set_discard_iter(w: World, mut t: Thread, s: u64, other: Val)
+    needs { Sys } fails { PyErr } {
+    let it = obj_iter(w, mut t, other)?
+    defer decref(w, mut t, it)
+    loop {
+        let key = iter_next(w, mut t, it)?
+        if key.bits == 0 { return }
+        defer decref(w, mut t, key)
+        let _ = set_discard(w, mut t, s, key)?
+    }
+}
+
+/// The set whose keys `set_difference_update` removes: `other`, or its
+/// intersection with `so` when `other` is more than 8 times larger.
+fn set_difference_source(w: World, mut t: Thread, so: Val, other: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if (set_len(w, other.bits) >> 3) > set_len(w, so.bits) {
+        return set_intersection(w, mut t, so, other)?
+    }
+    newref(w, t, other)
+}
+
+fn set_difference_update(w: World, mut t: Thread, so: Val, other: Val)
+    needs { Sys } fails { PyErr } {
+    let s = so.bits
+    if s == other.bits { return set_clear_internal(w, mut t, s) }
+    if is_anyset(w, other) {
+        let source = set_difference_source(w, mut t, so, other)?
+        defer decref(w, mut t, source)
+        set_discard_set(w, mut t, s, source.bits)?
+    } else {
+        set_discard_iter(w, mut t, s, other)?
+    }
+    // Rebuild once more than a quarter of the table is dummies.
+    let used = set_len(w, s)
+    if ld(w, s + SET_FILL) - used <= ld(w, s + SET_MASK) / 4 { return }
+    set_table_resize(w, mut t, s, set_roomy_size(used))
+}
+
+fn set_copy_and_difference(w: World, mut t: Thread, so: Val, other: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let result = set_copy(w, mut t, so)?
+    errdefer decref(w, mut t, result)
+    set_difference_update(w, mut t, result, other)?
+    result
+}
+
+/// True when the exact dict or set `other` holds `key`.
+fn set_other_has(w: World, mut t: Thread, other: Val, key: Val, hash: i64)
+    -> bool needs { Sys } fails { PyErr } {
+    if is_anyset(w, other) {
+        return set_contains_entry(w, mut t, other.bits, key, hash)?
+    }
+    dict_find(w, mut t, other.bits, key, hash)? != 0
+}
+
+fn set_difference(w: World, mut t: Thread, so: Val, other: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let other_size: u64 = 0
+    if is_anyset(w, other) {
+        other_size = set_len(w, other.bits)
+    } else if is_exact(w, other, T_DICT) {
+        other_size = dict_len(w, other.bits)
+    } else {
+        return set_copy_and_difference(w, mut t, so, other)?
+    }
+    // For a much larger `so`, copying it and removing is cheaper.
+    if (set_len(w, so.bits) >> 2) > other_size {
+        return set_copy_and_difference(w, mut t, so, other)?
+    }
+    let result = set_make(w, mut t, set_basetype(w, so), NULL)?
+    errdefer decref(w, mut t, result)
+    let pos: u64 = 0
+    loop {
+        let (e, next) = set_next_entry(w, so.bits, pos)
+        if e == 0 { return result }
+        pos = next
+        let key = newref(w, t, ldv(w, e + SE_KEY))
+        defer decref(w, mut t, key)
+        let hash = ldi(w, e + SE_HASH)
+        if !set_other_has(w, mut t, other, key, hash)? {
+            set_add_entry(w, mut t, result.bits, key, hash)?
+        }
+    }
+}
+
+fn set_difference_multi(w: World, mut t: Thread, so: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n == 0 { return set_copy(w, mut t, so)? }
+    let result = set_difference(w, mut t, so, arg(w, args, 0))?
+    errdefer decref(w, mut t, result)
+    for i in 1..args.n {
+        set_difference_update(w, mut t, result, arg(w, args, i))?
+    }
+    result
+}
+
+// ---- symmetric difference ------------------------------------------------
+
+/// Removes `key` from `s` when present and adds it otherwise.
+fn set_toggle(w: World, mut t: Thread, s: u64, key: Val, hash: i64)
+    needs { Sys } fails { PyErr } {
+    if !set_discard_entry(w, mut t, s, key, hash)? {
+        set_add_entry(w, mut t, s, key, hash)?
+    }
+}
+
+fn set_symdiff_dict(w: World, mut t: Thread, s: u64, d: u64)
+    needs { Sys } fails { PyErr } {
+    let pos: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, d, pos)
+        if e == 0 { return }
+        pos = next
+        let key = newref(w, t, ldv(w, e + E_KEY))
+        defer decref(w, mut t, key)
+        set_toggle(w, mut t, s, key, ldi(w, e + E_HASH))?
+    }
+}
+
+fn set_symdiff_set(w: World, mut t: Thread, s: u64, other: u64)
+    needs { Sys } fails { PyErr } {
+    let pos: u64 = 0
+    loop {
+        let (e, next) = set_next_entry(w, other, pos)
+        if e == 0 { return }
+        pos = next
+        let key = newref(w, t, ldv(w, e + SE_KEY))
+        defer decref(w, mut t, key)
+        set_toggle(w, mut t, s, key, ldi(w, e + SE_HASH))?
+    }
+}
+
+fn set_symdiff_update(w: World, mut t: Thread, so: Val, other: Val)
+    needs { Sys } fails { PyErr } {
+    let s = so.bits
+    if s == other.bits { return set_clear_internal(w, mut t, s) }
+    if is_exact(w, other, T_DICT) {
+        return set_symdiff_dict(w, mut t, s, other.bits)?
+    }
+    let otherset = if is_anyset(w, other) { newref(w, t, other) } else {
+        set_make(w, mut t, set_basetype(w, so), other)?
+    }
+    defer decref(w, mut t, otherset)
+    set_symdiff_set(w, mut t, s, otherset.bits)?
+}
+
+fn set_symdiff(w: World, mut t: Thread, so: Val, other: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let result = set_make(w, mut t, set_basetype(w, so), other)?
+    errdefer decref(w, mut t, result)
+    set_symdiff_update(w, mut t, result, so)?
+    result
+}
+
+// ---- operators -----------------------------------------------------------
+
+// @slot T_SET.nb_subtract
+// @slot T_FROZENSET.nb_subtract
+pub fn set_sub(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_anyset(w, a) || !is_anyset(w, b) { return NOTIMPL }
+    set_difference(w, mut t, a, b)?
+}
+
+// @slot T_SET.nb_and
+// @slot T_FROZENSET.nb_and
+pub fn set_and(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_anyset(w, a) || !is_anyset(w, b) { return NOTIMPL }
+    set_intersection(w, mut t, a, b)?
+}
+
+// @slot T_SET.nb_or
+// @slot T_FROZENSET.nb_or
+pub fn set_or(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_anyset(w, a) || !is_anyset(w, b) { return NOTIMPL }
+    let result = set_copy(w, mut t, a)?
+    errdefer decref(w, mut t, result)
+    if a.bits != b.bits { set_update(w, mut t, result.bits, b)? }
+    result
+}
+
+// @slot T_SET.nb_xor
+// @slot T_FROZENSET.nb_xor
+pub fn set_xor(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_anyset(w, a) || !is_anyset(w, b) { return NOTIMPL }
+    set_symdiff(w, mut t, a, b)?
+}
+
+// @slot T_SET.nb_inplace_subtract
+pub fn set_isub(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_anyset(w, b) { return NOTIMPL }
+    set_difference_update(w, mut t, a, b)?
+    newref(w, t, a)
+}
+
+// @slot T_SET.nb_inplace_and
+pub fn set_iand(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_anyset(w, b) { return NOTIMPL }
+    let tmp = set_intersection(w, mut t, a, b)?
+    set_take_bodies(w, mut t, a.bits, tmp)
+    newref(w, t, a)
+}
+
+// @slot T_SET.nb_inplace_or
+pub fn set_ior(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_anyset(w, b) { return NOTIMPL }
+    set_update(w, mut t, a.bits, b)?
+    newref(w, t, a)
+}
+
+// @slot T_SET.nb_inplace_xor
+pub fn set_ixor(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_anyset(w, b) { return NOTIMPL }
+    set_symdiff_update(w, mut t, a, b)?
+    newref(w, t, a)
+}
+
+// ---- methods of set and frozenset ----------------------------------------
+
+// @meth1 T_SET.__contains__
+// @meth1 T_FROZENSET.__contains__
+pub fn set_contains_m(w: World, mut t: Thread, slf: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(set_sq_contains(w, mut t, slf, key)?)
+}
+
+// @meth0 T_SET.copy
+pub fn set_copy_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    set_copy(w, mut t, slf)?
+}
+
+// @meth0 T_FROZENSET.copy
+pub fn frozenset_copy_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if is_exact(w, slf, T_FROZENSET) { return newref(w, t, slf) }
+    set_copy(w, mut t, slf)?
+}
+
+// @meth T_SET.union
+// @meth T_FROZENSET.union
+pub fn set_union_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "${set_owner(w, slf)}.union")?
+    let result = set_copy(w, mut t, slf)?
+    errdefer decref(w, mut t, result)
+    for i in 0..args.n {
+        let other = arg(w, args, i)
+        if other.bits != slf.bits { set_update(w, mut t, result.bits, other)? }
+    }
+    result
+}
+
+// @meth T_SET.intersection
+// @meth T_FROZENSET.intersection
+pub fn set_intersection_m(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "${set_owner(w, slf)}.intersection")?
+    set_intersection_multi(w, mut t, slf, args)?
+}
+
+// @meth T_SET.difference
+// @meth T_FROZENSET.difference
+pub fn set_difference_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "${set_owner(w, slf)}.difference")?
+    set_difference_multi(w, mut t, slf, args)?
+}
+
+// @meth1 T_SET.symmetric_difference
+// @meth1 T_FROZENSET.symmetric_difference
+pub fn set_symmetric_difference_m(w: World, mut t: Thread, slf: Val,
+    other: Val) -> Val needs { Sys } fails { PyErr } {
+    set_symdiff(w, mut t, slf, other)?
+}
+
+// @meth1 T_SET.isdisjoint
+// @meth1 T_FROZENSET.isdisjoint
+pub fn set_isdisjoint_m(w: World, mut t: Thread, slf: Val, other: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if slf.bits == other.bits { return bool_val(set_len(w, slf.bits) == 0) }
+    if is_exact(w, other, T_SET) || is_exact(w, other, T_FROZENSET) {
+        return bool_val(set_disjoint_sets(w, mut t, slf.bits, other.bits)?)
+    }
+    let it = obj_iter(w, mut t, other)?
+    defer decref(w, mut t, it)
+    loop {
+        let key = iter_next(w, mut t, it)?
+        if key.bits == 0 { return TRUE }
+        defer decref(w, mut t, key)
+        if set_contains(w, mut t, slf.bits, key)? { return FALSE }
+    }
+}
+
+/// True when two sets share no element. The smaller one is walked.
+fn set_disjoint_sets(w: World, mut t: Thread, a: u64, b: u64) -> bool
+    needs { Sys } fails { PyErr } {
+    let big = a
+    let small = b
+    if set_len(w, b) > set_len(w, a) {
+        big = b
+        small = a
+    }
+    let pos: u64 = 0
+    loop {
+        let (e, next) = set_next_entry(w, small, pos)
+        if e == 0 { return true }
+        pos = next
+        let key = newref(w, t, ldv(w, e + SE_KEY))
+        defer decref(w, mut t, key)
+        let hash = ldi(w, e + SE_HASH)
+        if set_contains_entry(w, mut t, big, key, hash)? { return false }
+    }
+}
+
+// @meth1 T_SET.issubset
+// @meth1 T_FROZENSET.issubset
+pub fn set_issubset_m(w: World, mut t: Thread, slf: Val, other: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if is_anyset(w, other) {
+        return bool_val(set_subset_of(w, mut t, slf.bits, other.bits)?)
+    }
+    let common = set_intersection(w, mut t, slf, other)?
+    defer decref(w, mut t, common)
+    bool_val(set_len(w, common.bits) == set_len(w, slf.bits))
+}
+
+// @meth1 T_SET.issuperset
+// @meth1 T_FROZENSET.issuperset
+pub fn set_issuperset_m(w: World, mut t: Thread, slf: Val, other: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if is_anyset(w, other) {
+        return bool_val(set_subset_of(w, mut t, other.bits, slf.bits)?)
+    }
+    let it = obj_iter(w, mut t, other)?
+    defer decref(w, mut t, it)
+    loop {
+        let key = iter_next(w, mut t, it)?
+        if key.bits == 0 { return TRUE }
+        defer decref(w, mut t, key)
+        if !set_contains(w, mut t, slf.bits, key)? { return FALSE }
+    }
+}
+
+// @meth0 T_SET.__sizeof__
+// @meth0 T_FROZENSET.__sizeof__
+pub fn set_sizeof(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let words = block_capacity(w, slf.bits)
+    if ld(w, slf.bits + SET_TABLE) != slf.bits + SET_SMALL {
+        words += (ld(w, slf.bits + SET_MASK) + 1) * SE_WORDS
+    }
+    imm((words * 8).to_i64())
+}
+
+// @meth1 T_SET.__class_getitem__ class
+// @meth1 T_FROZENSET.__class_getitem__ class
+pub fn set_class_getitem(w: World, mut t: Thread, cls: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    type_subscript(w, mut t, cls, key)?
+}
+
+// ---- methods of set alone ------------------------------------------------
+
+// @meth1 T_SET.add
+pub fn set_add_m(w: World, mut t: Thread, slf: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    set_add(w, mut t, slf.bits, key)?
+    NONE
+}
+
+// @meth1 T_SET.remove
+pub fn set_remove_m(w: World, mut t: Thread, slf: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !set_discard_any(w, mut t, slf.bits, key)? {
+        fail key_error(w, mut t, key)
+    }
+    NONE
+}
+
+// @meth1 T_SET.discard
+pub fn set_discard_m(w: World, mut t: Thread, slf: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = set_discard_any(w, mut t, slf.bits, key)?
+    NONE
+}
+
+// @meth0 T_SET.pop
+pub fn set_pop_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let key = set_pop_entry(w, slf.bits)
+    if key.bits == 0 {
+        fail raise_msg(w, mut t, T_KEY_ERROR, "pop from an empty set")
+    }
+    key
+}
+
+// @meth0 T_SET.clear
+pub fn set_clear_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    set_clear_internal(w, mut t, slf.bits)
+    NONE
+}
+
+// @meth T_SET.update
+pub fn set_update_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "set.update")?
+    for i in 0..args.n { set_update(w, mut t, slf.bits, arg(w, args, i))? }
+    NONE
+}
+
+// @meth T_SET.intersection_update
+pub fn set_intersection_update_m(w: World, mut t: Thread, slf: Val,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "set.intersection_update")?
+    let tmp = set_intersection_multi(w, mut t, slf, args)?
+    set_take_bodies(w, mut t, slf.bits, tmp)
+    NONE
+}
+
+// @meth T_SET.difference_update
+pub fn set_difference_update_m(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "set.difference_update")?
+    for i in 0..args.n {
+        set_difference_update(w, mut t, slf, arg(w, args, i))?
+    }
+    NONE
+}
+
+// @meth1 T_SET.symmetric_difference_update
+pub fn set_symmetric_difference_update_m(w: World, mut t: Thread, slf: Val,
+    other: Val) -> Val needs { Sys } fails { PyErr } {
+    set_symdiff_update(w, mut t, slf, other)?
+    NONE
+}

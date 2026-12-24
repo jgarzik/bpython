@@ -219,6 +219,11 @@ class Natives:
 
     def collect(self, names):
         for annots, fn, path in scan_annotations():
+            if path.name.endswith("_tests.blood"):
+                # A normal build leaves test files out, so a native in
+                # one would be dispatched to but never defined.
+                die(f"{path}: {fn} is a native in a test file; "
+                    "put it in src/pyo/testsupport.blood")
             if annots == [("setup", "")]:
                 self.setups.append(fn)
                 continue
