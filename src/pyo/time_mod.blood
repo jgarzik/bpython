@@ -1,0 +1,1368 @@
+/// The `time` module, matching CPython 3.12 (`Modules/timemodule.c`),
+/// backed by pure safe Blood's `std.time` and `std.sys.Clock`.
+namespace bpython
+
+const TM_NS_PER_SEC: i64 = 1_000_000_000
+const TM_NS_PER_SEC_F: f64 = 1_000_000_000.0
+const TM_SECS_PER_DAY: i64 = 86_400
+const TM_I32_MIN: i64 = -2_147_483_648
+const TM_I32_MAX: i64 = 2_147_483_647
+const TM_YEAR_MIN: i64 = -2_147_481_748     // INT32_MIN + 1900
+const TM_YEAR_MAX: i64 = 2_147_485_547      // INT32_MAX + 1900
+const TM_TS_MIN_SEC: i64 = -9_223_372_036   // fits in i64 nanoseconds
+const TM_TS_MAX_SEC: i64 = 9_223_372_036
+const TM_EOVERFLOW: i64 = 75
+
+/// Broken-down calendar time matching Python's `struct_time` conventions
+/// (`year` full, `mon` 1..12, `mday` 1..31, `wday` Mon=0..Sun=6,
+/// `yday` 1..366).
+struct TimeTm {
+    year: i64,
+    mon: i64,
+    mday: i64,
+    hour: i64,
+    min: i64,
+    sec: i64,
+    wday: i64,
+    yday: i64,
+    isdst: i64,
+    has_zone: bool,
+    zone: str,
+    has_gmtoff: bool,
+    gmtoff: i64,
+}
+
+/// Local timezone summary derived from `std.sys.Clock.zone_offset`.
+struct TimeTzInfo {
+    timezone: i64,      // seconds west of UTC (standard)
+    altzone: i64,       // seconds west of UTC (DST)
+    daylight: i64,      // 1 if DST observed, else 0
+    std_name: str,
+    dst_name: str,
+}
+
+// ---- struct_time type --------------------------------------------------
+
+fn time_make_struct_type(w: World, mut t: Thread) -> Val needs { Sys } {
+    let fields: Vec<str> = [
+        "tm_year", "tm_mon", "tm_mday", "tm_hour", "tm_min", "tm_sec",
+        "tm_wday", "tm_yday", "tm_isdst", "tm_zone", "tm_gmtoff",
+    ]
+    structseq_new_type(w, mut t, "time.struct_time", fields, 9)
+}
+
+/// Returns an owned reference to `time.struct_time`.
+fn time_struct_type(w: World, mut t: Thread) -> Val needs { Sys } {
+    let m = dict_get_str(w, t, ld(w, G_SYS_MODULES), nm(w, S_TIME))
+    if m.bits != 0 {
+        defer decref(w, mut t, m)
+        if is_exact(w, m, T_MODULE) {
+            let d = module_dict(w, mut t, m.bits)
+            let tp = dict_get_str(w, t, d, nm(w, S_STRUCT_TIME))
+            if tp.bits != 0 && has_flag(w, tp, TPF_TYPE)
+                && (type_flags(w, tp.bits) & TPF_TUPLE) != 0 {
+                return tp
+            }
+            decref(w, mut t, tp)
+        }
+    }
+    time_make_struct_type(w, mut t)
+}
+
+fn time_tm_to_struct(w: World, mut t: Thread, tm: TimeTm) -> Val
+    needs { Sys } {
+    let tp = time_struct_type(w, mut t)
+    let a = structseq_alloc(w, mut t, tp.bits)
+    decref(w, mut t, tp)
+    tuple_put(w, a, 0, int_from_i64(w, mut t, tm.year))
+    tuple_put(w, a, 1, int_from_i64(w, mut t, tm.mon))
+    tuple_put(w, a, 2, int_from_i64(w, mut t, tm.mday))
+    tuple_put(w, a, 3, int_from_i64(w, mut t, tm.hour))
+    tuple_put(w, a, 4, int_from_i64(w, mut t, tm.min))
+    tuple_put(w, a, 5, int_from_i64(w, mut t, tm.sec))
+    tuple_put(w, a, 6, int_from_i64(w, mut t, tm.wday))
+    tuple_put(w, a, 7, int_from_i64(w, mut t, tm.yday))
+    tuple_put(w, a, 8, int_from_i64(w, mut t, tm.isdst))
+    let z = if tm.has_zone { str_new(w, mut t, tm.zone) } else { NONE }
+    tuple_put(w, a, 9, z)
+    let g = if tm.has_gmtoff {
+        int_from_i64(w, mut t, tm.gmtoff)
+    } else {
+        NONE
+    }
+    tuple_put(w, a, 10, g)
+    ptr(a)
+}
+
+// ---- timezone helpers --------------------------------------------------
+
+fn time_is_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+fn time_fmt_utc_off(west: i64) -> str {
+    if west == 0 { return "UTC" }
+    let east = -west
+    let sign = if east >= 0 { "+" } else { "-" }
+    let mag = if east >= 0 { east } else { -east }
+    let hh = mag / 3600
+    let mm = (mag % 3600) / 60
+    let hs = if hh < 10 { "0$hh" } else { "$hh" }
+    if mm == 0 { return "UTC$sign$hs" }
+    let ms = if mm < 10 { "0$mm" } else { "$mm" }
+    "UTC$sign$hs:$ms"
+}
+
+fn time_parse_tz_env(west_std: i64, west_dst: i64, dl: i64) -> (str, str)
+    needs { Sys } {
+    let raw = std.sys.Env.var("TZ") ?? ""
+    let b: [u8] = raw
+    let n = b.len()
+    if n > 0 && time_is_alpha(b[0]) {
+        let i: u64 = 0
+        while i < n && time_is_alpha(b[i]) { i += 1 }
+        let s0: view str = raw[0..i]
+        let std_name = "$s0"
+        let j = i
+        while j < n && !time_is_alpha(b[j]) { j += 1 }
+        let k = j
+        while k < n && time_is_alpha(b[k]) { k += 1 }
+        if k > j {
+            let s1: view str = raw[j..k]
+            return (std_name, "$s1")
+        }
+        let std_copy = std_name.clone()
+        return (std_name, std_copy)
+    }
+    let s0 = time_fmt_utc_off(west_std)
+    let s1 = if dl != 0 { time_fmt_utc_off(west_dst) } else { s0.clone() }
+    (s0, s1)
+}
+
+fn time_tz_info() -> TimeTzInfo needs { Sys } {
+    let now_secs = std.i64.div_floor(std.sys.Clock.wall().ns, TM_NS_PER_SEC)
+    let now_days = std.i64.div_floor(now_secs, TM_SECS_PER_DAY)
+    let yr = std.time.civil_from_days(now_days).year
+    let jan_d = std.time.days_from_civil(std.time.Date {
+        year: yr, month: std.time.Month(1), day: std.time.Day(1),
+    })
+    let jul_d = std.time.days_from_civil(std.time.Date {
+        year: yr, month: std.time.Month(7), day: std.time.Day(1),
+    })
+    let day_ns = TM_SECS_PER_DAY * TM_NS_PER_SEC
+    let jan_ts = std.time.Timestamp { ns: jan_d * day_ns }
+    let jul_ts = std.time.Timestamp { ns: jul_d * day_ns }
+    let jan_east = std.sys.Clock.zone_offset(jan_ts) ?? 0
+    let jul_east = std.sys.Clock.zone_offset(jul_ts) ?? 0
+    let jan_west = -jan_east
+    let jul_west = -jul_east
+    let tz: i64 = if jan_west < jul_west { jul_west } else { jan_west }
+    let alt: i64 = if jan_west < jul_west { jan_west } else { jul_west }
+    let dl: i64 = if jan_west != jul_west { 1 } else { 0 }
+    let (std_name, dst_name) = time_parse_tz_env(tz, alt, dl)
+    TimeTzInfo { timezone: tz, altzone: alt, daylight: dl, std_name, dst_name }
+}
+
+fn time_store_tz(w: World, mut t: Thread, d: u64, info: TimeTzInfo)
+    needs { Sys } {
+    let tz_v = int_from_i64(w, mut t, info.timezone)
+    dict_put_text(w, mut t, d, "timezone", tz_v)
+    let alt_v = int_from_i64(w, mut t, info.altzone)
+    dict_put_text(w, mut t, d, "altzone", alt_v)
+    let dl_v = int_from_i64(w, mut t, info.daylight)
+    dict_put_text(w, mut t, d, "daylight", dl_v)
+    let s0 = str_new(w, mut t, info.std_name)
+    let s1 = str_new(w, mut t, info.dst_name)
+    let tup = tuple_alloc(w, mut t, 2)
+    tuple_put(w, tup, 0, s0)
+    tuple_put(w, tup, 1, s1)
+    dict_put_text(w, mut t, d, "tzname", ptr(tup))
+}
+
+// @func0 time.tzset
+pub fn time_tzset(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let m = dict_get_str(w, t, ld(w, G_SYS_MODULES), nm(w, S_TIME))
+    if m.bits != 0 {
+        defer decref(w, mut t, m)
+        if is_exact(w, m, T_MODULE) {
+            let d = module_dict(w, mut t, m.bits)
+            let info = time_tz_info()
+            time_store_tz(w, mut t, d, info)
+        }
+    }
+    NONE
+}
+
+// ---- civil calendar conversions ----------------------------------------
+
+fn time_raise_eoverflow(w: World, mut t: Thread) -> PyErr needs { Sys } {
+    let msg = str_new(w, mut t, "Value too large for defined data type")
+    let exc = try { call2(w, mut t, ptr(T_OS_ERROR), imm(TM_EOVERFLOW), msg)? }
+        catch {
+            PyErr { .. } => {
+                decref(w, mut t, msg)
+                return PyErr {}
+            }
+        }
+    decref(w, mut t, msg)
+    raise_obj(w, mut t, exc)
+}
+
+fn time_weekday_py(wd: std.time.Weekday) -> i64 {
+    match wd {
+        .Mon => 0, .Tue => 1, .Wed => 2, .Thu => 3,
+        .Fri => 4, .Sat => 5, .Sun => 6,
+    }
+}
+
+/// Converts epoch-relative seconds (already offset to the target zone)
+/// into a `TimeTm`. Raises `OSError(EOVERFLOW)` if year overflows C `tm`.
+fn time_secs_to_tm(w: World, mut t: Thread, secs: i64, isdst: i64, zone: str,
+    gmtoff: i64) -> TimeTm needs { Sys } fails { PyErr } {
+    let days = std.i64.div_floor(secs, TM_SECS_PER_DAY)
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY {
+        fail time_raise_eoverflow(w, mut t)
+    }
+    let rem = secs - days * TM_SECS_PER_DAY
+    let d = std.time.civil_from_days(days)
+    let year = d.year.to_i64()
+    if year < TM_YEAR_MIN || year > TM_YEAR_MAX {
+        fail time_raise_eoverflow(w, mut t)
+    }
+    let jan1 = std.time.days_from_civil(std.time.Date {
+        year: d.year, month: std.time.Month(1), day: std.time.Day(1),
+    })
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let sec = rem % 60
+    TimeTm {
+        year,
+        mon: d.month.to_i64(),
+        mday: d.day.to_i64(),
+        hour,
+        min,
+        sec,
+        wday: time_weekday_py(std.time.weekday(d)),
+        yday: days - jan1 + 1,
+        isdst,
+        has_zone: true,
+        zone: zone.clone(),
+        has_gmtoff: true,
+        gmtoff,
+    }
+}
+
+fn time_now_secs() -> i64 needs { Sys } {
+    std.i64.div_floor(std.sys.Clock.wall().ns, TM_NS_PER_SEC)
+}
+
+fn time_gmtime_tm(w: World, mut t: Thread, secs: i64) -> TimeTm
+    needs { Sys } fails { PyErr } {
+    time_secs_to_tm(w, mut t, secs, 0, "GMT", 0)?
+}
+
+fn time_localtime_tm(w: World, mut t: Thread, secs: i64) -> TimeTm
+    needs { Sys } fails { PyErr } {
+    let tz = time_tz_info()
+    let gmtoff: i64 = if secs > TM_TS_MIN_SEC && secs < TM_TS_MAX_SEC {
+        let ts = std.time.Timestamp { ns: secs * TM_NS_PER_SEC }
+        try { std.sys.Clock.zone_offset(ts)? } catch {
+            std.sys.IoError { .. } => { fail time_raise_eoverflow(w, mut t) }
+        }
+    } else {
+        -tz.timezone
+    }
+    let local_secs = try { secs.checked_add(gmtoff)? } catch {
+        std.Overflow { .. } => { fail time_raise_eoverflow(w, mut t) }
+    }
+    let isdst: i64 = if tz.daylight != 0 && gmtoff != -tz.timezone {
+        1
+    } else {
+        0
+    }
+    let zname = if isdst == 1 { tz.dst_name } else { tz.std_name }
+    time_secs_to_tm(w, mut t, local_secs, isdst, zname, gmtoff)?
+}
+
+/// Parses an optional `[secs]` argument for `gmtime`, `localtime`, `ctime`,
+/// matching CPython's `parse_time_t_args` (`_PyTime_ROUND_FLOOR`).
+fn time_parse_opt_secs(w: World, mut t: Thread, args: Args, fname: str) -> i64
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, fname, 0, 1)?
+    if args.n == 0 { return time_now_secs() }
+    let v = arg(w, args, 0)
+    if v.bits == NONE.bits { return time_now_secs() }
+    if is_float(w, v) {
+        let x = float_val(w, v)
+        if x.is_nan() {
+            fail value_error(w, mut t, "Invalid value NaN (not a number)")
+        }
+        let xf = x.floor()
+        if x.is_infinite() || xf >= 9223372036854775808.0
+            || xf < -9223372036854775808.0 {
+            fail overflow_error(w, mut t,
+                "timestamp out of range for platform time_t")
+        }
+        return xf.to_i64()
+    }
+    let n = number_index(w, mut t, v)?
+    defer decref(w, mut t, n)
+    let (secs, fits) = int_as_i64(w, n)
+    if !fits {
+        fail overflow_error(w, mut t,
+            "timestamp out of range for platform time_t")
+    }
+    secs
+}
+
+// ---- time-tuple parsing and validation ---------------------------------
+
+fn time_parse_i32_item(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let n = number_index(w, mut t, v)?
+    defer decref(w, mut t, n)
+    let (x, fits) = int_as_i64(w, n)
+    if !fits {
+        let sign = int_sign(w, n)
+        if sign < 0 {
+            fail overflow_error(w, mut t,
+                "signed integer is less than minimum")
+        }
+        fail overflow_error(w, mut t,
+            "signed integer is greater than maximum")
+    }
+    if x < TM_I32_MIN {
+        fail overflow_error(w, mut t, "signed integer is less than minimum")
+    }
+    if x > TM_I32_MAX {
+        fail overflow_error(w, mut t, "signed integer is greater than maximum")
+    }
+    x
+}
+
+/// Converts a 9-tuple or `time.struct_time` to `TimeTm`, matching
+/// CPython's `gettmarg`.
+fn time_gettmarg(w: World, mut t: Thread, tup: Val, fname: str) -> TimeTm
+    needs { Sys } fails { PyErr } {
+    if !has_flag(w, tup, TPF_TUPLE) {
+        fail type_error(w, mut t, "Tuple or struct_time argument required")
+    }
+    if tuple_len(w, tup.bits) != 9 {
+        fail type_error(w, mut t, "$fname(): illegal time tuple argument")
+    }
+    let year = time_parse_i32_item(w, mut t, tuple_get(w, tup.bits, 0))?
+    let mon = time_parse_i32_item(w, mut t, tuple_get(w, tup.bits, 1))?
+    let mday = time_parse_i32_item(w, mut t, tuple_get(w, tup.bits, 2))?
+    let hour = time_parse_i32_item(w, mut t, tuple_get(w, tup.bits, 3))?
+    let min = time_parse_i32_item(w, mut t, tuple_get(w, tup.bits, 4))?
+    let sec = time_parse_i32_item(w, mut t, tuple_get(w, tup.bits, 5))?
+    let wday = time_parse_i32_item(w, mut t, tuple_get(w, tup.bits, 6))?
+    let yday = time_parse_i32_item(w, mut t, tuple_get(w, tup.bits, 7))?
+    let isdst = time_parse_i32_item(w, mut t, tuple_get(w, tup.bits, 8))?
+    if year < TM_YEAR_MIN {
+        fail overflow_error(w, mut t, "year out of range")
+    }
+    let has_zone = false
+    let zone = ""
+    let has_gmtoff = false
+    let gmtoff: i64 = 0
+    let st_tp = time_struct_type(w, mut t)
+    let is_st = type_of(w, tup) == st_tp.bits
+    decref(w, mut t, st_tp)
+    if is_st {
+        let zv = tuple_get(w, tup.bits, 9)
+        if zv.bits != 0 && zv.bits != NONE.bits {
+            if !has_flag(w, zv, TPF_STR) {
+                fail type_error(w, mut t, "tm_zone must be str")
+            }
+            has_zone = true
+            zone = str_text(w, zv.bits)
+        }
+        let gv = tuple_get(w, tup.bits, 10)
+        if gv.bits != 0 && gv.bits != NONE.bits {
+            let gn = number_index(w, mut t, gv)?
+            defer decref(w, mut t, gn)
+            let (gx, gfits) = int_as_i64(w, gn)
+            if !gfits {
+                fail overflow_error(w, mut t,
+                    "Python int too large to convert to C long")
+            }
+            has_gmtoff = true
+            gmtoff = gx
+        }
+    }
+    TimeTm {
+        year, mon, mday, hour, min, sec, wday, yday, isdst,
+        has_zone, zone, has_gmtoff, gmtoff,
+    }
+}
+
+/// Validates and normalizes `tm` fields before `asctime` and `strftime`,
+/// matching CPython's `checktm`.
+fn time_checktm(w: World, mut t: Thread, mut tm: TimeTm)
+    needs { Sys } fails { PyErr } {
+    if tm.mon == 0 {
+        tm.mon = 1
+    } else if tm.mon < 1 || tm.mon > 12 {
+        fail value_error(w, mut t, "month out of range")
+    }
+    if tm.mday == 0 {
+        tm.mday = 1
+    } else if tm.mday < 1 || tm.mday > 31 {
+        fail value_error(w, mut t, "day of month out of range")
+    }
+    if tm.hour < 0 || tm.hour > 23 {
+        fail value_error(w, mut t, "hour out of range")
+    }
+    if tm.min < 0 || tm.min > 59 {
+        fail value_error(w, mut t, "minute out of range")
+    }
+    if tm.sec < 0 || tm.sec > 61 {
+        fail value_error(w, mut t, "seconds out of range")
+    }
+    // CPython maps py_wday -> c_wday = (py_wday + 1) % 7 (C remainder),
+    // then checks c_wday < 0, which rejects py_wday < -1.
+    if tm.wday < -1 {
+        fail value_error(w, mut t, "day of week out of range")
+    }
+    let c_wday = (tm.wday + 1) % 7
+    tm.wday = (c_wday + 6) % 7
+    if tm.yday == 0 {
+        tm.yday = 1
+    } else if tm.yday < 1 || tm.yday > 366 {
+        fail value_error(w, mut t, "day of year out of range")
+    }
+}
+
+// ---- clocks ------------------------------------------------------------
+
+// @func0 time.time
+pub fn time_time(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let ns = std.sys.Clock.wall().ns
+    float_new(w, mut t, ns.to_f64() / TM_NS_PER_SEC_F)
+}
+
+// @func0 time.time_ns
+pub fn time_time_ns(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, std.sys.Clock.wall().ns)
+}
+
+// @func0 time.monotonic
+pub fn time_monotonic(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let ns = std.sys.Clock.now()
+    float_new(w, mut t, ns.to_f64() / TM_NS_PER_SEC_F)
+}
+
+// @func0 time.monotonic_ns
+pub fn time_monotonic_ns(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_u64(w, mut t, std.sys.Clock.now())
+}
+
+// @func0 time.perf_counter
+pub fn time_perf_counter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let ns = std.sys.Clock.now()
+    float_new(w, mut t, ns.to_f64() / TM_NS_PER_SEC_F)
+}
+
+// @func0 time.perf_counter_ns
+pub fn time_perf_counter_ns(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_u64(w, mut t, std.sys.Clock.now())
+}
+
+// @func0 time.process_time
+pub fn time_process_time(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let ns = std.sys.Clock.now()
+    float_new(w, mut t, ns.to_f64() / TM_NS_PER_SEC_F)
+}
+
+// @func0 time.process_time_ns
+pub fn time_process_time_ns(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_u64(w, mut t, std.sys.Clock.now())
+}
+
+// @func0 time.thread_time
+pub fn time_thread_time(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let ns = std.sys.Clock.now()
+    float_new(w, mut t, ns.to_f64() / TM_NS_PER_SEC_F)
+}
+
+// @func0 time.thread_time_ns
+pub fn time_thread_time_ns(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_u64(w, mut t, std.sys.Clock.now())
+}
+
+fn time_clock_ns_obj(w: World, mut t: Thread, impl_name: str, mono: bool,
+    adj: bool, res: f64) -> Val needs { Sys } {
+    let ns = namespace_new(w, mut t)
+    let d = namespace_dict(w, ns.bits)
+    let imp = str_new(w, mut t, impl_name)
+    dict_put_text(w, mut t, d, "implementation", imp)
+    dict_put_text(w, mut t, d, "monotonic", bool_val(mono))
+    dict_put_text(w, mut t, d, "adjustable", bool_val(adj))
+    let res_v = float_new(w, mut t, res)
+    dict_put_text(w, mut t, d, "resolution", res_v)
+    ns
+}
+
+// @func time.get_clock_info
+pub fn time_get_clock_info(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "get_clock_info")?
+    if args.n != 1 {
+        fail type_error2(w, mut t,
+            "get_clock_info() takes exactly 1 argument ",
+            "(${args.n} given)")
+    }
+    let v = arg(w, args, 0)
+    if !has_flag(w, v, TPF_STR) {
+        fail bad_arg(w, mut t, "get_clock_info", "argument 1", "str", v)
+    }
+    let slen = str_len(w, v.bits)
+    for i in 0..slen {
+        if str_char(w, v.bits, i) == 0 {
+            fail value_error(w, mut t, "embedded null character")
+        }
+    }
+    let name = str_text(w, v.bits)
+    if name == "time" {
+        return time_clock_ns_obj(w, mut t, "clock_gettime(CLOCK_REALTIME)",
+            false, true, 1e-9)
+    }
+    if name == "monotonic" {
+        return time_clock_ns_obj(w, mut t, "clock_gettime(CLOCK_MONOTONIC)",
+            true, false, 1e-9)
+    }
+    if name == "perf_counter" {
+        return time_clock_ns_obj(w, mut t, "clock_gettime(CLOCK_MONOTONIC)",
+            true, false, 1e-9)
+    }
+    if name == "process_time" {
+        return time_clock_ns_obj(w, mut t,
+            "clock_gettime(CLOCK_PROCESS_CPUTIME_ID)", true, false, 1e-9)
+    }
+    if name == "thread_time" {
+        return time_clock_ns_obj(w, mut t,
+            "clock_gettime(CLOCK_THREAD_CPUTIME_ID)", true, false, 1e-9)
+    }
+    fail value_error(w, mut t, "unknown clock")
+}
+
+// ---- sleep -------------------------------------------------------------
+
+// @func1 time.sleep
+pub fn time_sleep(w: World, mut t: Thread, slf: Val, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if is_float(w, v) {
+        let x = float_val(w, v)
+        if x.is_nan() {
+            fail value_error(w, mut t, "Invalid value NaN (not a number)")
+        }
+        let d_ns = x * TM_NS_PER_SEC_F
+        if x.is_infinite() || d_ns >= 9223372036854775808.0
+            || d_ns < -9223372036854775808.0 {
+            fail overflow_error(w, mut t,
+                "timestamp out of range for platform time_t")
+        }
+        if x < 0.0 {
+            fail value_error(w, mut t, "sleep length must be non-negative")
+        }
+        if x > 0.0 {
+            let rounded = d_ns.ceil()
+            let ns: i64 = if rounded >= 9223372036854775808.0 {
+                std.i64.MAX
+            } else {
+                rounded.to_i64()
+            }
+            if ns > 0 { std.time.sleep(std.time.Duration { ns }) }
+        }
+        return NONE
+    }
+    let n = number_index(w, mut t, v)?
+    defer decref(w, mut t, n)
+    let (secs, fits) = int_as_i64(w, n)
+    if !fits || secs > TM_TS_MAX_SEC || secs < TM_TS_MIN_SEC {
+        fail overflow_error(w, mut t,
+            "timestamp too large to convert to C _PyTime_t")
+    }
+    if secs < 0 {
+        fail value_error(w, mut t, "sleep length must be non-negative")
+    }
+    if secs > 0 { std.time.sleep(std.time.seconds(secs)) }
+    NONE
+}
+
+// ---- gmtime, localtime, asctime, ctime, mktime -------------------------
+
+// @func time.gmtime
+pub fn time_gmtime(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let secs = time_parse_opt_secs(w, mut t, args, "gmtime")?
+    let tm = time_gmtime_tm(w, mut t, secs)?
+    time_tm_to_struct(w, mut t, tm)
+}
+
+// @func time.localtime
+pub fn time_localtime(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let secs = time_parse_opt_secs(w, mut t, args, "localtime")?
+    let tm = time_localtime_tm(w, mut t, secs)?
+    time_tm_to_struct(w, mut t, tm)
+}
+
+const TM_WDAY_SHORT: [str; 7] = [
+    "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun",
+]
+const TM_WDAY_LONG: [str; 7] = [
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+    "Saturday", "Sunday",
+]
+const TM_MON_SHORT: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+const TM_MON_LONG: [str; 12] = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+fn time_pad2(n: i64) -> str {
+    if n >= 0 && n < 10 { "0$n" } else { "$n" }
+}
+
+fn time_pad2_sp(n: i64) -> str {
+    if n >= 0 && n < 10 { " $n" } else { "$n" }
+}
+
+fn time_pad3(n: i64) -> str {
+    if n >= 0 && n < 10 {
+        "00$n"
+    } else if n >= 0 && n < 100 {
+        "0$n"
+    } else {
+        "$n"
+    }
+}
+
+fn time_format_asctime(w: World, mut t: Thread, tm: TimeTm) -> Val
+    needs { Sys } {
+    let wd = TM_WDAY_SHORT[tm.wday.to_u64()]
+    let mo = TM_MON_SHORT[(tm.mon - 1).to_u64()]
+    let dd = time_pad2_sp(tm.mday)
+    let hh = time_pad2(tm.hour)
+    let mm = time_pad2(tm.min)
+    let ss = time_pad2(tm.sec)
+    str_new(w, mut t, "$wd $mo $dd $hh:$mm:$ss ${tm.year}")
+}
+
+// @func time.asctime
+pub fn time_asctime(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "asctime", 0, 1)?
+    let tm = if args.n == 0 {
+        time_localtime_tm(w, mut t, time_now_secs())?
+    } else {
+        let parsed = time_gettmarg(w, mut t, arg(w, args, 0), "asctime")?
+        time_checktm(w, mut t, mut parsed)?
+        parsed
+    }
+    time_format_asctime(w, mut t, tm)
+}
+
+// @func time.ctime
+pub fn time_ctime(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let secs = time_parse_opt_secs(w, mut t, args, "ctime")?
+    let tm = time_localtime_tm(w, mut t, secs)?
+    time_format_asctime(w, mut t, tm)
+}
+
+/// Converts a broken-down local `TimeTm` to UTC epoch seconds, matching
+/// C `mktime` normalization of out-of-range fields.
+fn time_mktime_secs(w: World, mut t: Thread, tm: TimeTm) -> i64
+    needs { Sys } fails { PyErr } {
+    let total_m = try {
+        let y12 = tm.year.checked_mul(12)?
+        let m0 = tm.mon.checked_sub(1)?
+        y12.checked_add(m0)?
+    } catch {
+        std.Overflow { .. } => {
+            fail overflow_error(w, mut t, "mktime argument out of range")
+        }
+    }
+    let norm_y = std.i64.div_floor(total_m, 12)
+    if norm_y < TM_I32_MIN || norm_y > TM_I32_MAX {
+        fail overflow_error(w, mut t, "mktime argument out of range")
+    }
+    let norm_m = total_m - norm_y * 12 + 1
+    let first_day = std.time.days_from_civil(std.time.Date {
+        year: norm_y.to_i32(),
+        month: std.time.Month(norm_m.to_u8()),
+        day: std.time.Day(1),
+    })
+    let local_secs = try {
+        let d_off = tm.mday.checked_sub(1)?
+        let days = first_day.checked_add(d_off)?
+        let dsec = days.checked_mul(TM_SECS_PER_DAY)?
+        let hsec = tm.hour.checked_mul(3600)?
+        let msec = tm.min.checked_mul(60)?
+        let s1 = dsec.checked_add(hsec)?
+        let s2 = s1.checked_add(msec)?
+        s2.checked_add(tm.sec)?
+    } catch {
+        std.Overflow { .. } => {
+            fail overflow_error(w, mut t, "mktime argument out of range")
+        }
+    }
+    let tz = time_tz_info()
+    let off: i64 = if tm.isdst == 0 {
+        -tz.timezone
+    } else if tm.isdst > 0 && tz.daylight != 0 {
+        -tz.altzone
+    } else if local_secs > TM_TS_MIN_SEC && local_secs < TM_TS_MAX_SEC {
+        let ts0 = std.time.Timestamp { ns: local_secs * TM_NS_PER_SEC }
+        let o0 = std.sys.Clock.zone_offset(ts0) ?? -tz.timezone
+        let u0 = local_secs - o0
+        if u0 > TM_TS_MIN_SEC && u0 < TM_TS_MAX_SEC {
+            let ts1 = std.time.Timestamp { ns: u0 * TM_NS_PER_SEC }
+            std.sys.Clock.zone_offset(ts1) ?? o0
+        } else {
+            o0
+        }
+    } else {
+        -tz.timezone
+    }
+    try { local_secs.checked_sub(off)? } catch {
+        std.Overflow { .. } => {
+            fail overflow_error(w, mut t, "mktime argument out of range")
+        }
+    }
+}
+
+// @func1 time.mktime
+pub fn time_mktime(w: World, mut t: Thread, slf: Val, tup: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tm = time_gettmarg(w, mut t, tup, "mktime")?
+    let utc = time_mktime_secs(w, mut t, tm)?
+    float_new(w, mut t, utc.to_f64())
+}
+
+// ---- strftime ----------------------------------------------------------
+
+fn time_iso_weeks_in_year(year: i64) -> i64 {
+    if year < TM_I32_MIN || year > TM_I32_MAX { return 52 }
+    let y = year.to_i32()
+    let jan1 = std.time.Date {
+        year: y, month: std.time.Month(1), day: std.time.Day(1),
+    }
+    let wd = time_weekday_py(std.time.weekday(jan1))
+    // 53 ISO weeks if Jan 1 is Thursday (3), or leap year and Wednesday (2).
+    if wd == 3 || (wd == 2 && std.time.is_leap(y)) { 53 } else { 52 }
+}
+
+fn time_iso_year_week(tm: TimeTm) -> (i64, i64) {
+    let iso_wd = tm.wday + 1    // Mon=1 .. Sun=7
+    let wk = (tm.yday - iso_wd + 10) / 7
+    if wk < 1 {
+        let prev = tm.year - 1
+        return (prev, time_iso_weeks_in_year(prev))
+    }
+    if wk > time_iso_weeks_in_year(tm.year) {
+        return (tm.year + 1, 1)
+    }
+    (tm.year, wk)
+}
+
+fn time_fmt_gmtoff(off: i64) -> str {
+    let sign = if off >= 0 { "+" } else { "-" }
+    let mag = off.unsigned_abs()
+    let hh = (mag / 3600).to_i64()
+    let mm = ((mag % 3600) / 60).to_i64()
+    "$sign${time_pad2(hh)}${time_pad2(mm)}"
+}
+
+fn time_fmt_num(n: i64, width: u64, pad: u32) -> str {
+    let s = "$n"
+    if pad == '-' || s.len() >= width { return s }
+    let prefix = if pad == '_' { " " } else { "0" }
+    let out = ""
+    let need = width - s.len()
+    for _ in 0..need { out.push(prefix) }
+    out.push(s)
+    out
+}
+
+fn time_push_upper(mut out: Vec<u32>, s: str) {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        let u = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+        out.push(u.to_u32())
+    }
+}
+
+fn time_push_str(mut out: Vec<u32>, s: str, upper: bool) {
+    if upper { time_push_upper(mut out, s) } else { seq_push_text(mut out, s) }
+}
+
+fn time_strftime_dir(w: World, mut t: Thread, tm: TimeTm, tz: TimeTzInfo,
+    spec: u32, pad: u32, upper: bool, mut out: Vec<u32>)
+    needs { Sys } fails { PyErr } {
+    let c_wday = (tm.wday + 1) % 7
+    let h12 = if tm.hour % 12 == 0 { 12 } else { tm.hour % 12 }
+    let y2 = ((tm.year % 100) + 100) % 100
+    match spec {
+        '%' => out.push('%'),
+        'a' => time_push_str(mut out, TM_WDAY_SHORT[tm.wday.to_u64()], upper),
+        'A' => time_push_str(mut out, TM_WDAY_LONG[tm.wday.to_u64()], upper),
+        'b' => time_push_str(mut out, TM_MON_SHORT[(tm.mon - 1).to_u64()],
+            upper),
+        'h' => time_push_str(mut out, TM_MON_SHORT[(tm.mon - 1).to_u64()],
+            upper),
+        'B' => time_push_str(mut out, TM_MON_LONG[(tm.mon - 1).to_u64()],
+            upper),
+        'c' => {
+            let wd = TM_WDAY_SHORT[tm.wday.to_u64()]
+            let mo = TM_MON_SHORT[(tm.mon - 1).to_u64()]
+            let dd = time_pad2_sp(tm.mday)
+            let hh = time_pad2(tm.hour)
+            let mm = time_pad2(tm.min)
+            let ss = time_pad2(tm.sec)
+            time_push_str(mut out, "$wd $mo $dd $hh:$mm:$ss ${tm.year}", upper)
+        },
+        'C' => seq_push_text(mut out, "${std.i64.div_floor(tm.year, 100)}"),
+        'd' => seq_push_text(mut out, time_fmt_num(tm.mday, 2, pad)),
+        'D' => {
+            let mm = time_pad2(tm.mon)
+            let dd = time_pad2(tm.mday)
+            let yy = time_pad2(y2)
+            seq_push_text(mut out, "$mm/$dd/$yy")
+        },
+        'e' => {
+            let p: u32 = if pad == 0 { '_' } else { pad }
+            seq_push_text(mut out, time_fmt_num(tm.mday, 2, p))
+        },
+        'F' => {
+            let mm = time_pad2(tm.mon)
+            let dd = time_pad2(tm.mday)
+            seq_push_text(mut out, "${tm.year}-$mm-$dd")
+        },
+        'G' => {
+            let (iy, _) = time_iso_year_week(tm)
+            seq_push_text(mut out, "$iy")
+        },
+        'g' => {
+            let (iy, _) = time_iso_year_week(tm)
+            let iy2 = ((iy % 100) + 100) % 100
+            seq_push_text(mut out, time_fmt_num(iy2, 2, pad))
+        },
+        'H' => seq_push_text(mut out, time_fmt_num(tm.hour, 2, pad)),
+        'I' => seq_push_text(mut out, time_fmt_num(h12, 2, pad)),
+        'j' => seq_push_text(mut out, time_fmt_num(tm.yday, 3, pad)),
+        'k' => {
+            let p: u32 = if pad == 0 { '_' } else { pad }
+            seq_push_text(mut out, time_fmt_num(tm.hour, 2, p))
+        },
+        'l' => {
+            let p: u32 = if pad == 0 { '_' } else { pad }
+            seq_push_text(mut out, time_fmt_num(h12, 2, p))
+        },
+        'm' => seq_push_text(mut out, time_fmt_num(tm.mon, 2, pad)),
+        'M' => seq_push_text(mut out, time_fmt_num(tm.min, 2, pad)),
+        'n' => out.push('\n'),
+        'p' => seq_push_text(mut out, if tm.hour < 12 { "AM" } else { "PM" }),
+        'P' => seq_push_text(mut out, if tm.hour < 12 { "am" } else { "pm" }),
+        'r' => {
+            let ap = if tm.hour < 12 { "AM" } else { "PM" }
+            let hm = "${time_pad2(h12)}:${time_pad2(tm.min)}"
+            seq_push_text(mut out, "$hm:${time_pad2(tm.sec)} $ap")
+        },
+        'R' => seq_push_text(mut out,
+            "${time_pad2(tm.hour)}:${time_pad2(tm.min)}"),
+        's' => {
+            let secs = time_mktime_secs(w, mut t, tm)?
+            seq_push_text(mut out, "$secs")
+        },
+        'S' => seq_push_text(mut out, time_fmt_num(tm.sec, 2, pad)),
+        't' => out.push('\t'),
+        'T' => seq_push_text(mut out,
+            "${time_pad2(tm.hour)}:${time_pad2(tm.min)}:${time_pad2(tm.sec)}"),
+        'u' => seq_push_text(mut out, "${tm.wday + 1}"),
+        'U' => {
+            let wk = (tm.yday - 1 + 7 - c_wday) / 7
+            seq_push_text(mut out, time_fmt_num(wk, 2, pad))
+        },
+        'V' => {
+            let (_, iw) = time_iso_year_week(tm)
+            seq_push_text(mut out, time_fmt_num(iw, 2, pad))
+        },
+        'w' => seq_push_text(mut out, "$c_wday"),
+        'W' => {
+            let wk = (tm.yday - 1 + 7 - tm.wday) / 7
+            seq_push_text(mut out, time_fmt_num(wk, 2, pad))
+        },
+        'x' => {
+            let md = "${time_pad2(tm.mon)}/${time_pad2(tm.mday)}"
+            seq_push_text(mut out, "$md/${time_pad2(y2)}")
+        },
+        'X' => seq_push_text(mut out,
+            "${time_pad2(tm.hour)}:${time_pad2(tm.min)}:${time_pad2(tm.sec)}"),
+        'y' => seq_push_text(mut out, time_fmt_num(y2, 2, pad)),
+        'Y' => seq_push_text(mut out, "${tm.year}"),
+        'z' => {
+            if tm.has_gmtoff {
+                seq_push_text(mut out, time_fmt_gmtoff(tm.gmtoff))
+            } else if tm.isdst >= 0 {
+                let off = if tm.isdst > 0 && tz.daylight != 0 {
+                    -tz.altzone
+                } else {
+                    -tz.timezone
+                }
+                seq_push_text(mut out, time_fmt_gmtoff(off))
+            }
+        },
+        'Z' => {
+            if tm.has_zone {
+                time_push_str(mut out, tm.zone, upper)
+            } else if tm.isdst >= 0 {
+                let zn = if tm.isdst > 0 && tz.daylight != 0 {
+                    tz.dst_name
+                } else {
+                    tz.std_name
+                }
+                time_push_str(mut out, zn, upper)
+            }
+        },
+        _ => {
+            out.push('%')
+            out.push(spec)
+        },
+    }
+}
+
+// @func time.strftime
+pub fn time_strftime(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "strftime", 1, 2)?
+    let fmt = arg(w, args, 0)
+    if !has_flag(w, fmt, TPF_STR) {
+        fail bad_arg(w, mut t, "strftime", "argument 1", "str", fmt)
+    }
+    let tm = if args.n == 1 {
+        time_localtime_tm(w, mut t, time_now_secs())?
+    } else {
+        let parsed = time_gettmarg(w, mut t, arg(w, args, 1), "strftime")?
+        time_checktm(w, mut t, mut parsed)?
+        if parsed.isdst < -1 { parsed.isdst = -1 }
+        if parsed.isdst > 1 { parsed.isdst = 1 }
+        parsed
+    }
+    let tz = time_tz_info()
+    let flen = str_len(w, fmt.bits)
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < flen {
+        let c = str_char(w, fmt.bits, i)
+        i += 1
+        if c != '%' {
+            out.push(c)
+            continue
+        }
+        if i >= flen {
+            out.push('%')
+            break
+        }
+        let pad: u32 = 0
+        let upper = false
+        let next = str_char(w, fmt.bits, i)
+        if next == '-' || next == '_' || next == '0' {
+            pad = next
+            i += 1
+        } else if next == '^' {
+            upper = true
+            i += 1
+        }
+        if i < flen {
+            let modc = str_char(w, fmt.bits, i)
+            if (modc == 'E' || modc == 'O') && i + 1 < flen { i += 1 }
+        }
+        if i >= flen {
+            out.push('%')
+            break
+        }
+        let spec = str_char(w, fmt.bits, i)
+        i += 1
+        time_strftime_dir(w, mut t, tm, tz, spec, pad, upper, mut out)?
+    }
+    str_from_chars(w, mut t, out)
+}
+
+// ---- strptime ----------------------------------------------------------
+
+struct StrpState {
+    year: i64,
+    has_year: bool,
+    mon: i64,
+    mday: i64,
+    hour: i64,
+    has_h12: bool,
+    is_pm: bool,
+    has_ampm: bool,
+    min: i64,
+    sec: i64,
+    wday: i64,
+    yday: i64,
+    isdst: i64,
+    has_zone: bool,
+    zone: str,
+    has_gmtoff: bool,
+    gmtoff: i64,
+}
+
+fn time_strp_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+fn time_strp_uint(s: [u8], mut pos: u64, min_d: u64, max_d: u64)
+    -> (i64, bool) {
+    let n = s.len()
+    let val: i64 = 0
+    let count: u64 = 0
+    while pos < n && count < max_d {
+        let c = s[pos]
+        if c < '0' || c > '9' { break }
+        val = val * 10 + (c - '0').to_i64()
+        pos += 1
+        count += 1
+    }
+    (val, count >= min_d)
+}
+
+fn time_ci_match(s: [u8], pos: u64, word: str) -> bool {
+    let wb: [u8] = word
+    if pos + wb.len() > s.len() { return false }
+    for k in 0..wb.len() {
+        let a = s[pos + k]
+        let b = wb[k]
+        let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if la != lb { return false }
+    }
+    true
+}
+
+fn time_strp_list(s: [u8], mut pos: u64, words: [str]) -> i64 {
+    for idx in 0..words.len() {
+        if time_ci_match(s, pos, words[idx]) {
+            pos += words[idx].len()
+            return idx.to_i64()
+        }
+    }
+    -1
+}
+
+fn time_strp_match(w: World, mut t: Thread, data: str, fmt: str, s: [u8],
+    f: [u8], mut si: u64, mut st: StrpState) -> bool
+    needs { Sys } fails { PyErr } {
+    let sn = s.len()
+    let fn_ = f.len()
+    let fi: u64 = 0
+    while fi < fn_ {
+        let fc = f[fi]
+        fi += 1
+        if time_strp_ws(fc) {
+            while fi < fn_ && time_strp_ws(f[fi]) { fi += 1 }
+            while si < sn && time_strp_ws(s[si]) { si += 1 }
+            continue
+        }
+        if fc != '%' {
+            if si >= sn || s[si] != fc { return false }
+            si += 1
+            continue
+        }
+        if fi >= fn_ {
+            fail value_error(w, mut t, "stray % in format '$fmt'")
+        }
+        let spec = f[fi]
+        fi += 1
+        if spec == '%' {
+            if si >= sn || s[si] != '%' { return false }
+            si += 1
+        } else if spec == 'Y' {
+            let (v, ok) = time_strp_uint(s, mut si, 4, 4)
+            if !ok { return false }
+            st.year = v
+            st.has_year = true
+        } else if spec == 'y' {
+            let (v, ok) = time_strp_uint(s, mut si, 2, 2)
+            if !ok { return false }
+            st.year = if v <= 68 { 2000 + v } else { 1900 + v }
+            st.has_year = true
+        } else if spec == 'm' {
+            let (v, ok) = time_strp_uint(s, mut si, 1, 2)
+            if !ok || v < 1 || v > 12 { return false }
+            st.mon = v
+        } else if spec == 'd' {
+            let (v, ok) = time_strp_uint(s, mut si, 1, 2)
+            if !ok || v < 1 || v > 31 { return false }
+            st.mday = v
+        } else if spec == 'H' {
+            let (v, ok) = time_strp_uint(s, mut si, 1, 2)
+            if !ok || v > 23 { return false }
+            st.hour = v
+            st.has_h12 = false
+        } else if spec == 'I' {
+            let (v, ok) = time_strp_uint(s, mut si, 1, 2)
+            if !ok || v < 1 || v > 12 { return false }
+            st.hour = v
+            st.has_h12 = true
+        } else if spec == 'p' {
+            if time_ci_match(s, si, "am") {
+                si += 2
+                st.is_pm = false
+                st.has_ampm = true
+            } else if time_ci_match(s, si, "pm") {
+                si += 2
+                st.is_pm = true
+                st.has_ampm = true
+            } else {
+                return false
+            }
+        } else if spec == 'M' {
+            let (v, ok) = time_strp_uint(s, mut si, 1, 2)
+            if !ok || v > 59 { return false }
+            st.min = v
+        } else if spec == 'S' {
+            let (v, ok) = time_strp_uint(s, mut si, 1, 2)
+            if !ok || v > 61 { return false }
+            st.sec = v
+        } else if spec == 'j' {
+            let (v, ok) = time_strp_uint(s, mut si, 1, 3)
+            if !ok || v < 1 || v > 366 { return false }
+            st.yday = v
+        } else if spec == 'a' {
+            let idx = time_strp_list(s, mut si, TM_WDAY_SHORT)
+            if idx < 0 { return false }
+            st.wday = idx
+        } else if spec == 'A' {
+            let idx = time_strp_list(s, mut si, TM_WDAY_LONG)
+            if idx < 0 { return false }
+            st.wday = idx
+        } else if spec == 'b' || spec == 'h' {
+            let idx = time_strp_list(s, mut si, TM_MON_SHORT)
+            if idx < 0 { return false }
+            st.mon = idx + 1
+        } else if spec == 'B' {
+            let idx = time_strp_list(s, mut si, TM_MON_LONG)
+            if idx < 0 { return false }
+            st.mon = idx + 1
+        } else if spec == 'w' {
+            let (v, ok) = time_strp_uint(s, mut si, 1, 1)
+            if !ok || v > 6 { return false }
+            st.wday = (v + 6) % 7
+        } else if spec == 'u' {
+            let (v, ok) = time_strp_uint(s, mut si, 1, 1)
+            if !ok || v < 1 || v > 7 { return false }
+            st.wday = v - 1
+        } else if spec == 'f' {
+            let (_, ok) = time_strp_uint(s, mut si, 1, 6)
+            if !ok { return false }
+        } else if spec == 'U' || spec == 'W' {
+            let (v, ok) = time_strp_uint(s, mut si, 1, 2)
+            if !ok || v > 53 { return false }
+        } else if spec == 'z' {
+            if si < sn && (s[si] == 'Z' || s[si] == 'z') {
+                si += 1
+                st.has_gmtoff = true
+                st.gmtoff = 0
+            } else {
+                if si >= sn || (s[si] != '+' && s[si] != '-') { return false }
+                let neg = s[si] == '-'
+                si += 1
+                let (hh, okh) = time_strp_uint(s, mut si, 2, 2)
+                if !okh || hh > 23 { return false }
+                if si < sn && s[si] == ':' { si += 1 }
+                let (mm, okm) = time_strp_uint(s, mut si, 2, 2)
+                if !okm || mm > 59 { return false }
+                let off = hh * 3600 + mm * 60
+                st.has_gmtoff = true
+                st.gmtoff = if neg { -off } else { off }
+            }
+        } else if spec == 'Z' {
+            let tz = time_tz_info()
+            if time_ci_match(s, si, "utc") {
+                si += 3
+                st.isdst = 0
+                st.has_zone = true
+                st.zone = "UTC"
+            } else if time_ci_match(s, si, "gmt") {
+                si += 3
+                st.isdst = 0
+                st.has_zone = true
+                st.zone = "GMT"
+            } else if time_ci_match(s, si, tz.std_name) {
+                si += tz.std_name.len()
+                st.isdst = 0
+                st.has_zone = true
+                st.zone = tz.std_name
+            } else if tz.daylight != 0 && time_ci_match(s, si, tz.dst_name) {
+                si += tz.dst_name.len()
+                st.isdst = 1
+                st.has_zone = true
+                st.zone = tz.dst_name
+            } else {
+                return false
+            }
+        } else if spec == 'c' {
+            let sub: [u8] = "%a %b %d %H:%M:%S %Y"
+            if !time_strp_match(w, mut t, data, fmt, s, sub, mut si, mut st)? {
+                return false
+            }
+        } else if spec == 'F' {
+            let sub: [u8] = "%Y-%m-%d"
+            if !time_strp_match(w, mut t, data, fmt, s, sub, mut si, mut st)? {
+                return false
+            }
+        } else if spec == 'T' || spec == 'X' {
+            let sub: [u8] = "%H:%M:%S"
+            if !time_strp_match(w, mut t, data, fmt, s, sub, mut si, mut st)? {
+                return false
+            }
+        } else if spec == 'x' {
+            let sub: [u8] = "%m/%d/%y"
+            if !time_strp_match(w, mut t, data, fmt, s, sub, mut si, mut st)? {
+                return false
+            }
+        } else {
+            let bad = std.text.from_utf8([spec]) ?? "?"
+            fail value_error(w, mut t,
+                "'$bad' is a bad directive in format '$fmt'")
+        }
+    }
+    true
+}
+
+fn time_strptime_fallback(w: World, mut t: Thread, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "strptime", 1, 2)?
+    let dval = arg(w, args, 0)
+    if !has_flag(w, dval, TPF_STR) {
+        fail bad_arg(w, mut t, "strptime", "argument 1", "str", dval)
+    }
+    let fmt = if args.n == 2 {
+        let fval = arg(w, args, 1)
+        if !has_flag(w, fval, TPF_STR) {
+            fail bad_arg(w, mut t, "strptime", "argument 2", "str", fval)
+        }
+        str_text(w, fval.bits)
+    } else {
+        "%a %b %d %H:%M:%S %Y"
+    }
+    let data = str_text(w, dval.bits)
+    let st = StrpState {
+        year: 1900, has_year: false, mon: 1, mday: 1,
+        hour: 0, has_h12: false, is_pm: false, has_ampm: false,
+        min: 0, sec: 0, wday: -1, yday: -1, isdst: -1,
+        has_zone: false, zone: "", has_gmtoff: false, gmtoff: 0,
+    }
+    let s: [u8] = data
+    let f: [u8] = fmt
+    let si: u64 = 0
+    let ok = time_strp_match(w, mut t, data, fmt, s, f, mut si, mut st)?
+    if !ok {
+        fail value_error(w, mut t,
+            "time data '$data' does not match format '$fmt'")
+    }
+    if si < s.len() {
+        let rem: view str = data[si..]
+        fail value_error(w, mut t, "unconverted data remains: $rem")
+    }
+    if st.has_h12 && st.has_ampm {
+        if st.is_pm && st.hour < 12 {
+            st.hour += 12
+        } else if !st.is_pm && st.hour == 12 {
+            st.hour = 0
+        }
+    }
+    let date = if st.yday != -1 {
+        let jan1 = std.time.days_from_civil(std.time.Date {
+            year: st.year.to_i32(), month: std.time.Month(1),
+            day: std.time.Day(1),
+        })
+        let d = std.time.civil_from_days(jan1 + st.yday - 1)
+        st.mon = d.month.to_i64()
+        st.mday = d.day.to_i64()
+        d
+    } else {
+        let d = try {
+            std.time.date(st.year.to_i32(), std.time.Month(st.mon.to_u8()),
+                std.time.Day(st.mday.to_u8()))?
+        } catch {
+            std.Malformed { .. } => {
+                fail value_error(w, mut t, "day is out of range for month")
+            }
+        }
+        let jan1 = std.time.days_from_civil(std.time.Date {
+            year: st.year.to_i32(), month: std.time.Month(1),
+            day: std.time.Day(1),
+        })
+        st.yday = std.time.days_from_civil(d) - jan1 + 1
+        d
+    }
+    if st.wday == -1 { st.wday = time_weekday_py(std.time.weekday(date)) }
+    let tm = TimeTm {
+        year: st.year, mon: st.mon, mday: st.mday,
+        hour: st.hour, min: st.min, sec: st.sec,
+        wday: st.wday, yday: st.yday, isdst: st.isdst,
+        has_zone: st.has_zone, zone: st.zone,
+        has_gmtoff: st.has_gmtoff, gmtoff: st.gmtoff,
+    }
+    time_tm_to_struct(w, mut t, tm)
+}
+
+// @func time.strptime
+pub fn time_strptime(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "strptime")?
+    let mod_v = try { import_module(w, mut t, "_strptime")? } catch {
+        PyErr { .. } => {
+            if !err_is(w, t, T_IMPORT_ERROR)
+                && !err_is(w, t, T_SYSTEM_ERROR) {
+                fail PyErr {}
+            }
+            err_clear(w, mut t)
+            NULL
+        }
+    }
+    if mod_v.bits != 0 {
+        defer decref(w, mut t, mod_v)
+        let attr = intern_new(w, mut t, "_strptime_time")
+        defer decref(w, mut t, attr)
+        let func = obj_getattr(w, mut t, mod_v, attr)?
+        defer decref(w, mut t, func)
+        return obj_call(w, mut t, func, args)?
+    }
+    time_strptime_fallback(w, mut t, args)?
+}
+
+// ---- module initialization ---------------------------------------------
+
+// @modinit time
+pub fn time_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    let tp = time_make_struct_type(w, mut t)
+    dict_put_text(w, mut t, d, "struct_time", tp)
+    dict_put_text(w, mut t, d, "_STRUCT_TM_ITEMS", imm(11))
+    let info = time_tz_info()
+    time_store_tz(w, mut t, d, info)
+}
