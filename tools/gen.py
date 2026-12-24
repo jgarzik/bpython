@@ -19,6 +19,8 @@ A function may carry several annotations, on the lines before `pub fn`:
     // @func module.name                 also @func0, @func1
     // @getter T_X.name / @setter T_X.name
     // @setup                   a `fn(w: World)` that declares static types
+    // @modinit module          a `fn(w, mut t, d: u64)` that may fail and
+                                adds a native module's other attributes
 
 A name constant needs no declaration: `S_APPEND` is "append" and `SD_INIT`
 is "__init__".
@@ -216,6 +218,7 @@ class Natives:
         self.getters = {}        # (type, name) -> const
         self.setters = {}
         self.setups = []         # functions that declare static types
+        self.modinits = {}       # module -> function
 
     def collect(self, names):
         for annots, fn, path in scan_annotations():
@@ -226,6 +229,11 @@ class Natives:
                     "put it in src/pyo/testsupport.blood")
             if annots == [("setup", "")]:
                 self.setups.append(fn)
+                continue
+            if len(annots) == 1 and annots[0][0] == "modinit":
+                if annots[0][1] in self.modinits:
+                    die(f"{path}: second @modinit for {annots[0][1]}")
+                self.modinits[annots[0][1]] = fn
                 continue
             const = "N_" + fn.upper()
             classes = {self.bind(kind, arg, const, names, path)
@@ -365,14 +373,29 @@ def gen_install(nat):
     out.append("pub fn natives_install_module(w: World, mut t: Thread, "
                "name: str,\n    dict: Val) -> bool\n"
                "    needs { Sys } {")
-    for module in sorted(nat.funcs):
+    modules = sorted(set(nat.funcs) | set(nat.modinits))
+    for module in modules:
         out.append(f"    if name == {blood_str(module)} {{")
-        for fname, const, cls in nat.funcs[module]:
+        for fname, const, cls in nat.funcs.get(module, []):
             out.append(f"        mod_def_func(w, mut t, dict, "
                        f"{name_const(fname)}, {const},\n"
                        f"            {METH_KINDS[cls]})")
         out.append("        return true\n    }")
     out.append("    false\n}\n")
+    out.append("/// Adds a native module's constants and types to its "
+               "dict `d`.")
+    out.append("pub fn natives_init_module(w: World, mut t: Thread, "
+               "name: str, d: u64)\n"
+               "    needs { Sys } fails { PyErr } {")
+    for module in sorted(nat.modinits):
+        out.append(f"    if name == {blood_str(module)} {{ "
+                   f"{nat.modinits[module]}(w, mut t, d)? }}")
+    out.append("}\n")
+    out.append("/// The names of the modules the interpreter implements, "
+               "sorted.")
+    out.append("pub fn native_module_names() -> Vec<str> {\n    [")
+    out += [f"        {blood_str(module)}," for module in modules]
+    out.append("    ]\n}\n")
     return "\n".join(out)
 
 
