@@ -68,14 +68,20 @@ fn list_clip(i: i64, n: u64) -> u64 {
 /// A new list of `n` items starting at `from`, `step` apart.
 fn list_take(w: World, mut t: Thread, l: u64, from: i64, step: i64, n: u64)
     -> Val needs { Sys } {
+    let lk = obj_lock(w, mut t, l)
+    defer obj_unlock(w, mut t, l, lk)
+    let cur_n = list_len(w, l)
     let r = list_with_capacity(w, mut t, n)
     let src = list_buf(w, l)
     let dst = list_buf(w, r.bits)
+    let got: u64 = 0
     for i in 0..n {
         let at = (from + i.to_i64() * step).to_u64()
-        stv(w, dst + i, newref(w, t, ldv(w, src + at)))
+        if at >= cur_n { break }
+        stv(w, dst + got, newref(w, t, ldv(w, src + at)))
+        got += 1
     }
-    st(w, r.bits + LIST_LEN, n)
+    st(w, r.bits + LIST_LEN, got)
     r
 }
 
@@ -143,16 +149,54 @@ pub fn list_init(w: World, mut t: Thread, slf: Val, args: Args)
 /// Appends the items of an exact list or tuple, which may be `l` itself.
 fn list_extend_fast(w: World, mut t: Thread, l: u64, src: Val)
     needs { Sys } fails { PyErr } {
-    let (_, n) = seq_fast_items(w, src)
+    let items: Vec<Val> = []
+    if is_exact(w, src, T_LIST) && src.bits != l {
+        let slk = obj_lock(w, mut t, src.bits)
+        let n = list_len(w, src.bits)
+        let sbuf = list_buf(w, src.bits)
+        for i in 0..n { items.push(newref(w, t, ldv(w, sbuf + i))) }
+        obj_unlock(w, mut t, src.bits, slk)
+    } else if is_exact(w, src, T_TUPLE) {
+        let n = tuple_len(w, src.bits)
+        for i in 0..n { items.push(newref(w, t, tuple_get(w, src.bits, i))) }
+    } else {
+        let lk = obj_lock(w, mut t, l)
+        let n = list_len(w, l)
+        if n == 0 {
+            obj_unlock(w, mut t, l, lk)
+            return
+        }
+        let ok = try { seq_need_words(w, mut t, n + n)?; true } catch {
+            PyErr { .. } => false
+        }
+        if !ok {
+            obj_unlock(w, mut t, l, lk)
+            fail PyErr {}
+        }
+        list_grow_to(w, mut t, l, n + n)
+        let buf = list_buf(w, l)
+        for i in 0..n { stv(w, buf + n + i, newref(w, t, ldv(w, buf + i))) }
+        st(w, l + LIST_LEN, n + n)
+        obj_unlock(w, mut t, l, lk)
+        return
+    }
+    let n = items.len()
     if n == 0 { return }
+    let lk = obj_lock(w, mut t, l)
     let m = list_len(w, l)
-    seq_need_words(w, mut t, m + n)?
+    let ok = try { seq_need_words(w, mut t, m + n)?; true } catch {
+        PyErr { .. } => false
+    }
+    if !ok {
+        obj_unlock(w, mut t, l, lk)
+        seq_release(w, mut t, items)
+        fail PyErr {}
+    }
     list_grow_to(w, mut t, l, m + n)
-    // Growing moved the items when the source is the list itself.
-    let (from, _) = seq_fast_items(w, src)
     let buf = list_buf(w, l)
-    for i in 0..n { stv(w, buf + m + i, newref(w, t, ldv(w, from + i))) }
+    for i in 0..n { stv(w, buf + m + i, items[i]) }
     st(w, l + LIST_LEN, m + n)
+    obj_unlock(w, mut t, l, lk)
 }
 
 /// Makes room for the items an iterator is expected to give. The hint is
@@ -356,26 +400,22 @@ pub fn list_item(w: World, mut t: Thread, a: Val, i: i64) -> Val
 pub fn list_ass_item(w: World, mut t: Thread, a: Val, i: i64, v: Val)
     needs { Sys } fails { PyErr } {
     let l = a.bits
-    if v.bits == 0 {
-        let lk = obj_lock(w, mut t, l)
-        if i < 0 || i.to_u64() >= list_len(w, l) {
-            obj_unlock(w, mut t, l, lk)
-            fail index_error(w, mut t, "list assignment index out of range")
-        }
-        obj_unlock(w, mut t, l, lk)
-        let at = i.to_u64()
-        list_splice(w, mut t, l, at, at + 1, [])
-        return
-    }
     let lk = obj_lock(w, mut t, l)
-    if i < 0 || i.to_u64() >= list_len(w, l) {
+    let n = list_len(w, l)
+    if i < 0 || i.to_u64() >= n {
         obj_unlock(w, mut t, l, lk)
         fail index_error(w, mut t, "list assignment index out of range")
     }
     let at = i.to_u64()
-    let slot = list_buf(w, l) + at
-    let old = ldv(w, slot)
-    stv(w, slot, newref(w, t, v))
+    let buf = list_buf(w, l)
+    let old = ldv(w, buf + at)
+    if v.bits == 0 {
+        mem_move(w, buf + at, buf + at + 1, n - at - 1)
+        st(w, l + LIST_LEN, n - 1)
+        list_shrink(w, mut t, l)
+    } else {
+        stv(w, buf + at, newref(w, t, v))
+    }
     obj_unlock(w, mut t, l, lk)
     decref(w, mut t, old)
 }
@@ -440,6 +480,7 @@ pub fn list_getitem_method(w: World, mut t: Thread, slf: Val, key: Val)
 /// Removes `n` items starting at `from`, `step` apart, with `step > 1`.
 fn list_delete_stride(w: World, mut t: Thread, l: u64, from: u64, step: u64,
     n: u64) needs { Sys } {
+    let lk = obj_lock(w, mut t, l)
     let len = list_len(w, l)
     let buf = list_buf(w, l)
     let gone: Vec<Val> = Vec.with_capacity(n)
@@ -455,6 +496,7 @@ fn list_delete_stride(w: World, mut t: Thread, l: u64, from: u64, step: u64,
     }
     st(w, l + LIST_LEN, keep)
     list_shrink(w, mut t, l)
+    obj_unlock(w, mut t, l, lk)
     seq_release(w, mut t, gone)
 }
 
@@ -487,13 +529,21 @@ fn list_delete_slice(w: World, mut t: Thread, l: u64, key: Val)
 /// Stores owned references over the items a stepped slice selects.
 fn list_assign_stride(w: World, mut t: Thread, l: u64, from: i64, step: i64,
     items: [Val]) needs { Sys } {
+    let lk = obj_lock(w, mut t, l)
+    let len = list_len(w, l)
     let buf = list_buf(w, l)
     let old: Vec<Val> = Vec.with_capacity(items.len())
     for i in 0..items.len() {
-        let at = buf + (from + i.to_i64() * step).to_u64()
+        let idx = (from + i.to_i64() * step).to_u64()
+        if idx >= len {
+            old.push(items[i])
+            continue
+        }
+        let at = buf + idx
         old.push(ldv(w, at))
         stv(w, at, items[i])
     }
+    obj_unlock(w, mut t, l, lk)
     seq_release(w, mut t, old)
 }
 

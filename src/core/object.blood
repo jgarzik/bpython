@@ -50,43 +50,60 @@ pub fn has_flag(w: World, v: Val, flag: u64) -> bool {
     (type_flags(w, type_of(w, v)) & flag) != 0
 }
 
+/// Sentinel refcount for immortal objects (singletons, static types,
+/// interned strings). Neither `incref` nor `decref` modifies an immortal
+/// header.
+pub const IMMORTAL_REF: u64 = 1 << 62
+
 @inline(always)
 pub fn refcount(w: World, a: u64) -> u64 {
-    (ld(w, a + OB_REF) & REF_LOCAL_MASK) + (ld(w, a + OB_SHARED) >> 32)
+    ld_acq(w, a + OB_REF)
 }
 
-/// Writes the header of a new object owned by the calling thread, holding
-/// one reference.
+/// Writes the header of a new object holding one reference.
 @inline
 pub fn obj_init(w: World, t: Thread, a: u64, tp: u64) {
-    st(w, a + OB_REF, (t.tid << REF_TID_SHIFT) | 1)
+    st(w, a + OB_REF, 1)
     st(w, a + OB_SHARED, 0)
     st(w, a + OB_TYPE, tp)
 }
 
-/// Marks an object immortal: owned by no thread, so no count ever moves.
+/// Marks an object immortal so no count ever moves.
 pub fn obj_immortalize(w: World, a: u64) {
-    st(w, a + OB_REF, 1)
+    st_rel(w, a + OB_REF, IMMORTAL_REF)
 }
 
 @inline(always)
 pub fn is_immortal(w: World, a: u64) -> bool {
-    (ld(w, a + OB_REF) >> REF_TID_SHIFT) == 0
+    ld(w, a + OB_REF) >= IMMORTAL_REF
 }
 
 // ---- reference counting ------------------------------------------------
 
-/// Takes a reference. The owning thread counts in its half of the header
-/// without an atomic; any other thread counts in the shared half.
+/// Takes a reference. Non-atomic in single-threaded mode (`G_THREADED == 0`);
+/// atomic `fetch_add` on `OB_REF` once multiple threads exist so cross-thread
+/// ownership transfer never wraps or leaks.
 @inline
 @overflow(wrap)
 pub fn incref(w: World, t: Thread, v: Val) {
     if !v.is_ptr() { return }
     let r = ld(w, v.bits)
-    if (r >> REF_TID_SHIFT) == t.tid {
+    if r >= IMMORTAL_REF { return }
+    if ld(w, G_THREADED) == 0 {
         st(w, v.bits, r + 1)
-    } else if (r >> REF_TID_SHIFT) != 0 {
-        let _ = mem_add(w, v.bits + OB_SHARED, 1 << 32)
+    } else {
+        let _ = mem_add(w, v.bits, 1)
+    }
+}
+
+/// Atomically takes a reference to `a` only if its refcount is nonzero.
+/// Prevents resurrecting an object already entering `obj_dealloc`.
+pub fn try_incref(w: World, a: u64) -> bool {
+    loop {
+        let cur = ld_acq(w, a + OB_REF)
+        if cur == 0 { return false }
+        if cur >= IMMORTAL_REF { return true }
+        if mem_cas(w, a + OB_REF, cur, cur + 1) { return true }
     }
 }
 
@@ -103,11 +120,13 @@ pub fn newref(w: World, t: Thread, v: Val) -> Val {
 pub fn decref(w: World, mut t: Thread, v: Val) needs { Sys } {
     if !v.is_ptr() { return }
     let r = ld(w, v.bits)
-    if (r >> REF_TID_SHIFT) == t.tid {
+    if r >= IMMORTAL_REF { return }
+    if ld(w, G_THREADED) == 0 {
         st(w, v.bits, r - 1)
-        if (r & REF_LOCAL_MASK) == 1 { local_zero(w, mut t, v.bits) }
-    } else if (r >> REF_TID_SHIFT) != 0 {
-        decref_shared(w, mut t, v.bits)
+        if r == 1 { obj_dealloc(w, mut t, v.bits) }
+    } else {
+        let before = mem_add(w, v.bits, 0xFFFF_FFFF_FFFF_FFFF)
+        if before == 1 { obj_dealloc(w, mut t, v.bits) }
     }
 }
 
@@ -127,34 +146,6 @@ pub fn set_slot(w: World, mut t: Thread, at: u64, v: Val) needs { Sys } {
     let old = ldv(w, at)
     stv(w, at, v)
     decref(w, mut t, old)
-}
-
-/// The owner's count reached zero. The object dies now unless another
-/// thread still holds a reference. Setting `OBF_MERGED` atomically on
-/// `OB_SHARED` linearizes with `decref_shared` on the same atomic word.
-fn local_zero(w: World, mut t: Thread, a: u64) needs { Sys } {
-    if ld(w, G_THREADED) == 0 {
-        obj_dealloc(w, mut t, a)
-        return
-    }
-    st_rel(w, a + OB_REF, MERGED_TID << REF_TID_SHIFT)
-    let prev = mem_or(w, a + OB_SHARED, OBF_MERGED)
-    if (prev >> 32) == 0 {
-        obj_dealloc(w, mut t, a)
-    }
-}
-
-/// Owner id of an object whose owner dropped its last reference while
-/// other threads still held some. The shared count alone decides its life.
-pub const MERGED_TID: u64 = 0xFFFF_FFFF
-/// Adding this to the shared word subtracts one shared reference.
-pub const SHARED_MINUS_ONE: u64 = 0xFFFF_FFFF_0000_0000
-
-fn decref_shared(w: World, mut t: Thread, a: u64) needs { Sys } {
-    let before = mem_add(w, a + OB_SHARED, SHARED_MINUS_ONE)
-    if (before >> 32) == 1 && (before & OBF_MERGED) != 0 {
-        obj_dealloc(w, mut t, a)
-    }
 }
 
 // ---- deallocation ------------------------------------------------------

@@ -84,12 +84,19 @@ fn parse_acquire_args(w: World, mut t: Thread, args: Args, name: str)
     (blocking, ns)
 }
 
-fn sem_acquire_py(w: World, mut t: Thread, sem: u64, blocking: bool,
-    timeout_ns: i64) -> bool {
+fn sem_acquire_py_lock(w: World, mut t: Thread, sem: u64, held_slot: u64,
+    blocking: bool, timeout_ns: i64) -> bool {
     if !blocking {
-        return w.py_locks[sem].try_acquire_one()
+        if w.py_locks[sem].try_acquire_one() {
+            if held_slot != 0 { st_rel(w, held_slot, 1) }
+            return true
+        }
+        return false
     }
-    if w.py_locks[sem].try_acquire_one() { return true }
+    if w.py_locks[sem].try_acquire_one() {
+        if held_slot != 0 { st_rel(w, held_slot, 1) }
+        return true
+    }
     if timeout_ns == 0 { return false }
     thread_detach(w, mut t)
     let got = if timeout_ns < 0 {
@@ -99,8 +106,14 @@ fn sem_acquire_py(w: World, mut t: Thread, sem: u64, blocking: bool,
         w.py_locks[sem].acquire_timeout(1,
             std.time.Duration { ns: timeout_ns })
     }
+    if got && held_slot != 0 { st_rel(w, held_slot, 1) }
     thread_attach(w, mut t)
     got
+}
+
+fn sem_acquire_py(w: World, mut t: Thread, sem: u64, blocking: bool,
+    timeout_ns: i64) -> bool {
+    sem_acquire_py_lock(w, mut t, sem, 0, blocking, timeout_ns)
 }
 
 // ---- LockType (`_thread.lock`) -----------------------------------------
@@ -150,8 +163,7 @@ pub fn lock_acquire(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let (blocking, timeout_ns) = parse_acquire_args(w, mut t, args, "acquire")?
     let a = slf.bits
     let sem = ld(w, a + LOCK_SEM)
-    if sem_acquire_py(w, mut t, sem, blocking, timeout_ns) {
-        st_rel(w, a + LOCK_HELD, 1)
+    if sem_acquire_py_lock(w, mut t, sem, a + LOCK_HELD, blocking, timeout_ns) {
         return TRUE
     }
     FALSE
@@ -195,8 +207,7 @@ pub fn lock_enter(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
     let sem = ld(w, a + LOCK_SEM)
-    let _ = sem_acquire_py(w, mut t, sem, true, -1)
-    st_rel(w, a + LOCK_HELD, 1)
+    let _ = sem_acquire_py_lock(w, mut t, sem, a + LOCK_HELD, true, -1)
     TRUE
 }
 
@@ -455,17 +466,19 @@ pub fn local_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
             "Initialization arguments are not supported")
     }
     let a = type_alloc(w, mut t, tp, 0)
+    let obj = ptr(a)
+    errdefer decref(w, mut t, obj)
     let pos = tuple_from_words(w, mut t, args.base, args.n)
     stv(w, a + LOC_ARGS, pos)
     let nkw = args_nkw(w, args)
     if nkw != 0 {
         let kd = dict_new(w, mut t)
+        stv(w, a + LOC_KW, kd)
         for i in 0..nkw {
             let k = tuple_get(w, args.kw.bits, i)
             let v = ldv(w, args.base + args.n + i)
             dict_set(w, mut t, kd.bits, k, v)?
         }
-        stv(w, a + LOC_KW, kd)
     }
     let dicts = dict_new(w, mut t)
     stv(w, a + LOC_DICTS, dicts)
@@ -477,7 +490,7 @@ pub fn local_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
     defer decref(w, mut t, d0)
     dict_set(w, mut t, dicts.bits, tid_key, d0)?
     local_register_thread(w, mut t, a)?
-    ptr(a)
+    obj
 }
 
 // @slot T_THREAD_LOCAL.tp_dealloc
@@ -516,25 +529,33 @@ pub fn local_getattro(w: World, mut t: Thread, obj: Val, name: Val) -> Val
     check_attr_name(w, mut t, name)?
     let tp = type_of(w, obj)
     let descr = type_lookup(w, t, tp, name)
+    errdefer decref(w, mut t, descr)
     let get: u64 = 0
     if descr.bits != 0 {
         let dtp = type_of(w, descr)
         get = ld(w, dtp + TP_DESCR_GET)
         if get != 0 && ld(w, dtp + TP_DESCR_SET) != 0 {
-            defer decref(w, mut t, descr)
-            return call_ternary(w, mut t, get, descr, obj, ptr(tp))?
+            let r = call_ternary(w, mut t, get, descr, obj, ptr(tp))?
+            decref(w, mut t, descr)
+            return r
         }
     }
     let d = local_get_dict(w, mut t, obj.bits)?
-    let v = dict_get_name(w, mut t, d.bits, name)?
+    let v = try { dict_get_name(w, mut t, d.bits, name)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, d)
+            fail PyErr {}
+        }
+    }
     decref(w, mut t, d)
     if v.bits != 0 {
         decref(w, mut t, descr)
         return v
     }
     if get != 0 {
-        defer decref(w, mut t, descr)
-        return call_ternary(w, mut t, get, descr, obj, ptr(tp))?
+        let r = call_ternary(w, mut t, get, descr, obj, ptr(tp))?
+        decref(w, mut t, descr)
+        return r
     }
     if descr.bits != 0 { return descr }
     fail attribute_error2(w, mut t, "'${type_name(w, tp)}' object has no ",
@@ -640,8 +661,8 @@ pub fn py_thread_worker(w: World, job: u64) needs { Sys } {
     }
 
     let _ = mem_add(w, G_THREAD_COUNT, 0xFFFF_FFFF_FFFF_FFFF)
-    thread_detach(w, mut t)
     alloc_flush_thread(w, mut t)
+    thread_detach(w, mut t)
 }
 
 /// Background supervisor running inside `main`'s `PoolTasks` scope.
