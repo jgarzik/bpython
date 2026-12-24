@@ -1,0 +1,483 @@
+/// Float to and from decimal text, with CPython's results: the behaviour
+/// of `PyOS_double_to_string` and `PyOS_string_to_double`.
+///
+/// The shortest digits and the value of a decimal literal come from
+/// Blood's std (Dragonbox, and Eisel-Lemire with an exact fallback).
+/// Digits to a requested precision are cut from the exact decimal
+/// expansion, so they are correctly rounded for every float and every
+/// precision.
+namespace bpython
+
+pub const FMT_SIGN: u64 = 1         // always write a sign
+pub const FMT_ADD_DOT_0: u64 = 2    // make the result look like a float
+pub const FMT_ALT: u64 = 4          // the `#` alternate form
+pub const FMT_NO_NEG_0: u64 = 8     // write a zero result without a `-`
+
+// ---- digits --------------------------------------------------------------
+
+fn ftext_strip_zeros(mut digits: Vec<u8>) {
+    let n = digits.len()
+    while n > 0 && digits[n - 1] == '0' { n -= 1 }
+    digits.truncate(n)
+}
+
+/// The exact decimal expansion of a positive finite float: its digits,
+/// the first and the last not zero, and the place of the point, so that
+/// the value is `0.DIGITS * 10**point`.
+fn ftext_exact(x: f64) -> (Vec<u8>, i64) {
+    let bits = x.to_bits()
+    let biased = ((bits >> 52) & 0x7FF).to_i64()
+    let frac = bits & 0x000F_FFFF_FFFF_FFFF
+    let m = if biased == 0 { frac } else { frac | (1 << 52) }
+    let e = (if biased == 0 { 1 } else { biased }) - 1075
+    if e < 0 {
+        let shared = m.trailing_zeros().to_i64()
+        let drop = if shared < -e { shared } else { -e }
+        m = m >> drop.to_u64()
+        e += drop
+    }
+    // With e negative, m * 2**e is m * 5**-e / 10**-e.
+    let n = big_from_u64(m)
+    let whole = if e >= 0 { big_shl(n, e.to_u64()) } else {
+        big_mul(n, big_pow(big_from_u64(5), (-e).to_u64()))
+    }
+    let text = std.bytes.Bytes.new()
+    mag_digits(whole.mag, 10, mut text)
+    let digits = text.view_of().to_vec()
+    let point = digits.len().to_i64() + (if e < 0 { e } else { 0 })
+    ftext_strip_zeros(mut digits)
+    (digits, point)
+}
+
+/// True when cutting `digits` to its first `keep` rounds the last kept
+/// digit up: more than half is dropped, or exactly half and the kept
+/// digit is odd. The digits end in a nonzero digit.
+fn ftext_rounds_up(digits: [u8], keep: u64) -> bool {
+    let first = digits[keep]
+    if first != '5' { return first > '5' }
+    if keep + 1 < digits.len() { return true }
+    keep > 0 && ((digits[keep - 1] - '0') & 1) != 0
+}
+
+/// Cuts `digits` to at most `keep` digits, rounding half to even, and
+/// returns the place of the point, which moves when the carry runs off
+/// the front. A negative `keep` leaves no digits.
+fn ftext_cut(mut digits: Vec<u8>, point: i64, keep: i64) -> i64 {
+    if keep >= digits.len().to_i64() { return point }
+    if keep < 0 {
+        digits.clear()
+        return point
+    }
+    let n = keep.to_u64()
+    let up = ftext_rounds_up(digits, n)
+    digits.truncate(n)
+    if !up {
+        ftext_strip_zeros(mut digits)
+        return point
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if digits[i] != '9' {
+            digits[i] = digits[i] + 1
+            digits.truncate(i + 1)
+            return point
+        }
+    }
+    digits.clear()
+    digits.push('1')
+    point + 1
+}
+
+/// The shortest digits that read back as the positive finite float `x`,
+/// and the place of the point.
+fn ftext_shortest(x: f64) -> (Vec<u8>, i64) {
+    let s = ""
+    s.push_f64_shortest(x)
+    let digits: Vec<u8> = Vec.with_capacity(17)
+    let point: i64 = -1
+    let exp: i64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c == '.' {
+            point = digits.len().to_i64()
+        } else if c == 'e' || c == 'E' {
+            exp = ftext_exponent(s, i)
+            break
+        } else {
+            digits.push(c)
+        }
+    }
+    if point < 0 { point = digits.len().to_i64() }
+    let lead: u64 = 0
+    while lead < digits.len() && digits[lead] == '0' { lead += 1 }
+    ftext_strip_zeros(mut digits)
+    if lead == 0 { return (digits, point + exp) }
+    let rest = digits.view_of()[lead..].to_vec()
+    (rest, point + exp - lead.to_i64())
+}
+
+/// The signed decimal integer that runs from `at` to the end of `s`.
+fn ftext_exponent(s: str, at: u64) -> i64 {
+    let i = at
+    let neg = i < s.len() && s.byte(i) == '-'
+    if i < s.len() && (s.byte(i) == '-' || s.byte(i) == '+') { i += 1 }
+    let e: i64 = 0
+    while i < s.len() {
+        e = e * 10 + (s.byte(i) - '0').to_i64()
+        i += 1
+    }
+    if neg { -e } else { e }
+}
+
+pub const FT_SHORTEST: u64 = 0
+/// At most `count` significant digits.
+pub const FT_SIGNIFICANT: u64 = 2
+/// Digits down to `count` places after the point.
+pub const FT_PLACES: u64 = 3
+
+/// The digits of the magnitude of a finite float, as David Gay's `dtoa`
+/// gives them in modes 0, 2 and 3: no trailing zeros, with the place of
+/// the point, the value being `0.DIGITS * 10**point`. Zero is the digit
+/// `0` with the point at 1. In `FT_PLACES` mode a value that rounds to
+/// zero has no digits and its point at `-count`.
+pub fn float_digits(x: f64, mode: u64, count: i64) -> (Vec<u8>, i64) {
+    let a = x.abs()
+    if a == 0.0 {
+        let zero: Vec<u8> = ['0']
+        return (zero, 1)
+    }
+    if mode == FT_SHORTEST { return ftext_shortest(a) }
+    let (digits, point) = ftext_exact(a)
+    let keep = if mode == FT_PLACES { point + count } else { count }
+    let moved = ftext_cut(mut digits, point, keep)
+    if digits.len() == 0 { return (digits, -count) }
+    (digits, moved)
+}
+
+// ---- layout --------------------------------------------------------------
+
+fn ftext_zeros(mut out: std.bytes.Bytes, n: i64) {
+    let k = n
+    while k > 0 {
+        out.push_byte('0')
+        k -= 1
+    }
+}
+
+/// `e+NN`: a sign and at least two digits, as C's `%+.02d` writes them.
+fn ftext_push_exponent(mut out: std.bytes.Bytes, exp: i64, upper: bool) {
+    out.push_byte(if upper { 'E' } else { 'e' })
+    out.push_byte(if exp < 0 { '-' } else { '+' })
+    let m = exp.unsigned_abs()
+    if m < 10 { out.push_byte('0') }
+    out.push_u64(m)
+}
+
+/// Whether a finite value is written with an exponent, and how many
+/// digits are written at least, counting from the first of `count`
+/// digits whose point is at `point`.
+fn ftext_shape(code: u8, count: i64, point: i64, precision: i64, flags: u64)
+    -> (bool, i64) {
+    if code == 'e' { return (true, precision) }
+    if code == 'f' { return (false, point + precision) }
+    if code == 'g' {
+        let most = if (flags & FMT_ADD_DOT_0) != 0 { precision - 1 } else {
+            precision
+        }
+        let end = if (flags & FMT_ALT) != 0 { precision } else { count }
+        return (point <= -4 || point > most, end)
+    }
+    (point <= -4 || point > 16, count)
+}
+
+/// Lays out the digits of a finite float as `format_float_short` in
+/// Python/pystrtod.c does. `code` is one of `e f g r`; `precision` is
+/// what `dtoa` was asked for.
+fn ftext_layout(neg: bool, digits: [u8], point: i64, code: u8, precision: i64,
+    flags: u64, upper: bool) -> str {
+    let count = digits.len().to_i64()
+    let (use_exp, wanted) = ftext_shape(code, count, point, precision, flags)
+    let exp: i64 = 0
+    let decpt = point
+    if use_exp {
+        exp = point - 1
+        decpt = 1
+    }
+    let dot_0 = !use_exp && (flags & FMT_ADD_DOT_0) != 0
+    let least = if dot_0 { decpt + 1 } else { decpt }
+    let end = if wanted > least { wanted } else { least }
+
+    let out = std.bytes.Bytes.with_capacity(32)
+    if neg {
+        out.push_byte('-')
+    } else if (flags & FMT_SIGN) != 0 {
+        out.push_byte('+')
+    }
+    if decpt <= 0 {
+        out.push_byte('0')
+        out.push_byte('.')
+        ftext_zeros(mut out, -decpt)
+        out.push_bytes(digits)
+        ftext_zeros(mut out, end - count)
+    } else if decpt <= count {
+        out.push_bytes(digits[..decpt.to_u64()])
+        out.push_byte('.')
+        out.push_bytes(digits[decpt.to_u64()..])
+        ftext_zeros(mut out, end - count)
+    } else {
+        out.push_bytes(digits)
+        ftext_zeros(mut out, decpt - count)
+        out.push_byte('.')
+        ftext_zeros(mut out, end - decpt)
+    }
+    // A point with nothing after it stays only in the alternate form.
+    let n = out.len()
+    if (flags & FMT_ALT) == 0 && out.view_of()[n - 1] == '.' {
+        out.truncate(n - 1)
+    }
+    if use_exp { ftext_push_exponent(mut out, exp, upper) }
+    out.to_str() ?? ""
+}
+
+fn ftext_nonfinite(x: f64, flags: u64, upper: bool) -> str {
+    if x.is_nan() {
+        let plus = (flags & FMT_SIGN) != 0
+        if upper { return if plus { "+NAN" } else { "NAN" } }
+        return if plus { "+nan" } else { "nan" }
+    }
+    if x < 0.0 { return if upper { "-INF" } else { "-inf" } }
+    if (flags & FMT_SIGN) != 0 { return if upper { "+INF" } else { "+inf" } }
+    if upper { "INF" } else { "inf" }
+}
+
+/// A float as text, as `PyOS_double_to_string` gives it. `code` is one of
+/// `e E f F g G r`; `r` is repr, the shortest text that reads back as
+/// `x`, and takes a precision of 0. `flags` is a set of `FMT_*`.
+pub fn float_to_text(x: f64, code: u8, precision: i64, flags: u64) -> str {
+    let upper = code == 'E' || code == 'F' || code == 'G'
+    if !x.is_finite() { return ftext_nonfinite(x, flags, upper) }
+    let lower = if upper { code + 32 } else { code }
+    let mode = FT_SHORTEST
+    let count: i64 = 0
+    if lower == 'e' {
+        mode = FT_SIGNIFICANT
+        count = precision + 1
+    } else if lower == 'g' {
+        mode = FT_SIGNIFICANT
+        count = if precision == 0 { 1 } else { precision }
+    } else if lower == 'f' {
+        mode = FT_PLACES
+        count = precision
+    }
+    let (digits, point) = float_digits(x, mode, count)
+    let neg = (x.to_bits() >> 63) != 0
+    if neg && (flags & FMT_NO_NEG_0) != 0 {
+        let n = digits.len()
+        if n == 0 || (n == 1 && digits[0] == '0') { neg = false }
+    }
+    let shown = if mode == FT_SHORTEST { 'r' } else { lower }
+    ftext_layout(neg, digits, point, shown, count, flags, upper)
+}
+
+/// `repr(x)` for a float.
+pub fn float_repr_text(x: f64) -> str {
+    float_to_text(x, 'r', 0, FMT_ADD_DOT_0)
+}
+
+// ---- text to float -------------------------------------------------------
+
+/// The blanks C's `isspace` accepts around a number.
+@inline
+fn ftext_is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+fn ftext_skip_digits(text: [u8], at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text[i] >= '0' && text[i] <= '9' { i += 1 }
+    i
+}
+
+/// Where the unsigned decimal number that starts at `at` ends, in C's
+/// `strtod` grammar: digits with at most one point and at least one
+/// digit, then an exponent when it has a digit. Returns `at` when no
+/// number starts there.
+fn ftext_number_end(text: [u8], at: u64) -> u64 {
+    let i = ftext_skip_digits(text, at)
+    let count = i - at
+    if i < text.len() && text[i] == '.' {
+        let frac_end = ftext_skip_digits(text, i + 1)
+        count += frac_end - (i + 1)
+        i = frac_end
+    }
+    if count == 0 { return at }
+    if i < text.len() && (text[i] == 'e' || text[i] == 'E') {
+        let j = i + 1
+        if j < text.len() && (text[j] == '+' || text[j] == '-') { j += 1 }
+        let exp_end = ftext_skip_digits(text, j)
+        if exp_end > j { i = exp_end }
+    }
+    i
+}
+
+/// True when the lower-case `word` starts at `at`, in any case.
+fn ftext_word_at(text: [u8], at: u64, word: [u8]) -> bool {
+    if at + word.len() > text.len() { return false }
+    for k in 0..word.len() {
+        if (text[at + k] | 32) != word[k] { return false }
+    }
+    true
+}
+
+/// Reads `inf`, `infinity` or `nan` at `at`, giving the value with the
+/// sign applied and where the word ends, or `at` when none is there.
+fn ftext_scan_word(text: [u8], at: u64, neg: bool) -> (f64, u64) {
+    if ftext_word_at(text, at, "inf") {
+        let end = if ftext_word_at(text, at + 3, "inity") { at + 8 } else {
+            at + 3
+        }
+        let v = std.f64.INFINITY
+        return (if neg { -v } else { v }, end)
+    }
+    if ftext_word_at(text, at, "nan") {
+        let sign: u64 = if neg { 1 << 63 } else { 0 }
+        return (std.f64.from_bits(0x7FF8_0000_0000_0000 | sign), at + 3)
+    }
+    (0.0, at)
+}
+
+/// The value of the fraction digits and exponent of a decimal number,
+/// read by `ftext_decimal_exact`: the significant digits as values and
+/// the power of ten they are scaled by.
+fn ftext_decimal_parts(lit: [u8], mut digits: Vec<u8>) -> i64 {
+    let scale: i64 = 0
+    let seen_point = false
+    let i: u64 = 0
+    while i < lit.len() && lit[i] != 'e' && lit[i] != 'E' {
+        let c = lit[i]
+        i += 1
+        if c == '.' {
+            seen_point = true
+            continue
+        }
+        if digits.len() != 0 || c != '0' { digits.push(c - '0') }
+        if seen_point { scale -= 1 }
+    }
+    if i >= lit.len() { return scale }
+    i += 1
+    let neg = lit[i] == '-'
+    if lit[i] == '+' || lit[i] == '-' { i += 1 }
+    let e: i64 = 0
+    while i < lit.len() {
+        // Past this the result is zero or infinity whatever follows.
+        if e < 1_000_000_000_000 { e = e * 10 + (lit[i] - '0').to_i64() }
+        i += 1
+    }
+    scale + (if neg { -e } else { e })
+}
+
+/// The float nearest an unsigned decimal number in `ftext_number_end`'s
+/// grammar, ties to even, computed with exact integers.
+pub fn ftext_decimal_exact(lit: [u8]) -> f64 {
+    let digits: Vec<u8> = []
+    let scale = ftext_decimal_parts(lit, mut digits)
+    if digits.len() == 0 { return 0.0 }
+    // The value is below 10**top and at least 10**(top - 1).
+    let top = digits.len().to_i64() + scale
+    if top > 310 { return std.f64.INFINITY }
+    if top < -326 { return 0.0 }
+    let n = big_from_digits(false, digits, 10)
+    let ten = big_from_u64(10)
+    let (v, fits) = if scale >= 0 {
+        big_to_f64(big_mul(n, big_pow(ten, scale.to_u64())))
+    } else {
+        big_true_div(n, big_pow(ten, (-scale).to_u64()))
+    }
+    if fits { v } else { std.f64.INFINITY }
+}
+
+/// The float nearest an unsigned decimal number, ties to even.
+fn ftext_decimal(lit: [u8]) -> f64 {
+    std.num.parse_f64_bytes(lit) ?? ftext_decimal_exact(lit)
+}
+
+/// Reads the longest float that starts at `at`, as C's `strtod` and
+/// `PyOS_string_to_double` do: a sign, then a decimal number, `inf`,
+/// `infinity` or `nan`. Returns the value and where it ends, which is
+/// `at` when no float starts there.
+pub fn float_scan(text: [u8], at: u64) -> (f64, u64) {
+    let i = at
+    let neg = i < text.len() && text[i] == '-'
+    if i < text.len() && (text[i] == '+' || text[i] == '-') { i += 1 }
+    let end = ftext_number_end(text, i)
+    if end == i {
+        let (v, stop) = ftext_scan_word(text, i, neg)
+        return (v, if stop == i { at } else { stop })
+    }
+    let v = ftext_decimal(text[i..end])
+    (if neg { -v } else { v }, end)
+}
+
+/// Copies `text` without its underscores. Returns false when one is not
+/// between two digits, where a numeric literal may not have it.
+pub fn float_drop_underscores(text: [u8], mut out: Vec<u8>) -> bool {
+    let prev: u8 = 0
+    for c in text {
+        let digit = c >= '0' && c <= '9'
+        let after_digit = prev >= '0' && prev <= '9'
+        if c == '_' {
+            if !after_digit { return false }
+        } else {
+            if prev == '_' && !digit { return false }
+            out.push(c)
+        }
+        prev = c
+    }
+    prev != '_'
+}
+
+fn ftext_parse_plain(text: [u8]) -> Option<f64> {
+    let n = text.len()
+    let start: u64 = 0
+    while start < n && ftext_is_space(text[start]) { start += 1 }
+    if start == n { return .None }
+    let last = n
+    while ftext_is_space(text[last - 1]) { last -= 1 }
+    let (v, end) = float_scan(text, start)
+    if end != last || end == start { return .None }
+    .Some(v)
+}
+
+/// The float that ASCII text spells, as `float(text)` reads it: blanks
+/// around a float in `float_scan`'s grammar, with single underscores
+/// between digits. None when the text is not a float.
+pub fn float_parse(text: [u8]) -> Option<f64> {
+    let plain = true
+    for c in text { if c == '_' { plain = false } }
+    if plain { return ftext_parse_plain(text) }
+    let clean: Vec<u8> = Vec.with_capacity(text.len())
+    if !float_drop_underscores(text, mut clean) { return .None }
+    ftext_parse_plain(clean)
+}
+
+/// The ValueError for text that is not a float; `shown` is the object
+/// whose repr the message quotes.
+pub fn float_bad_text(w: World, mut t: Thread, shown: Val) -> PyErr
+    needs { Sys } {
+    let r = try { repr_text(w, mut t, shown)? } catch {
+        PyErr { .. } => { return PyErr {} }
+    }
+    value_error2(w, mut t, "could not convert string to float: ", r)
+}
+
+/// `float(text)` for UTF-8 text, with the ValueError `float` raises for
+/// a str that is not a float.
+pub fn float_from_text(w: World, mut t: Thread, text: [u8]) -> f64
+    needs { Sys } fails { PyErr } {
+    if float_parse(text) is .Some(v) { return v }
+    let shown = str_from_utf8(w, mut t, text)
+    let e = float_bad_text(w, mut t, shown)
+    decref(w, mut t, shown)
+    fail e
+}

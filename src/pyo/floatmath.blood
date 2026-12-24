@@ -1,0 +1,522 @@
+/// The C library's math functions that CPython's float and complex
+/// arithmetic calls, reproduced bit for bit where that is practical.
+///
+/// `fmath_pow` follows the algorithm glibc and musl share (Arm Optimized
+/// Routines, Copyright (c) 2018 Arm Limited, MIT licence), with the fused
+/// multiply-adds glibc uses on x86-64 processors that have them; its
+/// tables come from the same source. `fmath_hypot` follows glibc's
+/// algorithm for builds without a fused multiply-add, which is the one
+/// x86-64 glibc runs.
+namespace bpython
+
+@inline
+fn fm_f(bits: u64) -> f64 { std.f64.from_bits(bits) }
+
+@inline
+fn fm_fma(a: f64, b: f64, c: f64) -> f64 { std.f64.fma(a, b, c) }
+
+const FM_INF: u64 = 0x7FF0_0000_0000_0000
+const FM_ONE: u64 = 0x3FF0_0000_0000_0000
+const FM_SIGN: u64 = 0x8000_0000_0000_0000
+const FM_LOG_OFF: u64 = 0x3FE6_9555_0000_0000
+/// Added to the exponent table index to negate the result.
+const FM_NEGATE: u64 = 0x800 << 7
+
+/// The natural logarithm of the positive normal float with bits `ix`, as
+/// a high part and a correction.
+@overflow(wrap)
+fn fm_pow_log(ix: u64) -> (f64, f64) {
+    let tmp = ix - FM_LOG_OFF
+    let i = (tmp >> 45) % 128
+    let kd = (tmp.to_i64() >> 52).to_f64()
+    let z = fm_f(ix - (tmp & (0xFFF << 52)))
+    let invc = fm_f(FM_LOG_TAB[3 * i])
+    let logc = fm_f(FM_LOG_TAB[3 * i + 1])
+    let logctail = fm_f(FM_LOG_TAB[3 * i + 2])
+    let r = fm_fma(z, invc, -1.0)
+    let t1 = fm_fma(kd, fm_f(FM_LN2_HI), logc)
+    let t2 = t1 + r
+    let lo1 = fm_fma(kd, fm_f(FM_LN2_LO), logctail)
+    let lo2 = t1 - t2 + r
+    let ar = fm_f(FM_LOG_A0) * r
+    let ar2 = r * ar
+    let ar3 = r * ar2
+    let hi = t2 + ar2
+    let lo3 = fm_fma(ar, r, -ar2)
+    let lo4 = t2 - hi + ar2
+    let top = fm_fma(r, fm_f(FM_LOG_A6), fm_f(FM_LOG_A5))
+    let mid = fm_fma(r, fm_f(FM_LOG_A4), fm_f(FM_LOG_A3))
+    let low = fm_fma(r, fm_f(FM_LOG_A2), fm_f(FM_LOG_A1))
+    let q = fm_fma(ar2, fm_fma(ar2, top, mid), low)
+    let lo = fm_fma(ar3, q, lo1 + lo2 + lo3 + lo4)
+    let y = hi + lo
+    (y, hi - y + lo)
+}
+
+/// `scale * (1 + tmp)` when the scale itself would overflow or underflow.
+@overflow(wrap)
+fn fm_pow_scaled(tmp: f64, sbits: u64, ki: u64) -> f64 {
+    if (ki & 0x8000_0000) == 0 {
+        let scale = fm_f(sbits - (1009 << 52))
+        return fm_f(0x7F00_0000_0000_0000) * fm_fma(scale, tmp, scale)
+    }
+    let bits = sbits + (1022 << 52)
+    let scale = fm_f(bits)
+    let st = scale * tmp
+    let y = scale + st
+    if y.abs() < 1.0 {
+        // Round the subnormal result once, not twice.
+        let one = if y < 0.0 { -1.0 } else { 1.0 }
+        let lo = scale - y + st
+        let hi = one + y
+        lo = one - hi + y + lo
+        y = (hi + lo) - one
+        if y == 0.0 { y = fm_f(bits & FM_SIGN) }
+    }
+    fm_f(0x0010_0000_0000_0000) * y
+}
+
+/// `exp(x + xtail)`, negated when `negate` is `FM_NEGATE`.
+@overflow(wrap)
+fn fm_pow_exp(x: f64, xtail: f64, negate: u64) -> f64 {
+    let abstop = (x.to_bits() >> 52) & 0x7FF
+    if abstop < 0x3C9 {
+        let one = 1.0 + x
+        return if negate != 0 { -one } else { one }
+    }
+    if abstop >= 0x409 {
+        let sign = if negate != 0 { FM_SIGN } else { 0 }
+        if (x.to_bits() >> 63) != 0 { return fm_f(sign) }
+        return fm_f(FM_INF | sign)
+    }
+    let shift = fm_f(FM_EXP_SHIFT)
+    let shifted = fm_fma(fm_f(FM_INV_LN2N), x, shift)
+    let ki = shifted.to_bits()
+    let kd = shifted - shift
+    let r = fm_fma(kd, fm_f(FM_NEG_LN2_LO_N),
+        fm_fma(kd, fm_f(FM_NEG_LN2_HI_N), x)) + xtail
+    let idx = 2 * (ki % 128)
+    let tail = fm_f(FM_EXP_TAB[idx])
+    let sbits = FM_EXP_TAB[idx + 1] + ((ki + negate) << 45)
+    let r2 = r * r
+    let high = fm_fma(r, fm_f(FM_EXP_C5), fm_f(FM_EXP_C4))
+    let low = fm_fma(r2, fm_fma(r, fm_f(FM_EXP_C3), fm_f(FM_EXP_C2)),
+        tail + r)
+    let tmp = fm_fma(r2 * r2, high, low)
+    if abstop >= 0x408 { return fm_pow_scaled(tmp, sbits, ki) }
+    let scale = fm_f(sbits)
+    fm_fma(scale, tmp, scale)
+}
+
+/// 0 when the float with bits `iy` is not an integer, 1 when it is an
+/// odd one and 2 when it is an even one.
+fn fm_int_kind(iy: u64) -> u64 {
+    let e = (iy >> 52) & 0x7FF
+    if e < 0x3FF { return 0 }
+    if e > 0x3FF + 52 { return 2 }
+    let unit: u64 = 1 << (0x3FF + 52 - e)
+    if (iy & (unit - 1)) != 0 { return 0 }
+    if (iy & unit) != 0 { 1 } else { 2 }
+}
+
+@overflow(wrap)
+fn fm_zero_inf_nan(i: u64) -> bool { 2 * i - 1 >= 2 * FM_INF - 1 }
+
+/// `pow(x, y)` when `y` is a zero, an infinity or a NaN.
+@overflow(wrap)
+fn fm_pow_odd_y(x: f64, y: f64) -> f64 {
+    let ix = x.to_bits()
+    let iy = y.to_bits()
+    if 2 * iy == 0 || ix == FM_ONE { return 1.0 }
+    if 2 * ix > 2 * FM_INF || 2 * iy > 2 * FM_INF { return x + y }
+    if 2 * ix == 2 * FM_ONE { return 1.0 }
+    if (2 * ix < 2 * FM_ONE) == ((iy >> 63) == 0) { return 0.0 }
+    y * y
+}
+
+/// `pow(x, y)` when `x` is a zero, an infinity or a NaN and `y` is
+/// finite and not zero.
+fn fm_pow_odd_x(x: f64, y: f64) -> f64 {
+    let iy = y.to_bits()
+    let x2 = x * x
+    if (x.to_bits() >> 63) != 0 && fm_int_kind(iy) == 1 { x2 = -x2 }
+    if (iy >> 63) != 0 { 1.0 / x2 } else { x2 }
+}
+
+/// `pow(x, y)` when `|y|` is too small or too large for the result to
+/// be anything but near one, zero or infinity; `ix` holds `|x|`.
+fn fm_pow_extreme_y(ix: u64, y: f64) -> f64 {
+    let topy = y.to_bits() >> 52
+    if ix == FM_ONE { return 1.0 }
+    if (topy & 0x7FF) < 0x3BE {
+        return if ix > FM_ONE { 1.0 + y } else { 1.0 - y }
+    }
+    if (ix > FM_ONE) == (topy < 0x800) { std.f64.INFINITY } else { 0.0 }
+}
+
+/// C's `pow(x, y)` as x86-64 glibc computes it: NaN for a negative base
+/// with a non-integer exponent, an infinity on overflow.
+@overflow(wrap)
+pub fn fmath_pow(x: f64, y: f64) -> f64 {
+    let ix = x.to_bits()
+    let iy = y.to_bits()
+    let topx = ix >> 52
+    let ytop = (iy >> 52) & 0x7FF
+    let extreme_y = ytop < 0x3BE || ytop >= 0x43E
+    let negate: u64 = 0
+    if topx == 0 || topx >= 0x7FF || extreme_y {
+        if fm_zero_inf_nan(iy) { return fm_pow_odd_y(x, y) }
+        if fm_zero_inf_nan(ix) { return fm_pow_odd_x(x, y) }
+        if (ix >> 63) != 0 {
+            let kind = fm_int_kind(iy)
+            if kind == 0 { return std.f64.NAN }
+            if kind == 1 { negate = FM_NEGATE }
+            ix = ix & 0x7FFF_FFFF_FFFF_FFFF
+            topx = topx & 0x7FF
+        }
+        if extreme_y { return fm_pow_extreme_y(ix, y) }
+        if topx == 0 {
+            // A subnormal base: normalize it.
+            ix = (x * 4503599627370496.0).to_bits()
+            ix = (ix & 0x7FFF_FFFF_FFFF_FFFF) - (52 << 52)
+        }
+    }
+    let (hi, lo) = fm_pow_log(ix)
+    let ehi = y * hi
+    let elo = fm_fma(y, lo, fm_fma(y, hi, -ehi))
+    fm_pow_exp(ehi, elo, negate)
+}
+
+fn fm_hypot_kernel(ax: f64, ay: f64) -> f64 {
+    let h = (ax * ax + ay * ay).sqrt()
+    let t1 = 0.0
+    let t2 = 0.0
+    if h <= 2.0 * ay {
+        let delta = h - ay
+        t1 = ax * (2.0 * delta - ax)
+        t2 = (delta - 2.0 * (ax - ay)) * delta
+    } else {
+        let delta = h - ax
+        t1 = 2.0 * delta * (ax - 2.0 * ay)
+        t2 = (4.0 * delta - ay) * ay + delta * delta
+    }
+    h - (t1 + t2) / (2.0 * h)
+}
+
+/// C's `hypot(x, y)` as x86-64 glibc computes it.
+pub fn fmath_hypot(x: f64, y: f64) -> f64 {
+    if x.is_infinite() || y.is_infinite() { return std.f64.INFINITY }
+    if x.is_nan() || y.is_nan() { return x + y }
+    let big = if x.abs() < y.abs() { y.abs() } else { x.abs() }
+    let small = if x.abs() < y.abs() { x.abs() } else { y.abs() }
+    let scale = fm_f(0x1A70_0000_0000_0000)
+    let eps = fm_f(0x3C90_0000_0000_0000)
+    if big > fm_f(0x5FE0_0000_0000_0000) {
+        if small <= big * eps { return big + small }
+        return fm_hypot_kernel(big * scale, small * scale) / scale
+    }
+    if small < fm_f(0x2340_0000_0000_0000) {
+        if big >= small / eps { return big + small }
+        return fm_hypot_kernel(big / scale, small / scale) * scale
+    }
+    if big >= small / eps { return big + small }
+    fm_hypot_kernel(big, small)
+}
+
+/// C's `fmod(x, y)`: the exact remainder with the sign of `x`.
+pub fn fmath_fmod(x: f64, y: f64) -> f64 { x % y }
+
+/// C's `atan2(y, x)`.
+pub fn fmath_atan2(y: f64, x: f64) -> f64 { std.f64.atan2(y, x) }
+
+/// C's `exp(x)`.
+pub fn fmath_exp(x: f64) -> f64 { std.f64.exp(x) }
+
+/// C's `log(x)`.
+pub fn fmath_log(x: f64) -> f64 { std.f64.ln(x) }
+
+/// C's `sin(x)`.
+pub fn fmath_sin(x: f64) -> f64 { std.f64.sin(x) }
+
+/// C's `cos(x)`.
+pub fn fmath_cos(x: f64) -> f64 { std.f64.cos(x) }
+
+const FM_LN2_HI: u64 = 0x3FE6_2E42_FEFA_3800
+const FM_LN2_LO: u64 = 0x3D2E_F357_93C7_6730
+const FM_LOG_A0: u64 = 0xBFE0_0000_0000_0000
+const FM_LOG_A1: u64 = 0xBFE5_5555_5555_5560
+const FM_LOG_A2: u64 = 0x3FE0_0000_0000_0006
+const FM_LOG_A3: u64 = 0x3FE9_9999_9959_554E
+const FM_LOG_A4: u64 = 0xBFE5_5555_5529_A47A
+const FM_LOG_A5: u64 = 0xBFF2_495B_9B48_45E9
+const FM_LOG_A6: u64 = 0x3FF0_002B_8B26_3FC3
+const FM_INV_LN2N: u64 = 0x4067_1547_652B_82FE
+const FM_NEG_LN2_HI_N: u64 = 0xBF76_2E42_FEFA_0000
+const FM_NEG_LN2_LO_N: u64 = 0xBD0C_F79A_BC9E_3B3A
+const FM_EXP_SHIFT: u64 = 0x4338_0000_0000_0000
+const FM_EXP_C2: u64 = 0x3FDF_FFFF_FFFF_FDBD
+const FM_EXP_C3: u64 = 0x3FC5_5555_5555_543C
+const FM_EXP_C4: u64 = 0x3FA5_5555_CF17_2B91
+const FM_EXP_C5: u64 = 0x3F81_1111_67A4_D017
+
+const FM_LOG_TAB: [u64; 384] = [
+    0x3FF6_A000_0000_0000, 0xBFD6_2C82_F2B9_C800, 0x3CFA_B424_2837_5680,
+    0x3FF6_8000_0000_0000, 0xBFD5_D1BD_BF58_0800, 0xBD1C_A508_D8E0_F720,
+    0x3FF6_6000_0000_0000, 0xBFD5_7677_1745_5800, 0xBD23_62A4_D5B6_506D,
+    0x3FF6_4000_0000_0000, 0xBFD5_1AAD_872D_F800, 0xBCE6_84E4_9EB0_67D5,
+    0x3FF6_2000_0000_0000, 0xBFD4_BE5F_9577_7800, 0xBD04_1B69_9329_3EE0,
+    0x3FF6_0000_0000_0000, 0xBFD4_618B_C21C_6000, 0x3D13_D82F_484C_84CC,
+    0x3FF5_E000_0000_0000, 0xBFD4_0430_8686_A800, 0x3CDC_42F3_ED82_0B3A,
+    0x3FF5_C000_0000_0000, 0xBFD3_A64C_5569_4800, 0x3D20_B1C6_8651_9460,
+    0x3FF5_A000_0000_0000, 0xBFD3_47DD_9A98_8000, 0x3D25_594D_D4C5_8092,
+    0x3FF5_8000_0000_0000, 0xBFD2_E8E2_BAE1_2000, 0x3D26_7B1E_99B7_2BD8,
+    0x3FF5_6000_0000_0000, 0xBFD2_895A_13DE_8800, 0x3D15_CA14_B6CF_B03F,
+    0x3FF5_6000_0000_0000, 0xBFD2_895A_13DE_8800, 0x3D15_CA14_B6CF_B03F,
+    0x3FF5_4000_0000_0000, 0xBFD2_2941_FBCF_7800, 0xBD16_5A24_2853_DA76,
+    0x3FF5_2000_0000_0000, 0xBFD1_C898_C169_9800, 0xBD1F_AFBC_68E7_5404,
+    0x3FF5_0000_0000_0000, 0xBFD1_675C_ABAB_A800, 0x3D1F_1FC6_3382_A8F0,
+    0x3FF4_E000_0000_0000, 0xBFD1_058B_F9AE_4800, 0xBD26_A8C4_FD05_5A66,
+    0x3FF4_C000_0000_0000, 0xBFD0_A324_E273_9000, 0xBD0C_6BEE_7EF4_030E,
+    0x3FF4_A000_0000_0000, 0xBFD0_4025_94B4_D000, 0xBCF0_36B8_9EF4_2D7F,
+    0x3FF4_A000_0000_0000, 0xBFD0_4025_94B4_D000, 0xBCF0_36B8_9EF4_2D7F,
+    0x3FF4_8000_0000_0000, 0xBFCF_B918_6D5E_4000, 0x3D0D_572A_AB99_3C87,
+    0x3FF4_6000_0000_0000, 0xBFCE_F0AD_CBDC_6000, 0x3D2B_26B7_9C86_AF24,
+    0x3FF4_4000_0000_0000, 0xBFCE_2707_6E2A_F000, 0xBD17_2F4F_543F_FF10,
+    0x3FF4_2000_0000_0000, 0xBFCD_5C21_6B4F_C000, 0x3D21_BA91_BBCA_681B,
+    0x3FF4_0000_0000_0000, 0xBFCC_8FF7_C79A_A000, 0x3D27_794F_689F_8434,
+    0x3FF4_0000_0000_0000, 0xBFCC_8FF7_C79A_A000, 0x3D27_794F_689F_8434,
+    0x3FF3_E000_0000_0000, 0xBFCB_C286_742D_9000, 0x3D19_4EB0_318B_B78F,
+    0x3FF3_C000_0000_0000, 0xBFCA_F3C9_4E80_C000, 0x3CBA_4E63_3FCD_9066,
+    0x3FF3_A000_0000_0000, 0xBFCA_23BC_1FE2_B000, 0xBD25_8C64_DC46_C1EA,
+    0x3FF3_A000_0000_0000, 0xBFCA_23BC_1FE2_B000, 0xBD25_8C64_DC46_C1EA,
+    0x3FF3_8000_0000_0000, 0xBFC9_525A_9CF4_5000, 0xBD2A_D1D9_04C1_D4E3,
+    0x3FF3_6000_0000_0000, 0xBFC8_7FA0_6520_D000, 0x3D2B_BDBF_7FDB_FA09,
+    0x3FF3_4000_0000_0000, 0xBFC7_AB89_0210_E000, 0x3D2B_DB90_7253_4A58,
+    0x3FF3_4000_0000_0000, 0xBFC7_AB89_0210_E000, 0x3D2B_DB90_7253_4A58,
+    0x3FF3_2000_0000_0000, 0xBFC6_D60F_E719_D000, 0xBD10_E46A_A3B2_E266,
+    0x3FF3_0000_0000_0000, 0xBFC5_FF30_70A7_9000, 0xBD1E_9E43_9F10_5039,
+    0x3FF3_0000_0000_0000, 0xBFC5_FF30_70A7_9000, 0xBD1E_9E43_9F10_5039,
+    0x3FF2_E000_0000_0000, 0xBFC5_26E5_E3A1_B000, 0xBD20_DE8B_9007_5B8F,
+    0x3FF2_C000_0000_0000, 0xBFC4_4D2B_6CCB_8000, 0x3D17_0CC1_6135_783C,
+    0x3FF2_C000_0000_0000, 0xBFC4_4D2B_6CCB_8000, 0x3D17_0CC1_6135_783C,
+    0x3FF2_A000_0000_0000, 0xBFC3_71FC_201E_9000, 0x3CF1_7886_4D27_543A,
+    0x3FF2_8000_0000_0000, 0xBFC2_9552_F81F_F000, 0xBD24_8D30_1771_C408,
+    0x3FF2_6000_0000_0000, 0xBFC1_B72A_D52F_6000, 0xBD2E_80A4_1811_A396,
+    0x3FF2_6000_0000_0000, 0xBFC1_B72A_D52F_6000, 0xBD2E_80A4_1811_A396,
+    0x3FF2_4000_0000_0000, 0xBFC0_D77E_7CD0_9000, 0x3D0A_6996_88E8_5BF4,
+    0x3FF2_4000_0000_0000, 0xBFC0_D77E_7CD0_9000, 0x3D0A_6996_88E8_5BF4,
+    0x3FF2_2000_0000_0000, 0xBFBF_EC91_31DB_E000, 0xBD25_7554_5CA3_33F2,
+    0x3FF2_0000_0000_0000, 0xBFBE_2707_6E2B_0000, 0x3D2A_342C_2AF0_003C,
+    0x3FF2_0000_0000_0000, 0xBFBE_2707_6E2B_0000, 0x3D2A_342C_2AF0_003C,
+    0x3FF1_E000_0000_0000, 0xBFBC_5E54_8F5B_C000, 0xBD1D_0C57_585F_BE06,
+    0x3FF1_C000_0000_0000, 0xBFBA_926D_3A4A_E000, 0x3D25_3935_E85B_AAC8,
+    0x3FF1_C000_0000_0000, 0xBFBA_926D_3A4A_E000, 0x3D25_3935_E85B_AAC8,
+    0x3FF1_A000_0000_0000, 0xBFB8_C345_D631_A000, 0x3D13_7C29_4D2F_5668,
+    0x3FF1_A000_0000_0000, 0xBFB8_C345_D631_A000, 0x3D13_7C29_4D2F_5668,
+    0x3FF1_8000_0000_0000, 0xBFB6_F0D2_8AE5_6000, 0xBD26_9737_C933_73DA,
+    0x3FF1_6000_0000_0000, 0xBFB5_1B07_3F06_2000, 0x3D1F_025B_61C6_5E57,
+    0x3FF1_6000_0000_0000, 0xBFB5_1B07_3F06_2000, 0x3D1F_025B_61C6_5E57,
+    0x3FF1_4000_0000_0000, 0xBFB3_41D7_961B_E000, 0x3D2C_5EDA_CCF9_13DF,
+    0x3FF1_4000_0000_0000, 0xBFB3_41D7_961B_E000, 0x3D2C_5EDA_CCF9_13DF,
+    0x3FF1_2000_0000_0000, 0xBFB1_6536_EEA3_8000, 0x3D14_7C5E_768F_A309,
+    0x3FF1_0000_0000_0000, 0xBFAF_0A30_C011_8000, 0x3D2D_599E_8336_8E91,
+    0x3FF1_0000_0000_0000, 0xBFAF_0A30_C011_8000, 0x3D2D_599E_8336_8E91,
+    0x3FF0_E000_0000_0000, 0xBFAB_42DD_7119_8000, 0x3D1C_827A_E5D6_704C,
+    0x3FF0_E000_0000_0000, 0xBFAB_42DD_7119_8000, 0x3D1C_827A_E5D6_704C,
+    0x3FF0_C000_0000_0000, 0xBFA7_7458_F632_C000, 0xBD2C_FC46_34F2_A1EE,
+    0x3FF0_C000_0000_0000, 0xBFA7_7458_F632_C000, 0xBD2C_FC46_34F2_A1EE,
+    0x3FF0_A000_0000_0000, 0xBFA3_9E87_B9FE_C000, 0x3CF5_02B7_F526_FEAA,
+    0x3FF0_A000_0000_0000, 0xBFA3_9E87_B9FE_C000, 0x3CF5_02B7_F526_FEAA,
+    0x3FF0_8000_0000_0000, 0xBF9F_829B_0E78_0000, 0xBD29_8026_7C7E_09E4,
+    0x3FF0_8000_0000_0000, 0xBF9F_829B_0E78_0000, 0xBD29_8026_7C7E_09E4,
+    0x3FF0_6000_0000_0000, 0xBF97_B91B_07D5_8000, 0xBD28_8D54_93FA_A639,
+    0x3FF0_4000_0000_0000, 0xBF8F_C0A8_B0FC_0000, 0xBCDF_1E7C_F6D3_A69C,
+    0x3FF0_4000_0000_0000, 0xBF8F_C0A8_B0FC_0000, 0xBCDF_1E7C_F6D3_A69C,
+    0x3FF0_2000_0000_0000, 0xBF7F_E02A_6B10_0000, 0xBD19_E23F_0DDA_40E4,
+    0x3FF0_2000_0000_0000, 0xBF7F_E02A_6B10_0000, 0xBD19_E23F_0DDA_40E4,
+    0x3FF0_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000,
+    0x3FF0_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000,
+    0x3FEF_C000_0000_0000, 0x3F80_1015_7589_0000, 0xBD10_C76B_999D_2BE8,
+    0x3FEF_8000_0000_0000, 0x3F90_2056_5893_8000, 0xBD23_DC5B_06E2_F7D2,
+    0x3FEF_4000_0000_0000, 0x3F98_4925_28C9_0000, 0xBD2A_A0BA_325A_0C34,
+    0x3FEF_0000_0000_0000, 0x3FA0_415D_89E7_4000, 0x3D01_11C0_5CF1_D753,
+    0x3FEE_C000_0000_0000, 0x3FA4_66AE_D42E_0000, 0xBD2C_1673_75BD_FD28,
+    0x3FEE_8000_0000_0000, 0x3FA8_94AA_149F_C000, 0xBD19_7995_D05A_267D,
+    0x3FEE_4000_0000_0000, 0x3FAC_CB73_CDDD_C000, 0xBD1A_68F2_47D8_2807,
+    0x3FEE_2000_0000_0000, 0x3FAE_EA31_C006_C000, 0xBD0E_113E_4FC9_3B7B,
+    0x3FED_E000_0000_0000, 0x3FB1_973B_D146_6000, 0xBD25_325D_560D_9E9B,
+    0x3FED_A000_0000_0000, 0x3FB3_BDF5_A7D1_E000, 0x3D2C_C85E_A5DB_4ED7,
+    0x3FED_6000_0000_0000, 0x3FB5_E95A_4D97_A000, 0xBD2C_6906_3C5D_1D1E,
+    0x3FED_4000_0000_0000, 0x3FB7_00D3_0AEA_C000, 0x3CEC_1E8D_A99D_ED32,
+    0x3FED_0000_0000_0000, 0x3FB9_335E_5D59_4000, 0x3D23_115C_3ABD_47DA,
+    0x3FEC_C000_0000_0000, 0x3FBB_6AC8_8DAD_6000, 0xBD13_9080_2BF7_68E5,
+    0x3FEC_A000_0000_0000, 0x3FBC_8858_01BC_4000, 0x3D26_46D1_C65A_ACD3,
+    0x3FEC_6000_0000_0000, 0x3FBE_C739_830A_2000, 0xBD2D_C068_AFE6_45E0,
+    0x3FEC_4000_0000_0000, 0x3FBF_E891_39DB_E000, 0xBD25_34D6_4FA1_0AFD,
+    0x3FEC_0000_0000_0000, 0x3FC1_178E_8227_E000, 0x3D21_EF78_CE2D_07F2,
+    0x3FEB_E000_0000_0000, 0x3FC1_AA2B_7E23_F000, 0x3D2C_A78E_4438_9934,
+    0x3FEB_A000_0000_0000, 0x3FC2_D161_0C86_8000, 0x3D03_9D6C_CB81_B4A1,
+    0x3FEB_8000_0000_0000, 0x3FC3_65FC_B015_9000, 0x3CC6_2FA8_234B_7289,
+    0x3FEB_4000_0000_0000, 0x3FC4_913D_8333_B000, 0x3D25_8379_54FD_B678,
+    0x3FEB_2000_0000_0000, 0x3FC5_27E5_E4A1_B000, 0x3D26_33E8_E569_7DC7,
+    0x3FEA_E000_0000_0000, 0x3FC6_574E_BE8C_1000, 0x3D19_CF8B_2C3C_2E78,
+    0x3FEA_C000_0000_0000, 0x3FC6_F012_8B75_7000, 0xBD25_118D_E59C_21E1,
+    0x3FEA_A000_0000_0000, 0x3FC7_898D_8544_5000, 0xBD1C_6610_7091_4305,
+    0x3FEA_6000_0000_0000, 0x3FC8_BEAF_EB39_0000, 0xBD07_3D54_AAE9_2CD1,
+    0x3FEA_4000_0000_0000, 0x3FC9_5A5A_DCF7_0000, 0x3D07_F228_58A0_FF6F,
+    0x3FEA_0000_0000_0000, 0x3FCA_93ED_3C8A_E000, 0xBD28_7243_5056_2169,
+    0x3FE9_E000_0000_0000, 0x3FCB_31D8_575B_D000, 0xBD0C_358D_4EAC_E1AA,
+    0x3FE9_C000_0000_0000, 0x3FCB_D087_383B_E000, 0xBD2D_4BC4_5954_12B6,
+    0x3FE9_A000_0000_0000, 0x3FCC_6FFB_C6F0_1000, 0xBCF1_EC72_C596_2BD2,
+    0x3FE9_6000_0000_0000, 0x3FCD_B13D_B0D4_9000, 0xBD2A_FF2A_F715_B035,
+    0x3FE9_4000_0000_0000, 0x3FCE_530E_FFE7_1000, 0x3CC2_1227_6041_F430,
+    0x3FE9_2000_0000_0000, 0x3FCE_F5AD_E4DD_0000, 0xBCCA_2115_65BB_8E11,
+    0x3FE9_0000_0000_0000, 0x3FCF_991C_6CB3_B000, 0x3D1B_CBEC_CA0C_DF30,
+    0x3FE8_C000_0000_0000, 0x3FD0_7138_604D_5800, 0x3CF8_9CDB_16ED_4E91,
+    0x3FE8_A000_0000_0000, 0x3FD0_C42D_6761_6000, 0x3D27_188B_163C_EAE9,
+    0x3FE8_8000_0000_0000, 0x3FD1_178E_8227_E800, 0xBD2C_210E_63A5_F01C,
+    0x3FE8_6000_0000_0000, 0x3FD1_6B5C_CBAC_F800, 0x3D2B_9ACD_F7A5_1681,
+    0x3FE8_4000_0000_0000, 0x3FD1_BF99_635A_6800, 0x3D2C_A6ED_5147_BDB7,
+    0x3FE8_2000_0000_0000, 0x3FD2_1445_6D0E_B800, 0x3D0A_87DE_BA46_BAEA,
+    0x3FE7_E000_0000_0000, 0x3FD2_BEF0_7CDC_9000, 0x3D2A_9CFA_4A50_04F4,
+    0x3FE7_C000_0000_0000, 0x3FD3_14F1_E1D3_6000, 0xBD28_E27A_D321_3CB8,
+    0x3FE7_A000_0000_0000, 0x3FD3_6B67_76BE_1000, 0x3D11_6ECD_B0F1_77C8,
+    0x3FE7_8000_0000_0000, 0x3FD3_C252_7733_3000, 0x3D18_3B54_B606_BD5C,
+    0x3FE7_6000_0000_0000, 0x3FD4_19B4_23D5_E800, 0x3D08_E436_EC90_E09D,
+    0x3FE7_4000_0000_0000, 0x3FD4_718D_C271_C800, 0xBD2F_27CE_0967_D675,
+    0x3FE7_2000_0000_0000, 0x3FD4_C9E0_9E17_3000, 0xBD2E_2089_1B0A_D8A4,
+    0x3FE7_0000_0000_0000, 0x3FD5_22AE_0738_A000, 0x3D2E_BE70_8164_C759,
+    0x3FE6_E000_0000_0000, 0x3FD5_7BF7_53C8_D000, 0x3D1F_ADED_EE5D_40EF,
+    0x3FE6_C000_0000_0000, 0x3FD5_D5BD_DF59_6000, 0xBD0A_0B2A_08A4_65DC,
+]
+
+const FM_EXP_TAB: [u64; 256] = [
+    0x0000_0000_0000_0000, 0x3FF0_0000_0000_0000,
+    0x3C9B_3B4F_1A88_BF6E, 0x3FEF_F63D_A9FB_3335,
+    0xBC71_6013_9CD8_DC5D, 0x3FEF_EC9A_3E77_8061,
+    0xBC90_5E7A_1087_66D1, 0x3FEF_E315_E86E_7F85,
+    0x3C8C_D252_3567_F613, 0x3FEF_D9B0_D315_8574,
+    0xBC8B_CE80_23F9_8EFA, 0x3FEF_D06B_29DD_F6DE,
+    0x3C60_F74E_61E6_C861, 0x3FEF_C745_1875_9BC8,
+    0x3C90_A3E4_5B33_D399, 0x3FEF_BE3E_CAC6_F383,
+    0x3C97_9AA6_5D83_7B6D, 0x3FEF_B558_6CF9_890F,
+    0x3C8E_B51A_92FD_EFFC, 0x3FEF_AC92_2B72_47F7,
+    0x3C3E_BE3D_702F_9CD1, 0x3FEF_A3EC_32D3_D1A2,
+    0xBC6A_0334_8990_6E0B, 0x3FEF_9B66_AFFE_D31B,
+    0xBC95_5652_2A2F_BD0E, 0x3FEF_9301_D012_5B51,
+    0xBC50_80EF_8C4E_EA55, 0x3FEF_8ABD_C06C_31CC,
+    0xBC91_C923_B9D5_F416, 0x3FEF_829A_AEA9_2DE0,
+    0x3C80_D3E3_E95C_55AF, 0x3FEF_7A98_C8A5_8E51,
+    0xBC80_1B15_EAA5_9348, 0x3FEF_72B8_3C7D_517B,
+    0xBC8F_1FF0_55DE_323D, 0x3FEF_6AF9_388C_8DEA,
+    0x3C8B_898C_3F13_53BF, 0x3FEF_635B_EB6F_CB75,
+    0xBC96_D99C_7611_EB26, 0x3FEF_5BE0_8404_5CD4,
+    0x3C9A_ECF7_3E3A_2F60, 0x3FEF_5487_3168_B9AA,
+    0xBC8F_E782_CB86_389D, 0x3FEF_4D50_22FC_D91D,
+    0x3C8A_6F41_44A6_C38D, 0x3FEF_463B_8862_8CD6,
+    0x3C80_7A05_B0E4_047D, 0x3FEF_3F49_917D_DC96,
+    0x3C96_8EFD_E3A8_A894, 0x3FEF_387A_6E75_6238,
+    0x3C87_5E18_F274_487D, 0x3FEF_31CE_4FB2_A63F,
+    0x3C80_472B_981F_E7F2, 0x3FEF_2B45_65E2_7CDD,
+    0xBC96_B87B_3F71_085E, 0x3FEF_24DF_E1F5_6381,
+    0x3C82_F7E1_6D09_AB31, 0x3FEF_1E9D_F51F_DEE1,
+    0xBC3D_219B_1A6F_BFFA, 0x3FEF_187F_D0DA_D990,
+    0x3C8B_3782_720C_0AB4, 0x3FEF_1285_A6E4_030B,
+    0x3C6E_1492_89CE_CB8F, 0x3FEF_0CAF_A93E_2F56,
+    0x3C83_4D75_4DB0_ABB6, 0x3FEF_06FE_0A31_B715,
+    0x3C86_4201_E2AC_744C, 0x3FEF_0170_FC4C_D831,
+    0x3C8F_DD39_5DD3_F84A, 0x3FEE_FC08_B264_16FF,
+    0xBC86_A380_3B8E_5B04, 0x3FEE_F6C5_5F92_9FF1,
+    0xBC92_4AED_CC4B_5068, 0x3FEE_F1A7_373A_A9CB,
+    0xBC99_07F8_1B51_2D8E, 0x3FEE_ECAE_6D05_D866,
+    0xBC71_D1E8_3E94_36D2, 0x3FEE_E7DB_34E5_9FF7,
+    0xBC99_1919_B3CE_1B15, 0x3FEE_E32D_C313_A8E5,
+    0x3C85_9F48_A72A_4C6D, 0x3FEE_DEA6_4C12_3422,
+    0xBC93_1260_7A28_698A, 0x3FEE_DA45_04AC_801C,
+    0xBC58_A78F_4817_895B, 0x3FEE_D60A_21F7_2E2A,
+    0xBC7C_2C9B_6749_9A1B, 0x3FEE_D1F5_D950_A897,
+    0x3C43_63ED_60C2_AC11, 0x3FEE_CE08_6061_892D,
+    0x3C96_6609_3B06_64EF, 0x3FEE_CA41_ED1D_0057,
+    0x3C6E_CCE1_DAA1_0379, 0x3FEE_C6A2_B5C1_3CD0,
+    0x3C93_FF8E_3F0F_1230, 0x3FEE_C32A_F0D7_D3DE,
+    0x3C76_90CE_BB7A_AFB0, 0x3FEE_BFDA_D536_2A27,
+    0x3C93_1DBD_EB54_E077, 0x3FEE_BCB2_99FD_DD0D,
+    0xBC8F_9434_0071_A38E, 0x3FEE_B9B2_769D_2CA7,
+    0xBC87_DECC_DC93_A349, 0x3FEE_B6DA_A2CF_6642,
+    0xBC78_DEC6_BD0F_385F, 0x3FEE_B42B_569D_4F82,
+    0xBC86_1246_EC7B_5CF6, 0x3FEE_B1A4_CA5D_920F,
+    0x3C93_3505_18FD_D78E, 0x3FEE_AF47_36B5_27DA,
+    0x3C7B_98B7_2F8A_9B05, 0x3FEE_AD12_D497_C7FD,
+    0x3C90_63E1_E21C_5409, 0x3FEE_AB07_DD48_5429,
+    0x3C34_C785_5019_C6EA, 0x3FEE_A926_8A59_46B7,
+    0x3C94_32E6_2B64_C035, 0x3FEE_A76F_15AD_2148,
+    0xBC8C_E44A_6199_769F, 0x3FEE_A5E1_B976_DC09,
+    0xBC8C_33C5_3BEF_4DA8, 0x3FEE_A47E_B03A_5585,
+    0xBC84_5378_892B_E9AE, 0x3FEE_A346_34CC_C320,
+    0xBC93_CEDD_7856_5858, 0x3FEE_A238_8255_2225,
+    0x3C57_10AA_807E_1964, 0x3FEE_A155_D44C_A973,
+    0xBC93_B3EF_BF5E_2228, 0x3FEE_A09E_667F_3BCD,
+    0xBC6A_12AD_8734_B982, 0x3FEE_A012_750B_DABF,
+    0xBC63_67EF_B86D_A9EE, 0x3FEE_9FB2_3C65_1A2F,
+    0xBC80_DC3D_54E0_8851, 0x3FEE_9F7D_F951_9484,
+    0xBC78_1F64_7E5A_3ECF, 0x3FEE_9F75_E8EC_5F74,
+    0xBC86_EE4A_C08B_7DB0, 0x3FEE_9F9A_48A5_8174,
+    0xBC86_1932_1E55_E68A, 0x3FEE_9FEB_5642_67C9,
+    0x3C90_9CCB_5E09_D4D3, 0x3FEE_A069_4FDE_5D3F,
+    0xBC7B_32DC_B94D_A51D, 0x3FEE_A114_73EB_0187,
+    0x3C94_ECFD_5467_C06B, 0x3FEE_A1ED_0130_C132,
+    0x3C65_EBE1_ABD6_6C55, 0x3FEE_A2F3_36CF_4E62,
+    0xBC88_A1C5_2FB3_CF42, 0x3FEE_A427_543E_1A12,
+    0xBC93_69B6_F13B_3734, 0x3FEE_A589_994C_CE13,
+    0xBC80_5E84_3A19_FF1E, 0x3FEE_A71A_4623_C7AD,
+    0xBC94_D450_D872_576E, 0x3FEE_A8D9_9B44_92ED,
+    0x3C90_AD67_5B0E_8A00, 0x3FEE_AAC7_D98A_6699,
+    0x3C8D_B72F_C1F0_EAB4, 0x3FEE_ACE5_422A_A0DB,
+    0xBC65_B660_9CC5_E7FF, 0x3FEE_AF32_16B5_448C,
+    0x3C7B_F683_59F3_5F44, 0x3FEE_B1AE_9915_7736,
+    0xBC93_091F_A71E_3D83, 0x3FEE_B45B_0B91_FFC6,
+    0xBC5D_A9B8_8B6C_1E29, 0x3FEE_B737_B0CD_C5E5,
+    0xBC6C_23F9_7C90_B959, 0x3FEE_BA44_CBC8_520F,
+    0xBC92_4343_22F4_F9AA, 0x3FEE_BD82_9FDE_4E50,
+    0xBC85_CA6C_D766_8E4B, 0x3FEE_C0F1_70CA_07BA,
+    0x3C71_AFFC_2B91_CE27, 0x3FEE_C491_82A3_F090,
+    0x3C6D_D235_E10A_73BB, 0x3FEE_C863_19E3_2323,
+    0xBC87_C504_2262_2263, 0x3FEE_CC66_7B5D_E565,
+    0x3C8B_1C86_E3E2_31D5, 0x3FEE_D09B_EC4A_2D33,
+    0xBC91_BBD1_D3BC_BB15, 0x3FEE_D503_B23E_255D,
+    0x3C90_CC31_9CEE_31D2, 0x3FEE_D99E_1330_B358,
+    0x3C84_6984_6E73_5AB3, 0x3FEE_DE6B_5579_FDBF,
+    0xBC82_DFCD_978E_9DB4, 0x3FEE_E36B_BFD3_F37A,
+    0x3C8C_1A77_92CB_3387, 0x3FEE_E89F_995A_D3AD,
+    0xBC90_7B8F_4AD1_D9FA, 0x3FEE_EE07_298D_B666,
+    0xBC55_C3D9_56DC_AEBA, 0x3FEE_F3A2_B84F_15FB,
+    0xBC90_A40E_3DA6_F640, 0x3FEE_F972_8DE5_593A,
+    0xBC68_D6F4_38AD_9334, 0x3FEE_FF76_F2FB_5E47,
+    0xBC91_EEE2_6B58_8A35, 0x3FEF_05B0_30A1_064A,
+    0x3C74_FFD7_0A5F_DDCD, 0x3FEF_0C1E_904B_C1D2,
+    0xBC91_BDFB_FA92_98AC, 0x3FEF_12C2_5BD7_1E09,
+    0x3C73_6EAE_30AF_0CB3, 0x3FEF_199B_DD85_529C,
+    0x3C8E_E332_5C9F_FD94, 0x3FEF_20AB_5FFF_D07A,
+    0x3C84_E08F_D109_59AC, 0x3FEF_27F1_2E57_D14B,
+    0x3C63_CDAF_384E_1A67, 0x3FEF_2F6D_9406_E7B5,
+    0x3C67_6B2C_6C92_1968, 0x3FEF_3720_DCEF_9069,
+    0xBC80_8A18_83CC_B5D2, 0x3FEF_3F0B_555D_C3FA,
+    0xBC8F_AD5D_3FFF_FA6F, 0x3FEF_472D_4A07_897C,
+    0xBC90_0DAE_3875_A949, 0x3FEF_4F87_080D_89F2,
+    0x3C74_A385_A63D_07A7, 0x3FEF_5818_DCFB_A487,
+    0xBC82_919E_2040_220F, 0x3FEF_60E3_16C9_8398,
+    0x3C8E_5A50_D5C1_92AC, 0x3FEF_69E6_03DB_3285,
+    0x3C84_3A59_AC01_6B4B, 0x3FEF_7321_F301_B460,
+    0xBC82_D521_07B4_3E1F, 0x3FEF_7C97_337B_9B5F,
+    0xBC89_2AB9_3B47_0DC9, 0x3FEF_8646_14F5_A129,
+    0x3C74_B604_603A_88D3, 0x3FEF_902E_E78B_3FF6,
+    0x3C83_C5EC_519D_7271, 0x3FEF_9A51_FBC7_4C83,
+    0xBC8F_F712_8FD3_91F0, 0x3FEF_A4AF_A2A4_90DA,
+    0xBC8D_AE98_E223_747D, 0x3FEF_AF48_2D8E_67F1,
+    0x3C8E_C3BC_41AA_2008, 0x3FEF_BA1B_EE61_5A27,
+    0x3C84_2B94_C3A9_EB32, 0x3FEF_C52B_376B_BA97,
+    0x3C8A_64A9_31D1_85EE, 0x3FEF_D076_5B6E_4540,
+    0xBC8E_37BA_E43B_E3ED, 0x3FEF_DBFD_AD9C_BE14,
+    0x3C77_893B_4D91_CD9D, 0x3FEF_E7C1_819E_90D8,
+    0x3C53_05C1_4160_CC89, 0x3FEF_F3C2_2B8F_71F1,
+]
