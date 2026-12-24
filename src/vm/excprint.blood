@@ -1,102 +1,596 @@
-/// Printing an uncaught exception the way the interpreter's top level
-/// does.
+/// Printing an uncaught exception the way CPython's default
+/// `sys.excepthook` does: the chain of causes and contexts, each
+/// traceback, the message line, the notes, the file and line of a
+/// SyntaxError, and the tree of an exception group.
 namespace bpython
+
+const EXCPRINT_GROUP_WIDTH: u64 = 15
+const EXCPRINT_GROUP_DEPTH: u64 = 10
+const EXCPRINT_TB_LIMIT: u64 = 1000
+const EXCPRINT_REPEATS: u64 = 3
+
+/// The state of one display.
+struct ExcPrinter {
+    out: std.bytes.Bytes
+    /// A set of the addresses of the exceptions whose chain has been
+    /// followed, so that a chain that loops is shown once.
+    seen: Val
+    /// Nesting level of the exception group being shown; 0 outside one.
+    depth: u64
+    /// True while the last member of a group still owes the closing rule.
+    need_close: bool
+    /// The source file read last and its text.
+    src_path: str
+    src_text: str
+}
 
 fn push_text(mut out: std.bytes.Bytes, s: str) {
     let raw: [u8] = s
     for b in raw { out.push_byte(b) }
 }
 
-/// Line `n` (from 1) of a source file with surrounding blanks removed;
-/// empty when the file or the line cannot be read.
-fn source_line(path: str, n: i64) -> str needs { Sys } {
-    if n < 1 { return "" }
-    let text = std.sys.Fs.read_text(path) ?? ""
+/// Appends a str as UTF-8. A lone surrogate is written as `\udc80`, the
+/// way CPython's standard error stream replaces what it cannot encode.
+fn excprint_push_str(w: World, mut out: std.bytes.Bytes, a: u64) {
+    let hex: [u8] = "0123456789abcdef"
+    for i in 0..str_len(w, a) {
+        let c = str_char(w, a, i)
+        if c < 0xD800 || c > 0xDFFF {
+            utf8_push(mut out, c)
+            continue
+        }
+        push_text(mut out, "\\ud")
+        out.push_byte(hex[((c >> 8) & 0xF).to_u64()])
+        out.push_byte(hex[((c >> 4) & 0xF).to_u64()])
+        out.push_byte(hex[(c & 0xF).to_u64()])
+    }
+}
+
+fn excprint_indent(mut p: ExcPrinter) {
+    for _ in 0..p.depth * 2 { p.out.push_byte(' ') }
+}
+
+/// Starts a line inside the frame of the group being shown.
+fn excprint_margin(mut p: ExcPrinter) {
+    excprint_indent(mut p)
+    if p.depth != 0 { push_text(mut p.out, "| ") }
+}
+
+/// Drops the pending exception a failed call left behind.
+fn excprint_forget(w: World, mut t: Thread) needs { Sys } {
+    if t.exc.bits != 0 { err_clear(w, mut t) }
+}
+
+/// `getattr(v, name)`, or NULL when that fails.
+fn excprint_attr(w: World, mut t: Thread, v: Val, name: u64) -> Val
+    needs { Sys } {
+    let r = getattr_id(w, mut t, v, name) ?? NULL
+    if r.bits == 0 { excprint_forget(w, mut t) }
+    r
+}
+
+// ---- tracebacks ------------------------------------------------------------
+
+/// Line `n` (from 1) of a text, without its line end, and whether there
+/// is such a line. Lines end the way universal newlines read them.
+fn excprint_nth_line(text: str, n: i64) -> (bool, str) {
+    if n < 1 { return (false, "") }
+    let raw: [u8] = text
     let line: i64 = 1
     let start: u64 = 0
-    let raw: [u8] = text
-    for i in 0..raw.len() {
-        if raw[i] != '\n' { continue }
-        if line == n { return std.text.trim(text[start..i]) }
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        i += 1
+        if c != '\n' && c != '\r' { continue }
+        if line == n { return (true, "${text[start..i - 1]}") }
+        if c == '\r' && i < raw.len() && raw[i] == '\n' { i += 1 }
         line += 1
-        start = i + 1
+        start = i
     }
-    if line == n { return std.text.trim(text[start..]) }
-    ""
+    if line == n && start < raw.len() { return (true, "${text[start..]}") }
+    (false, "")
 }
 
-fn print_tb_entry(w: World, tb: u64, mut out: std.bytes.Bytes)
+/// Makes `src_text` the text of a source file, read once for
+/// consecutive requests. It is empty for a name like `<string>` and for
+/// a file that cannot be read.
+fn excprint_load_source(mut p: ExcPrinter, path: str) needs { Sys } {
+    if path == p.src_path { return }
+    let raw: [u8] = path
+    let n = raw.len()
+    let pseudo = n != 0 && raw[0] == '<' && raw[n - 1] == '>'
+    p.src_path = "$path"
+    p.src_text = if pseudo { "" } else { std.sys.Fs.read_text(path) ?? "" }
+}
+
+/// One traceback entry: the location, then the source line with its
+/// indentation removed when the file can be read.
+fn excprint_tb_entry(w: World, mut p: ExcPrinter, file: u64, line: i64,
+    name: u64) needs { Sys } {
+    excprint_margin(mut p)
+    push_text(mut p.out, "  File \"")
+    excprint_push_str(w, mut p.out, file)
+    push_text(mut p.out, "\", line $line, in ")
+    excprint_push_str(w, mut p.out, name)
+    p.out.push_byte('\n')
+    excprint_load_source(mut p, str_text(w, file))
+    let (found, src) = excprint_nth_line(p.src_text, line)
+    if !found { return }
+    let raw: [u8] = src
+    let from: u64 = 0
+    while from < raw.len()
+        && (raw[from] == ' ' || raw[from] == '\t' || raw[from] == '\x0c') {
+        from += 1
+    }
+    excprint_margin(mut p)
+    push_text(mut p.out, "    ${src[from..]}\n")
+}
+
+fn excprint_repeated(mut p: ExcPrinter, count: u64) {
+    if count <= EXCPRINT_REPEATS { return }
+    let more = count - EXCPRINT_REPEATS
+    let s = if more > 1 { "s" } else { "" }
+    push_text(mut p.out, "  [Previous line repeated $more more time$s]\n")
+}
+
+/// The entries of a traceback, oldest first. Only the newest
+/// `EXCPRINT_TB_LIMIT` are shown, and a run of entries for one line of
+/// one function is cut short after `EXCPRINT_REPEATS`.
+fn excprint_tb_entries(w: World, mut p: ExcPrinter, first: u64)
     needs { Sys } {
-    let code = ld(w, ld(w, tb + TB_FRAME) + F_CODE)
-    let file = str_text(w, ld(w, code + CODE_FILENAME))
-    let name = str_text(w, ld(w, code + CODE_NAME))
-    let line = traceback_line(w, tb)
-    push_text(mut out, "  File \"$file\", line $line, in $name\n")
-    let src = source_line(file, line)
-    if src.len() != 0 { push_text(mut out, "    $src\n") }
-}
-
-/// The class name as tracebacks show it: qualified by its module unless
-/// that is builtins or `__main__`.
-fn exc_type_label(w: World, mut t: Thread, tp: u64) -> str needs { Sys } {
-    let name = type_name(w, tp)
-    if !type_is_heap(w, tp) { return name }
-    let m = dict_get_str(w, t, ld(w, tp + TP_DICT), nm(w, SD_MODULE))
-    if m.bits == 0 { return name }
-    defer decref(w, mut t, m)
-    if !has_flag(w, m, TPF_STR) || str_is(w, m.bits, "builtins")
-        || str_is(w, m.bits, "__main__") {
-        return name
-    }
-    "${str_text(w, m.bits)}.$name"
-}
-
-fn print_exc_line(w: World, mut t: Thread, exc: Val,
-    mut out: std.bytes.Bytes) needs { Sys } {
-    let label = exc_type_label(w, mut t, obj_type(w, exc.bits))
-    let s = obj_str(w, mut t, exc) ?? NULL
-    if s.bits == 0 {
-        err_clear(w, mut t)
-        push_text(mut out, "$label: <exception str() failed>\n")
-        return
-    }
-    let text = str_text(w, s.bits)
-    decref(w, mut t, s)
-    if text.len() == 0 {
-        push_text(mut out, "$label\n")
-    } else {
-        push_text(mut out, "$label: $text\n")
-    }
-}
-
-fn print_chain(w: World, mut t: Thread, exc: Val, mut out: std.bytes.Bytes,
-    depth: u64) needs { Sys } {
-    let cause = ldv(w, exc.bits + EXC_CAUSE)
-    let context = ldv(w, exc.bits + EXC_CONTEXT)
-    if depth < 100 {
-        if cause.bits != 0 {
-            print_chain(w, mut t, cause, mut out, depth + 1)
-            push_text(mut out, "\nThe above exception was the direct cause ")
-            push_text(mut out, "of the following exception:\n\n")
-        } else if context.bits != 0 && ld(w, exc.bits + EXC_SUPPRESS) == 0 {
-            print_chain(w, mut t, context, mut out, depth + 1)
-            push_text(mut out, "\nDuring handling of the above exception, ")
-            push_text(mut out, "another exception occurred:\n\n")
-        }
-    }
-    let tb = ld(w, exc.bits + EXC_TB)
-    if tb != 0 { push_text(mut out, "Traceback (most recent call last):\n") }
+    let count: u64 = 0
+    let tb = first
     while tb != 0 {
-        print_tb_entry(w, tb, mut out)
+        count += 1
         tb = ld(w, tb + TB_NEXT)
     }
-    print_exc_line(w, mut t, exc, mut out)
+    tb = first
+    while count > EXCPRINT_TB_LIMIT {
+        count -= 1
+        tb = ld(w, tb + TB_NEXT)
+    }
+    let last_file: u64 = 0
+    let last_name: u64 = 0
+    let last_line: i64 = -1
+    let run: u64 = 0
+    while tb != 0 {
+        let code = ld(w, ld(w, tb + TB_FRAME) + F_CODE)
+        let file = ld(w, code + CODE_FILENAME)
+        let name = ld(w, code + CODE_NAME)
+        let line = traceback_line(w, tb)
+        if file != last_file || name != last_name || line != last_line
+            || last_line == -1 {
+            excprint_repeated(mut p, run)
+            last_file = file
+            last_name = name
+            last_line = line
+            run = 0
+        }
+        run += 1
+        if run <= EXCPRINT_REPEATS {
+            excprint_tb_entry(w, mut p, file, line, name)
+        }
+        tb = ld(w, tb + TB_NEXT)
+    }
+    excprint_repeated(mut p, run)
+}
+
+/// The traceback of `exc`, if it has one, under its heading. The top
+/// group of a tree marks its heading with `+`.
+fn excprint_traceback(w: World, mut p: ExcPrinter, exc: Val) needs { Sys } {
+    let tb = ld(w, exc.bits + EXC_TB)
+    if tb == 0 { return }
+    if !is_exc_group(w, exc) {
+        excprint_margin(mut p)
+    } else {
+        excprint_indent(mut p)
+        push_text(mut p.out, if p.depth == 1 { "+ " } else { "| " })
+        push_text(mut p.out, "Exception Group ")
+    }
+    push_text(mut p.out, "Traceback (most recent call last):\n")
+    excprint_tb_entries(w, mut p, tb)
+}
+
+// ---- SyntaxError -----------------------------------------------------------
+
+/// `v` as a machine integer, and whether it is an int that fits one.
+fn excprint_ssize(w: World, v: Val) -> (i64, bool) {
+    if v.bits == 0 || !is_int(w, v) { return (0, false) }
+    int_as_i64(w, v)
+}
+
+/// The source text of a SyntaxError and, when `offset` points into it, a
+/// line of carets under columns `offset` to `end_offset`, counted in
+/// bytes from 1. Leading blanks are dropped, and of several lines the
+/// one the offset falls in is shown.
+fn excprint_error_text(mut out: std.bytes.Bytes, text: [u8], offset: i64,
+    end_offset: i64) {
+    let start = if offset < 0 { 0 } else { offset }
+    let carets: i64 = if end_offset > 0 && end_offset > start {
+        end_offset - start
+    } else { 1 }
+    let col = start - 1
+    let at: u64 = 0
+    while at < text.len()
+        && (text[at] == ' ' || text[at] == '\t' || text[at] == '\x0c') {
+        at += 1
+        col -= 1
+    }
+    let len = (text.len() - at).to_i64()
+    if len > 0 && text[text.len() - 1] == '\n' { len -= 1 }
+    if col > len { col = len }
+    loop {
+        let nl = at
+        while nl < text.len() && text[nl] != '\n' { nl += 1 }
+        let skip = (nl - at).to_i64() + 1
+        if nl == text.len() || skip > col { break }
+        at = nl + 1
+        len -= skip
+        col -= skip
+    }
+    push_text(mut out, "    ")
+    for i in at..text.len() { out.push_byte(text[i]) }
+    let end = at + len.to_u64()
+    if end >= text.len() || text[end] != '\n' { out.push_byte('\n') }
+    if col < 0 { return }
+    push_text(mut out, "    ")
+    for _ in 0..col { out.push_byte(' ') }
+    for _ in 0..carets { out.push_byte('^') }
+    out.push_byte('\n')
+}
+
+fn excprint_drop(w: World, mut t: Thread, vals: [Val]) needs { Sys } {
+    for v in vals { decref(w, mut t, v) }
+}
+
+/// For an exception with a `print_file_and_line` attribute, a
+/// SyntaxError, shows the file and line it describes and the source text
+/// with its carets, and returns its `msg` to stand in the message line.
+/// Any other exception, and one whose location is not usable, is
+/// returned as it is. A new reference.
+fn excprint_file_and_line(w: World, mut t: Thread, mut p: ExcPrinter,
+    exc: Val) -> Val needs { Sys } {
+    let flag = lookup_attr_id(w, mut t, exc, S_PRINT_FILE_AND_LINE)
+        ?? NULL
+    excprint_forget(w, mut t)
+    if flag.bits == 0 { return newref(w, t, exc) }
+    decref(w, mut t, flag)
+    let names: Vec<u64> = [S_MSG, S_FILENAME, S_LINENO, S_OFFSET, S_TEXT,
+        S_END_LINENO, S_END_OFFSET]
+    let got: Vec<Val> = []
+    for name in names { got.push(excprint_attr(w, mut t, exc, name)) }
+    defer excprint_drop(w, mut t, got)
+    for i in 0..5 { if got[i].bits == 0 { return newref(w, t, exc) } }
+    let (lineno, ok) = excprint_ssize(w, got[2])
+    let (offset, ok_offset) = excprint_ssize(w, got[3])
+    let (end_lineno, ok_end) = excprint_ssize(w, got[5])
+    let (end_offset, ok_end_offset) = excprint_ssize(w, got[6])
+    ok = ok && (ok_offset || got[3].bits == NONE.bits)
+        && (ok_end || got[5].bits == 0 || got[5].bits == NONE.bits)
+        && (ok_end_offset || got[6].bits == 0 || got[6].bits == NONE.bits)
+    let file = if got[1].bits == NONE.bits { NULL } else {
+        obj_str(w, mut t, got[1]) ?? NULL
+    }
+    excprint_forget(w, mut t)
+    defer decref(w, mut t, file)
+    if !ok || (file.bits == 0 && got[1].bits != NONE.bits) {
+        return newref(w, t, exc)
+    }
+    excprint_margin(mut p)
+    push_text(mut p.out, "  File \"")
+    if file.bits == 0 { push_text(mut p.out, "<string>") } else {
+        excprint_push_str(w, mut p.out, file.bits)
+    }
+    push_text(mut p.out, "\", line $lineno\n")
+    if has_flag(w, got[4], TPF_STR) {
+        let text = std.bytes.Bytes.new()
+        str_utf8(w, got[4].bits, mut text)
+        let size = text.len().to_i64()
+        if !ok_offset { offset = -1 }
+        if !ok_end_offset { end_offset = -1 }
+        if ok_end && end_lineno > lineno { end_offset = size }
+        if end_offset > size + 1 { end_offset = size + 1 }
+        excprint_error_text(mut p.out, text.view_of(), offset, end_offset)
+    }
+    newref(w, t, got[0])
+}
+
+// ---- one exception ---------------------------------------------------------
+
+/// The class name as tracebacks show it: the qualified name, after the
+/// module unless that is `builtins` or `__main__`.
+fn excprint_type_name(w: World, mut t: Thread, mut p: ExcPrinter, tp: u64)
+    needs { Sys } {
+    let m = excprint_attr(w, mut t, ptr(tp), SD_MODULE)
+    if m.bits == 0 || !has_flag(w, m, TPF_STR) {
+        push_text(mut p.out, "<unknown>.")
+    } else if !str_is(w, m.bits, "builtins")
+        && !str_is(w, m.bits, "__main__") {
+        excprint_push_str(w, mut p.out, m.bits)
+        p.out.push_byte('.')
+    }
+    decref(w, mut t, m)
+    let q = ldv(w, tp + TP_QUALNAME)
+    if q.bits == 0 || !has_flag(w, q, TPF_STR) {
+        push_text(mut p.out, "<unknown>")
+    } else {
+        excprint_push_str(w, mut p.out, q.bits)
+    }
+}
+
+/// The message line: the class of the exception, then `: ` and the str
+/// of `shown` unless that is empty. `shown` is the exception, or the
+/// `msg` of a SyntaxError, where None shows nothing.
+fn excprint_message(w: World, mut t: Thread, mut p: ExcPrinter, tp: u64,
+    shown: Val) needs { Sys } {
+    excprint_margin(mut p)
+    excprint_type_name(w, mut t, mut p, tp)
+    if shown.bits != NONE.bits {
+        let s = obj_str(w, mut t, shown) ?? NULL
+        if s.bits == 0 {
+            excprint_forget(w, mut t)
+            push_text(mut p.out, ": <exception str() failed>")
+        } else if str_len(w, s.bits) != 0 {
+            push_text(mut p.out, ": ")
+            excprint_push_str(w, mut p.out, s.bits)
+        }
+        decref(w, mut t, s)
+    }
+    p.out.push_byte('\n')
+}
+
+/// The `__notes__` of an exception, or NULL when it has none. When the
+/// lookup itself fails the notes are one line saying so.
+fn excprint_get_notes(w: World, mut t: Thread, exc: Val) -> Val
+    needs { Sys } {
+    let notes = try { lookup_attr_id(w, mut t, exc, SD_NOTES)? } catch {
+        PyErr { .. } => {
+            let failure = err_take(mut t)
+            let r = repr_text(w, mut t, failure) ?? "<NULL>"
+            excprint_forget(w, mut t)
+            decref(w, mut t, failure)
+            let note = str_new(w, mut t,
+                "Ignored error getting __notes__: $r")
+            let list = list_new(w, mut t)
+            list_push(w, mut t, list.bits, note)
+            list
+        }
+    }
+    notes
+}
+
+/// Item `i` of a notes sequence, or NULL when there is none.
+fn excprint_note_at(w: World, mut t: Thread, notes: Val, i: u64) -> Val
+    needs { Sys } {
+    if is_exact(w, notes, T_LIST) {
+        if i >= list_len(w, notes.bits) { return NULL }
+        return newref(w, t, list_get(w, notes.bits, i))
+    }
+    if is_exact(w, notes, T_TUPLE) {
+        if i >= tuple_len(w, notes.bits) { return NULL }
+        return newref(w, t, tuple_get(w, notes.bits, i))
+    }
+    let n = obj_len(w, mut t, notes) ?? 0
+    excprint_forget(w, mut t)
+    if i.to_i64() >= n { return NULL }
+    let item = obj_getitem(w, mut t, notes, imm(i.to_i64())) ?? NULL
+    excprint_forget(w, mut t)
+    item
+}
+
+/// One note: each of its lines after the margin, then a line end.
+fn excprint_note(w: World, mut t: Thread, mut p: ExcPrinter, note: Val)
+    needs { Sys } {
+    let s = obj_str(w, mut t, note) ?? NULL
+    if s.bits == 0 {
+        excprint_forget(w, mut t)
+        push_text(mut p.out, "<note str() failed>\n")
+        return
+    }
+    let lines = str_splitlines(w, mut t, s.bits, true)
+    for i in 0..list_len(w, lines.bits) {
+        excprint_margin(mut p)
+        excprint_push_str(w, mut p.out, list_get(w, lines.bits, i).bits)
+    }
+    p.out.push_byte('\n')
+    decref(w, mut t, lines)
+    decref(w, mut t, s)
+}
+
+/// The notes of an exception, after its message. A `__notes__` that is
+/// not a sequence of notes is shown as its repr.
+fn excprint_notes(w: World, mut t: Thread, mut p: ExcPrinter, notes: Val)
+    needs { Sys } {
+    if notes.bits == 0 { return }
+    if !exc_is_sequence(w, notes) || has_flag(w, notes, TPF_STR)
+        || type_is_subtype(w, type_of(w, notes), T_BYTES) {
+        excprint_margin(mut p)
+        let r = obj_repr(w, mut t, notes) ?? NULL
+        if r.bits == 0 {
+            excprint_forget(w, mut t)
+            push_text(mut p.out, "<__notes__ repr() failed>")
+        } else {
+            excprint_push_str(w, mut p.out, r.bits)
+        }
+        decref(w, mut t, r)
+        p.out.push_byte('\n')
+        return
+    }
+    let i: u64 = 0
+    loop {
+        let note = excprint_note_at(w, mut t, notes, i)
+        if note.bits == 0 { break }
+        excprint_note(w, mut t, mut p, note)
+        decref(w, mut t, note)
+        i += 1
+    }
+}
+
+/// One exception without what it was raised from: traceback, location
+/// of a SyntaxError, message line and notes.
+fn excprint_exception(w: World, mut t: Thread, mut p: ExcPrinter, exc: Val)
+    needs { Sys } {
+    excprint_traceback(w, mut p, exc)
+    let tp = type_of(w, exc)
+    let notes = excprint_get_notes(w, mut t, exc)
+    let shown = excprint_file_and_line(w, mut t, mut p, exc)
+    excprint_message(w, mut t, mut p, tp, shown)
+    excprint_notes(w, mut t, mut p, notes)
+    decref(w, mut t, shown)
+    decref(w, mut t, notes)
+}
+
+// ---- groups and chains -----------------------------------------------------
+
+/// The header of member `i` of a group, numbered from 1, or `...` for
+/// the entry that stands for the members past the width limit.
+fn excprint_member_rule(mut p: ExcPrinter, i: u64) {
+    excprint_indent(mut p)
+    push_text(mut p.out, if i == 0 { "+-" } else { "  " })
+    let title = if i < EXCPRINT_GROUP_WIDTH { "${i + 1}" } else { "..." }
+    push_text(mut p.out, "+---------------- $title ----------------\n")
+}
+
+/// An exception group as a tree: the group itself, then each member in
+/// a frame one level deeper, down to the depth limit and across to the
+/// width limit. The last member at each level closes the frame.
+fn excprint_group(w: World, mut t: Thread, mut p: ExcPrinter, eg: Val)
+    needs { Sys } {
+    if p.depth > EXCPRINT_GROUP_DEPTH {
+        excprint_margin(mut p)
+        let limit = EXCPRINT_GROUP_DEPTH
+        push_text(mut p.out, "... (max_group_depth is $limit)\n")
+        return
+    }
+    if p.depth == 0 { p.depth = 1 }
+    excprint_exception(w, mut t, mut p, eg)
+    let excs = ptr(excgroup_members(w, eg))
+    incref(w, t, excs)
+    let total = tuple_len(w, excs.bits)
+    let shown = if total <= EXCPRINT_GROUP_WIDTH { total } else {
+        EXCPRINT_GROUP_WIDTH + 1
+    }
+    p.need_close = false
+    for i in 0..shown {
+        let last = i + 1 == shown
+        if last { p.need_close = true }
+        excprint_member_rule(mut p, i)
+        p.depth += 1
+        if i < EXCPRINT_GROUP_WIDTH {
+            excprint_chain(w, mut t, mut p, tuple_get(w, excs.bits, i))
+        } else {
+            let more = total - EXCPRINT_GROUP_WIDTH
+            let s = if more > 1 { "s" } else { "" }
+            excprint_margin(mut p)
+            push_text(mut p.out, "and $more more exception$s\n")
+        }
+        if last && p.need_close {
+            excprint_indent(mut p)
+            push_text(mut p.out, "+------------------------------------\n")
+            p.need_close = false
+        }
+        p.depth -= 1
+    }
+    if p.depth == 1 { p.depth = 0 }
+    decref(w, mut t, excs)
+}
+
+/// Records that the chain of `exc` is being followed. False when it was
+/// recorded before.
+fn excprint_mark_seen(w: World, mut t: Thread, seen: Val, exc: Val) -> bool
+    needs { Sys } {
+    let key = imm(exc.bits.to_i64())
+    let old = set_contains(w, mut t, seen.bits, key) ?? true
+    if !old { set_add(w, mut t, seen.bits, key) ?? () }
+    excprint_forget(w, mut t)
+    !old
+}
+
+/// The exceptions to show before `exc`, nearest first: its cause, or
+/// else its context unless that is suppressed, and so on back until one
+/// that has been shown. Each is paired with whether it is a cause. The
+/// values are new references.
+fn excprint_ancestors(w: World, mut t: Thread, seen: Val, exc: Val,
+    mut chain: Vec<Val>, mut causes: Vec<bool>) needs { Sys } {
+    let cur = exc
+    loop {
+        if !excprint_mark_seen(w, mut t, seen, cur) { return }
+        let cause = ldv(w, cur.bits + EXC_CAUSE)
+        let next = cause
+        if cause.bits == 0 {
+            if ld(w, cur.bits + EXC_SUPPRESS) != 0 { return }
+            next = ldv(w, cur.bits + EXC_CONTEXT)
+        }
+        if next.bits == 0 || !is_exc_instance(w, next) { return }
+        let key = imm(next.bits.to_i64())
+        let shown = set_contains(w, mut t, seen.bits, key) ?? true
+        excprint_forget(w, mut t)
+        if shown { return }
+        chain.push(newref(w, t, next))
+        causes.push(cause.bits != 0)
+        cur = next
+    }
+}
+
+/// The line between an exception and the one raised from it.
+fn excprint_link(mut p: ExcPrinter, cause: bool) {
+    excprint_margin(mut p)
+    p.out.push_byte('\n')
+    excprint_margin(mut p)
+    if cause {
+        push_text(mut p.out, "The above exception was the direct cause ")
+        push_text(mut p.out, "of the following exception:\n")
+    } else {
+        push_text(mut p.out, "During handling of the above exception, ")
+        push_text(mut p.out, "another exception occurred:\n")
+    }
+    excprint_margin(mut p)
+    p.out.push_byte('\n')
+}
+
+fn excprint_one(w: World, mut t: Thread, mut p: ExcPrinter, exc: Val)
+    needs { Sys } {
+    if is_exc_group(w, exc) {
+        excprint_group(w, mut t, mut p, exc)
+    } else {
+        excprint_exception(w, mut t, mut p, exc)
+    }
+}
+
+/// An exception after the exceptions it was raised from, oldest first.
+/// The chain is walked in a loop, so its length is not bounded by the
+/// native stack; only group nesting recurses, and that has a limit.
+fn excprint_chain(w: World, mut t: Thread, mut p: ExcPrinter, exc: Val)
+    needs { Sys } {
+    let chain: Vec<Val> = []
+    let causes: Vec<bool> = []
+    excprint_ancestors(w, mut t, p.seen, exc, mut chain, mut causes)
+    let need_close = p.need_close
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        excprint_one(w, mut t, mut p, chain[i])
+        p.need_close = need_close
+        excprint_link(mut p, causes[i])
+        decref(w, mut t, chain[i])
+    }
+    excprint_one(w, mut t, mut p, exc)
+}
+
+/// What `print_exception` writes for `exc`, as UTF-8.
+pub fn exception_display(w: World, mut t: Thread, exc: Val)
+    -> std.bytes.Bytes needs { Sys } {
+    let p = ExcPrinter { out: std.bytes.Bytes.new(), seen: set_new(w, mut t),
+        depth: 0, need_close: false, src_path: "", src_text: "" }
+    excprint_chain(w, mut t, mut p, exc)
+    decref(w, mut t, p.seen)
+    p.out
 }
 
 /// Writes the traceback and message of `exc`, preceded by the exceptions
 /// it was raised from, to standard error.
 pub fn print_exception(w: World, mut t: Thread, exc: Val) needs { Sys } {
-    let out = std.bytes.Bytes.new()
-    print_chain(w, mut t, exc, mut out, 0)
-    fd_write(2, out.view_of())
+    let text = exception_display(w, mut t, exc)
+    fd_write(2, text.view_of())
 }
