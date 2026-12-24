@@ -1,0 +1,405 @@
+/// `posix.scandir()`, `posix.DirEntry`, and `posix.ScandirIterator`.
+namespace bpython
+
+// ---- DirEntry layout ---------------------------------------------------
+
+const DE_NAME: u64 = 3
+const DE_PATH: u64 = 4
+const DE_KIND: u64 = 5       // 0=unknown, 1=file, 2=dir, 3=symlink, 4=other
+const DE_LSTAT: u64 = 6
+const DE_STAT: u64 = 7
+const DE_STAT_TP: u64 = 8
+const DE_WORDS: u64 = 9
+
+const DE_K_UNKNOWN: u64 = 0
+const DE_K_FILE: u64 = 1
+const DE_K_DIR: u64 = 2
+const DE_K_SYMLINK: u64 = 3
+const DE_K_OTHER: u64 = 4
+
+// ---- ScandirIterator layout --------------------------------------------
+
+const SC_ITEMS: u64 = 3      // list of DirEntry, or NULL once closed
+const SC_INDEX: u64 = 4
+const SC_WORDS: u64 = 5
+
+// @setup
+pub fn posix_scandir_setup(w: World) {
+    type_spec(w, T_DIR_ENTRY, DE_WORDS, PRE_GC,
+        TPF_HAVE_GC | TPF_NO_INSTANCES)
+    type_spec(w, T_SCANDIR_ITER, SC_WORDS, PRE_GC,
+        TPF_HAVE_GC | TPF_NO_INSTANCES)
+}
+
+// ---- DirEntry lifecycle ------------------------------------------------
+
+fn direntry_kind_code(k: std.sys.FileKind) -> u64 {
+    match k {
+        std.sys.FileKind.File => DE_K_FILE,
+        std.sys.FileKind.Dir => DE_K_DIR,
+        std.sys.FileKind.Symlink => DE_K_SYMLINK,
+        std.sys.FileKind.Other => DE_K_OTHER,
+    }
+}
+
+fn direntry_new(w: World, mut t: Thread, name: Val, path: Val, kind: u64,
+    stat_tp: Val) -> Val needs { Sys } {
+    let a = type_alloc(w, mut t, T_DIR_ENTRY, 0)
+    stv(w, a + DE_NAME, name)
+    stv(w, a + DE_PATH, path)
+    st(w, a + DE_KIND, kind)
+    st(w, a + DE_LSTAT, 0)
+    st(w, a + DE_STAT, 0)
+    stv(w, a + DE_STAT_TP, newref(w, t, stat_tp))
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_DIR_ENTRY.tp_dealloc
+pub fn direntry_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + DE_NAME)
+    clear_slot(w, mut t, a + DE_PATH)
+    clear_slot(w, mut t, a + DE_LSTAT)
+    clear_slot(w, mut t, a + DE_STAT)
+    clear_slot(w, mut t, a + DE_STAT_TP)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_DIR_ENTRY.tp_traverse
+pub fn direntry_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + DE_NAME))
+    out.push(ld(w, a + DE_PATH))
+    out.push(ld(w, a + DE_LSTAT))
+    out.push(ld(w, a + DE_STAT))
+    out.push(ld(w, a + DE_STAT_TP))
+}
+
+// @slot T_DIR_ENTRY.tp_clear
+pub fn direntry_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + DE_LSTAT)
+    clear_slot(w, mut t, a + DE_STAT)
+}
+
+// @slot T_DIR_ENTRY.tp_repr
+pub fn direntry_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let r = repr_text(w, mut t, ldv(w, slf.bits + DE_NAME))?
+    str_new(w, mut t, "<DirEntry $r>")
+}
+
+// ---- DirEntry attributes & methods -------------------------------------
+
+// @getter T_DIR_ENTRY.name
+pub fn direntry_get_name(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + DE_NAME))
+}
+
+// @getter T_DIR_ENTRY.path
+pub fn direntry_get_path(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + DE_PATH))
+}
+
+// @meth0 T_DIR_ENTRY.__fspath__
+pub fn direntry_fspath(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + DE_PATH))
+}
+
+fn direntry_fetch_stat(w: World, mut t: Thread, slf: Val, follow: bool) -> Val
+    needs { Sys } fails { PyErr } {
+    let path_v = ldv(w, slf.bits + DE_PATH)
+    let (os_p, _, orig) = posix_path_to_os(w, mut t, path_v, "DirEntry.stat")?
+    defer decref(w, mut t, orig)
+    let st = try {
+        if follow {
+            std.sys.Fs.stat_follow_os(os_p)?
+        } else {
+            std.sys.Fs.stat_os(os_p)?
+        }
+    } catch {
+        e => fail posix_raise_io(w, mut t, e, orig, NULL),
+    }
+    let stat_tp = ld(w, slf.bits + DE_STAT_TP)
+    posix_build_stat(w, mut t, stat_tp, st)
+}
+
+fn direntry_get_lstat(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let cached = ldv(w, slf.bits + DE_LSTAT)
+    if cached.bits != 0 { return newref(w, t, cached) }
+    let s = direntry_fetch_stat(w, mut t, slf, false)?
+    set_slot(w, mut t, slf.bits + DE_LSTAT, newref(w, t, s))
+    s
+}
+
+fn direntry_is_symlink_bool(w: World, mut t: Thread, slf: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let k = ld(w, slf.bits + DE_KIND)
+    if k != DE_K_UNKNOWN { return k == DE_K_SYMLINK }
+    let s = try { direntry_get_lstat(w, mut t, slf)? } catch {
+        PyErr { .. } => {
+            if err_is(w, t, T_FILE_NOT_FOUND_ERROR) {
+                err_clear(w, mut t)
+                return false
+            }
+            fail PyErr {}
+        }
+    }
+    defer decref(w, mut t, s)
+    let (m, _) = int_as_i64(w, tuple_get(w, s.bits, 0))
+    (m & 0o170000) == 0o120000
+}
+
+fn direntry_stat_cached(w: World, mut t: Thread, slf: Val, follow: bool)
+    -> Val needs { Sys } fails { PyErr } {
+    if !follow { return direntry_get_lstat(w, mut t, slf)? }
+    let cached = ldv(w, slf.bits + DE_STAT)
+    if cached.bits != 0 { return newref(w, t, cached) }
+    let s = if direntry_is_symlink_bool(w, mut t, slf)? {
+        direntry_fetch_stat(w, mut t, slf, true)?
+    } else {
+        direntry_get_lstat(w, mut t, slf)?
+    }
+    set_slot(w, mut t, slf.bits + DE_STAT, newref(w, t, s))
+    s
+}
+
+fn direntry_test_mode(w: World, mut t: Thread, slf: Val, follow: bool,
+    want_bits: i64) -> Val needs { Sys } fails { PyErr } {
+    let k = ld(w, slf.bits + DE_KIND)
+    let is_sym = k == DE_K_SYMLINK
+    let need_stat = k == DE_K_UNKNOWN || (follow && is_sym)
+    if !need_stat {
+        if is_sym { return FALSE }
+        if want_bits == 0o040000 { return bool_val(k == DE_K_DIR) }
+        return bool_val(k == DE_K_FILE)
+    }
+    let s = try { direntry_stat_cached(w, mut t, slf, follow)? } catch {
+        PyErr { .. } => {
+            if err_is(w, t, T_FILE_NOT_FOUND_ERROR) {
+                err_clear(w, mut t)
+                return FALSE
+            }
+            fail PyErr {}
+        }
+    }
+    defer decref(w, mut t, s)
+    let (m, _) = int_as_i64(w, tuple_get(w, s.bits, 0))
+    bool_val((m & 0o170000) == want_bits)
+}
+
+fn direntry_follow_arg(w: World, mut t: Thread, args: Args, fname: str)
+    -> bool needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL]
+    let names: Vec<u64> = [S_FOLLOW_SYMLINKS]
+    unpack_args(w, mut t, args, fname, names, 0, 0, 0, mut params)?
+    posix_bool_arg(w, mut t, params[0], true)?
+}
+
+// @meth T_DIR_ENTRY.stat
+pub fn direntry_stat(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let follow = direntry_follow_arg(w, mut t, args, "stat")?
+    direntry_stat_cached(w, mut t, slf, follow)?
+}
+
+// @meth T_DIR_ENTRY.is_dir
+pub fn direntry_is_dir(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let follow = direntry_follow_arg(w, mut t, args, "is_dir")?
+    direntry_test_mode(w, mut t, slf, follow, 0o040000)?
+}
+
+// @meth T_DIR_ENTRY.is_file
+pub fn direntry_is_file(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let follow = direntry_follow_arg(w, mut t, args, "is_file")?
+    direntry_test_mode(w, mut t, slf, follow, 0o100000)?
+}
+
+// @meth0 T_DIR_ENTRY.is_symlink
+pub fn direntry_is_symlink(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(direntry_is_symlink_bool(w, mut t, slf)?)
+}
+
+// @meth0 T_DIR_ENTRY.is_junction
+pub fn direntry_is_junction(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    FALSE
+}
+
+// @meth0 T_DIR_ENTRY.inode
+pub fn direntry_inode(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let s = direntry_get_lstat(w, mut t, slf)?
+    defer decref(w, mut t, s)
+    newref(w, t, tuple_get(w, s.bits, 1))
+}
+
+// @meth1 T_DIR_ENTRY.__class_getitem__ class
+pub fn direntry_class_getitem(w: World, mut t: Thread, cls: Val, item: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    generic_alias_new(w, mut t, cls, item)
+}
+
+// ---- ScandirIterator ---------------------------------------------------
+
+// @slot T_SCANDIR_ITER.tp_dealloc
+pub fn scandir_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + SC_ITEMS)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_SCANDIR_ITER.tp_traverse
+pub fn scandir_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + SC_ITEMS))
+}
+
+// @slot T_SCANDIR_ITER.tp_clear
+pub fn scandir_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + SC_ITEMS)
+}
+
+// @slot T_SCANDIR_ITER.tp_iter
+pub fn scandir_iter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, slf)
+}
+
+// @slot T_SCANDIR_ITER.tp_iternext
+pub fn scandir_iternext(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let items = ld(w, slf.bits + SC_ITEMS)
+    if items == 0 { return NULL }
+    let i = ld(w, slf.bits + SC_INDEX)
+    if i >= list_len(w, items) {
+        clear_slot(w, mut t, slf.bits + SC_ITEMS)
+        return NULL
+    }
+    st(w, slf.bits + SC_INDEX, i + 1)
+    newref(w, t, list_get(w, items, i))
+}
+
+// @meth0 T_SCANDIR_ITER.close
+pub fn scandir_close(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    clear_slot(w, mut t, slf.bits + SC_ITEMS)
+    NONE
+}
+
+// @meth0 T_SCANDIR_ITER.__enter__
+pub fn scandir_enter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, slf)
+}
+
+// @meth T_SCANDIR_ITER.__exit__
+pub fn scandir_exit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    clear_slot(w, mut t, slf.bits + SC_ITEMS)
+    NONE
+}
+
+// ---- posix.scandir() ---------------------------------------------------
+
+fn scandir_join_str(w: World, mut t: Thread, base: str, name: str) -> Val
+    needs { Sys } {
+    if base.len() == 0 { return str_new(w, mut t, name) }
+    if base.ends_with("/") { return str_new(w, mut t, "$base$name") }
+    str_new(w, mut t, "$base/$name")
+}
+
+fn scandir_join_bytes(w: World, mut t: Thread, base: [u8], name: [u8]) -> Val
+    needs { Sys } {
+    let out = std.bytes.Bytes.with_capacity(base.len() + 1 + name.len())
+    out.push_bytes(base)
+    if base.len() > 0 && base[base.len() - 1] != '/' {
+        out.push_byte('/')
+    }
+    out.push_bytes(name)
+    bytes_new(w, mut t, out.view_of())
+}
+
+// @func posix.scandir
+pub fn posix_scandir(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL]
+    let names: Vec<u64> = [S_PATH]
+    unpack_args(w, mut t, args, "scandir", names, 0, 1, 0, mut params)?
+    let p_arg = params[0]
+    let want_bytes = false
+    let dir_s = "."
+    let base_bytes = std.bytes.Bytes.new()
+    let err_path = NULL
+    defer decref(w, mut t, err_path)
+    if p_arg.bits != 0 && p_arg.bits != NONE.bits {
+        let (os_p, is_b, orig) = posix_path_to_os(w, mut t, p_arg, "scandir")?
+        err_path = orig
+        want_bytes = is_b
+        base_bytes.push_bytes(os_p.view_of())
+        dir_s = posix_os_to_str(w, mut t, os_p, orig)?
+    } else {
+        base_bytes.push_byte('.')
+    }
+    if dir_s.len() == 0 {
+        fail posix_raise_errno(w, mut t, ERRNO_ENOENT, err_path, NULL)
+    }
+    let listing = try { std.sys.Fs.list_lossless(dir_s)? } catch {
+        e => fail posix_raise_io(w, mut t, e, err_path, NULL),
+    }
+    let stat_tp = posix_stat_type(w, mut t, slf)?
+    defer decref(w, mut t, stat_tp)
+    let items = list_new(w, mut t)
+    errdefer decref(w, mut t, items)
+    for e in listing.entries {
+        let name_v = if want_bytes {
+            bytes_new(w, mut t, e.name)
+        } else {
+            str_new(w, mut t, e.name)
+        }
+        let path_v = if want_bytes {
+            scandir_join_bytes(w, mut t, base_bytes.view_of(), e.name)
+        } else {
+            scandir_join_str(w, mut t, dir_s, e.name)
+        }
+        let de = direntry_new(w, mut t, name_v, path_v,
+            direntry_kind_code(e.kind), stat_tp)
+        list_push(w, mut t, items.bits, de)
+    }
+    for raw in listing.invalid {
+        let name_v = if want_bytes {
+            bytes_new(w, mut t, raw.view_of())
+        } else {
+            posix_decode_fs(w, mut t, raw.view_of())?
+        }
+        let path_v = if want_bytes {
+            scandir_join_bytes(w, mut t, base_bytes.view_of(), raw.view_of())
+        } else {
+            let joined = std.bytes.Bytes.new()
+            joined.push_bytes(base_bytes.view_of())
+            if base_bytes.len() > 0
+                && base_bytes.view_of()[base_bytes.len() - 1] != '/' {
+                joined.push_byte('/')
+            }
+            joined.push_bytes(raw.view_of())
+            try { posix_decode_fs(w, mut t, joined.view_of())? } catch {
+                PyErr { .. } => {
+                    decref(w, mut t, name_v)
+                    fail PyErr {}
+                }
+            }
+        }
+        let de = direntry_new(w, mut t, name_v, path_v, DE_K_UNKNOWN, stat_tp)
+        list_push(w, mut t, items.bits, de)
+    }
+    let it = type_alloc(w, mut t, T_SCANDIR_ITER, 0)
+    stv(w, it + SC_ITEMS, items)
+    st(w, it + SC_INDEX, 0)
+    gc_track(w, it)
+    ptr(it)
+}

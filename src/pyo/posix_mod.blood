@@ -1,0 +1,1317 @@
+/// The `posix` native module, backed by pure safe Blood's `std.sys`.
+///
+/// Only operations supported cleanly by `std.sys` are exported; OS syscalls
+/// unavailable in safe Blood (`fork`, `exec*`, `dup*`, `pipe`, `chdir`,
+/// `lseek`, `putenv`, `unsetenv`, `umask`, `uname`, etc.) are omitted so
+/// `stdlib/os.py` capability checks behave accurately.
+namespace bpython
+
+// ---- OSError mapping ---------------------------------------------------
+
+/// Maps `std.sys.IoKind` to its Linux errno number.
+fn posix_iokind_errno(kind: std.sys.IoKind) -> i64 {
+    match kind {
+        std.sys.IoKind.NotFound => ERRNO_ENOENT,
+        std.sys.IoKind.Denied => ERRNO_EACCES,
+        std.sys.IoKind.Exists => ERRNO_EEXIST,
+        std.sys.IoKind.NotDir => ERRNO_ENOTDIR,
+        std.sys.IoKind.IsDir => ERRNO_EISDIR,
+        std.sys.IoKind.NotEmpty => 39,
+        std.sys.IoKind.Invalid => 22,
+        std.sys.IoKind.TimedOut => ERRNO_ETIMEDOUT,
+        std.sys.IoKind.BrokenPipe => ERRNO_EPIPE,
+        std.sys.IoKind.WouldBlock => ERRNO_EAGAIN,
+        std.sys.IoKind.UnexpectedEof => 5,
+        std.sys.IoKind.Other { code } => code.to_i64(),
+    }
+}
+
+/// Human-readable message for POSIX errno `code`.
+fn posix_errno_text(code: i64) -> str {
+    if code == 0 { return "Success" }
+    if code >= -2147483648 && code <= 2147483647 {
+        return (std.os.Errno { code: code.to_i32() }).message()
+    }
+    "Unknown error $code"
+}
+
+/// Raises the CPython `OSError` subclass for `code`, with optional
+/// `filename` and `filename2` (NULL when absent).
+pub fn posix_raise_errno(w: World, mut t: Thread, code: i64, fname: Val,
+    fname2: Val) -> PyErr needs { Sys } {
+    let err_v = int_from_i64(w, mut t, code)
+    defer decref(w, mut t, err_v)
+    let msg_v = str_new(w, mut t, posix_errno_text(code))
+    defer decref(w, mut t, msg_v)
+    let exc = try {
+        if fname.bits == 0 {
+            call2(w, mut t, ptr(T_OS_ERROR), err_v, msg_v)?
+        } else if fname2.bits == 0 {
+            call3(w, mut t, ptr(T_OS_ERROR), err_v, msg_v, fname)?
+        } else {
+            let base = args_push(w, mut t, 5)?
+            defer args_pop(mut t, base)
+            stv(w, base, err_v)
+            stv(w, base + 1, msg_v)
+            stv(w, base + 2, fname)
+            stv(w, base + 3, NONE)
+            stv(w, base + 4, fname2)
+            obj_call(w, mut t, ptr(T_OS_ERROR), Args { base, n: 5, kw: NULL })?
+        }
+    } catch {
+        PyErr { .. } => { return PyErr {} }
+    }
+    raise_obj(w, mut t, exc)
+}
+
+/// Raises the `OSError` subclass matching `e: std.sys.IoError`.
+pub fn posix_raise_io(w: World, mut t: Thread, e: std.sys.IoError,
+    fname: Val, fname2: Val) -> PyErr needs { Sys } {
+    posix_raise_errno(w, mut t, posix_iokind_errno(e.kind), fname, fname2)
+}
+
+// ---- os.stat_result ----------------------------------------------------
+
+const POS_STAT_NSEQ: u64 = 10
+
+// @native call
+pub fn stat_result_new(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let res = structseq_new(w, mut t, cls, args)?
+    for k in 0..3 {
+        if tuple_get(w, res.bits, 10 + k).bits == NONE.bits {
+            let v = newref(w, t, tuple_get(w, res.bits, 7 + k))
+            decref(w, mut t, tuple_get(w, res.bits, 10 + k))
+            tuple_put(w, res.bits, 10 + k, v)
+        }
+    }
+    res
+}
+
+fn posix_make_stat_type(w: World, mut t: Thread) -> Val needs { Sys } {
+    let fields: Vec<str> = [
+        "st_mode", "st_ino", "st_dev", "st_nlink",
+        "st_uid", "st_gid", "st_size",
+        "st_atime", "st_mtime", "st_ctime",
+        "st_atime", "st_mtime", "st_ctime",
+        "st_atime_ns", "st_mtime_ns", "st_ctime_ns",
+    ]
+    let tp = structseq_new_type(w, mut t, "os.stat_result", fields,
+        POS_STAT_NSEQ)
+    st(w, tp.bits + TP_NEW, N_STAT_RESULT_NEW)
+    tp
+}
+
+/// Fetches `posix.stat_result` from module `slf`, or from `sys.modules`.
+pub fn posix_stat_type(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let m = if slf.bits != 0 && is_exact(w, slf, T_MODULE) {
+        newref(w, t, slf)
+    } else {
+        dict_get_str(w, t, ld(w, G_SYS_MODULES), nm(w, S_POSIX))
+    }
+    if m.bits == 0 {
+        fail runtime_error(w, mut t, "posix module not initialized")
+    }
+    defer decref(w, mut t, m)
+    let d = module_dict(w, mut t, m.bits)
+    let tp = dict_get_str(w, t, d, nm(w, S_STAT_RESULT))
+    if tp.bits == 0 {
+        fail runtime_error(w, mut t, "posix.stat_result missing")
+    }
+    tp
+}
+
+fn posix_stat_mode(st: std.sys.Stat) -> u64 {
+    if st.mode != 0 { return st.mode.to_u64() }
+    match st.kind {
+        std.sys.FileKind.File => 0o100644,
+        std.sys.FileKind.Dir => 0o040755,
+        std.sys.FileKind.Symlink => 0o120777,
+        std.sys.FileKind.Other => 0,
+    }
+}
+
+/// Builds an `os.stat_result` instance from a `std.sys.Stat`.
+pub fn posix_build_stat(w: World, mut t: Thread, stat_tp: u64,
+    st: std.sys.Stat) -> Val needs { Sys } {
+    let a = structseq_alloc(w, mut t, stat_tp)
+    let mode = posix_stat_mode(st)
+    let nlink: u64 = if st.kind is std.sys.FileKind.Dir { 2 } else { 1 }
+    let mtime_ns = st.modified.ns
+    let ctime_ns = st.changed.ns
+    let atime_ns = mtime_ns
+    let a_sec = std.i64.div_floor(atime_ns, 1_000_000_000)
+    let m_sec = std.i64.div_floor(mtime_ns, 1_000_000_000)
+    let c_sec = std.i64.div_floor(ctime_ns, 1_000_000_000)
+    let a_flt = float_new(w, mut t, atime_ns.to_f64() / 1_000_000_000.0)
+    let m_flt = float_new(w, mut t, mtime_ns.to_f64() / 1_000_000_000.0)
+    let c_flt = float_new(w, mut t, ctime_ns.to_f64() / 1_000_000_000.0)
+
+    tuple_put(w, a, 0, int_from_u64(w, mut t, mode))
+    tuple_put(w, a, 1, int_from_u64(w, mut t, st.inode))
+    tuple_put(w, a, 2, int_from_u64(w, mut t, st.dev))
+    tuple_put(w, a, 3, int_from_u64(w, mut t, nlink))
+    tuple_put(w, a, 4, imm(0))
+    tuple_put(w, a, 5, imm(0))
+    tuple_put(w, a, 6, int_from_u64(w, mut t, st.len))
+    tuple_put(w, a, 7, int_from_i64(w, mut t, a_sec))
+    tuple_put(w, a, 8, int_from_i64(w, mut t, m_sec))
+    tuple_put(w, a, 9, int_from_i64(w, mut t, c_sec))
+    tuple_put(w, a, 10, a_flt)
+    tuple_put(w, a, 11, m_flt)
+    tuple_put(w, a, 12, c_flt)
+    tuple_put(w, a, 13, int_from_i64(w, mut t, atime_ns))
+    tuple_put(w, a, 14, int_from_i64(w, mut t, mtime_ns))
+    tuple_put(w, a, 15, int_from_i64(w, mut t, ctime_ns))
+    ptr(a)
+}
+
+// ---- path & fd conversion ----------------------------------------------
+
+/// `posix.fspath(path)`: returns str/bytes directly or via `__fspath__`.
+// @func1 posix.fspath
+pub fn posix_fspath(w: World, mut t: Thread, slf: Val, path: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if has_flag(w, path, TPF_STR) || is_bytes(w, path) {
+        return newref(w, t, path)
+    }
+    let meth = lookup_special(w, mut t, path, SD_FSPATH)?
+    if meth.bits == 0 {
+        fail type_error2(w, mut t,
+            "expected str, bytes or os.PathLike object, not ",
+            tname(w, path))
+    }
+    defer decref(w, mut t, meth)
+    let res = call0(w, mut t, meth)?
+    if has_flag(w, res, TPF_STR) || is_bytes(w, res) { return res }
+    let rname = tname(w, res)
+    decref(w, mut t, res)
+    fail type_error4(w, mut t, "expected ", tname(w, path),
+        ".__fspath__() to return str or bytes, not ", rname)
+}
+
+/// Converts a Python path-like object to `(OsPath, is_bytes, orig_path)`.
+/// `orig_path` is a new reference to the `str` or `bytes` from `fspath`.
+pub fn posix_path_to_os(w: World, mut t: Thread, v: Val, fname: str)
+    -> (std.path.OsPath, bool, Val) needs { Sys } fails { PyErr } {
+    let p = posix_fspath(w, mut t, NULL, v)?
+    errdefer decref(w, mut t, p)
+    let buf = std.bytes.Bytes.new()
+    let is_b = is_bytes(w, p)
+    if is_b {
+        bytes_out_all(w, p.bits, mut buf)
+    } else {
+        codec_encode_id(w, mut t, CODEC_UTF8, p.bits,
+            nm(w, S_SURROGATEESCAPE), mut buf)?
+    }
+    let raw = buf.view_of()
+    if std.bytes.find_byte(raw, 0, raw.len(), 0) < raw.len() {
+        if is_b {
+            fail value_error(w, mut t,
+                "$fname: embedded null character in path")
+        }
+        fail value_error(w, mut t, "embedded null byte")
+    }
+    (std.path.OsPath.from_owned_bytes(move buf), is_b, p)
+}
+
+/// Converts an `OsPath` to a UTF-8 `str` for `std.sys.Fs` calls that
+/// accept `str`, raising `OSError(EINVAL)` on non-UTF-8 bytes.
+pub fn posix_os_to_str(w: World, mut t: Thread, p: std.path.OsPath,
+    orig: Val) -> str needs { Sys } fails { PyErr } {
+    try { p.to_str()? } catch {
+        std.Malformed { .. } => {
+            fail posix_raise_errno(w, mut t, 22, orig, NULL)
+        },
+    }
+}
+
+/// Decodes raw OS bytes into a Python `str` using UTF-8 `surrogateescape`.
+pub fn posix_decode_fs(w: World, mut t: Thread, data: [u8]) -> Val
+    needs { Sys } fails { PyErr } {
+    codec_decode_id(w, mut t, CODEC_UTF8, data, nm(w, S_SURROGATEESCAPE))?
+}
+
+/// Converts a Python int argument to a POSIX file descriptor `i32`.
+fn posix_as_fd(w: World, mut t: Thread, v: Val) -> i32
+    needs { Sys } fails { PyErr } {
+    let n = as_ssize(w, mut t, v, T_OVERFLOW_ERROR)?
+    if n < -2147483648 || n > 2147483647 {
+        fail overflow_error(w, mut t,
+            "Python int too large to convert to C int")
+    }
+    n.to_i32()
+}
+
+/// Rejects a non-None `dir_fd` argument.
+fn posix_no_dir_fd(w: World, mut t: Thread, v: Val, fname: str)
+    needs { Sys } fails { PyErr } {
+    if v.bits != 0 && v.bits != NONE.bits {
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "$fname: dir_fd unavailable on this platform")
+    }
+}
+
+/// Converts optional bool kwarg (NULL defaults to `def`).
+pub fn posix_bool_arg(w: World, mut t: Thread, v: Val, def: bool) -> bool
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 { return def }
+    obj_truth(w, mut t, v)?
+}
+
+// ---- linear Fd non-closing wrappers ------------------------------------
+
+fn posix_fd_stat(raw: i32) -> Result<std.sys.Stat, std.sys.IoError>
+    needs { Sys } {
+    if raw < 0 { return Result.Err(std.sys.io_of(std.os.EBADF, "")) }
+    let fd = std.os.from_raw(raw)
+    let res: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+fn posix_fd_read(raw: i32, n: u64, mut buf: std.bytes.Bytes)
+    -> Result<u64, std.sys.IoError> needs { Sys } {
+    if raw < 0 { return Result.Err(std.sys.io_of(std.os.EBADF, "")) }
+    let fd = std.os.from_raw(raw)
+    let res: Result<u64, std.sys.IoError> = try {
+        if n == 0 {
+            let _ = std.sys.Fs.stat_fd(fd)?
+            Result.Ok(0)
+        } else {
+            Result.Ok(std.sys.Fs.read_some_max(fd, mut buf, n)?)
+        }
+    } catch {
+        e => Result.Err(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+fn posix_fd_write(raw: i32, data: [u8]) -> Result<(), std.sys.IoError>
+    needs { Sys } {
+    if raw < 0 { return Result.Err(std.sys.io_of(std.os.EBADF, "")) }
+    let fd = std.os.from_raw(raw)
+    let res: Result<(), std.sys.IoError> = try {
+        if data.len() == 0 {
+            let _ = std.sys.Fs.stat_fd(fd)?
+            Result.Ok(())
+        } else {
+            std.sys.Fs.write_all(fd, data)?
+            Result.Ok(())
+        }
+    } catch {
+        e => Result.Err(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+fn posix_fd_pread(raw: i32, off: u64, n: u64, mut buf: std.bytes.Bytes)
+    -> Result<u64, std.sys.IoError> needs { Sys } {
+    if raw < 0 { return Result.Err(std.sys.io_of(std.os.EBADF, "")) }
+    let fd = std.os.from_raw(raw)
+    let res: Result<u64, std.sys.IoError> = try {
+        if n == 0 {
+            let _ = std.sys.Fs.stat_fd(fd)?
+            Result.Ok(0)
+        } else {
+            Result.Ok(std.sys.Fs.read_at(fd, off, n, mut buf)?)
+        }
+    } catch {
+        e => Result.Err(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+fn posix_fd_pwrite(raw: i32, off: u64, data: [u8])
+    -> Result<u64, std.sys.IoError> needs { Sys } {
+    if raw < 0 { return Result.Err(std.sys.io_of(std.os.EBADF, "")) }
+    let fd = std.os.from_raw(raw)
+    let res: Result<u64, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.write_at(fd, off, data)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+fn posix_fd_sync(raw: i32, how: std.os.SyncMode)
+    -> Result<(), std.sys.IoError> needs { Sys } {
+    if raw < 0 { return Result.Err(std.sys.io_of(std.os.EBADF, "")) }
+    let fd = std.os.from_raw(raw)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.sync(fd, how)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+fn posix_fd_truncate(raw: i32, len: u64) -> Result<(), std.sys.IoError>
+    needs { Sys } {
+    if raw < 0 { return Result.Err(std.sys.io_of(std.os.EBADF, "")) }
+    let fd = std.os.from_raw(raw)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.truncate(fd, len)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+fn posix_fd_chmod(raw: i32, mode: u32) -> Result<(), std.sys.IoError>
+    needs { Sys } {
+    if raw < 0 { return Result.Err(std.sys.io_of(std.os.EBADF, "")) }
+    let fd = std.os.from_raw(raw)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, mode)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+fn posix_fd_utime(raw: i32, atime: std.sys.FileTime, mtime: std.sys.FileTime)
+    -> Result<(), std.sys.IoError> needs { Sys } {
+    if raw < 0 { return Result.Err(std.sys.io_of(std.os.EBADF, "")) }
+    let fd = std.os.from_raw(raw)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.set_times_fd(fd, atime, mtime)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+// ---- path & filesystem operations --------------------------------------
+
+// @func0 posix.getcwd
+pub fn posix_getcwd(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let cwd = try { std.sys.Fs.resolve(".")? } catch {
+        e => fail posix_raise_io(w, mut t, e, NULL, NULL),
+    }
+    str_new(w, mut t, cwd)
+}
+
+// @func0 posix.getcwdb
+pub fn posix_getcwdb(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let cwd = try { std.sys.Fs.resolve(".")? } catch {
+        e => fail posix_raise_io(w, mut t, e, NULL, NULL),
+    }
+    bytes_new(w, mut t, cwd)
+}
+
+// @func posix.listdir
+pub fn posix_listdir(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL]
+    let names: Vec<u64> = [S_PATH]
+    unpack_args(w, mut t, args, "listdir", names, 0, 1, 0, mut params)?
+    let p_arg = params[0]
+    let want_bytes = false
+    let dir_s = "."
+    let err_path = NULL
+    defer decref(w, mut t, err_path)
+    if p_arg.bits != 0 && p_arg.bits != NONE.bits {
+        let (os_p, is_b, orig) = posix_path_to_os(w, mut t, p_arg, "listdir")?
+        err_path = orig
+        want_bytes = is_b
+        dir_s = posix_os_to_str(w, mut t, os_p, orig)?
+    }
+    if dir_s.len() == 0 {
+        fail posix_raise_errno(w, mut t, ERRNO_ENOENT, err_path, NULL)
+    }
+    let listing = try { std.sys.Fs.list_lossless(dir_s)? } catch {
+        e => fail posix_raise_io(w, mut t, e, err_path, NULL),
+    }
+    let out = list_new(w, mut t)
+    errdefer decref(w, mut t, out)
+    for e in listing.entries {
+        let item = if want_bytes {
+            bytes_new(w, mut t, e.name)
+        } else {
+            str_new(w, mut t, e.name)
+        }
+        list_push(w, mut t, out.bits, item)
+    }
+    for raw in listing.invalid {
+        let item = if want_bytes {
+            bytes_new(w, mut t, raw.view_of())
+        } else {
+            posix_decode_fs(w, mut t, raw.view_of())?
+        }
+        list_push(w, mut t, out.bits, item)
+    }
+    out
+}
+
+fn posix_stat_impl(w: World, mut t: Thread, slf: Val, path_v: Val,
+    follow: bool, fname: str) -> Val needs { Sys } fails { PyErr } {
+    let stat_tp = posix_stat_type(w, mut t, slf)?
+    defer decref(w, mut t, stat_tp)
+    if is_int(w, path_v) {
+        if !follow {
+            fail value_error(w, mut t,
+                "$fname: cannot use fd and follow_symlinks together")
+        }
+        let raw = posix_as_fd(w, mut t, path_v)?
+        let st = match posix_fd_stat(raw) {
+            Result.Ok(s) => s,
+            Result.Err(e) => fail posix_raise_io(w, mut t, e, path_v, NULL),
+        }
+        return posix_build_stat(w, mut t, stat_tp.bits, st)
+    }
+    let (os_p, _, orig) = posix_path_to_os(w, mut t, path_v, fname)?
+    defer decref(w, mut t, orig)
+    let st = try {
+        if follow {
+            std.sys.Fs.stat_follow_os(os_p)?
+        } else {
+            std.sys.Fs.stat_os(os_p)?
+        }
+    } catch {
+        e => fail posix_raise_io(w, mut t, e, orig, NULL),
+    }
+    posix_build_stat(w, mut t, stat_tp.bits, st)
+}
+
+// @func posix.stat
+pub fn posix_stat(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL, NULL]
+    let names: Vec<u64> = [S_PATH, S_DIR_FD, S_FOLLOW_SYMLINKS]
+    unpack_args(w, mut t, args, "stat", names, 0, 1, 1, mut params)?
+    posix_no_dir_fd(w, mut t, params[1], "stat")?
+    let follow = posix_bool_arg(w, mut t, params[2], true)?
+    posix_stat_impl(w, mut t, slf, params[0], follow, "stat")?
+}
+
+// @func posix.lstat
+pub fn posix_lstat(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL]
+    let names: Vec<u64> = [S_PATH, S_DIR_FD]
+    unpack_args(w, mut t, args, "lstat", names, 0, 1, 1, mut params)?
+    posix_no_dir_fd(w, mut t, params[1], "lstat")?
+    if is_int(w, params[0]) {
+        fail type_error2(w, mut t,
+            "lstat: path should be string, bytes or os.PathLike, not ",
+            tname(w, params[0]))
+    }
+    posix_stat_impl(w, mut t, slf, params[0], false, "lstat")?
+}
+
+// @func1 posix.fstat
+pub fn posix_fstat(w: World, mut t: Thread, slf: Val, fd_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let raw = posix_as_fd(w, mut t, fd_v)?
+    let stat_tp = posix_stat_type(w, mut t, slf)?
+    defer decref(w, mut t, stat_tp)
+    let st = match posix_fd_stat(raw) {
+        Result.Ok(s) => s,
+        Result.Err(e) => fail posix_raise_io(w, mut t, e, NULL, NULL),
+    }
+    posix_build_stat(w, mut t, stat_tp.bits, st)
+}
+
+// @func posix.mkdir
+pub fn posix_mkdir(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL, NULL]
+    let names: Vec<u64> = [S_PATH, S_MODE, S_DIR_FD]
+    unpack_args(w, mut t, args, "mkdir", names, 0, 2, 1, mut params)?
+    posix_no_dir_fd(w, mut t, params[2], "mkdir")?
+    let mode: u32 = if params[1].bits == 0 { 0o777 } else {
+        (as_ssize(w, mut t, params[1], T_OVERFLOW_ERROR)? & 0o7777).to_u32()
+    }
+    let (os_p, _, orig) = posix_path_to_os(w, mut t, params[0], "mkdir")?
+    defer decref(w, mut t, orig)
+    try { std.sys.Fs.create_dir_mode_os(os_p, mode)? } catch {
+        e => fail posix_raise_io(w, mut t, e, orig, NULL),
+    }
+    NONE
+}
+
+// @func posix.rmdir
+pub fn posix_rmdir(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL]
+    let names: Vec<u64> = [S_PATH, S_DIR_FD]
+    unpack_args(w, mut t, args, "rmdir", names, 0, 1, 1, mut params)?
+    posix_no_dir_fd(w, mut t, params[1], "rmdir")?
+    let (os_p, _, orig) = posix_path_to_os(w, mut t, params[0], "rmdir")?
+    defer decref(w, mut t, orig)
+    let st = try { std.sys.Fs.stat_os(os_p.clone())? } catch {
+        e => fail posix_raise_io(w, mut t, e, orig, NULL),
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail posix_raise_errno(w, mut t, ERRNO_ENOTDIR, orig, NULL)
+    }
+    try { std.sys.Fs.remove_os(os_p)? } catch {
+        e => fail posix_raise_io(w, mut t, e, orig, NULL),
+    }
+    NONE
+}
+
+// @func posix.unlink
+// @func posix.remove
+pub fn posix_unlink(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL]
+    let names: Vec<u64> = [S_PATH, S_DIR_FD]
+    unpack_args(w, mut t, args, "unlink", names, 0, 1, 1, mut params)?
+    posix_no_dir_fd(w, mut t, params[1], "unlink")?
+    let (os_p, _, orig) = posix_path_to_os(w, mut t, params[0], "unlink")?
+    defer decref(w, mut t, orig)
+    let st = try { std.sys.Fs.stat_os(os_p.clone())? } catch {
+        e => fail posix_raise_io(w, mut t, e, orig, NULL),
+    }
+    if st.kind is std.sys.FileKind.Dir {
+        fail posix_raise_errno(w, mut t, ERRNO_EISDIR, orig, NULL)
+    }
+    try { std.sys.Fs.remove_os(os_p)? } catch {
+        e => fail posix_raise_io(w, mut t, e, orig, NULL),
+    }
+    NONE
+}
+
+// @func posix.rename
+// @func posix.replace
+pub fn posix_rename(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL, NULL, NULL]
+    let names: Vec<u64> = [S_SRC, S_DST, S_SRC_DIR_FD, S_DST_DIR_FD]
+    unpack_args(w, mut t, args, "rename", names, 0, 2, 2, mut params)?
+    posix_no_dir_fd(w, mut t, params[2], "rename")?
+    posix_no_dir_fd(w, mut t, params[3], "rename")?
+    let (src_p, _, src_o) = posix_path_to_os(w, mut t, params[0], "rename")?
+    defer decref(w, mut t, src_o)
+    let (dst_p, _, dst_o) = posix_path_to_os(w, mut t, params[1], "rename")?
+    defer decref(w, mut t, dst_o)
+    try { std.sys.Fs.rename_os(src_p, dst_p)? } catch {
+        e => fail posix_raise_io(w, mut t, e, src_o, dst_o),
+    }
+    NONE
+}
+
+// @func posix.link
+pub fn posix_link(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL, NULL, NULL, NULL]
+    let names: Vec<u64> = [S_SRC, S_DST, S_SRC_DIR_FD, S_DST_DIR_FD,
+        S_FOLLOW_SYMLINKS]
+    unpack_args(w, mut t, args, "link", names, 0, 2, 2, mut params)?
+    posix_no_dir_fd(w, mut t, params[2], "link")?
+    posix_no_dir_fd(w, mut t, params[3], "link")?
+    let (src_p, _, src_o) = posix_path_to_os(w, mut t, params[0], "link")?
+    defer decref(w, mut t, src_o)
+    let (dst_p, _, dst_o) = posix_path_to_os(w, mut t, params[1], "link")?
+    defer decref(w, mut t, dst_o)
+    try { std.sys.Fs.link_os(src_p, dst_p)? } catch {
+        e => fail posix_raise_io(w, mut t, e, src_o, dst_o),
+    }
+    NONE
+}
+
+// @func posix.symlink
+pub fn posix_symlink(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL, NULL, NULL]
+    let names: Vec<u64> = [S_SRC, S_DST, S_TARGET_IS_DIRECTORY, S_DIR_FD]
+    unpack_args(w, mut t, args, "symlink", names, 0, 3, 2, mut params)?
+    posix_no_dir_fd(w, mut t, params[3], "symlink")?
+    let (src_p, _, src_o) = posix_path_to_os(w, mut t, params[0], "symlink")?
+    defer decref(w, mut t, src_o)
+    let (dst_p, _, dst_o) = posix_path_to_os(w, mut t, params[1], "symlink")?
+    defer decref(w, mut t, dst_o)
+    let src_s = posix_os_to_str(w, mut t, src_p, src_o)?
+    let dst_s = posix_os_to_str(w, mut t, dst_p, dst_o)?
+    try { std.sys.Fs.symlink(src_s, dst_s)? } catch {
+        e => fail posix_raise_io(w, mut t, e, src_o, dst_o),
+    }
+    NONE
+}
+
+// @func posix.readlink
+pub fn posix_readlink(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL]
+    let names: Vec<u64> = [S_PATH, S_DIR_FD]
+    unpack_args(w, mut t, args, "readlink", names, 0, 1, 1, mut params)?
+    posix_no_dir_fd(w, mut t, params[1], "readlink")?
+    let (os_p, is_b, orig) = posix_path_to_os(w, mut t, params[0], "readlink")?
+    defer decref(w, mut t, orig)
+    let p_s = posix_os_to_str(w, mut t, os_p, orig)?
+    let target = try { std.sys.Fs.read_link(p_s)? } catch {
+        e => fail posix_raise_io(w, mut t, e, orig, NULL),
+    }
+    if is_b { bytes_new(w, mut t, target) } else { str_new(w, mut t, target) }
+}
+
+// @func posix.chmod
+pub fn posix_chmod(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL, NULL, NULL]
+    let names: Vec<u64> = [S_PATH, S_MODE, S_DIR_FD, S_FOLLOW_SYMLINKS]
+    unpack_args(w, mut t, args, "chmod", names, 0, 2, 2, mut params)?
+    posix_no_dir_fd(w, mut t, params[2], "chmod")?
+    let follow = posix_bool_arg(w, mut t, params[3], true)?
+    let mode = (as_ssize(w, mut t, params[1], T_OVERFLOW_ERROR)? & 0o7777)
+        .to_u32()
+    if is_int(w, params[0]) {
+        if !follow {
+            fail value_error(w, mut t,
+                "chmod: cannot use fd and follow_symlinks together")
+        }
+        let raw = posix_as_fd(w, mut t, params[0])?
+        match posix_fd_chmod(raw, mode) {
+            Result.Ok(()) => { return NONE },
+            Result.Err(e) => fail posix_raise_io(w, mut t, e, params[0], NULL),
+        }
+    }
+    if !follow {
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "chmod: follow_symlinks unavailable on this platform")
+    }
+    let (os_p, _, orig) = posix_path_to_os(w, mut t, params[0], "chmod")?
+    defer decref(w, mut t, orig)
+    let fd = try {
+        std.sys.Fs.open_mode_os(os_p, std.sys.OpenHow.ReadNonBlock, 0)?
+    } catch {
+        e => fail posix_raise_io(w, mut t, e, orig, NULL),
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, mode)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    std.sys.close_quiet(move fd)
+    match res {
+        Result.Ok(()) => NONE,
+        Result.Err(e) => fail posix_raise_io(w, mut t, e, orig, NULL),
+    }
+}
+
+// @func posix.fchmod
+pub fn posix_fchmod(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL]
+    let names: Vec<u64> = [S_FD, S_MODE]
+    unpack_args(w, mut t, args, "fchmod", names, 0, 2, 2, mut params)?
+    let raw = posix_as_fd(w, mut t, params[0])?
+    let mode = (as_ssize(w, mut t, params[1], T_OVERFLOW_ERROR)? & 0o7777)
+        .to_u32()
+    match posix_fd_chmod(raw, mode) {
+        Result.Ok(()) => NONE,
+        Result.Err(e) => fail posix_raise_io(w, mut t, e, NULL, NULL),
+    }
+}
+
+fn posix_time_sec_to_ns(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    if is_int(w, v) {
+        let (sec, fits) = int_as_i64(w, v)
+        if !fits || sec > 9_223_372_036 || sec < -9_223_372_036 {
+            fail overflow_error(w, mut t, "timestamp out of range")
+        }
+        return sec * 1_000_000_000
+    }
+    if is_float(w, v) {
+        let f = float_val(w, v)
+        if f.is_nan() || f.is_infinite() {
+            fail value_error(w, mut t, "cannot convert float NaN/inf to time")
+        }
+        let ns_f = f * 1_000_000_000.0
+        if ns_f >= 9223372036854775808.0 || ns_f < -9223372036854775808.0 {
+            fail overflow_error(w, mut t, "timestamp out of range")
+        }
+        return std.f64.floor(ns_f).to_i64()
+    }
+    fail type_error(w, mut t, "an integer or float is required")
+}
+
+fn posix_parse_utime(w: World, mut t: Thread, times: Val, ns: Val)
+    -> (std.sys.FileTime, std.sys.FileTime) needs { Sys } fails { PyErr } {
+    let has_t = times.bits != 0 && times.bits != NONE.bits
+    let has_ns = ns.bits != 0 && ns.bits != NONE.bits
+    if has_t && has_ns {
+        fail value_error2(w, mut t, "utime: you may specify either 'times' ",
+            "or 'ns' but not both")
+    }
+    if has_t {
+        if !is_exact(w, times, T_TUPLE) || tuple_len(w, times.bits) != 2 {
+            fail type_error2(w, mut t, "utime: 'times' must be either ",
+                "a tuple of two ints or None")
+        }
+        let a = posix_time_sec_to_ns(w, mut t, tuple_get(w, times.bits, 0))?
+        let m = posix_time_sec_to_ns(w, mut t, tuple_get(w, times.bits, 1))?
+        return (
+            std.sys.FileTime.At { value: std.time.Timestamp { ns: a } },
+            std.sys.FileTime.At { value: std.time.Timestamp { ns: m } },
+        )
+    }
+    if has_ns {
+        if !is_exact(w, ns, T_TUPLE) || tuple_len(w, ns.bits) != 2 {
+            fail type_error(w, mut t, "utime: 'ns' must be a tuple of two ints")
+        }
+        let a = as_ssize(w, mut t, tuple_get(w, ns.bits, 0), T_OVERFLOW_ERROR)?
+        let m = as_ssize(w, mut t, tuple_get(w, ns.bits, 1), T_OVERFLOW_ERROR)?
+        return (
+            std.sys.FileTime.At { value: std.time.Timestamp { ns: a } },
+            std.sys.FileTime.At { value: std.time.Timestamp { ns: m } },
+        )
+    }
+    (std.sys.FileTime.Now, std.sys.FileTime.Now)
+}
+
+// @func posix.utime
+pub fn posix_utime(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL, NULL, NULL, NULL]
+    let names: Vec<u64> = [S_PATH, S_TIMES, S_NS, S_DIR_FD, S_FOLLOW_SYMLINKS]
+    unpack_args(w, mut t, args, "utime", names, 0, 2, 1, mut params)?
+    posix_no_dir_fd(w, mut t, params[3], "utime")?
+    let follow = posix_bool_arg(w, mut t, params[4], true)?
+    let (atime, mtime) = posix_parse_utime(w, mut t, params[1], params[2])?
+    if is_int(w, params[0]) {
+        if !follow {
+            fail value_error(w, mut t,
+                "utime: cannot use fd and follow_symlinks together")
+        }
+        let raw = posix_as_fd(w, mut t, params[0])?
+        match posix_fd_utime(raw, atime, mtime) {
+            Result.Ok(()) => { return NONE },
+            Result.Err(e) => fail posix_raise_io(w, mut t, e, params[0], NULL),
+        }
+    }
+    let (os_p, _, orig) = posix_path_to_os(w, mut t, params[0], "utime")?
+    defer decref(w, mut t, orig)
+    let p_s = posix_os_to_str(w, mut t, os_p, orig)?
+    try {
+        if follow {
+            std.sys.Fs.set_times(p_s, atime, mtime)?
+        } else {
+            std.sys.Fs.set_times_nofollow(p_s, atime, mtime)?
+        }
+    } catch {
+        e => fail posix_raise_io(w, mut t, e, orig, NULL),
+    }
+    NONE
+}
+
+fn posix_probe_open(p: std.path.OsPath, how: std.sys.OpenHow) -> bool
+    needs { Sys } {
+    let fd = try { std.sys.Fs.open_mode_os(p, how, 0)? } catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    std.sys.close_quiet(move fd)
+    true
+}
+
+// @func posix.access
+pub fn posix_access(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL, NULL, NULL, NULL]
+    let names: Vec<u64> = [S_PATH, S_MODE, S_DIR_FD, S_EFFECTIVE_IDS,
+        S_FOLLOW_SYMLINKS]
+    unpack_args(w, mut t, args, "access", names, 0, 2, 2, mut params)?
+    posix_no_dir_fd(w, mut t, params[2], "access")?
+    let follow = posix_bool_arg(w, mut t, params[4], true)?
+    let mode = as_ssize(w, mut t, params[1], T_OVERFLOW_ERROR)?
+    let (os_p, _, orig) = posix_path_to_os(w, mut t, params[0], "access")?
+    defer decref(w, mut t, orig)
+    let st = try {
+        if follow {
+            std.sys.Fs.stat_follow_os(os_p.clone())?
+        } else {
+            std.sys.Fs.stat_os(os_p.clone())?
+        }
+    } catch {
+        std.sys.IoError { .. } => { return FALSE }
+    }
+    if mode == 0 { return TRUE }
+    let is_dir = st.kind is std.sys.FileKind.Dir
+    let perm = st.mode.to_u64()
+    if (mode & 4) != 0 {
+        let how = if follow { std.sys.OpenHow.ReadNonBlock } else {
+            std.sys.OpenHow.ReadNonBlockNoFollow
+        }
+        let ok = if is_dir { (perm & 0o444) != 0 } else {
+            posix_probe_open(os_p.clone(), how)
+        }
+        if !ok { return FALSE }
+    }
+    if (mode & 2) != 0 {
+        let how = if follow { std.sys.OpenHow.WriteOnly } else {
+            std.sys.OpenHow.WriteOnlyNoFollow
+        }
+        let ok = if is_dir { (perm & 0o222) != 0 } else {
+            posix_probe_open(os_p.clone(), how)
+        }
+        if !ok { return FALSE }
+    }
+    if (mode & 1) != 0 {
+        if (perm & 0o111) == 0 { return FALSE }
+    }
+    TRUE
+}
+
+// @func posix.truncate
+pub fn posix_truncate(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL]
+    let names: Vec<u64> = [S_PATH, S_LENGTH]
+    unpack_args(w, mut t, args, "truncate", names, 0, 2, 2, mut params)?
+    let length = as_ssize(w, mut t, params[1], T_OVERFLOW_ERROR)?
+    if length < 0 {
+        fail posix_raise_errno(w, mut t, 22, params[0], NULL)
+    }
+    if is_int(w, params[0]) {
+        let raw = posix_as_fd(w, mut t, params[0])?
+        match posix_fd_truncate(raw, length.to_u64()) {
+            Result.Ok(()) => { return NONE },
+            Result.Err(e) => fail posix_raise_io(w, mut t, e, params[0], NULL),
+        }
+    }
+    let (os_p, _, orig) = posix_path_to_os(w, mut t, params[0], "truncate")?
+    defer decref(w, mut t, orig)
+    let fd = try {
+        std.sys.Fs.open_mode_os(os_p, std.sys.OpenHow.ReadWrite, 0)?
+    } catch {
+        e => fail posix_raise_io(w, mut t, e, orig, NULL),
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.truncate(fd, length.to_u64())?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    std.sys.close_quiet(move fd)
+    match res {
+        Result.Ok(()) => NONE,
+        Result.Err(e) => fail posix_raise_io(w, mut t, e, orig, NULL),
+    }
+}
+
+// ---- file descriptor operations ----------------------------------------
+
+/// Maps POSIX `open(2)` flags to `std.sys.OpenHow`.
+fn posix_flags_to_open_how(w: World, mut t: Thread, flags: i32,
+    os_p: std.path.OsPath, orig: Val) -> std.sys.OpenHow
+    needs { Sys } fails { PyErr } {
+    let acc = flags & 3
+    let creat = (flags & std.os.O_CREAT) != 0
+    let excl = (flags & std.os.O_EXCL) != 0
+    let trunc = (flags & std.os.O_TRUNC) != 0
+    let append = (flags & std.os.O_APPEND) != 0
+    let nonblock = (flags & std.os.O_NONBLOCK) != 0
+    let nofollow = (flags & std.os.o_nofollow()) != 0
+
+    if acc == std.os.O_RDONLY {
+        if creat { return std.sys.OpenHow.ReadCreate }
+        if nofollow { return std.sys.OpenHow.ReadNonBlockNoFollow }
+        if nonblock { return std.sys.OpenHow.ReadNonBlock }
+        return std.sys.OpenHow.Read
+    }
+    if acc == std.os.O_WRONLY {
+        if creat && excl { return std.sys.OpenHow.CreateNew }
+        if creat && trunc { return std.sys.OpenHow.Truncate }
+        if creat && append { return std.sys.OpenHow.Append }
+        if creat {
+            let ex = std.sys.Fs.exists_os(os_p) ?? false
+            return if ex { std.sys.OpenHow.WriteOnly } else {
+                std.sys.OpenHow.CreateNew
+            }
+        }
+        if trunc || append {
+            let ex = std.sys.Fs.exists_os(os_p) ?? false
+            if !ex {
+                fail posix_raise_errno(w, mut t, ERRNO_ENOENT, orig, NULL)
+            }
+            return if trunc { std.sys.OpenHow.Truncate } else {
+                std.sys.OpenHow.Append
+            }
+        }
+        if nofollow { return std.sys.OpenHow.WriteOnlyNoFollow }
+        return std.sys.OpenHow.WriteOnly
+    }
+    if acc == std.os.O_RDWR {
+        if creat && excl { return std.sys.OpenHow.ReadWriteCreateNew }
+        if creat && trunc { return std.sys.OpenHow.ReadWriteCreateTrunc }
+        if creat && nofollow { return std.sys.OpenHow.ReadWriteCreateNoFollow }
+        if creat { return std.sys.OpenHow.ReadWriteCreate }
+        if trunc {
+            let ex = std.sys.Fs.exists_os(os_p) ?? false
+            if !ex {
+                fail posix_raise_errno(w, mut t, ERRNO_ENOENT, orig, NULL)
+            }
+            return std.sys.OpenHow.ReadWriteCreateTrunc
+        }
+        if nofollow { return std.sys.OpenHow.ReadWriteNoFollow }
+        return std.sys.OpenHow.ReadWrite
+    }
+    fail posix_raise_errno(w, mut t, 22, orig, NULL)
+}
+
+// @func posix.open
+pub fn posix_open(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL, NULL, NULL]
+    let names: Vec<u64> = [S_PATH, S_FLAGS, S_MODE, S_DIR_FD]
+    unpack_args(w, mut t, args, "open", names, 0, 3, 2, mut params)?
+    posix_no_dir_fd(w, mut t, params[3], "open")?
+    let flags = as_ssize(w, mut t, params[1], T_OVERFLOW_ERROR)?.to_i32()
+    let mode: u32 = if params[2].bits == 0 { 0o777 } else {
+        (as_ssize(w, mut t, params[2], T_OVERFLOW_ERROR)? & 0o7777).to_u32()
+    }
+    let (os_p, _, orig) = posix_path_to_os(w, mut t, params[0], "open")?
+    defer decref(w, mut t, orig)
+    if (flags & std.os.o_directory()) != 0 {
+        let st = try { std.sys.Fs.stat_follow_os(os_p.clone())? } catch {
+            e => fail posix_raise_io(w, mut t, e, orig, NULL),
+        }
+        if !(st.kind is std.sys.FileKind.Dir) {
+            fail posix_raise_errno(w, mut t, ERRNO_ENOTDIR, orig, NULL)
+        }
+    }
+    let how = posix_flags_to_open_how(w, mut t, flags, os_p.clone(), orig)?
+    let fd = try { std.sys.Fs.open_mode_os(os_p, how, mode)? } catch {
+        e => fail posix_raise_io(w, mut t, e, orig, NULL),
+    }
+    let raw = std.os.into_raw(move fd)
+    imm(raw.to_i64())
+}
+
+// @func1 posix.close
+pub fn posix_close(w: World, mut t: Thread, slf: Val, fd_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let raw = posix_as_fd(w, mut t, fd_v)?
+    if raw < 0 { fail posix_raise_errno(w, mut t, 9, NULL, NULL) }
+    let fd = std.os.from_raw(raw)
+    try { std.sys.Fs.close(move fd)? } catch {
+        e => fail posix_raise_io(w, mut t, e, NULL, NULL),
+    }
+    NONE
+}
+
+// @func posix.read
+pub fn posix_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "read", 2, 2)?
+    let raw = posix_as_fd(w, mut t, arg(w, args, 0))?
+    let n = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    if n < 0 { fail posix_raise_errno(w, mut t, 22, NULL, NULL) }
+    let buf = std.bytes.Bytes.new()
+    match posix_fd_read(raw, n.to_u64(), mut buf) {
+        Result.Ok(_) => bytes_new(w, mut t, buf.view_of()),
+        Result.Err(e) => fail posix_raise_io(w, mut t, e, NULL, NULL),
+    }
+}
+
+// @func posix.write
+pub fn posix_write(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "write", 2, 2)?
+    let raw = posix_as_fd(w, mut t, arg(w, args, 0))?
+    let buf = std.bytes.Bytes.new()
+    bytes_like_out(w, mut t, arg(w, args, 1), mut buf)?
+    let n = buf.len()
+    match posix_fd_write(raw, buf.view_of()) {
+        Result.Ok(()) => int_from_u64(w, mut t, n),
+        Result.Err(e) => fail posix_raise_io(w, mut t, e, NULL, NULL),
+    }
+}
+
+// @func posix.pread
+pub fn posix_pread(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "pread", 3, 3)?
+    let raw = posix_as_fd(w, mut t, arg(w, args, 0))?
+    let n = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    let off = as_ssize(w, mut t, arg(w, args, 2), T_OVERFLOW_ERROR)?
+    if n < 0 || off < 0 { fail posix_raise_errno(w, mut t, 22, NULL, NULL) }
+    let buf = std.bytes.Bytes.new()
+    match posix_fd_pread(raw, off.to_u64(), n.to_u64(), mut buf) {
+        Result.Ok(_) => bytes_new(w, mut t, buf.view_of()),
+        Result.Err(e) => fail posix_raise_io(w, mut t, e, NULL, NULL),
+    }
+}
+
+// @func posix.pwrite
+pub fn posix_pwrite(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "pwrite", 3, 3)?
+    let raw = posix_as_fd(w, mut t, arg(w, args, 0))?
+    let buf = std.bytes.Bytes.new()
+    bytes_like_out(w, mut t, arg(w, args, 1), mut buf)?
+    let off = as_ssize(w, mut t, arg(w, args, 2), T_OVERFLOW_ERROR)?
+    if off < 0 { fail posix_raise_errno(w, mut t, 22, NULL, NULL) }
+    match posix_fd_pwrite(raw, off.to_u64(), buf.view_of()) {
+        Result.Ok(n) => int_from_u64(w, mut t, n),
+        Result.Err(e) => fail posix_raise_io(w, mut t, e, NULL, NULL),
+    }
+}
+
+// @func1 posix.fsync
+pub fn posix_fsync(w: World, mut t: Thread, slf: Val, fd_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let raw = posix_as_fd(w, mut t, fd_v)?
+    match posix_fd_sync(raw, std.os.SyncMode.Stable) {
+        Result.Ok(()) => NONE,
+        Result.Err(e) => fail posix_raise_io(w, mut t, e, NULL, NULL),
+    }
+}
+
+// @func1 posix.fdatasync
+pub fn posix_fdatasync(w: World, mut t: Thread, slf: Val, fd_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let raw = posix_as_fd(w, mut t, fd_v)?
+    match posix_fd_sync(raw, std.os.SyncMode.Ordered) {
+        Result.Ok(()) => NONE,
+        Result.Err(e) => fail posix_raise_io(w, mut t, e, NULL, NULL),
+    }
+}
+
+// @func posix.ftruncate
+pub fn posix_ftruncate(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "ftruncate", 2, 2)?
+    let raw = posix_as_fd(w, mut t, arg(w, args, 0))?
+    let len = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    if len < 0 { fail posix_raise_errno(w, mut t, 22, NULL, NULL) }
+    match posix_fd_truncate(raw, len.to_u64()) {
+        Result.Ok(()) => NONE,
+        Result.Err(e) => fail posix_raise_io(w, mut t, e, NULL, NULL),
+    }
+}
+
+// @func1 posix.isatty
+pub fn posix_isatty(w: World, mut t: Thread, slf: Val, fd_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let raw = posix_as_fd(w, mut t, fd_v)?
+    bool_val(std.sys.Stdio.is_tty(raw))
+}
+
+// ---- process, system, random -------------------------------------------
+
+// @func0 posix.getpid
+pub fn posix_getpid(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_u64(w, mut t, std.sys.Process.pid().to_u64())
+}
+
+// @func0 posix.geteuid
+pub fn posix_geteuid(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let uid = std.os.current_euid() ?? 0
+    int_from_u64(w, mut t, uid.to_u64())
+}
+
+// @func0 posix.getegid
+pub fn posix_getegid(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let gid = std.os.current_egid() ?? 0
+    int_from_u64(w, mut t, gid.to_u64())
+}
+
+// @func1 posix.urandom
+pub fn posix_urandom(w: World, mut t: Thread, slf: Val, size_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let n = as_ssize(w, mut t, size_v, T_OVERFLOW_ERROR)?
+    if n < 0 {
+        fail value_error(w, mut t, "negative argument not allowed")
+    }
+    let count = n.to_u64()
+    bytes_check_room(w, mut t, count)?
+    let raw = try { std.sys.Random.bytes(count)? } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), NULL, NULL),
+    }
+    bytes_new(w, mut t, raw.view_of())
+}
+
+/// Parses a Linux cpulist string such as `"0-23"` or `"0-3,8-11"`.
+fn posix_parse_cpulist(text: str) -> u64 {
+    let total: u64 = 0
+    for part in text.trim().split(",") {
+        if part.len() == 0 { continue }
+        let dash = part.find("-") ?? part.len()
+        if dash == part.len() {
+            let ok: Option<u64> = try std.num.parse_u64(part)
+            if ok.is_some() { total += 1 }
+        } else {
+            let lo_s: view str = part[0..dash]
+            let hi_s: view str = part[dash + 1..]
+            let lo = std.num.parse_u64(lo_s) ?? 1
+            let hi = std.num.parse_u64(hi_s) ?? 0
+            if hi >= lo { total += hi - lo + 1 }
+        }
+    }
+    total
+}
+
+// @func0 posix.cpu_count
+pub fn posix_cpu_count(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let online = try {
+        std.sys.Fs.read_text("/sys/devices/system/cpu/online")?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    if online.len() > 0 {
+        let n = posix_parse_cpulist(online)
+        if n > 0 { return int_from_u64(w, mut t, n) }
+    }
+    let info = try { std.sys.Fs.read_text("/proc/cpuinfo")? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let count: u64 = 0
+    for line in info.lines() {
+        if line.starts_with("processor") { count += 1 }
+    }
+    if count > 0 { int_from_u64(w, mut t, count) } else { NONE }
+}
+
+// @func1 posix._exit
+pub fn posix_exit(w: World, mut t: Thread, slf: Val, status_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let code = as_ssize(w, mut t, status_v, T_OVERFLOW_ERROR)?
+    std.sys.Process.exit((code & 0xFF).to_u8())
+    NONE
+}
+
+// @func1 posix.strerror
+pub fn posix_strerror(w: World, mut t: Thread, slf: Val, code_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let code = as_ssize(w, mut t, code_v, T_OVERFLOW_ERROR)?
+    str_new(w, mut t, posix_errno_text(code))
+}
+
+// @func posix.kill
+pub fn posix_kill(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "kill", 2, 2)?
+    let pid = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
+    let sig = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    if pid <= 0 || pid > 2147483647 || sig < 0 || sig > 2147483647 {
+        fail posix_raise_errno(w, mut t, 22, NULL, NULL)
+    }
+    try { std.sys.Process.kill(pid.to_u64(), sig.to_i32())? } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), NULL, NULL),
+    }
+    NONE
+}
+
+// ---- module initialization ---------------------------------------------
+
+fn posix_build_environ(w: World, mut t: Thread) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = dict_new(w, mut t)
+    errdefer decref(w, mut t, d)
+    let entries = std.sys.Env.vars_bytes()
+    for e in entries {
+        let k = bytes_new(w, mut t, e.key.view_of())
+        defer decref(w, mut t, k)
+        let v = bytes_new(w, mut t, e.value.view_of())
+        defer decref(w, mut t, v)
+        dict_set(w, mut t, d.bits, k, v)?
+    }
+    d
+}
+
+fn posix_have_functions(w: World, mut t: Thread) -> Val needs { Sys } {
+    let l = list_new(w, mut t)
+    let items: Vec<str> = [
+        "HAVE_FCHMOD",
+        "HAVE_FTRUNCATE",
+        "HAVE_FUTIMENS",
+        "HAVE_LSTAT",
+        "HAVE_LUTIMES",
+    ]
+    for s in items {
+        let v = str_new(w, mut t, s)
+        list_push(w, mut t, l.bits, v)
+    }
+    l
+}
+
+fn posix_add_consts(w: World, mut t: Thread, d: u64) needs { Sys } {
+    dict_put_text(w, mut t, d, "O_RDONLY", imm(std.os.O_RDONLY.to_i64()))
+    dict_put_text(w, mut t, d, "O_WRONLY", imm(std.os.O_WRONLY.to_i64()))
+    dict_put_text(w, mut t, d, "O_RDWR", imm(std.os.O_RDWR.to_i64()))
+    dict_put_text(w, mut t, d, "O_CREAT", imm(std.os.O_CREAT.to_i64()))
+    dict_put_text(w, mut t, d, "O_EXCL", imm(std.os.O_EXCL.to_i64()))
+    dict_put_text(w, mut t, d, "O_TRUNC", imm(std.os.O_TRUNC.to_i64()))
+    dict_put_text(w, mut t, d, "O_APPEND", imm(std.os.O_APPEND.to_i64()))
+    dict_put_text(w, mut t, d, "O_NONBLOCK", imm(std.os.O_NONBLOCK.to_i64()))
+    dict_put_text(w, mut t, d, "O_CLOEXEC", imm(std.os.O_CLOEXEC.to_i64()))
+    dict_put_text(w, mut t, d, "O_DIRECTORY",
+        imm(std.os.o_directory().to_i64()))
+    dict_put_text(w, mut t, d, "O_NOFOLLOW",
+        imm(std.os.o_nofollow().to_i64()))
+    dict_put_text(w, mut t, d, "F_OK", imm(0))
+    dict_put_text(w, mut t, d, "R_OK", imm(4))
+    dict_put_text(w, mut t, d, "W_OK", imm(2))
+    dict_put_text(w, mut t, d, "X_OK", imm(1))
+    dict_put_text(w, mut t, d, "SEEK_SET", imm(0))
+    dict_put_text(w, mut t, d, "SEEK_CUR", imm(1))
+    dict_put_text(w, mut t, d, "SEEK_END", imm(2))
+    dict_put_text(w, mut t, d, "EX_OK", imm(0))
+}
+
+fn posix_build_all(w: World, mut t: Thread, d: u64) -> Val needs { Sys } {
+    let l = list_new(w, mut t)
+    let pos: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, d, pos)
+        if e == 0 { break }
+        pos = next
+        let k = ldv(w, e + E_KEY)
+        if !has_flag(w, k, TPF_STR) { continue }
+        if str_len(w, k.bits) == 0 || str_char(w, k.bits, 0) == '_' {
+            continue
+        }
+        list_append(w, mut t, l.bits, k)
+    }
+    l
+}
+
+// @modinit posix
+pub fn posix_modinit(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    let env = posix_build_environ(w, mut t)?
+    dict_put_text(w, mut t, d, "environ", env)
+    dict_put_text(w, mut t, d, "error", newref(w, t, ptr(T_OS_ERROR)))
+    let stat_tp = posix_make_stat_type(w, mut t)
+    dict_put_text(w, mut t, d, "stat_result", stat_tp)
+    dict_put_text(w, mut t, d, "DirEntry", newref(w, t, ptr(T_DIR_ENTRY)))
+    dict_put_text(w, mut t, d, "ScandirIterator",
+        newref(w, t, ptr(T_SCANDIR_ITER)))
+    let have = posix_have_functions(w, mut t)
+    dict_put_text(w, mut t, d, "_have_functions", have)
+    posix_add_consts(w, mut t, d)
+    let all = posix_build_all(w, mut t, d)
+    dict_put_text(w, mut t, d, "__all__", all)
+}
