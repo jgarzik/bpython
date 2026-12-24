@@ -1,0 +1,217 @@
+/// Structural pattern matching opcodes: `MATCH_KEYS` and `MATCH_CLASS`,
+/// matching CPython 3.12's `Python/ceval.c`.
+namespace bpython
+
+fn match_release_vals(w: World, mut t: Thread, vals: [Val]) needs { Sys } {
+    for v in vals { decref(w, mut t, v) }
+}
+
+/// True for built-in types carrying `_Py_TPFLAGS_MATCH_SELF` (and their
+/// subclasses), which match themselves as a single positional subpattern
+/// when `__match_args__` is absent.
+fn type_is_match_self(w: World, tp: u64) -> bool {
+    let f = type_flags(w, tp)
+    if (f & (TPF_INT | TPF_FLOAT | TPF_STR | TPF_BYTES | TPF_LIST
+        | TPF_TUPLE | TPF_DICT | TPF_SET)) != 0 {
+        return true
+    }
+    type_is_subtype(w, tp, T_BYTEARRAY)
+}
+
+/// `MATCH_KEYS`: `(subject, keys -- subject, keys, values_or_none)`.
+/// Uses `subject.get(key, dummy)` so `defaultdict.__missing__` is not
+/// triggered and raises `ValueError` on duplicate keys in the pattern.
+pub fn op_match_keys(w: World, mut t: Thread, mut ev: Eval)
+    needs { Sys } fails { PyErr } {
+    let keys = peek(w, ev, 1)
+    let subject = peek(w, ev, 2)
+    let nkeys = tuple_len(w, keys.bits)
+    if nkeys == 0 {
+        push(w, mut ev, ldv(w, G_EMPTY_TUPLE))
+        return
+    }
+    let get = getattr_id(w, mut t, subject, S_GET)?
+    defer decref(w, mut t, get)
+    let seen = set_new(w, mut t)
+    defer decref(w, mut t, seen)
+    let dummy = ptr(obj_new(w, mut t, T_OBJECT))
+    defer decref(w, mut t, dummy)
+
+    let vals: Vec<Val> = Vec.with_capacity(nkeys)
+    let ok = true
+    for i in 0..nkeys {
+        let key = tuple_get(w, keys.bits, i)
+        let dup = try { set_contains(w, mut t, seen.bits, key)? } catch {
+            PyErr { .. } => {
+                match_release_vals(w, mut t, vals)
+                fail PyErr {}
+            }
+        }
+        if dup {
+            match_release_vals(w, mut t, vals)
+            let kr = repr_text(w, mut t, key)?
+            fail value_error(w, mut t,
+                "mapping pattern checks duplicate key ($kr)")
+        }
+        let added = try { set_add(w, mut t, seen.bits, key)?; true } catch {
+            PyErr { .. } => false
+        }
+        if !added {
+            match_release_vals(w, mut t, vals)
+            fail PyErr {}
+        }
+        let val = try { call2(w, mut t, get, key, dummy)? } catch {
+            PyErr { .. } => {
+                match_release_vals(w, mut t, vals)
+                fail PyErr {}
+            }
+        }
+        if val.bits == dummy.bits {
+            decref(w, mut t, val)
+            ok = false
+            break
+        }
+        vals.push(val)
+    }
+    if !ok {
+        match_release_vals(w, mut t, vals)
+        push(w, mut ev, NONE)
+        return
+    }
+    let tup = tuple_alloc(w, mut t, nkeys)
+    for i in 0..nkeys { tuple_put(w, tup, i, vals[i]) }
+    push(w, mut ev, ptr(tup))
+}
+
+/// Extracts named attribute `name` from `subject`, checking `seen` for
+/// duplicate sub-patterns. Returns `(attr, true)` on hit, `(NULL, false)`
+/// when the attribute is absent (with no exception set), or fails on
+/// duplicate attribute or non-`AttributeError` lookup failure.
+fn match_class_attr(w: World, mut t: Thread, subject: Val, tp: u64,
+    name: Val, seen: u64) -> (Val, bool) needs { Sys } fails { PyErr } {
+    if set_contains(w, mut t, seen, name)? {
+        let nr = repr_text(w, mut t, name)?
+        fail type_error2(w, mut t,
+            "${type_name(w, tp)}() got multiple sub-patterns ",
+            "for attribute $nr")
+    }
+    set_add(w, mut t, seen, name)?
+    let v = try { obj_getattr(w, mut t, subject, name)? } catch {
+        PyErr { .. } => {
+            if err_is(w, t, T_ATTRIBUTE_ERROR) {
+                err_clear(w, mut t)
+                return (NULL, false)
+            }
+            fail PyErr {}
+        }
+    }
+    (v, true)
+}
+
+/// Helper for `op_match_class` returning an owned tuple of matched
+/// attributes, or `NONE` on non-match (without raising).
+fn match_class_eval(w: World, mut t: Thread, subject: Val, tp_v: Val,
+    nargs: u64, names: Val) -> Val needs { Sys } fails { PyErr } {
+    if !has_flag(w, tp_v, TPF_TYPE) {
+        fail type_error(w, mut t, "called match pattern must be a class")
+    }
+    if !obj_is_instance(w, mut t, subject, tp_v)? {
+        return NONE
+    }
+    let tp = tp_v.bits
+    let seen = set_new(w, mut t)
+    defer decref(w, mut t, seen)
+    let attrs: Vec<Val> = []
+
+    if nargs > 0 {
+        let match_self = false
+        let match_args = try {
+            getattr_id(w, mut t, tp_v, SD_MATCH_ARGS)?
+        } catch {
+            PyErr { .. } => {
+                if !err_is(w, t, T_ATTRIBUTE_ERROR) { fail PyErr {} }
+                err_clear(w, mut t)
+                match_self = type_is_match_self(w, tp)
+                newref(w, t, ldv(w, G_EMPTY_TUPLE))
+            }
+        }
+        defer decref(w, mut t, match_args)
+        if !is_exact(w, match_args, T_TUPLE) {
+            fail type_error2(w, mut t,
+                "${type_name(w, tp)}.__match_args__ must be a tuple ",
+                "(got ${tname(w, match_args)})")
+        }
+        let allowed = if match_self {
+            1u64
+        } else {
+            tuple_len(w, match_args.bits)
+        }
+        if allowed < nargs {
+            let s = if allowed == 1 { "" } else { "s" }
+            fail type_error2(w, mut t,
+                "${type_name(w, tp)}() accepts $allowed positional ",
+                "sub-pattern$s ($nargs given)")
+        }
+        if match_self {
+            attrs.push(newref(w, t, subject))
+        } else {
+            for i in 0..nargs {
+                let name = tuple_get(w, match_args.bits, i)
+                if !is_exact(w, name, T_STR) {
+                    match_release_vals(w, mut t, attrs)
+                    fail type_error2(w, mut t,
+                        "__match_args__ elements must be strings ",
+                        "(got ${tname(w, name)})")
+                }
+                let (a, found) = try {
+                    match_class_attr(w, mut t, subject, tp, name, seen.bits)?
+                } catch {
+                    PyErr { .. } => {
+                        match_release_vals(w, mut t, attrs)
+                        fail PyErr {}
+                    }
+                }
+                if !found {
+                    match_release_vals(w, mut t, attrs)
+                    return NONE
+                }
+                attrs.push(a)
+            }
+        }
+    }
+
+    let nkw = tuple_len(w, names.bits)
+    for i in 0..nkw {
+        let name = tuple_get(w, names.bits, i)
+        let (a, found) = try {
+            match_class_attr(w, mut t, subject, tp, name, seen.bits)?
+        } catch {
+            PyErr { .. } => {
+                match_release_vals(w, mut t, attrs)
+                fail PyErr {}
+            }
+        }
+        if !found {
+            match_release_vals(w, mut t, attrs)
+            return NONE
+        }
+        attrs.push(a)
+    }
+
+    let tup = tuple_alloc(w, mut t, attrs.len())
+    for i in 0..attrs.len() { tuple_put(w, tup, i, attrs[i]) }
+    ptr(tup)
+}
+
+/// `MATCH_CLASS`: `(subject, type, names -- attrs)` with `oparg = nargs`.
+pub fn op_match_class(w: World, mut t: Thread, mut ev: Eval, arg: u64)
+    needs { Sys } fails { PyErr } {
+    let names = pop(w, mut ev)
+    defer decref(w, mut t, names)
+    let tp_v = pop(w, mut ev)
+    defer decref(w, mut t, tp_v)
+    let subject = pop(w, mut ev)
+    defer decref(w, mut t, subject)
+    let attrs = match_class_eval(w, mut t, subject, tp_v, arg, names)?
+    push(w, mut ev, attrs)
+}
