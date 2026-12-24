@@ -1,0 +1,1130 @@
+/// `_io.FileIO` (backed by pure safe Blood `std.sys.Fs` / `std.sys.Stdio`)
+/// and `_io.BytesIO`.
+namespace bpython
+
+// ---- FileIO layout & flags ---------------------------------------------
+
+pub const FIO_FD: u64 = 3
+pub const FIO_POS: u64 = 4
+pub const FIO_FLAGS: u64 = 5
+pub const FIO_BLKSIZE: u64 = 6
+pub const FIO_NAME: u64 = 7
+pub const FIO_WORDS: u64 = 8
+
+const FIO_F_READABLE: u64 = 1 << 0
+const FIO_F_WRITABLE: u64 = 1 << 1
+const FIO_F_APPENDING: u64 = 1 << 2
+const FIO_F_CREATED: u64 = 1 << 3
+const FIO_F_CLOSEFD: u64 = 1 << 4
+const FIO_F_SEEKABLE: u64 = 1 << 5
+const FIO_F_UNSEEKABLE: u64 = 1 << 6
+const FIO_F_KERNEL_APPEND: u64 = 1 << 7
+
+// ---- BytesIO layout ----------------------------------------------------
+
+pub const BIO_BUF: u64 = 3
+pub const BIO_POS: u64 = 4
+pub const BIO_WORDS: u64 = 5
+
+// @setup
+pub fn io_file_setup(w: World) {
+    type_spec(w, T_FILE_IO, FIO_WORDS, PRE_GC_DICT, IO_TYPE_FLAGS)
+    type_spec(w, T_BYTES_IO, BIO_WORDS, PRE_GC_DICT, IO_TYPE_FLAGS)
+}
+
+// ---- FileIO helpers ----------------------------------------------------
+
+fn fio_fd(w: World, a: u64) -> i64 { ldi(w, a + FIO_FD) }
+fn fio_flags(w: World, a: u64) -> u64 { ld(w, a + FIO_FLAGS) }
+
+/// Ensures the per-fd offset table at `G_FS_TABLE` can index `fd`.
+fn fio_pos_ensure(w: World, mut t: Thread, fd: u64) -> u64 needs { Sys } {
+    let tab = ld(w, G_FS_TABLE)
+    let cap = if tab == 0 { 0 } else { ld(w, tab) }
+    if fd < cap { return tab }
+    let ncap = if cap == 0 { 1024 } else { cap * 2 }
+    while ncap <= fd { ncap *= 2 }
+    let grown = alloc_words(w, mut t, PRE_PLAIN, ncap + 1)
+    st(w, grown, ncap)
+    if tab != 0 {
+        mem_copy(w, grown + 1, tab + 1, cap)
+        free_words(w, mut t, tab)
+    }
+    st(w, G_FS_TABLE, grown)
+    grown
+}
+
+fn fio_pos_get(w: World, a: u64, raw: i32) -> u64 {
+    if raw >= 0 {
+        let tab = ld(w, G_FS_TABLE)
+        let u = raw.to_u64()
+        if tab != 0 && u < ld(w, tab) { return ld(w, tab + 1 + u) }
+    }
+    ld(w, a + FIO_POS)
+}
+
+fn fio_pos_set(w: World, mut t: Thread, a: u64, raw: i32, pos: u64)
+    needs { Sys } {
+    st(w, a + FIO_POS, pos)
+    if raw >= 0 {
+        let u = raw.to_u64()
+        if u < 1_048_576 {
+            let tab = fio_pos_ensure(w, mut t, u)
+            st(w, tab + 1 + u, pos)
+        }
+    }
+}
+
+fn fio_pos_clear(w: World, raw: i32) {
+    if raw < 0 { return }
+    let tab = ld(w, G_FS_TABLE)
+    let u = raw.to_u64()
+    if tab != 0 && u < ld(w, tab) { st(w, tab + 1 + u, 0) }
+}
+
+fn fio_check_closed(w: World, mut t: Thread, a: u64) -> i32
+    needs { Sys } fails { PyErr } {
+    let fd = fio_fd(w, a)
+    if fd < 0 { fail io_closed_err(w, mut t) }
+    fd.to_i32()
+}
+
+fn fio_internal_close(w: World, a: u64)
+    needs { Sys } fails { std.sys.IoError } {
+    let fd = fio_fd(w, a)
+    if fd < 0 { return }
+    sti(w, a + FIO_FD, -1)
+    if (fio_flags(w, a) & FIO_F_CLOSEFD) != 0 {
+        fio_pos_clear(w, fd.to_i32())
+        let owned = std.os.from_raw(fd.to_i32())
+        std.sys.Fs.close(move owned)?
+    }
+}
+
+fn fio_mode_text(flags: u64) -> str {
+    let rw = (flags & FIO_F_READABLE) != 0 && (flags & FIO_F_WRITABLE) != 0
+    if (flags & FIO_F_CREATED) != 0 {
+        return if rw { "xb+" } else { "xb" }
+    }
+    if (flags & FIO_F_APPENDING) != 0 {
+        return if rw { "ab+" } else { "ab" }
+    }
+    if (flags & FIO_F_READABLE) != 0 {
+        return if rw { "rb+" } else { "rb" }
+    }
+    "wb"
+}
+
+fn fio_parse_mode(w: World, mut t: Thread, mode: str) -> u64
+    needs { Sys } fails { PyErr } {
+    let flags: u64 = 0
+    let rwa = false
+    let plus = false
+    let bytes: [u8] = mode
+    for c in bytes {
+        match c {
+            'x' => {
+                if rwa {
+                    fail value_error2(w, mut t, "Must have exactly one of ",
+                        "create/read/write/append mode and at most one plus")
+                }
+                rwa = true
+                flags |= FIO_F_CREATED | FIO_F_WRITABLE
+            }
+            'r' => {
+                if rwa {
+                    fail value_error2(w, mut t, "Must have exactly one of ",
+                        "create/read/write/append mode and at most one plus")
+                }
+                rwa = true
+                flags |= FIO_F_READABLE
+            }
+            'w' => {
+                if rwa {
+                    fail value_error2(w, mut t, "Must have exactly one of ",
+                        "create/read/write/append mode and at most one plus")
+                }
+                rwa = true
+                flags |= FIO_F_WRITABLE
+            }
+            'a' => {
+                if rwa {
+                    fail value_error2(w, mut t, "Must have exactly one of ",
+                        "create/read/write/append mode and at most one plus")
+                }
+                rwa = true
+                flags |= FIO_F_WRITABLE | FIO_F_APPENDING
+            }
+            'b' => {}
+            '+' => {
+                if plus {
+                    fail value_error2(w, mut t, "Must have exactly one of ",
+                        "create/read/write/append mode and at most one plus")
+                }
+                plus = true
+                flags |= FIO_F_READABLE | FIO_F_WRITABLE
+            }
+            _ => fail value_error(w, mut t, "invalid mode: $mode"),
+        }
+    }
+    if !rwa {
+        fail value_error2(w, mut t, "Must have exactly one of ",
+            "create/read/write/append mode and at most one plus")
+    }
+    flags
+}
+
+fn fio_open_how(flags: u64) -> (std.sys.OpenHow, bool) {
+    let rd = (flags & FIO_F_READABLE) != 0
+    let wr = (flags & FIO_F_WRITABLE) != 0
+    if (flags & FIO_F_CREATED) != 0 {
+        return (if rd { std.sys.OpenHow.ReadWriteCreateNew } else {
+            std.sys.OpenHow.CreateNew
+        }, false)
+    }
+    if (flags & FIO_F_APPENDING) != 0 {
+        if rd { return (std.sys.OpenHow.ReadWriteCreate, false) }
+        return (std.sys.OpenHow.Append, true)
+    }
+    if rd && wr {
+        // r+ vs w+ (w+ has no FIO_F_CREATED/APPENDING, distinguish via caller)
+        return (std.sys.OpenHow.ReadWrite, false)
+    }
+    if wr { return (std.sys.OpenHow.Truncate, false) }
+    (std.sys.OpenHow.Read, false)
+}
+
+fn fio_posix_flags(flags: u64, trunc: bool) -> i32 {
+    let rd = (flags & FIO_F_READABLE) != 0
+    let wr = (flags & FIO_F_WRITABLE) != 0
+    let f: i32 = if rd && wr {
+        std.os.O_RDWR
+    } else if wr {
+        std.os.O_WRONLY
+    } else {
+        std.os.O_RDONLY
+    }
+    if (flags & FIO_F_CREATED) != 0 { f |= std.os.O_CREAT | std.os.O_EXCL }
+    if (flags & FIO_F_APPENDING) != 0 { f |= std.os.O_CREAT | std.os.O_APPEND }
+    if trunc { f |= std.os.O_CREAT | std.os.O_TRUNC }
+    f | std.os.O_CLOEXEC
+}
+
+fn fio_stat_raw(raw: i32) -> std.sys.Stat
+    needs { Sys } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = std.os.into_raw(move fd)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    st
+}
+
+fn fio_size_raw(raw: i32) -> u64
+    needs { Sys } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let sz = try { std.sys.Fs.size(fd)? } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = std.os.into_raw(move fd)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    sz
+}
+
+fn fio_read_at_raw(raw: i32, pos: u64, len: u64, mut buf: std.bytes.Bytes)
+    -> u64 needs { Sys } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let got = try { std.sys.Fs.read_at(fd, pos, len, mut buf)? } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = std.os.into_raw(move fd)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    got
+}
+
+fn fio_read_some_raw(raw: i32, max_b: u64, mut buf: std.bytes.Bytes) -> u64
+    needs { Sys } fails { std.sys.IoError } {
+    if raw == 0 { return std.sys.Stdio.read_in_max(mut buf, max_b)? }
+    let fd = std.os.from_raw(raw)
+    let got = try { std.sys.Fs.read_some_max(fd, mut buf, max_b)? } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = std.os.into_raw(move fd)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    got
+}
+
+fn fio_write_at_raw(raw: i32, pos: u64, data: [u8]) -> u64
+    needs { Sys } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let n = try { std.sys.Fs.write_at(fd, pos, data)? } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = std.os.into_raw(move fd)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    n
+}
+
+fn fio_write_all_raw(raw: i32, data: [u8])
+    needs { Sys } fails { std.sys.IoError } {
+    if raw == 1 { return std.sys.Stdio.write_out(data)? }
+    if raw == 2 { return std.sys.Stdio.write_err_bytes(data)? }
+    let fd = std.os.from_raw(raw)
+    try { std.sys.Fs.write_all(fd, data)? } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = std.os.into_raw(move fd)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+fn fio_truncate_raw(raw: i32, len: u64)
+    needs { Sys } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    try { std.sys.Fs.truncate(fd, len)? } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = std.os.into_raw(move fd)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Initializes a `FileIO` instance at `a`.
+fn fileio_init_impl(w: World, mut t: Thread, a: u64, nameobj: Val,
+    mode_s: str, closefd: bool, opener: Val) needs { Sys } fails { PyErr } {
+    if fio_fd(w, a) >= 0 {
+        try { fio_internal_close(w, a)? } catch {
+            std.sys.IoError { kind, path } => {
+                fail io_os_error(w, mut t, std.sys.IoError { kind, path },
+                    NULL)
+            }
+        }
+    }
+
+    let flags = fio_parse_mode(w, mut t, mode_s)?
+    let has_w = mode_s.contains("w")
+    if closefd { flags |= FIO_F_CLOSEFD }
+
+    let is_fd = is_int(w, nameobj) || has_index(w, nameobj)
+    let raw: i32 = -1
+    let fd_is_own = false
+    if is_fd {
+        let fd_val = as_ssize(w, mut t, nameobj, T_OVERFLOW_ERROR)?
+        if fd_val < 0 {
+            fail value_error(w, mut t, "negative file descriptor")
+        }
+        raw = fd_val.to_i32()
+    } else {
+        if !closefd {
+            fail value_error(w, mut t,
+                "Cannot use closefd=False with file name")
+        }
+        let path_val = io_fspath(w, mut t, nameobj)?
+        defer decref(w, mut t, path_val)
+        let path = io_path_str(w, mut t, path_val)?
+        if opener.bits != 0 && opener.bits != NONE.bits {
+            let oflags = fio_posix_flags(flags, has_w)
+            let res = call2(w, mut t, opener, nameobj, imm(oflags.to_i64()))?
+            defer decref(w, mut t, res)
+            if !is_int(w, res) {
+                fail type_error(w, mut t, "expected integer from opener")
+            }
+            let rfd = as_ssize(w, mut t, res, T_OVERFLOW_ERROR)?
+            if rfd < 0 {
+                fail value_error(w, mut t, "opener returned $rfd")
+            }
+            raw = rfd.to_i32()
+            fd_is_own = true
+        } else {
+            let (how, kappend) = if has_w && (flags & FIO_F_READABLE) != 0 {
+                (std.sys.OpenHow.ReadWriteCreateTrunc, false)
+            } else {
+                fio_open_how(flags)
+            }
+            if kappend { flags |= FIO_F_KERNEL_APPEND }
+            let fd = try { std.sys.Fs.open(path, how)? } catch {
+                std.sys.IoError { kind, path } => {
+                    fail io_os_error(w, mut t,
+                        std.sys.IoError { kind, path }, nameobj)
+                }
+            }
+            raw = std.os.into_raw(move fd)
+            fd_is_own = true
+        }
+    }
+
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(fio_stat_raw(raw)?)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if io_kind_errno(kind) == 9 {
+                if fd_is_own {
+                    let _ = try std.sys.Fs.close(move std.os.from_raw(raw))
+                }
+                fail io_os_error(w, mut t, std.sys.IoError { kind, path },
+                    NULL)
+            }
+            .None
+        }
+    }
+
+    let init_pos: u64 = 0
+    if st_opt is .Some(st) {
+        if st.kind is .Dir {
+            if fd_is_own {
+                let _ = try std.sys.Fs.close(move std.os.from_raw(raw))
+            }
+            fail io_os_error_errno(w, mut t, ERRNO_EISDIR, "Is a directory",
+                nameobj)
+        }
+        if st.kind is .File {
+            flags |= FIO_F_SEEKABLE
+            if (flags & FIO_F_APPENDING) != 0 { init_pos = st.len }
+        } else {
+            flags |= FIO_F_UNSEEKABLE
+        }
+    } else {
+        flags |= FIO_F_UNSEEKABLE
+    }
+
+    sti(w, a + FIO_FD, raw.to_i64())
+    if !is_fd || (flags & FIO_F_APPENDING) != 0 {
+        fio_pos_set(w, mut t, a, raw, init_pos)
+    } else {
+        st(w, a + FIO_POS, fio_pos_get(w, a, raw))
+    }
+    st(w, a + FIO_FLAGS, flags)
+    st(w, a + FIO_BLKSIZE, IO_DEFAULT_BUFFER_SIZE)
+    set_slot(w, mut t, a + FIO_NAME, newref(w, t, nameobj))
+}
+
+/// Internal constructor used by `_io.open`.
+pub fn fileio_construct(w: World, mut t: Thread, file: Val, mode: str,
+    closefd: bool, opener: Val) -> Val needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, T_FILE_IO, 0)
+    sti(w, a + FIO_FD, -1)
+    st(w, a + FIO_FLAGS, FIO_F_CLOSEFD)
+    st(w, a + FIO_BLKSIZE, IO_DEFAULT_BUFFER_SIZE)
+    errdefer decref(w, mut t, ptr(a))
+    fileio_init_impl(w, mut t, a, file, mode, closefd, opener)?
+    ptr(a)
+}
+
+// ---- FileIO slots & methods --------------------------------------------
+
+// @slot T_FILE_IO.tp_new
+pub fn fileio_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, tp.bits, 0)
+    sti(w, a + FIO_FD, -1)
+    st(w, a + FIO_FLAGS, FIO_F_CLOSEFD)
+    st(w, a + FIO_BLKSIZE, IO_DEFAULT_BUFFER_SIZE)
+    ptr(a)
+}
+
+// @slot T_FILE_IO.tp_init
+pub fn fileio_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_FILE, S_MODE, S_CLOSEFD, S_OPENER]
+    let got: Vec<Val> = [NULL, NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "FileIO", names, 0, 4, 1, mut got)?
+    let mode_s: str = if got[1].bits == 0 {
+        "r"
+    } else if is_str(w, got[1]) {
+        str_text(w, got[1].bits)
+    } else {
+        fail type_error(w, mut t,
+            "FileIO() argument 'mode' must be str, not ${tname(w, got[1])}")
+    }
+    let closefd = if got[2].bits == 0 {
+        true
+    } else {
+        obj_truth(w, mut t, got[2])?
+    }
+    let opener = if got[3].bits == 0 { NONE } else { got[3] }
+    fileio_init_impl(w, mut t, slf.bits, got[0], mode_s, closefd, opener)?
+}
+
+// @slot T_FILE_IO.tp_dealloc
+pub fn fileio_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let tp = obj_type(w, a)
+    if ld(w, tp + TP_FINALIZE) != 0 && finalize_survives(w, mut t, a, tp) {
+        return
+    }
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    let _ = try fio_internal_close(w, a)
+    clear_slot(w, mut t, a + FIO_NAME)
+    clear_slot(w, mut t, a - PRE_DICT)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_FILE_IO.tp_traverse
+pub fn fileio_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + FIO_NAME))
+    out.push(ld(w, a - PRE_DICT))
+}
+
+// @slot T_FILE_IO.tp_clear
+pub fn fileio_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + FIO_NAME)
+    clear_slot(w, mut t, a - PRE_DICT)
+}
+
+// @slot T_FILE_IO.tp_repr
+pub fn fileio_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let tnm = type_full_name(w, mut t, obj_type(w, a))
+    if fio_fd(w, a) < 0 { return str_new(w, mut t, "<$tnm [closed]>") }
+    let name = ldv(w, a + FIO_NAME)
+    let nr = if name.bits != 0 { repr_text(w, mut t, name)? } else {
+        "${fio_fd(w, a)}"
+    }
+    let m = fio_mode_text(fio_flags(w, a))
+    let cf = if (fio_flags(w, a) & FIO_F_CLOSEFD) != 0 { "True" } else {
+        "False"
+    }
+    str_new(w, mut t, "<$tnm name=$nr mode='$m' closefd=$cf>")
+}
+
+// @getter T_FILE_IO.closed
+pub fn fileio_get_closed(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(fio_fd(w, slf.bits) < 0)
+}
+
+// @getter T_FILE_IO.closefd
+pub fn fileio_get_closefd(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val((fio_flags(w, slf.bits) & FIO_F_CLOSEFD) != 0)
+}
+
+// @getter T_FILE_IO.mode
+pub fn fileio_get_mode(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    str_new(w, mut t, fio_mode_text(fio_flags(w, slf.bits)))
+}
+
+// @getter T_FILE_IO.name
+pub fn fileio_get_name(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let n = ldv(w, slf.bits + FIO_NAME)
+    if n.bits != 0 { return newref(w, t, n) }
+    imm(fio_fd(w, slf.bits))
+}
+
+// @setter T_FILE_IO.name
+pub fn fileio_set_name(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    set_slot(w, mut t, slf.bits + FIO_NAME, newref(w, t, v))
+}
+
+// @getter T_FILE_IO._blksize
+pub fn fileio_get_blksize(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(ld(w, slf.bits + FIO_BLKSIZE).to_i64())
+}
+
+// @meth0 T_FILE_IO.close
+pub fn fileio_close(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    if fio_fd(w, a) < 0 { return NONE }
+    try { fio_internal_close(w, a)? } catch {
+        std.sys.IoError { kind, path } => {
+            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+        }
+    }
+    NONE
+}
+
+// @meth0 T_FILE_IO.fileno
+pub fn fileio_fileno(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let fd = fio_check_closed(w, mut t, slf.bits)?
+    imm(fd.to_i64())
+}
+
+// @meth0 T_FILE_IO.isatty
+pub fn fileio_isatty(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let fd = fio_check_closed(w, mut t, slf.bits)?
+    bool_val(std.sys.Stdio.is_tty(fd))
+}
+
+// @meth0 T_FILE_IO.readable
+pub fn fileio_readable(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = fio_check_closed(w, mut t, slf.bits)?
+    bool_val((fio_flags(w, slf.bits) & FIO_F_READABLE) != 0)
+}
+
+// @meth0 T_FILE_IO.writable
+pub fn fileio_writable(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = fio_check_closed(w, mut t, slf.bits)?
+    bool_val((fio_flags(w, slf.bits) & FIO_F_WRITABLE) != 0)
+}
+
+// @meth0 T_FILE_IO.seekable
+pub fn fileio_seekable(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = fio_check_closed(w, mut t, slf.bits)?
+    bool_val((fio_flags(w, slf.bits) & FIO_F_SEEKABLE) != 0)
+}
+
+// @meth0 T_FILE_IO.flush
+pub fn fileio_flush(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = fio_check_closed(w, mut t, slf.bits)?
+    NONE
+}
+
+fn fio_read_chunk(w: World, mut t: Thread, a: u64, n: u64,
+    mut buf: std.bytes.Bytes) -> u64 needs { Sys } fails { PyErr } {
+    let fd = fio_check_closed(w, mut t, a)?
+    if (fio_flags(w, a) & FIO_F_READABLE) == 0 {
+        fail io_unsupported(w, mut t, "File not open for reading")
+    }
+    if n == 0 { return 0 }
+    if (fio_flags(w, a) & FIO_F_SEEKABLE) != 0 {
+        let pos = fio_pos_get(w, a, fd)
+        let got = try { fio_read_at_raw(fd, pos, n, mut buf)? } catch {
+            std.sys.IoError { kind, path } => {
+                fail io_os_error(w, mut t, std.sys.IoError { kind, path },
+                    NULL)
+            }
+        }
+        fio_pos_set(w, mut t, a, fd, pos + got)
+        return got
+    }
+    try { fio_read_some_raw(fd, n, mut buf)? } catch {
+        std.sys.IoError { kind, path } => {
+            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+        }
+    }
+}
+
+// @meth0 T_FILE_IO.readall
+pub fn fileio_readall(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let _ = fio_check_closed(w, mut t, a)?
+    if (fio_flags(w, a) & FIO_F_READABLE) == 0 {
+        fail io_unsupported(w, mut t, "File not open for reading")
+    }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let got = fio_read_chunk(w, mut t, a, 65536, mut buf)?
+        if got == 0 { break }
+    }
+    bytes_new(w, mut t, buf.view_of())
+}
+
+// @meth T_FILE_IO.read
+pub fn fileio_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "read", 0, 1)?
+    let size = io_opt_size(w, mut t, arg_or_null(w, args, 0), -1)?
+    if size < 0 { return fileio_readall(w, mut t, slf)? }
+    let a = slf.bits
+    let _ = fio_check_closed(w, mut t, a)?
+    if (fio_flags(w, a) & FIO_F_READABLE) == 0 {
+        fail io_unsupported(w, mut t, "File not open for reading")
+    }
+    if size == 0 { return bytes_empty(w) }
+    let buf = std.bytes.Bytes.with_capacity(
+        if size.to_u64() < 65536 { size.to_u64() } else { 65536 })
+    let _ = fio_read_chunk(w, mut t, a, size.to_u64(), mut buf)?
+    bytes_new(w, mut t, buf.view_of())
+}
+
+// @meth1 T_FILE_IO.readinto
+pub fn fileio_readinto(w: World, mut t: Thread, slf: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let _ = fio_check_closed(w, mut t, a)?
+    if (fio_flags(w, a) & FIO_F_READABLE) == 0 {
+        fail io_unsupported(w, mut t, "File not open for reading")
+    }
+    let (blk, off, blen) = io_writable_buf(w, mut t, b)?
+    if blen == 0 { return imm(0) }
+    let buf = std.bytes.Bytes.with_capacity(
+        if blen < 65536 { blen } else { 65536 })
+    let got = fio_read_chunk(w, mut t, a, blen, mut buf)?
+    if got > 0 { bytes_in(w, blk, off, buf.view_of()) }
+    imm(got.to_i64())
+}
+
+// @meth1 T_FILE_IO.write
+pub fn fileio_write(w: World, mut t: Thread, slf: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let fd = fio_check_closed(w, mut t, a)?
+    if (fio_flags(w, a) & FIO_F_WRITABLE) == 0 {
+        fail io_unsupported(w, mut t, "File not open for writing")
+    }
+    let data = bytes_like_vec(w, mut t, b)?
+    if data.len() == 0 { return imm(0) }
+    let flags = fio_flags(w, a)
+    if (flags & FIO_F_KERNEL_APPEND) != 0 {
+        try { fio_write_all_raw(fd, data)? } catch {
+            std.sys.IoError { kind, path } => {
+                fail io_os_error(w, mut t, std.sys.IoError { kind, path },
+                    NULL)
+            }
+        }
+        if (flags & FIO_F_SEEKABLE) != 0 {
+            let sz = fio_size_raw(fd)
+                ?? (fio_pos_get(w, a, fd) + data.len())
+            fio_pos_set(w, mut t, a, fd, sz)
+        }
+        return imm(data.len().to_i64())
+    }
+    if (flags & FIO_F_SEEKABLE) != 0 {
+        let pos = if (flags & FIO_F_APPENDING) != 0 {
+            try { fio_size_raw(fd)? } catch {
+                std.sys.IoError { kind, path } => {
+                    fail io_os_error(w, mut t,
+                        std.sys.IoError { kind, path }, NULL)
+                }
+            }
+        } else {
+            fio_pos_get(w, a, fd)
+        }
+        let n = try { fio_write_at_raw(fd, pos, data)? } catch {
+            std.sys.IoError { kind, path } => {
+                fail io_os_error(w, mut t, std.sys.IoError { kind, path },
+                    NULL)
+            }
+        }
+        fio_pos_set(w, mut t, a, fd, pos + n)
+        return imm(n.to_i64())
+    }
+    try { fio_write_all_raw(fd, data)? } catch {
+        std.sys.IoError { kind, path } => {
+            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+        }
+    }
+    imm(data.len().to_i64())
+}
+
+// @meth T_FILE_IO.seek
+pub fn fileio_seek(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "seek", 1, 2)?
+    let a = slf.bits
+    let fd = fio_check_closed(w, mut t, a)?
+    let offset = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
+    let whence: i64 = if args.n == 2 {
+        as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    } else {
+        IO_SEEK_SET
+    }
+    if (fio_flags(w, a) & FIO_F_SEEKABLE) == 0 {
+        fail io_os_error_errno(w, mut t, 29, "Illegal seek", NULL)
+    }
+    let base: i64 = match whence {
+        IO_SEEK_SET => 0,
+        IO_SEEK_CUR => fio_pos_get(w, a, fd).to_i64(),
+        IO_SEEK_END => {
+            let sz = try { fio_size_raw(fd)? } catch {
+                std.sys.IoError { kind, path } => {
+                    fail io_os_error(w, mut t,
+                        std.sys.IoError { kind, path }, NULL)
+                }
+            }
+            sz.to_i64()
+        }
+        _ => fail value_error(w, mut t,
+            "invalid whence ($whence, should be 0, 1 or 2)"),
+    }
+    let target = base + offset
+    if target < 0 {
+        fail io_os_error_errno(w, mut t, 22, "Invalid argument", NULL)
+    }
+    fio_pos_set(w, mut t, a, fd, target.to_u64())
+    int_from_i64(w, mut t, target)
+}
+
+// @meth0 T_FILE_IO.tell
+pub fn fileio_tell(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let fd = fio_check_closed(w, mut t, a)?
+    if (fio_flags(w, a) & FIO_F_SEEKABLE) == 0 {
+        fail io_os_error_errno(w, mut t, 29, "Illegal seek", NULL)
+    }
+    int_from_u64(w, mut t, fio_pos_get(w, a, fd))
+}
+
+// @meth T_FILE_IO.truncate
+pub fn fileio_truncate(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "truncate", 0, 1)?
+    let a = slf.bits
+    let fd = fio_check_closed(w, mut t, a)?
+    if (fio_flags(w, a) & FIO_F_WRITABLE) == 0 {
+        fail io_unsupported(w, mut t, "File not open for writing")
+    }
+    let cur = fio_pos_get(w, a, fd).to_i64()
+    let target = io_opt_size(w, mut t, arg_or_null(w, args, 0), cur)?
+    if target < 0 {
+        fail io_os_error_errno(w, mut t, 22, "Invalid argument", NULL)
+    }
+    try { fio_truncate_raw(fd, target.to_u64())? } catch {
+        std.sys.IoError { kind, path } => {
+            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+        }
+    }
+    int_from_i64(w, mut t, target)
+}
+
+// ---- BytesIO -----------------------------------------------------------
+
+fn bio_buf(w: World, mut t: Thread, a: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    let b = ld(w, a + BIO_BUF)
+    if b == 0 { fail io_closed_err(w, mut t) }
+    b
+}
+
+fn bio_write_bytes(w: World, mut t: Thread, a: u64, data: [u8]) -> u64
+    needs { Sys } fails { PyErr } {
+    let buf = bio_buf(w, mut t, a)?
+    let n = data.len()
+    if n == 0 { return 0 }
+    let pos = ld(w, a + BIO_POS)
+    let len = bytearray_len(w, buf)
+    let endpos = pos + n
+    if endpos > len {
+        bytearray_resize(w, mut t, buf, endpos)?
+        if pos > len {
+            let bv = bytearray_view(w, buf)
+            bytes_data_fill(w, bv.base, bv.off + len, pos - len, 0)
+        }
+    }
+    let bv = bytearray_view(w, buf)
+    bytes_in(w, bv.base, bv.off + pos, data)
+    st(w, a + BIO_POS, endpos)
+    n
+}
+
+// @slot T_BYTES_IO.tp_new
+pub fn bytesio_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, tp.bits, 0)
+    let buf = bytearray_alloc(w, mut t, 0)
+    st(w, a + BIO_BUF, buf)
+    st(w, a + BIO_POS, 0)
+    ptr(a)
+}
+
+// @slot T_BYTES_IO.tp_init
+pub fn bytesio_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_INITIAL_BYTES]
+    let got: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "BytesIO", names, 0, 1, 0, mut got)?
+    let a = slf.bits
+    let fresh = bytearray_alloc(w, mut t, 0)
+    set_slot(w, mut t, a + BIO_BUF, ptr(fresh))
+    st(w, a + BIO_POS, 0)
+    if got[0].bits != 0 && got[0].bits != NONE.bits {
+        let data = bytes_like_vec(w, mut t, got[0])?
+        let _ = bio_write_bytes(w, mut t, a, data)?
+        st(w, a + BIO_POS, 0)
+    }
+}
+
+// @slot T_BYTES_IO.tp_dealloc
+pub fn bytesio_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let tp = obj_type(w, a)
+    if ld(w, tp + TP_FINALIZE) != 0 && finalize_survives(w, mut t, a, tp) {
+        return
+    }
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    clear_slot(w, mut t, a + BIO_BUF)
+    clear_slot(w, mut t, a - PRE_DICT)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_BYTES_IO.tp_traverse
+pub fn bytesio_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + BIO_BUF))
+    out.push(ld(w, a - PRE_DICT))
+}
+
+// @slot T_BYTES_IO.tp_clear
+pub fn bytesio_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + BIO_BUF)
+    clear_slot(w, mut t, a - PRE_DICT)
+}
+
+// @getter T_BYTES_IO.closed
+pub fn bytesio_get_closed(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(ld(w, slf.bits + BIO_BUF) == 0)
+}
+
+// @meth0 T_BYTES_IO.close
+pub fn bytesio_close(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    clear_slot(w, mut t, slf.bits + BIO_BUF)
+    NONE
+}
+
+// @meth0 T_BYTES_IO.readable
+// @meth0 T_BYTES_IO.writable
+// @meth0 T_BYTES_IO.seekable
+pub fn bytesio_true(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = bio_buf(w, mut t, slf.bits)?
+    TRUE
+}
+
+// @meth0 T_BYTES_IO.isatty
+pub fn bytesio_isatty(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = bio_buf(w, mut t, slf.bits)?
+    FALSE
+}
+
+// @meth0 T_BYTES_IO.flush
+pub fn bytesio_flush(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = bio_buf(w, mut t, slf.bits)?
+    NONE
+}
+
+// @meth0 T_BYTES_IO.tell
+pub fn bytesio_tell(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = bio_buf(w, mut t, slf.bits)?
+    int_from_u64(w, mut t, ld(w, slf.bits + BIO_POS))
+}
+
+// @meth0 T_BYTES_IO.getvalue
+pub fn bytesio_getvalue(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let buf = bio_buf(w, mut t, slf.bits)?
+    let bv = bytearray_view(w, buf)
+    let out = std.bytes.Bytes.with_capacity(bv.len)
+    bv_out(w, bv, mut out)
+    bytes_new(w, mut t, out.view_of())
+}
+
+// @meth0 T_BYTES_IO.getbuffer
+pub fn bytesio_getbuffer(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = bio_buf(w, mut t, slf.bits)?
+    fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+        "memoryview is not implemented")
+}
+
+// @meth T_BYTES_IO.read
+// @meth T_BYTES_IO.read1
+pub fn bytesio_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "read", 0, 1)?
+    let size = io_opt_size(w, mut t, arg_or_null(w, args, 0), -1)?
+    let a = slf.bits
+    let buf = bio_buf(w, mut t, a)?
+    let pos = ld(w, a + BIO_POS)
+    let len = bytearray_len(w, buf)
+    if pos >= len || size == 0 { return bytes_empty(w) }
+    let avail = len - pos
+    let take = if size < 0 || size.to_u64() > avail { avail } else {
+        size.to_u64()
+    }
+    let bv = bytearray_view(w, buf)
+    let out = std.bytes.Bytes.with_capacity(take)
+    bytes_out(w, bv.base, bv.off + pos, take, mut out)
+    st(w, a + BIO_POS, pos + take)
+    bytes_new(w, mut t, out.view_of())
+}
+
+fn bio_readline_n(w: World, mut t: Thread, a: u64, limit: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let buf = bio_buf(w, mut t, a)?
+    let pos = ld(w, a + BIO_POS)
+    let len = bytearray_len(w, buf)
+    if pos >= len || limit == 0 { return bytes_empty(w) }
+    let avail = len - pos
+    let cap = if limit < 0 || limit.to_u64() > avail { avail } else {
+        limit.to_u64()
+    }
+    let bv = bytearray_view(w, buf)
+    let take: u64 = 0
+    while take < cap {
+        let c = bv_get(w, bv, pos + take)
+        take += 1
+        if c == '\n' { break }
+    }
+    let out = std.bytes.Bytes.with_capacity(take)
+    bytes_out(w, bv.base, bv.off + pos, take, mut out)
+    st(w, a + BIO_POS, pos + take)
+    bytes_new(w, mut t, out.view_of())
+}
+
+// @meth T_BYTES_IO.readline
+pub fn bytesio_readline(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "readline", 0, 1)?
+    let limit = io_opt_size(w, mut t, arg_or_null(w, args, 0), -1)?
+    bio_readline_n(w, mut t, slf.bits, limit)?
+}
+
+// @meth T_BYTES_IO.readlines
+pub fn bytesio_readlines(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "readlines", 0, 1)?
+    let hint = io_opt_size(w, mut t, arg_or_null(w, args, 0), -1)?
+    let a = slf.bits
+    let _ = bio_buf(w, mut t, a)?
+    let out = list_new(w, mut t)
+    errdefer decref(w, mut t, out)
+    let total: i64 = 0
+    loop {
+        let line = bio_readline_n(w, mut t, a, -1)?
+        let n = bytes_len(w, line.bits)
+        if n == 0 {
+            decref(w, mut t, line)
+            break
+        }
+        list_push(w, mut t, out.bits, line)
+        if hint > 0 {
+            total += n.to_i64()
+            if total >= hint { break }
+        }
+    }
+    out
+}
+
+// @meth1 T_BYTES_IO.readinto
+pub fn bytesio_readinto(w: World, mut t: Thread, slf: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let buf = bio_buf(w, mut t, a)?
+    let (blk, off, blen) = io_writable_buf(w, mut t, b)?
+    let pos = ld(w, a + BIO_POS)
+    let len = bytearray_len(w, buf)
+    if pos >= len || blen == 0 { return imm(0) }
+    let avail = len - pos
+    let take = if blen < avail { blen } else { avail }
+    let bv = bytearray_view(w, buf)
+    bytes_data_copy(w, blk, off, bv.base, bv.off + pos, take)
+    st(w, a + BIO_POS, pos + take)
+    imm(take.to_i64())
+}
+
+// @meth1 T_BYTES_IO.write
+pub fn bytesio_write(w: World, mut t: Thread, slf: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let _ = bio_buf(w, mut t, a)?
+    let data = bytes_like_vec(w, mut t, b)?
+    let n = bio_write_bytes(w, mut t, a, data)?
+    imm(n.to_i64())
+}
+
+// @meth1 T_BYTES_IO.writelines
+pub fn bytesio_writelines(w: World, mut t: Thread, slf: Val, lines: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let _ = bio_buf(w, mut t, a)?
+    let it = obj_iter(w, mut t, lines)?
+    defer decref(w, mut t, it)
+    loop {
+        let line = iter_next(w, mut t, it)?
+        if line.bits == 0 { return NONE }
+        defer decref(w, mut t, line)
+        let data = bytes_like_vec(w, mut t, line)?
+        let _ = bio_write_bytes(w, mut t, a, data)?
+    }
+}
+
+// @meth T_BYTES_IO.seek
+pub fn bytesio_seek(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "seek", 1, 2)?
+    let a = slf.bits
+    let buf = bio_buf(w, mut t, a)?
+    let pos = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
+    let whence: i64 = if args.n == 2 {
+        as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    } else {
+        IO_SEEK_SET
+    }
+    let next: i64 = match whence {
+        IO_SEEK_SET => {
+            if pos < 0 {
+                fail value_error(w, mut t, "negative seek value $pos")
+            }
+            pos
+        }
+        IO_SEEK_CUR => {
+            let p = ld(w, a + BIO_POS).to_i64() + pos
+            if p < 0 { 0 } else { p }
+        }
+        IO_SEEK_END => {
+            let p = bytearray_len(w, buf).to_i64() + pos
+            if p < 0 { 0 } else { p }
+        }
+        _ => fail value_error(w, mut t,
+            "invalid whence ($whence, should be 0, 1 or 2)"),
+    }
+    st(w, a + BIO_POS, next.to_u64())
+    int_from_i64(w, mut t, next)
+}
+
+// @meth T_BYTES_IO.truncate
+pub fn bytesio_truncate(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "truncate", 0, 1)?
+    let a = slf.bits
+    let buf = bio_buf(w, mut t, a)?
+    let cur = ld(w, a + BIO_POS).to_i64()
+    let size = io_opt_size(w, mut t, arg_or_null(w, args, 0), cur)?
+    if size < 0 {
+        fail value_error(w, mut t, "negative size value $size")
+    }
+    let target = size.to_u64()
+    if target < bytearray_len(w, buf) {
+        bytearray_resize(w, mut t, buf, target)?
+    }
+    int_from_i64(w, mut t, size)
+}
+
+// @slot T_BYTES_IO.tp_iter
+pub fn bytesio_iter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = bio_buf(w, mut t, slf.bits)?
+    newref(w, t, slf)
+}
+
+// @slot T_BYTES_IO.tp_iternext
+pub fn bytesio_iternext(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let line = bio_readline_n(w, mut t, slf.bits, -1)?
+    if bytes_len(w, line.bits) == 0 {
+        decref(w, mut t, line)
+        return NULL
+    }
+    line
+}

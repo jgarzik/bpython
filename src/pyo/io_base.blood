@@ -1,0 +1,952 @@
+/// The `_io` module base classes (`_IOBase`, `_RawIOBase`,
+/// `_BufferedIOBase`, `_TextIOBase`), `open()`, `open_code()`,
+/// `text_encoding()`, and shared I/O error/argument helpers.
+namespace bpython
+
+pub const IO_DEFAULT_BUFFER_SIZE: u64 = 8192
+pub const IO_SEEK_SET: i64 = 0
+pub const IO_SEEK_CUR: i64 = 1
+pub const IO_SEEK_END: i64 = 2
+
+pub const IO_TYPE_FLAGS: u64 = TPF_BASETYPE | TPF_MANAGED_DICT
+    | TPF_WEAKREFABLE | TPF_DOTTED
+
+// @setup
+pub fn io_base_setup(w: World) {
+    type_spec(w, T_IO_BASE, OB_HEAD, PRE_GC_DICT, IO_TYPE_FLAGS)
+    st(w, T_IO_BASE + TP_NEW, N_OBJECT_NEW)
+    type_spec(w, T_RAW_IO_BASE, OB_HEAD, PRE_GC_DICT, IO_TYPE_FLAGS)
+    type_spec(w, T_BUFFERED_IO_BASE, OB_HEAD, PRE_GC_DICT, IO_TYPE_FLAGS)
+    type_spec(w, T_TEXT_IO_BASE, OB_HEAD, PRE_GC_DICT, IO_TYPE_FLAGS)
+}
+
+// ---- shared error & value helpers --------------------------------------
+
+/// Returns `_io.UnsupportedOperation` (new reference), importing `_io`
+/// on demand so builtin `open()` works before `import io`.
+pub fn io_unsupported_type(w: World, mut t: Thread) -> Val
+    needs { Sys } fails { PyErr } {
+    let m = import_module(w, mut t, "_io")?
+    defer decref(w, mut t, m)
+    let key = str_new(w, mut t, "UnsupportedOperation")
+    defer decref(w, mut t, key)
+    let uo = dict_get_str(w, t, module_dict(w, mut t, m.bits), key)
+    if uo.bits != 0 { return uo }
+    newref(w, t, ptr(T_OS_ERROR))
+}
+
+/// Raises `io.UnsupportedOperation(msg)`.
+pub fn io_unsupported(w: World, mut t: Thread, msg: str) -> PyErr
+    needs { Sys } {
+    let uo = io_unsupported_type(w, mut t) ?? NULL
+    if uo.bits == 0 { return raise_msg(w, mut t, T_OS_ERROR, msg) }
+    defer decref(w, mut t, uo)
+    let s = str_new(w, mut t, msg)
+    defer decref(w, mut t, s)
+    let exc = call1(w, mut t, uo, s) ?? NULL
+    if exc.bits == 0 { return PyErr {} }
+    raise_obj(w, mut t, exc)
+}
+
+pub fn io_closed_err(w: World, mut t: Thread) -> PyErr needs { Sys } {
+    value_error(w, mut t, "I/O operation on closed file.")
+}
+
+pub fn io_closed_err_nodot(w: World, mut t: Thread) -> PyErr needs { Sys } {
+    value_error(w, mut t, "I/O operation on closed file")
+}
+
+pub fn io_uninit_err(w: World, mut t: Thread) -> PyErr needs { Sys } {
+    value_error(w, mut t, "I/O operation on uninitialized object")
+}
+
+pub fn io_detached_err(w: World, mut t: Thread) -> PyErr needs { Sys } {
+    value_error(w, mut t, "raw stream has been detached")
+}
+
+/// Maps a Blood `std.sys.IoKind` to a Linux errno number.
+pub fn io_kind_errno(kind: std.sys.IoKind) -> i64 {
+    match kind {
+        std.sys.IoKind.NotFound => ERRNO_ENOENT,
+        std.sys.IoKind.Denied => ERRNO_EACCES,
+        std.sys.IoKind.Exists => ERRNO_EEXIST,
+        std.sys.IoKind.NotDir => ERRNO_ENOTDIR,
+        std.sys.IoKind.IsDir => ERRNO_EISDIR,
+        std.sys.IoKind.Invalid => 22,
+        std.sys.IoKind.NotEmpty => 39,
+        std.sys.IoKind.TimedOut => ERRNO_ETIMEDOUT,
+        std.sys.IoKind.BrokenPipe => ERRNO_EPIPE,
+        std.sys.IoKind.WouldBlock => ERRNO_EAGAIN,
+        std.sys.IoKind.Other { code } => code.to_i64(),
+        std.sys.IoKind.UnexpectedEof => 5,
+    }
+}
+
+/// Raises the CPython OSError subclass corresponding to `code`, with
+/// `strerror` and optional `filename` (NULL if none).
+pub fn io_os_error_errno(w: World, mut t: Thread, code: i64, msg: str,
+    filename: Val) -> PyErr needs { Sys } {
+    let eno = imm(code)
+    let emsg = str_new(w, mut t, msg)
+    defer decref(w, mut t, emsg)
+    let exc = if filename.bits != 0 {
+        call3(w, mut t, ptr(T_OS_ERROR), eno, emsg, filename) ?? NULL
+    } else {
+        call2(w, mut t, ptr(T_OS_ERROR), eno, emsg) ?? NULL
+    }
+    if exc.bits == 0 { return PyErr {} }
+    raise_obj(w, mut t, exc)
+}
+
+/// Raises the CPython OSError subclass corresponding to `err`.
+pub fn io_os_error(w: World, mut t: Thread, err: std.sys.IoError,
+    filename: Val) -> PyErr needs { Sys } {
+    io_os_error_errno(w, mut t, io_kind_errno(err.kind), err.kind.message(),
+        filename)
+}
+
+/// Parses an optional size argument (`int` or `None`), returning `def`
+/// when absent or None.
+pub fn io_opt_size(w: World, mut t: Thread, v: Val, def: i64) -> i64
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 || v.bits == NONE.bits { return def }
+    if !has_index(w, v) {
+        fail type_error(w, mut t,
+            "argument should be integer or None, not '${tname(w, v)}'")
+    }
+    as_ssize(w, mut t, v, T_OVERFLOW_ERROR)?
+}
+
+/// `os.fspath(v)`: returns a new reference to a `str` or `bytes` path.
+pub fn io_fspath(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if is_str(w, v) || is_bytes(w, v) { return newref(w, t, v) }
+    let meth = lookup_special(w, mut t, v, SD_FSPATH)?
+    if meth.bits == 0 {
+        fail type_error2(w, mut t, "expected str, bytes or os.PathLike ",
+            "object, not ${tname(w, v)}")
+    }
+    defer decref(w, mut t, meth)
+    let res = call0(w, mut t, meth)?
+    if is_str(w, res) || is_bytes(w, res) { return res }
+    let got = tname(w, res)
+    decref(w, mut t, res)
+    fail type_error2(w, mut t, "expected ${tname(w, v)}.__fspath__() to ",
+        "return str or bytes, not $got")
+}
+
+/// Extracts a Blood `str` path from a `str` or `bytes` object, rejecting
+/// embedded NULs.
+pub fn io_path_str(w: World, mut t: Thread, v: Val) -> str
+    needs { Sys } fails { PyErr } {
+    if is_str(w, v) {
+        for i in 0..str_len(w, v.bits) {
+            if str_char(w, v.bits, i) == 0 {
+                fail value_error(w, mut t, "embedded null character")
+            }
+        }
+        return str_text(w, v.bits)
+    }
+    let data = bytes_like_vec(w, mut t, v)?
+    for b in data {
+        if b == 0 { fail value_error(w, mut t, "embedded null byte") }
+    }
+    let s = try { std.text.from_utf8(data)? } catch {
+        std.Malformed { .. } => {
+            fail value_error(w, mut t, "path is not valid UTF-8")
+        }
+    }
+    s
+}
+
+/// Checks that `b` is a writable bytes-like object (`bytearray`), and
+/// returns its `(block, offset, len)`.
+pub fn io_writable_buf(w: World, mut t: Thread, b: Val) -> (u64, u64, u64)
+    needs { Sys } fails { PyErr } {
+    if is_bytearray(w, b) {
+        let bv = bytearray_view(w, b.bits)
+        return (bv.base, bv.off, bv.len)
+    }
+    if is_bytes(w, b) {
+        fail type_error2(w, mut t, "readinto() argument must be read-write ",
+            "bytes-like object, not ${tname(w, b)}")
+    }
+    fail type_error(w, mut t,
+        "a bytes-like object is required, not '${tname(w, b)}'")
+}
+
+/// True when `slf.closed` is truthy; raises ValueError if closed.
+pub fn io_check_closed_attr(w: World, mut t: Thread, slf: Val)
+    needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, slf, S_CLOSED)?
+    if v.bits == 0 { return }
+    defer decref(w, mut t, v)
+    if obj_truth(w, mut t, v)? { fail io_closed_err(w, mut t) }
+}
+
+/// Installs a method descriptor with an arbitrary (possibly mixed-case)
+/// name on static type `tp`.
+pub fn io_def_method(w: World, mut t: Thread, tp: u64, text: str, id: u64,
+    kind: u64) needs { Sys } {
+    let name = intern_new(w, mut t, text)
+    let d = method_descr_new(w, mut t, T_METHOD_DESCR, tp, name, id, kind)
+    dict_set_str(w, mut t, ld(w, tp + TP_DICT), name, d)
+    decref(w, mut t, d)
+    decref(w, mut t, name)
+}
+
+/// Installs a getset descriptor with an arbitrary name on static type `tp`.
+pub fn io_def_getset(w: World, mut t: Thread, tp: u64, text: str,
+    getter: u64, setter: u64) needs { Sys } {
+    let name = intern_new(w, mut t, text)
+    let a = type_alloc(w, mut t, T_GETSET_DESCR, 0)
+    st(w, a + GS_TYPE, tp)
+    stv(w, a + GS_NAME, name)
+    st(w, a + GS_GET, getter)
+    st(w, a + GS_SET, setter)
+    dict_set_str(w, mut t, ld(w, tp + TP_DICT), name, ptr(a))
+    decref(w, mut t, ptr(a))
+}
+
+// ---- _IOBase -----------------------------------------------------------
+
+// @slot T_IO_BASE.tp_finalize
+pub fn iobase_finalize(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let saved = err_take(mut t)
+    let closed_v = try { lookup_attr_id(w, mut t, ptr(a), S_CLOSED)? } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            NULL
+        }
+    }
+    let is_closed = if closed_v.bits == 0 {
+        true
+    } else {
+        let b = try { obj_truth(w, mut t, closed_v)? } catch {
+            PyErr { .. } => {
+                err_clear(w, mut t)
+                true
+            }
+        }
+        decref(w, mut t, closed_v)
+        b
+    }
+    if !is_closed {
+        let _ = try {
+            let r = call_method0(w, mut t, ptr(a), S_CLOSE)?
+            decref(w, mut t, r)
+        } catch {
+            PyErr { .. } => err_clear(w, mut t)
+        }
+    }
+    if saved.bits != 0 {
+        let _ = err_restore(w, mut t, saved)
+    }
+}
+
+// @slot T_IO_BASE.tp_dealloc
+pub fn iobase_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let tp = obj_type(w, a)
+    if ld(w, tp + TP_FINALIZE) != 0 && finalize_survives(w, mut t, a, tp) {
+        return
+    }
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    clear_slot(w, mut t, a - PRE_DICT)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_IO_BASE.tp_traverse
+pub fn iobase_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a - PRE_DICT))
+}
+
+// @slot T_IO_BASE.tp_clear
+pub fn iobase_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a - PRE_DICT)
+}
+
+fn iobase_is_closed(w: World, mut t: Thread, slf: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let key = str_new(w, mut t, "__IOBase_closed")
+    defer decref(w, mut t, key)
+    let v = obj_lookup_attr(w, mut t, slf, key)?
+    if v.bits == 0 { return false }
+    decref(w, mut t, v)
+    true
+}
+
+// @getter T_IO_BASE.__dict__
+pub fn iobase_get_dict(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    instance_get_dict(w, mut t, slf)?
+}
+
+// @getter T_IO_BASE.closed
+pub fn iobase_get_closed(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(iobase_is_closed(w, mut t, slf)?)
+}
+
+// @meth T_IO_BASE.seek
+pub fn iobase_seek(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "seek", 1, 2)?
+    fail io_unsupported(w, mut t, "seek")
+}
+
+// @meth0 T_IO_BASE.tell
+pub fn iobase_tell(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    call_method2(w, mut t, slf, S_SEEK, imm(0), imm(1))?
+}
+
+// @meth T_IO_BASE.truncate
+pub fn iobase_truncate(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "truncate", 0, 1)?
+    fail io_unsupported(w, mut t, "truncate")
+}
+
+// @meth0 T_IO_BASE.flush
+pub fn iobase_flush(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if iobase_is_closed(w, mut t, slf)? { fail io_closed_err(w, mut t) }
+    NONE
+}
+
+// @meth0 T_IO_BASE.close
+pub fn iobase_close(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if iobase_is_closed(w, mut t, slf)? { return NONE }
+    let ok = try {
+        let r = call_method0(w, mut t, slf, S_FLUSH)?
+        decref(w, mut t, r)
+        true
+    } catch {
+        PyErr { .. } => false
+    }
+    let exc = if ok { NULL } else { err_take(mut t) }
+    let key = str_new(w, mut t, "__IOBase_closed")
+    let set_ok = try { obj_setattr(w, mut t, slf, key, TRUE)?; true } catch {
+        PyErr { .. } => false
+    }
+    decref(w, mut t, key)
+    if exc.bits != 0 {
+        if set_ok { fail err_restore(w, mut t, exc) }
+        decref(w, mut t, exc)
+        fail PyErr {}
+    }
+    if !set_ok { fail PyErr {} }
+    NONE
+}
+
+// @meth0 T_IO_BASE.seekable
+// @meth0 T_IO_BASE.readable
+// @meth0 T_IO_BASE.writable
+pub fn iobase_false(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    FALSE
+}
+
+// @meth0 T_IO_BASE.fileno
+pub fn iobase_fileno(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    fail io_unsupported(w, mut t, "fileno")
+}
+
+// @meth0 T_IO_BASE.isatty
+pub fn iobase_isatty(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    io_check_closed_attr(w, mut t, slf)?
+    FALSE
+}
+
+// @native meth0
+pub fn iobase_check_closed(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    io_check_closed_attr(w, mut t, slf)?
+    NONE
+}
+
+fn iobase_check_cap(w: World, mut t: Thread, slf: Val, meth: u64, msg: str)
+    -> Val needs { Sys } fails { PyErr } {
+    let r = call_method0(w, mut t, slf, meth)?
+    if r.bits != TRUE.bits {
+        decref(w, mut t, r)
+        fail io_unsupported(w, mut t, msg)
+    }
+    r
+}
+
+// @native meth0
+pub fn iobase_check_seekable(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    iobase_check_cap(w, mut t, slf, S_SEEKABLE,
+        "File or stream is not seekable.")?
+}
+
+// @native meth0
+pub fn iobase_check_readable(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    iobase_check_cap(w, mut t, slf, S_READABLE,
+        "File or stream is not readable.")?
+}
+
+// @native meth0
+pub fn iobase_check_writable(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    iobase_check_cap(w, mut t, slf, S_WRITABLE,
+        "File or stream is not writable.")?
+}
+
+// @meth0 T_IO_BASE.__enter__
+pub fn iobase_enter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    io_check_closed_attr(w, mut t, slf)?
+    newref(w, t, slf)
+}
+
+// @meth T_IO_BASE.__exit__
+pub fn iobase_exit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    call_method0(w, mut t, slf, S_CLOSE)?
+}
+
+// @slot T_IO_BASE.tp_iter
+pub fn iobase_iter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    io_check_closed_attr(w, mut t, slf)?
+    newref(w, t, slf)
+}
+
+// @slot T_IO_BASE.tp_iternext
+pub fn iobase_iternext(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let line = call_method0(w, mut t, slf, S_READLINE)?
+    let n = try { obj_len(w, mut t, line)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, line)
+            fail PyErr {}
+        }
+    }
+    if n <= 0 {
+        decref(w, mut t, line)
+        return NULL
+    }
+    line
+}
+
+// @meth T_IO_BASE.readline
+pub fn iobase_readline(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "readline", 0, 1)?
+    let limit = io_opt_size(w, mut t, arg_or_null(w, args, 0), -1)?
+    let peek = lookup_attr_id(w, mut t, slf, S_PEEK)?
+    defer decref(w, mut t, peek)
+    let out = std.bytes.Bytes.new()
+    while limit < 0 || out.len().to_i64() < limit {
+        let nread: i64 = 1
+        if peek.bits != 0 {
+            let ahead = call1(w, mut t, peek, imm(1))?
+            defer decref(w, mut t, ahead)
+            if !is_bytes(w, ahead) {
+                fail raise_msg2(w, mut t, T_OS_ERROR,
+                    "peek() should have returned a bytes object, not ",
+                    "'${tname(w, ahead)}'")
+            }
+            let alen = bytes_len(w, ahead.bits)
+            if alen > 0 {
+                let cap = if limit >= 0 {
+                    let rem = (limit - out.len().to_i64()).to_u64()
+                    if rem < alen { rem } else { alen }
+                } else { alen }
+                let k: u64 = 0
+                while k < cap {
+                    let c = bytes_get(w, ahead.bits, k)
+                    k += 1
+                    if c == '\n' { break }
+                }
+                nread = k.to_i64()
+            }
+        }
+        let chunk = call_method1(w, mut t, slf, S_READ, imm(nread))?
+        defer decref(w, mut t, chunk)
+        if !is_bytes(w, chunk) {
+            fail raise_msg2(w, mut t, T_OS_ERROR,
+                "read() should have returned a bytes object, not ",
+                "'${tname(w, chunk)}'")
+        }
+        let clen = bytes_len(w, chunk.bits)
+        if clen == 0 { break }
+        bytes_out_all(w, chunk.bits, mut out)
+        if bytes_get(w, chunk.bits, clen - 1) == '\n' { break }
+    }
+    bytes_new(w, mut t, out.view_of())
+}
+
+// @meth T_IO_BASE.readlines
+pub fn iobase_readlines(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "readlines", 0, 1)?
+    let hint = io_opt_size(w, mut t, arg_or_null(w, args, 0), -1)?
+    let out = list_new(w, mut t)
+    errdefer decref(w, mut t, out)
+    let it = obj_iter(w, mut t, slf)?
+    defer decref(w, mut t, it)
+    let total: i64 = 0
+    loop {
+        let line = iter_next(w, mut t, it)?
+        if line.bits == 0 { break }
+        list_push(w, mut t, out.bits, line)
+        if hint > 0 {
+            let n = obj_len(w, mut t, line)?
+            total += n
+            if total >= hint { break }
+        }
+    }
+    out
+}
+
+// @meth1 T_IO_BASE.writelines
+pub fn iobase_writelines(w: World, mut t: Thread, slf: Val, lines: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    io_check_closed_attr(w, mut t, slf)?
+    let it = obj_iter(w, mut t, lines)?
+    defer decref(w, mut t, it)
+    loop {
+        let line = iter_next(w, mut t, it)?
+        if line.bits == 0 { return NONE }
+        defer decref(w, mut t, line)
+        let r = call_method1(w, mut t, slf, S_WRITE, line)?
+        decref(w, mut t, r)
+    }
+}
+
+// ---- _RawIOBase --------------------------------------------------------
+
+// @meth T_RAW_IO_BASE.read
+pub fn rawiobase_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "read", 0, 1)?
+    let n = io_opt_size(w, mut t, arg_or_null(w, args, 0), -1)?
+    if n < 0 { return call_method0(w, mut t, slf, S_READALL)? }
+    let ba = ptr(bytearray_alloc(w, mut t, n.to_u64()))
+    defer decref(w, mut t, ba)
+    let r = call_method1(w, mut t, slf, S_READINTO, ba)?
+    if r.bits == NONE.bits { return NONE }
+    defer decref(w, mut t, r)
+    let got = as_ssize(w, mut t, r, T_VALUE_ERROR)?
+    if got < 0 || got > n {
+        fail value_error(w, mut t, "readinto() returned invalid count")
+    }
+    let bv = bytearray_view(w, ba.bits)
+    let out = std.bytes.Bytes.with_capacity(got.to_u64())
+    if got > 0 { bytes_out(w, bv.base, bv.off, got.to_u64(), mut out) }
+    bytes_new(w, mut t, out.view_of())
+}
+
+// @meth0 T_RAW_IO_BASE.readall
+pub fn rawiobase_readall(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let out = std.bytes.Bytes.new()
+    let got_any = false
+    loop {
+        let chunk = call_method1(w, mut t, slf, S_READ,
+            imm(IO_DEFAULT_BUFFER_SIZE.to_i64()))?
+        if chunk.bits == NONE.bits {
+            if !got_any { return NONE }
+            break
+        }
+        defer decref(w, mut t, chunk)
+        if !is_bytes(w, chunk) {
+            fail type_error(w, mut t, "read() should return bytes")
+        }
+        if bytes_len(w, chunk.bits) == 0 { break }
+        got_any = true
+        bytes_out_all(w, chunk.bits, mut out)
+    }
+    bytes_new(w, mut t, out.view_of())
+}
+
+// @meth1 T_RAW_IO_BASE.readinto
+// @meth1 T_RAW_IO_BASE.write
+pub fn rawiobase_not_impl(w: World, mut t: Thread, slf: Val, a: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    fail raise_bare(w, mut t, T_NOT_IMPLEMENTED_ERROR)
+}
+
+// ---- _BufferedIOBase ---------------------------------------------------
+
+fn bufbase_readinto_impl(w: World, mut t: Thread, slf: Val, b: Val,
+    meth: u64) -> Val needs { Sys } fails { PyErr } {
+    let (blk, off, blen) = io_writable_buf(w, mut t, b)?
+    let data = call_method1(w, mut t, slf, meth, imm(blen.to_i64()))?
+    defer decref(w, mut t, data)
+    if !is_bytes(w, data) {
+        fail type_error(w, mut t, "read() should return bytes")
+    }
+    let dlen = bytes_len(w, data.bits)
+    if dlen > blen {
+        fail value_error2(w, mut t, "read() returned too much data: ",
+            "$blen bytes requested, $dlen returned")
+    }
+    if dlen > 0 {
+        bytes_data_copy(w, blk, off, data.bits + BYTES_DATA, 0, dlen)
+    }
+    imm(dlen.to_i64())
+}
+
+// @meth1 T_BUFFERED_IO_BASE.readinto
+pub fn bufbase_readinto(w: World, mut t: Thread, slf: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bufbase_readinto_impl(w, mut t, slf, b, S_READ)?
+}
+
+// @meth1 T_BUFFERED_IO_BASE.readinto1
+pub fn bufbase_readinto1(w: World, mut t: Thread, slf: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bufbase_readinto_impl(w, mut t, slf, b, S_READ1)?
+}
+
+// @meth0 T_BUFFERED_IO_BASE.detach
+// @meth0 T_TEXT_IO_BASE.detach
+pub fn iobase_detach_unsup(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    fail io_unsupported(w, mut t, "detach")
+}
+
+// @meth T_BUFFERED_IO_BASE.read
+// @meth T_TEXT_IO_BASE.read
+pub fn iobase_read_unsup(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "read", 0, 1)?
+    fail io_unsupported(w, mut t, "read")
+}
+
+// @meth T_BUFFERED_IO_BASE.read1
+pub fn bufbase_read1_unsup(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "read1", 0, 1)?
+    fail io_unsupported(w, mut t, "read1")
+}
+
+// @meth1 T_BUFFERED_IO_BASE.write
+// @meth1 T_TEXT_IO_BASE.write
+pub fn iobase_write_unsup(w: World, mut t: Thread, slf: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    fail io_unsupported(w, mut t, "write")
+}
+
+// ---- _TextIOBase -------------------------------------------------------
+
+// @meth T_TEXT_IO_BASE.readline
+pub fn textbase_readline_unsup(w: World, mut t: Thread, slf: Val,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "readline", 0, 1)?
+    fail io_unsupported(w, mut t, "readline")
+}
+
+// @getter T_TEXT_IO_BASE.encoding
+// @getter T_TEXT_IO_BASE.newlines
+// @getter T_TEXT_IO_BASE.errors
+pub fn textbase_none_getter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    NONE
+}
+
+// ---- _io.open, _io.open_code, _io.text_encoding ------------------------
+
+/// Parsed flags for `open()` mode string.
+struct OpenMode {
+    creating: bool
+    reading: bool
+    writing: bool
+    appending: bool
+    updating: bool
+    text: bool
+    binary: bool
+    rawmode: str
+}
+
+fn parse_open_mode(w: World, mut t: Thread, mode: str) -> OpenMode
+    needs { Sys } fails { PyErr } {
+    let m = OpenMode { creating: false, reading: false, writing: false,
+        appending: false, updating: false, text: false, binary: false,
+        rawmode: "" }
+    let bytes: [u8] = mode
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        for j in (i + 1)..bytes.len() {
+            if bytes[j] == c {
+                fail value_error(w, mut t, "invalid mode: '$mode'")
+            }
+        }
+        match c {
+            'x' => { m.creating = true }
+            'r' => { m.reading = true }
+            'w' => { m.writing = true }
+            'a' => { m.appending = true }
+            '+' => { m.updating = true }
+            't' => { m.text = true }
+            'b' => { m.binary = true }
+            _ => fail value_error(w, mut t, "invalid mode: '$mode'"),
+        }
+    }
+    if m.text && m.binary {
+        fail value_error(w, mut t,
+            "can't have text and binary mode at once")
+    }
+    let count: u64 = (if m.creating { 1 } else { 0 })
+        + (if m.reading { 1 } else { 0 })
+        + (if m.writing { 1 } else { 0 })
+        + (if m.appending { 1 } else { 0 })
+    if count != 1 {
+        fail value_error(w, mut t,
+            "must have exactly one of create/read/write/append mode")
+    }
+    let rm: str = ""
+    if m.creating { rm.push("x") }
+    if m.reading { rm.push("r") }
+    if m.writing { rm.push("w") }
+    if m.appending { rm.push("a") }
+    if m.updating { rm.push("+") }
+    m.rawmode = rm
+    m
+}
+
+fn open_check_opt_str(w: World, mut t: Thread, v: Val, name: str) -> Val
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 || v.bits == NONE.bits { return NONE }
+    if !is_str(w, v) {
+        fail type_error(w, mut t,
+            "open() argument '$name' must be str or None, not ${tname(w, v)}")
+    }
+    v
+}
+
+/// Closes `stream` on an error path in `open()`, preserving the original
+/// exception.
+fn open_cleanup_on_err(w: World, mut t: Thread, stream: Val) needs { Sys } {
+    let saved = err_take(mut t)
+    let _ = try {
+        let r = call_method0(w, mut t, stream, S_CLOSE)?
+        decref(w, mut t, r)
+    } catch {
+        PyErr { .. } => err_clear(w, mut t)
+    }
+    decref(w, mut t, stream)
+    let _ = err_restore(w, mut t, saved)
+}
+
+// @func _io.open
+pub fn io_open(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_FILE, S_MODE, S_BUFFERING, S_ENCODING, S_ERRORS,
+        S_NEWLINE, S_CLOSEFD, S_OPENER]
+    let got: Vec<Val> = [NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "open", names, 0, 8, 1, mut got)?
+
+    let file = got[0]
+    let path_or_fd = if is_int(w, file) || has_index(w, file) {
+        newref(w, t, file)
+    } else {
+        io_fspath(w, mut t, file)?
+    }
+    defer decref(w, mut t, path_or_fd)
+
+    let mode_s: str = if got[1].bits == 0 {
+        "r"
+    } else if is_str(w, got[1]) {
+        str_text(w, got[1].bits)
+    } else {
+        fail type_error(w, mut t,
+            "open() argument 'mode' must be str, not ${tname(w, got[1])}")
+    }
+    let buffering: i64 = if got[2].bits == 0 {
+        -1
+    } else {
+        as_ssize(w, mut t, got[2], T_OVERFLOW_ERROR)?
+    }
+    let encoding = open_check_opt_str(w, mut t, got[3], "encoding")?
+    let errors = open_check_opt_str(w, mut t, got[4], "errors")?
+    let newline = open_check_opt_str(w, mut t, got[5], "newline")?
+    let closefd = if got[6].bits == 0 {
+        true
+    } else {
+        obj_truth(w, mut t, got[6])?
+    }
+    let opener = if got[7].bits == 0 { NONE } else { got[7] }
+
+    let m = parse_open_mode(w, mut t, mode_s)?
+    if m.binary {
+        if encoding.bits != NONE.bits {
+            fail value_error(w, mut t,
+                "binary mode doesn't take an encoding argument")
+        }
+        if errors.bits != NONE.bits {
+            fail value_error(w, mut t,
+                "binary mode doesn't take an errors argument")
+        }
+        if newline.bits != NONE.bits {
+            fail value_error(w, mut t,
+                "binary mode doesn't take a newline argument")
+        }
+    }
+
+    let raw = fileio_construct(w, mut t, path_or_fd, m.rawmode, closefd,
+        opener)?
+    let line_buf = false
+    if buffering < 0 {
+        let tty = try {
+            let r = call_method0(w, mut t, raw, S_ISATTY)?
+            let b = obj_truth(w, mut t, r)?
+            decref(w, mut t, r)
+            b
+        } catch {
+            PyErr { .. } => {
+                open_cleanup_on_err(w, mut t, raw)
+                fail PyErr {}
+            }
+        }
+        if tty { line_buf = true }
+    } else if buffering == 1 {
+        buffering = -1
+        line_buf = true
+    }
+
+    if buffering < 0 {
+        buffering = IO_DEFAULT_BUFFER_SIZE.to_i64()
+    }
+    if buffering == 0 {
+        if !m.binary {
+            open_cleanup_on_err(w, mut t, raw)
+            fail value_error(w, mut t, "can't have unbuffered text I/O")
+        }
+        return raw
+    }
+
+    let buf_tp: u64 = if m.updating {
+        T_BUFFERED_RANDOM
+    } else if m.creating || m.writing || m.appending {
+        T_BUFFERED_WRITER
+    } else {
+        T_BUFFERED_READER
+    }
+    let buffer = try {
+        call2(w, mut t, ptr(buf_tp), raw, imm(buffering))?
+    } catch {
+        PyErr { .. } => {
+            open_cleanup_on_err(w, mut t, raw)
+            fail PyErr {}
+        }
+    }
+    decref(w, mut t, raw)
+    if m.binary { return buffer }
+
+    let wrapper = try {
+        textio_construct(w, mut t, buffer, encoding, errors, newline,
+            line_buf, false)?
+    } catch {
+        PyErr { .. } => {
+            open_cleanup_on_err(w, mut t, buffer)
+            fail PyErr {}
+        }
+    }
+    decref(w, mut t, buffer)
+    let mode_obj = str_new(w, mut t, mode_s)
+    let set_ok = try {
+        setattr_id(w, mut t, wrapper, S_MODE, mode_obj)?
+        true
+    } catch {
+        PyErr { .. } => false
+    }
+    decref(w, mut t, mode_obj)
+    if !set_ok {
+        open_cleanup_on_err(w, mut t, wrapper)
+        fail PyErr {}
+    }
+    wrapper
+}
+
+// @func1 _io.open_code
+pub fn io_open_code(w: World, mut t: Thread, slf: Val, path: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, path) {
+        fail type_error(w, mut t,
+            "open_code() argument 'path' must be str, not ${tname(w, path)}")
+    }
+    let mode = str_new(w, mut t, "rb")
+    defer decref(w, mut t, mode)
+    let base = args_push(w, mut t, 2)?
+    defer args_pop(mut t, base)
+    stv(w, base, path)
+    stv(w, base + 1, mode)
+    io_open(w, mut t, slf, Args { base, n: 2, kw: NULL })?
+}
+
+// @func _io.text_encoding
+pub fn io_text_encoding(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "text_encoding", 1, 2)?
+    let enc = arg(w, args, 0)
+    if args.n == 2 {
+        let _ = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    }
+    if enc.bits == NONE.bits { return str_new(w, mut t, "locale") }
+    newref(w, t, enc)
+}
+
+// ---- module init -------------------------------------------------------
+
+fn io_add_type(w: World, mut t: Thread, d: u64, tp: u64) needs { Sys } {
+    dict_set_str(w, mut t, d, ldv(w, tp + TP_NAME), ptr(tp))
+}
+
+// @modinit _io
+pub fn io_modinit(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    // Mixed-case descriptors that tools/gen.py does not auto-name.
+    io_def_method(w, mut t, T_IO_BASE, "_checkClosed",
+        N_IOBASE_CHECK_CLOSED, MK_NOARGS)
+    io_def_method(w, mut t, T_IO_BASE, "_checkSeekable",
+        N_IOBASE_CHECK_SEEKABLE, MK_NOARGS)
+    io_def_method(w, mut t, T_IO_BASE, "_checkReadable",
+        N_IOBASE_CHECK_READABLE, MK_NOARGS)
+    io_def_method(w, mut t, T_IO_BASE, "_checkWritable",
+        N_IOBASE_CHECK_WRITABLE, MK_NOARGS)
+    io_def_getset(w, mut t, T_TEXT_IO_WRAPPER, "_CHUNK_SIZE",
+        N_TEXTIO_GET_CHUNK_SIZE, N_TEXTIO_SET_CHUNK_SIZE)
+
+    dict_put_text(w, mut t, d, "DEFAULT_BUFFER_SIZE",
+        imm(IO_DEFAULT_BUFFER_SIZE.to_i64()))
+    dict_put_text(w, mut t, d, "BlockingIOError", ptr(T_BLOCKING_IO_ERROR))
+
+    // UnsupportedOperation inherits from both OSError and ValueError.
+    let uo_name = str_new(w, mut t, "UnsupportedOperation")
+    defer decref(w, mut t, uo_name)
+    let uo_bases = tuple2(w, mut t, ptr(T_OS_ERROR), ptr(T_VALUE_ERROR))
+    defer decref(w, mut t, uo_bases)
+    let uo_ns = dict_new(w, mut t)
+    defer decref(w, mut t, uo_ns)
+    let mod_name = str_new(w, mut t, "_io")
+    dict_set_str(w, mut t, uo_ns.bits, nm(w, SD_MODULE), mod_name)
+    decref(w, mut t, mod_name)
+    let uo = call3(w, mut t, ptr(T_TYPE), uo_name, uo_bases, uo_ns)?
+    dict_put_text(w, mut t, d, "UnsupportedOperation", uo)
+    decref(w, mut t, uo)
+
+    io_add_type(w, mut t, d, T_IO_BASE)
+    io_add_type(w, mut t, d, T_RAW_IO_BASE)
+    io_add_type(w, mut t, d, T_BUFFERED_IO_BASE)
+    io_add_type(w, mut t, d, T_TEXT_IO_BASE)
+    io_add_type(w, mut t, d, T_FILE_IO)
+    io_add_type(w, mut t, d, T_BYTES_IO)
+    io_add_type(w, mut t, d, T_STRING_IO)
+    io_add_type(w, mut t, d, T_BUFFERED_READER)
+    io_add_type(w, mut t, d, T_BUFFERED_WRITER)
+    io_add_type(w, mut t, d, T_BUFFERED_RANDOM)
+    io_add_type(w, mut t, d, T_BUFFERED_RWPAIR)
+    io_add_type(w, mut t, d, T_TEXT_IO_WRAPPER)
+    io_add_type(w, mut t, d, T_INC_NEWLINE_DEC)
+}
