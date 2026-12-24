@@ -102,3 +102,62 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   `std.time`, `std.math`) supports full CPython 3.12 semantics for `_io`,
   `math`, `time`, and core `posix`/`os`; `_thread`, `_codecs`, and `_sre`
   are the highest-leverage next targets for Milestone 2.
+
+## Milestone 2 threading, stdlib unlockers, and source compiler
+
+- **Hypothesis:** adding free-threaded runtime foundations (single-word
+  atomic `OB_REF`, object locks, stop-the-world GC, thread-exit cache
+  flushing) with native `_thread` over `std.tasks.PoolTasks`, quick stdlib
+  unlockers (`errno`, `dir()`, `_abc`, `_codecs`, `MATCH_KEYS`/
+  `MATCH_CLASS`), and a full Python 3.12 source compiler in pure safe Blood
+  (`src/comp/` + native `_ast` + direct `.py` execution + CLI) unlocks
+  real multi-core Python execution and standalone `.py` execution without
+  regressing single-threaded VM speed.
+- **Method:** run `nice blood test` and `nice python3 tools/difftest.py`
+  after each bisectable commit on `updates`, then measure release
+  performance (`blood build --release`, without `nice`) against
+  `/usr/bin/python3.12` on startup, source compilation, 4-thread compute,
+  and the 7 single-threaded compute workloads.
+- **Conformance progression (0 regressions throughout):**
+  - Milestone 1 baseline (`c462262`): 405 unit, 519 / 1394 difftest
+  - `+ free-threaded runtime foundations` (`bc06a10`): 410 unit, 519 / 1394
+  - `+ native _thread & OS threads` (`b832d0e`): 410 unit, 530 / 1395
+  - `+ errno` (`845fd3a`): 410 unit, 533 / 1396
+  - `+ builtins.dir & __dir__` (`518c754`): 410 unit, 544 / 1397
+  - `+ _abc` (`5738827`): 410 unit, 545 / 1398
+  - `+ _codecs` (`1fd934a`): 410 unit, 552 / 1399
+  - `+ MATCH_KEYS & MATCH_CLASS` (`3a2b8de`): 410 unit, 559 / 1400
+  - `+ source compiler (AST, lex, _ast, symtable/emit, parse)`
+    (`367ff0f`..`9dbd907`): 449 unit
+  - `+ compile/eval/exec, direct .py, CLI` (`0d07c8c`): 449 unit,
+    656 / 1401
+  - `+ fresh-eyes review fixes (MT/stdlib + compiler)` (`49b3389`,
+    `a299223`): 450 unit, 657 / 1401 (46.9% of eligible; 6 CPython skips,
+    744 failures, 0 timeouts)
+- **Stdlib import probe:** `collections`, `functools`, `enum`, `codecs`,
+  `_thread`, `errno`, `_abc`, `_codecs`, and `_ast` now import cleanly
+  (26 of 33 Milestone 1 probe modules when `os` is loaded, 25 of 33 cold).
+  All 7 remaining probe modules (`warnings`, `re`, `typing`, `string`,
+  `json`, `pathlib`, `dataclasses`) and 289 of 744 failing tests are now
+  blocked on `_sre`.
+- **Release A/B performance vs CPython 3.12 (`>1.0x` = bpython faster):**
+  - `startup_py` (direct `.py`): 2.13 ms vs 8.41 ms (`3.94x`)
+  - `compile_100fn` (compile + run 100 funcs from `.py`): 3.01 ms vs
+    10.37 ms (`3.45x`)
+  - `mt_4threads` (4 pure-Python OS threads): 21.22 ms vs 48.14 ms
+    (`2.27x`, near-linear 4x speedup over single-threaded `int_loop`)
+  - `startup_pyc`: 2.43 ms vs 8.55 ms (`3.52x`)
+  - `fib_rec`: 175.05 ms vs 48.64 ms (`0.28x`)
+  - `int_loop`: 87.20 ms vs 57.42 ms (`0.66x`)
+  - `dict_list`: 20.77 ms vs 24.00 ms (`1.16x`)
+  - `str_fmt`: 20.18 ms vs 16.99 ms (`0.84x`)
+  - `oop_dispatch`: 49.47 ms vs 22.66 ms (`0.46x`)
+  - `gen_itertools`: 18.05 ms vs 13.77 ms (`0.76x`)
+  - `float_math`: 56.38 ms vs 26.26 ms (`0.47x`)
+  - Geometric mean (7 single-threaded compute workloads): `0.60x`
+- **Conclusion:** single-word atomic `OB_REF` (non-atomic fast path when
+  `G_THREADED == 0`, atomic CAS/add once threads start) eliminates
+  cross-thread ownership-transfer leaks while preserving `0.60x`
+  single-threaded VM speed and delivering `2.27x` faster 4-thread
+  execution than GIL-bound CPython 3.12. `_sre` is the clear #1 target for
+  Milestone 3.
