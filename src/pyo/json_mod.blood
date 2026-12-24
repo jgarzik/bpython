@@ -1,0 +1,998 @@
+/// Native `_json` module (`Modules/_json.c`): `encode_basestring`,
+/// `encode_basestring_ascii`, `scanstring`, `make_scanner`, `make_encoder`.
+namespace bpython
+
+// ---- Scanner layout ----------------------------------------------------
+
+const JS_STRICT: u64 = 3
+const JS_OBJECT_HOOK: u64 = 4
+const JS_OBJECT_PAIRS_HOOK: u64 = 5
+const JS_PARSE_FLOAT: u64 = 6
+const JS_PARSE_INT: u64 = 7
+const JS_PARSE_CONSTANT: u64 = 8
+const JS_MEMO: u64 = 9
+const JS_WORDS: u64 = 10
+
+// ---- Encoder layout ----------------------------------------------------
+
+const JE_MARKERS: u64 = 3
+const JE_DEFAULT: u64 = 4
+const JE_ENCODER: u64 = 5
+const JE_INDENT: u64 = 6
+const JE_KEY_SEP: u64 = 7
+const JE_ITEM_SEP: u64 = 8
+const JE_SORT_KEYS: u64 = 9
+const JE_SKIPKEYS: u64 = 10
+const JE_ALLOW_NAN: u64 = 11
+const JE_WORDS: u64 = 12
+
+const JSON_MAX_DEPTH: u64 = 200
+
+// @setup
+pub fn json_mod_setup(w: World) {
+    type_spec(w, T_JSON_SCANNER, JS_WORDS, PRE_GC, TPF_DOTTED)
+    type_spec(w, T_JSON_ENCODER, JE_WORDS, PRE_GC, TPF_DOTTED)
+}
+
+// @modinit _json
+pub fn json_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    dict_put_text(w, mut t, d, "make_scanner", ptr(T_JSON_SCANNER))
+    dict_put_text(w, mut t, d, "make_encoder", ptr(T_JSON_ENCODER))
+}
+
+fn json_push_hex4(mut out: Vec<u8>, cp: u32) {
+    out.push('\\')
+    out.push('u')
+    let shifts: [u32; 4] = [12, 8, 4, 0]
+    for sh in shifts {
+        let d = ((cp >> sh) & 15u32).to_u8()
+        out.push(if d < 10 { '0' + d } else { 'a' + (d - 10) })
+    }
+}
+
+fn json_push_utf8(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push((0xc0u32 | (cp >> 6)).to_u8())
+        out.push((0x80u32 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        out.push((0xe0u32 | (cp >> 12)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push((0x80u32 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push((0xf0u32 | (cp >> 18)).to_u8())
+        out.push((0x80u32 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push((0x80u32 | (cp & 0x3f)).to_u8())
+    }
+}
+
+fn json_encode_str(w: World, mut t: Thread, v: Val, ascii_only: bool) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, v) {
+        fail type_error(w, mut t,
+            "first argument must be a string, not ${tname(w, v)}")
+    }
+    let n = str_len(w, v.bits)
+    let kind = str_kind(w, v.bits)
+    let data = v.bits + STR_DATA
+    let out: Vec<u8> = Vec.with_capacity(n + 8)
+    out.push('"')
+    for i in 0..n {
+        let cp = str_unit(w, data, kind, i)
+        if cp == '"' {
+            out.push('\\'); out.push('"')
+        } else if cp == '\\' {
+            out.push('\\'); out.push('\\')
+        } else if cp == 8 {
+            out.push('\\'); out.push('b')
+        } else if cp == 12 {
+            out.push('\\'); out.push('f')
+        } else if cp == 10 {
+            out.push('\\'); out.push('n')
+        } else if cp == 13 {
+            out.push('\\'); out.push('r')
+        } else if cp == 9 {
+            out.push('\\'); out.push('t')
+        } else if cp < 0x20 {
+            json_push_hex4(mut out, cp)
+        } else if ascii_only && cp >= 0x7f {
+            if cp < 0x10000 {
+                json_push_hex4(mut out, cp)
+            } else {
+                let adj = cp - 0x10000
+                let hi = 0xd800u32 | (adj >> 10)
+                let lo = 0xdc00u32 | (adj & 0x3ff)
+                json_push_hex4(mut out, hi)
+                json_push_hex4(mut out, lo)
+            }
+        } else {
+            if cp >= 0xd800 && cp <= 0xdfff {
+                // Keep surrogates intact when ensure_ascii=False via codepoint vec
+                let cps: Vec<u32> = Vec.with_capacity(n + 2)
+                cps.push('"')
+                for k in 0..n {
+                    let c = str_unit(w, data, kind, k)
+                    if c == '"' { cps.push('\\'); cps.push('"') }
+                    else if c == '\\' { cps.push('\\'); cps.push('\\') }
+                    else if c == 8 { cps.push('\\'); cps.push('b') }
+                    else if c == 12 { cps.push('\\'); cps.push('f') }
+                    else if c == 10 { cps.push('\\'); cps.push('n') }
+                    else if c == 13 { cps.push('\\'); cps.push('r') }
+                    else if c == 9 { cps.push('\\'); cps.push('t') }
+                    else if c < 0x20 {
+                        let tmp: Vec<u8> = []
+                        json_push_hex4(mut tmp, c)
+                        for b in tmp { cps.push(b.to_u32()) }
+                    } else {
+                        cps.push(c)
+                    }
+                }
+                cps.push('"')
+                return str_from_chars(w, mut t, cps.view_of())
+            }
+            json_push_utf8(mut out, cp)
+        }
+    }
+    out.push('"')
+    str_from_utf8(w, mut t, out.view_of())
+}
+
+// @func1 _json.encode_basestring
+pub fn json_encode_basestring_f(w: World, mut t: Thread, slf: Val, v: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    json_encode_str(w, mut t, v, false)?
+}
+
+// @func1 _json.encode_basestring_ascii
+pub fn json_encode_basestring_ascii_f(w: World, mut t: Thread, slf: Val,
+    v: Val) -> Val needs { Sys } fails { PyErr } {
+    json_encode_str(w, mut t, v, true)?
+}
+
+// ---- JSONDecodeError helper & scanstring -------------------------------
+
+fn json_decode_err(w: World, mut t: Thread, msg: str, doc: Val, pos: i64)
+    -> PyErr needs { Sys } {
+    let mod_v = try {
+        import_module(w, mut t, "json.decoder")?
+    } catch {
+        PyErr { .. } => { err_clear(w, mut t); NULL }
+    }
+    if mod_v.bits != 0 {
+        defer decref(w, mut t, mod_v)
+        let cls = try {
+            let kn = str_new(w, mut t, "JSONDecodeError")
+            defer decref(w, mut t, kn)
+            obj_getattr(w, mut t, mod_v, kn)?
+        } catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        if cls.bits != 0 {
+            defer decref(w, mut t, cls)
+            let mv = str_new(w, mut t, msg)
+            defer decref(w, mut t, mv)
+            let pv = int_from_i64(w, mut t, pos)
+            defer decref(w, mut t, pv)
+            let exc = try { call3(w, mut t, cls, mv, doc, pv)? } catch {
+                PyErr { .. } => { err_clear(w, mut t); NULL }
+            }
+            if exc.bits != 0 {
+                let _ = raise_obj(w, mut t, exc)
+                return PyErr {}
+            }
+        }
+    }
+    value_error(w, mut t, "$msg: char $pos")
+}
+
+fn json_hex4(w: World, data: u64, kind: u64, pos: u64, n: u64) -> i64 {
+    if pos + 4 > n { return -1 }
+    let v: u32 = 0
+    for i in 0..4 {
+        let c = str_unit(w, data, kind, pos + i)
+        let d: i32 = if c >= '0' && c <= '9' { (c - '0').to_i32() }
+            else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i32() }
+            else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i32() }
+            else { -1 }
+        if d < 0 { return -1 }
+        v = (v << 4) | d.to_u32()
+    }
+    v.to_i64()
+}
+
+fn json_scanstring_impl(w: World, mut t: Thread, doc: Val, end_i: i64,
+    strict: bool) -> (Val, u64) needs { Sys } fails { PyErr } {
+    let n = str_len(w, doc.bits)
+    if end_i < 0 || end_i.to_u64() > n {
+        fail value_error(w, mut t, "end is out of bounds")
+    }
+    let kind = str_kind(w, doc.bits)
+    let data = doc.bits + STR_DATA
+    let begin = end_i - 1
+    let pos = end_i.to_u64()
+    let cps: Vec<u32> = []
+    while pos < n {
+        let ch = str_unit(w, data, kind, pos)
+        if ch == '"' {
+            let s = str_from_chars(w, mut t, cps.view_of())
+            return (s, pos + 1)
+        }
+        if ch == '\\' {
+            pos += 1
+            if pos >= n {
+                fail json_decode_err(w, mut t,
+                    "Unterminated string starting at", doc, begin)
+            }
+            let esc = str_unit(w, data, kind, pos)
+            if esc == '"' { cps.push('"'); pos += 1 }
+            else if esc == '\\' { cps.push('\\'); pos += 1 }
+            else if esc == '/' { cps.push('/'); pos += 1 }
+            else if esc == 'b' { cps.push(8); pos += 1 }
+            else if esc == 'f' { cps.push(12); pos += 1 }
+            else if esc == 'n' { cps.push(10); pos += 1 }
+            else if esc == 'r' { cps.push(13); pos += 1 }
+            else if esc == 't' { cps.push(9); pos += 1 }
+            else if esc == 'u' {
+                let u1 = json_hex4(w, data, kind, pos + 1, n)
+                if u1 < 0 {
+                    fail json_decode_err(w, mut t,
+                        "Invalid \\uXXXX escape", doc, (pos - 1).to_i64())
+                }
+                pos += 5
+                if u1 >= 0xd800 && u1 <= 0xdbff && pos + 6 <= n
+                    && str_unit(w, data, kind, pos) == '\\'
+                    && str_unit(w, data, kind, pos + 1) == 'u' {
+                    let u2 = json_hex4(w, data, kind, pos + 2, n)
+                    if u2 >= 0xdc00 && u2 <= 0xdfff {
+                        let cp = 0x10000u32
+                            + ((u1.to_u32() - 0xd800u32) << 10)
+                            + (u2.to_u32() - 0xdc00u32)
+                        cps.push(cp)
+                        pos += 6
+                        continue
+                    }
+                }
+                cps.push(u1.to_u32())
+            } else {
+                fail json_decode_err(w, mut t, "Invalid \\escape", doc,
+                    (pos - 1).to_i64())
+            }
+            continue
+        }
+        if strict && ch < 0x20 {
+            fail json_decode_err(w, mut t, "Invalid control character at",
+                doc, pos.to_i64())
+        }
+        cps.push(ch)
+        pos += 1
+    }
+    fail json_decode_err(w, mut t, "Unterminated string starting at", doc,
+        begin)
+}
+
+// @func _json.scanstring
+pub fn json_scanstring_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "scanstring", 2, 3)?
+    let doc = arg(w, args, 0)
+    if !is_str(w, doc) {
+        fail type_error(w, mut t,
+            "first argument must be a string, not ${tname(w, doc)}")
+    }
+    let end_i = try {
+        as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    } catch {
+        PyErr { .. } => {
+            if err_is(w, t, T_OVERFLOW_ERROR) {
+                err_clear(w, mut t)
+                fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
+                    "Python int too large to convert to C ssize_t")
+            }
+            fail PyErr {}
+        }
+    }
+    let strict = if args.n == 3 { obj_truth(w, mut t, arg(w, args, 2))? }
+        else { true }
+    let (s, next_pos) = json_scanstring_impl(w, mut t, doc, end_i, strict)?
+    errdefer decref(w, mut t, s)
+    let tup = tuple_alloc(w, mut t, 2)
+    tuple_put(w, tup, 0, s)
+    tuple_put(w, tup, 1, int_from_u64(w, mut t, next_pos))
+    ptr(tup)
+}
+
+// ---- Scanner object ----------------------------------------------------
+
+// @slot T_JSON_SCANNER.tp_new
+pub fn json_scanner_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "make_scanner", 1, 1)?
+    let ctx = arg(w, args, 0)
+    let strict_v = getattr_id(w, mut t, ctx, S_STRICT)?
+    let strict = try { obj_truth(w, mut t, strict_v)? } catch {
+        PyErr { .. } => { decref(w, mut t, strict_v); fail PyErr {} }
+    }
+    decref(w, mut t, strict_v)
+    let oh = getattr_id(w, mut t, ctx, S_OBJECT_HOOK)?
+    errdefer decref(w, mut t, oh)
+    let oph = getattr_id(w, mut t, ctx, S_OBJECT_PAIRS_HOOK)?
+    errdefer decref(w, mut t, oph)
+    let pf = getattr_id(w, mut t, ctx, S_PARSE_FLOAT)?
+    errdefer decref(w, mut t, pf)
+    let pi = getattr_id(w, mut t, ctx, S_PARSE_INT)?
+    errdefer decref(w, mut t, pi)
+    let pc = getattr_id(w, mut t, ctx, S_PARSE_CONSTANT)?
+    errdefer decref(w, mut t, pc)
+    let memo = getattr_id(w, mut t, ctx, S_MEMO)?
+    errdefer decref(w, mut t, memo)
+    let a = type_alloc(w, mut t, tp.bits, 0)
+    st(w, a + JS_STRICT, if strict { 1 } else { 0 })
+    stv(w, a + JS_OBJECT_HOOK, oh)
+    stv(w, a + JS_OBJECT_PAIRS_HOOK, oph)
+    stv(w, a + JS_PARSE_FLOAT, pf)
+    stv(w, a + JS_PARSE_INT, pi)
+    stv(w, a + JS_PARSE_CONSTANT, pc)
+    stv(w, a + JS_MEMO, memo)
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_JSON_SCANNER.tp_traverse
+pub fn json_scanner_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    for k in JS_OBJECT_HOOK..JS_WORDS {
+        zlib_gc_push(w, ldv(w, a + k), mut out)
+    }
+}
+
+// @slot T_JSON_SCANNER.tp_clear
+pub fn json_scanner_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    for k in JS_OBJECT_HOOK..JS_WORDS { clear_slot(w, mut t, a + k) }
+}
+
+// @slot T_JSON_SCANNER.tp_dealloc
+pub fn json_scanner_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    json_scanner_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+fn json_is_ws(ch: u32) -> bool {
+    ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+}
+
+fn json_skip_ws(w: World, data: u64, kind: u64, pos0: u64, n: u64) -> u64 {
+    let pos = pos0
+    while pos < n && json_is_ws(str_unit(w, data, kind, pos)) { pos += 1 }
+    pos
+}
+
+fn json_match_lit(w: World, data: u64, kind: u64, pos: u64, n: u64,
+    lit: str) -> bool {
+    let bs = std.bytes.of_str(lit)
+    if pos + bs.len() > n { return false }
+    for i in 0..bs.len() {
+        if str_unit(w, data, kind, pos + i) != bs[i].to_u32() { return false }
+    }
+    true
+}
+
+fn json_scan_once(w: World, mut t: Thread, sc: u64, doc: Val, pos: u64,
+    depth: u64) -> (Val, u64) needs { Sys } fails { PyErr } {
+    let n = str_len(w, doc.bits)
+    if pos >= n {
+        let pv = int_from_u64(w, mut t, pos)
+        defer decref(w, mut t, pv)
+        fail raise_stop(w, mut t, pv)
+    }
+    let kind = str_kind(w, doc.bits)
+    let data = doc.bits + STR_DATA
+    let ch = str_unit(w, data, kind, pos)
+    let strict = ld(w, sc + JS_STRICT) != 0
+
+    if ch == '"' {
+        return json_scanstring_impl(w, mut t, doc, (pos + 1).to_i64(),
+            strict)?
+    }
+    if ch == '{' {
+        return json_scan_object(w, mut t, sc, doc, pos + 1, depth + 1)?
+    }
+    if ch == '[' {
+        return json_scan_array(w, mut t, sc, doc, pos + 1, depth + 1)?
+    }
+    if ch == 'n' && json_match_lit(w, data, kind, pos, n, "null") {
+        return (NONE, pos + 4)
+    }
+    if ch == 't' && json_match_lit(w, data, kind, pos, n, "true") {
+        return (TRUE, pos + 4)
+    }
+    if ch == 'f' && json_match_lit(w, data, kind, pos, n, "false") {
+        return (FALSE, pos + 5)
+    }
+    if ch == 'N' && json_match_lit(w, data, kind, pos, n, "NaN") {
+        let s = str_new(w, mut t, "NaN")
+        defer decref(w, mut t, s)
+        let v = call1(w, mut t, ldv(w, sc + JS_PARSE_CONSTANT), s)?
+        return (v, pos + 3)
+    }
+    if ch == 'I' && json_match_lit(w, data, kind, pos, n, "Infinity") {
+        let s = str_new(w, mut t, "Infinity")
+        defer decref(w, mut t, s)
+        let v = call1(w, mut t, ldv(w, sc + JS_PARSE_CONSTANT), s)?
+        return (v, pos + 8)
+    }
+    if ch == '-' && json_match_lit(w, data, kind, pos, n, "-Infinity") {
+        let s = str_new(w, mut t, "-Infinity")
+        defer decref(w, mut t, s)
+        let v = call1(w, mut t, ldv(w, sc + JS_PARSE_CONSTANT), s)?
+        return (v, pos + 9)
+    }
+    // Number: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+    if ch == '-' || (ch >= '0' && ch <= '9') {
+        let p = pos
+        if str_unit(w, data, kind, p) == '-' { p += 1 }
+        if p >= n {
+            let pv = int_from_u64(w, mut t, pos)
+            defer decref(w, mut t, pv)
+            fail raise_stop(w, mut t, pv)
+        }
+        let d0 = str_unit(w, data, kind, p)
+        if d0 == '0' {
+            p += 1
+        } else if d0 >= '1' && d0 <= '9' {
+            p += 1
+            while p < n {
+                let d = str_unit(w, data, kind, p)
+                if d >= '0' && d <= '9' { p += 1 } else { break }
+            }
+        } else {
+            let pv = int_from_u64(w, mut t, pos)
+            defer decref(w, mut t, pv)
+            fail raise_stop(w, mut t, pv)
+        }
+        let is_float = false
+        if p < n && str_unit(w, data, kind, p) == '.' {
+            if p + 1 < n {
+                let d = str_unit(w, data, kind, p + 1)
+                if d >= '0' && d <= '9' {
+                    is_float = true
+                    p += 2
+                    while p < n {
+                        let d2 = str_unit(w, data, kind, p)
+                        if d2 >= '0' && d2 <= '9' { p += 1 } else { break }
+                    }
+                }
+            }
+        }
+        if p < n {
+            let ec = str_unit(w, data, kind, p)
+            if ec == 'e' || ec == 'E' {
+                let ep = p + 1
+                if ep < n {
+                    let sg = str_unit(w, data, kind, ep)
+                    if sg == '+' || sg == '-' { ep += 1 }
+                }
+                if ep < n {
+                    let d = str_unit(w, data, kind, ep)
+                    if d >= '0' && d <= '9' {
+                        is_float = true
+                        p = ep + 1
+                        while p < n {
+                            let d2 = str_unit(w, data, kind, p)
+                            if d2 >= '0' && d2 <= '9' { p += 1 } else { break }
+                        }
+                    }
+                }
+            }
+        }
+        let num_s = str_slice(w, mut t, doc.bits, pos, p)
+        defer decref(w, mut t, num_s)
+        let fn_v = if is_float { ldv(w, sc + JS_PARSE_FLOAT) }
+            else { ldv(w, sc + JS_PARSE_INT) }
+        let v = call1(w, mut t, fn_v, num_s)?
+        return (v, p)
+    }
+    let pv = int_from_u64(w, mut t, pos)
+    defer decref(w, mut t, pv)
+    fail raise_stop(w, mut t, pv)
+}
+
+fn json_scan_array(w: World, mut t: Thread, sc: u64, doc: Val, pos0: u64,
+    depth: u64) -> (Val, u64) needs { Sys } fails { PyErr } {
+    if depth >= JSON_MAX_DEPTH {
+        fail raise_msg(w, mut t, T_RECURSION_ERROR,
+            "maximum recursion depth exceeded while decoding a JSON array from a unicode string")
+    }
+    let n = str_len(w, doc.bits)
+    let kind = str_kind(w, doc.bits)
+    let data = doc.bits + STR_DATA
+    let lst = list_new(w, mut t)
+    errdefer decref(w, mut t, lst)
+    let pos = json_skip_ws(w, data, kind, pos0, n)
+    if pos < n && str_unit(w, data, kind, pos) == ']' {
+        return (lst, pos + 1)
+    }
+    loop {
+        let (val, p1) = try {
+            json_scan_once(w, mut t, sc, doc, pos, depth)?
+        } catch {
+            PyErr { .. } => {
+                if err_is(w, t, T_STOP_ITERATION) {
+                    err_clear(w, mut t)
+                    fail json_decode_err(w, mut t, "Expecting value", doc,
+                        pos.to_i64())
+                }
+                fail PyErr {}
+            }
+        }
+        list_push(w, mut t, lst.bits, val)
+        pos = json_skip_ws(w, data, kind, p1, n)
+        if pos < n && str_unit(w, data, kind, pos) == ']' {
+            return (lst, pos + 1)
+        }
+        if pos >= n || str_unit(w, data, kind, pos) != ',' {
+            fail json_decode_err(w, mut t, "Expecting ',' delimiter", doc,
+                pos.to_i64())
+        }
+        pos = json_skip_ws(w, data, kind, pos + 1, n)
+    }
+}
+
+fn json_scan_object(w: World, mut t: Thread, sc: u64, doc: Val, pos0: u64,
+    depth: u64) -> (Val, u64) needs { Sys } fails { PyErr } {
+    if depth >= JSON_MAX_DEPTH {
+        fail raise_msg(w, mut t, T_RECURSION_ERROR,
+            "maximum recursion depth exceeded while decoding a JSON object from a unicode string")
+    }
+    let n = str_len(w, doc.bits)
+    let kind = str_kind(w, doc.bits)
+    let data = doc.bits + STR_DATA
+    let strict = ld(w, sc + JS_STRICT) != 0
+    let oph = ldv(w, sc + JS_OBJECT_PAIRS_HOOK)
+    let oh = ldv(w, sc + JS_OBJECT_HOOK)
+    let use_pairs = oph.bits != 0 && oph.bits != NONE.bits
+    let pairs = if use_pairs { list_new(w, mut t) } else { NULL }
+    errdefer decref(w, mut t, pairs)
+    let dct = if !use_pairs { dict_new(w, mut t) } else { NULL }
+    errdefer decref(w, mut t, dct)
+    let pos = json_skip_ws(w, data, kind, pos0, n)
+    if pos < n && str_unit(w, data, kind, pos) == '}' {
+        if use_pairs {
+            let res = call1(w, mut t, oph, pairs)?
+            decref(w, mut t, pairs)
+            return (res, pos + 1)
+        }
+        if oh.bits != 0 && oh.bits != NONE.bits {
+            let res = call1(w, mut t, oh, dct)?
+            decref(w, mut t, dct)
+            return (res, pos + 1)
+        }
+        return (dct, pos + 1)
+    }
+    loop {
+        if pos >= n || str_unit(w, data, kind, pos) != '"' {
+            fail json_decode_err(w, mut t,
+                "Expecting property name enclosed in double quotes", doc,
+                pos.to_i64())
+        }
+        let (key, p1) = json_scanstring_impl(w, mut t, doc, (pos + 1).to_i64(),
+            strict)?
+        errdefer decref(w, mut t, key)
+        let p2 = json_skip_ws(w, data, kind, p1, n)
+        if p2 >= n || str_unit(w, data, kind, p2) != ':' {
+            fail json_decode_err(w, mut t, "Expecting ':' delimiter", doc,
+                p2.to_i64())
+        }
+        let p3 = json_skip_ws(w, data, kind, p2 + 1, n)
+        let (val, p4) = try {
+            json_scan_once(w, mut t, sc, doc, p3, depth)?
+        } catch {
+            PyErr { .. } => {
+                if err_is(w, t, T_STOP_ITERATION) {
+                    err_clear(w, mut t)
+                    fail json_decode_err(w, mut t, "Expecting value", doc,
+                        p3.to_i64())
+                }
+                fail PyErr {}
+            }
+        }
+        if use_pairs {
+            let tup = tuple_alloc(w, mut t, 2)
+            tuple_put(w, tup, 0, key)
+            tuple_put(w, tup, 1, val)
+            list_push(w, mut t, pairs.bits, ptr(tup))
+        } else {
+            dict_set(w, mut t, dct.bits, key, val)?
+            decref(w, mut t, key)
+            decref(w, mut t, val)
+        }
+        pos = json_skip_ws(w, data, kind, p4, n)
+        if pos < n && str_unit(w, data, kind, pos) == '}' {
+            if use_pairs {
+                let res = call1(w, mut t, oph, pairs)?
+                decref(w, mut t, pairs)
+                return (res, pos + 1)
+            }
+            if oh.bits != 0 && oh.bits != NONE.bits {
+                let res = call1(w, mut t, oh, dct)?
+                decref(w, mut t, dct)
+                return (res, pos + 1)
+            }
+            return (dct, pos + 1)
+        }
+        if pos >= n || str_unit(w, data, kind, pos) != ',' {
+            fail json_decode_err(w, mut t, "Expecting ',' delimiter", doc,
+                pos.to_i64())
+        }
+        pos = json_skip_ws(w, data, kind, pos + 1, n)
+    }
+}
+
+// @slot T_JSON_SCANNER.tp_call
+pub fn json_scanner_call(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "Scanner", 2, 2)?
+    let doc = arg(w, args, 0)
+    if !is_str(w, doc) {
+        fail type_error(w, mut t,
+            "first argument must be a string, not ${tname(w, doc)}")
+    }
+    let idx = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    if idx < 0 {
+        let pv = int_from_i64(w, mut t, idx)
+        defer decref(w, mut t, pv)
+        fail raise_stop(w, mut t, pv)
+    }
+    let (val, next_pos) = json_scan_once(w, mut t, slf.bits, doc,
+        idx.to_u64(), 0)?
+    errdefer decref(w, mut t, val)
+    let tup = tuple_alloc(w, mut t, 2)
+    tuple_put(w, tup, 0, val)
+    tuple_put(w, tup, 1, int_from_u64(w, mut t, next_pos))
+    ptr(tup)
+}
+
+// ---- Encoder object ----------------------------------------------------
+
+// @slot T_JSON_ENCODER.tp_new
+pub fn json_encoder_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "make_encoder", 9, 9)?
+    let markers = arg(w, args, 0)
+    if markers.bits != NONE.bits && !has_flag(w, markers, TPF_DICT) {
+        fail type_error(w, mut t,
+            "make_encoder() argument 1 must be dict or None, not ${tname(w, markers)}")
+    }
+    let key_sep = arg(w, args, 4)
+    if !is_str(w, key_sep) {
+        let kn = if key_sep.bits == NONE.bits { "None" } else { tname(w, key_sep) }
+        fail type_error(w, mut t,
+            "make_encoder() argument 5 must be str, not $kn")
+    }
+    let item_sep = arg(w, args, 5)
+    if !is_str(w, item_sep) {
+        let iname = if item_sep.bits == NONE.bits { "None" } else { tname(w, item_sep) }
+        fail type_error(w, mut t,
+            "make_encoder() argument 6 must be str, not $iname")
+    }
+    let sort_keys = obj_truth(w, mut t, arg(w, args, 6))?
+    let skipkeys = obj_truth(w, mut t, arg(w, args, 7))?
+    let allow_nan = obj_truth(w, mut t, arg(w, args, 8))?
+    let a = type_alloc(w, mut t, tp.bits, 0)
+    stv(w, a + JE_MARKERS, newref(w, t, markers))
+    stv(w, a + JE_DEFAULT, newref(w, t, arg(w, args, 1)))
+    stv(w, a + JE_ENCODER, newref(w, t, arg(w, args, 2)))
+    stv(w, a + JE_INDENT, newref(w, t, arg(w, args, 3)))
+    stv(w, a + JE_KEY_SEP, newref(w, t, key_sep))
+    stv(w, a + JE_ITEM_SEP, newref(w, t, item_sep))
+    st(w, a + JE_SORT_KEYS, if sort_keys { 1 } else { 0 })
+    st(w, a + JE_SKIPKEYS, if skipkeys { 1 } else { 0 })
+    st(w, a + JE_ALLOW_NAN, if allow_nan { 1 } else { 0 })
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_JSON_ENCODER.tp_traverse
+pub fn json_encoder_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    for k in JE_MARKERS..JE_SORT_KEYS {
+        zlib_gc_push(w, ldv(w, a + k), mut out)
+    }
+}
+
+// @slot T_JSON_ENCODER.tp_clear
+pub fn json_encoder_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    for k in JE_MARKERS..JE_SORT_KEYS { clear_slot(w, mut t, a + k) }
+}
+
+// @slot T_JSON_ENCODER.tp_dealloc
+pub fn json_encoder_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    json_encoder_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+fn json_emit_str_val(w: World, mut t: Thread, enc: u64, v: Val, out: u64)
+    needs { Sys } fails { PyErr } {
+    let ev = ldv(w, enc + JE_ENCODER)
+    let r = call1(w, mut t, ev, v)?
+    list_push(w, mut t, out, r)
+}
+
+fn json_emit_text(w: World, mut t: Thread, text: str, out: u64)
+    needs { Sys } {
+    let sv = str_new(w, mut t, text)
+    list_push(w, mut t, out, sv)
+}
+
+fn json_encode_float(w: World, mut t: Thread, enc: u64, v: Val, out: u64)
+    needs { Sys } fails { PyErr } {
+    let f = float_val(w, v)
+    if std.f64.is_nan(f) {
+        if ld(w, enc + JE_ALLOW_NAN) == 0 {
+            fail value_error(w, mut t,
+                "Out of range float values are not JSON compliant: nan")
+        }
+        json_emit_text(w, mut t, "NaN", out)
+        return
+    }
+    if std.f64.is_infinite(f) {
+        if ld(w, enc + JE_ALLOW_NAN) == 0 {
+            fail value_error(w, mut t,
+                "Out of range float values are not JSON compliant: inf")
+        }
+        json_emit_text(w, mut t, if f < 0.0 { "-Infinity" } else { "Infinity" },
+            out)
+        return
+    }
+    let r = obj_repr(w, mut t, v)?
+    list_push(w, mut t, out, r)
+}
+
+fn json_encode_key(w: World, mut t: Thread, enc: u64, k: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if is_str(w, k) {
+        return call1(w, mut t, ldv(w, enc + JE_ENCODER), k)?
+    }
+    if k.bits == TRUE.bits { return str_new(w, mut t, "\"true\"") }
+    if k.bits == FALSE.bits { return str_new(w, mut t, "\"false\"") }
+    if k.bits == NONE.bits { return str_new(w, mut t, "\"null\"") }
+    if is_int(w, k) {
+        let s = obj_str(w, mut t, k)?
+        defer decref(w, mut t, s)
+        return str_new(w, mut t, "\"${str_text(w, s.bits)}\"")
+    }
+    if has_flag(w, k, TPF_FLOAT) {
+        let f = float_val(w, k)
+        if std.f64.is_nan(f) {
+            if ld(w, enc + JE_ALLOW_NAN) == 0 {
+                fail value_error(w, mut t,
+                    "Out of range float values are not JSON compliant: nan")
+            }
+            return str_new(w, mut t, "\"NaN\"")
+        }
+        if std.f64.is_infinite(f) {
+            if ld(w, enc + JE_ALLOW_NAN) == 0 {
+                fail value_error(w, mut t,
+                    "Out of range float values are not JSON compliant: inf")
+            }
+            return str_new(w, mut t,
+                if f < 0.0 { "\"-Infinity\"" } else { "\"Infinity\"" })
+        }
+        let s = obj_repr(w, mut t, k)?
+        defer decref(w, mut t, s)
+        return str_new(w, mut t, "\"${str_text(w, s.bits)}\"")
+    }
+    if ld(w, enc + JE_SKIPKEYS) != 0 { return NULL }
+    fail type_error(w, mut t,
+        "keys must be str, int, float, bool or None, not ${tname(w, k)}")
+}
+
+fn json_marker_enter(w: World, mut t: Thread, enc: u64, obj: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let mk = ldv(w, enc + JE_MARKERS)
+    if mk.bits == NONE.bits { return NULL }
+    let id_v = int_from_u64(w, mut t, obj.bits)
+    errdefer decref(w, mut t, id_v)
+    let prev = dict_get(w, mut t, mk.bits, id_v)?
+    if prev.bits != 0 {
+        decref(w, mut t, prev)
+        fail value_error(w, mut t, "Circular reference detected")
+    }
+    dict_set(w, mut t, mk.bits, id_v, obj)?
+    id_v
+}
+
+fn json_marker_leave(w: World, mut t: Thread, enc: u64, id_v: Val)
+    needs { Sys } {
+    if id_v.bits == 0 { return }
+    let mk = ldv(w, enc + JE_MARKERS)
+    if mk.bits != NONE.bits {
+        let _ = try { dict_del(w, mut t, mk.bits, id_v)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); false }
+        }
+    }
+    decref(w, mut t, id_v)
+}
+
+fn json_emit_indent(w: World, mut t: Thread, indent_v: Val, level: u64,
+    out: u64) needs { Sys } fails { PyErr } {
+    if indent_v.bits == NONE.bits { return }
+    json_emit_text(w, mut t, "\n", out)
+    if level == 0 { return }
+    let unit = if is_str(w, indent_v) {
+        newref(w, t, indent_v)
+    } else {
+        let n = as_ssize(w, mut t, indent_v, T_OVERFLOW_ERROR)?
+        if n <= 0 { return }
+        let sp: Vec<u8> = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() { sp.push(' ') }
+        str_from_utf8(w, mut t, sp.view_of())
+    }
+    defer decref(w, mut t, unit)
+    for _ in 0..level { list_append(w, mut t, out, unit) }
+}
+
+fn json_encode_val(w: World, mut t: Thread, enc: u64, v: Val, level: u64,
+    depth: u64, out: u64) needs { Sys } fails { PyErr } {
+    if depth >= JSON_MAX_DEPTH {
+        fail raise_msg(w, mut t, T_RECURSION_ERROR,
+            "maximum recursion depth exceeded while encoding a JSON object")
+    }
+    if is_str(w, v) {
+        json_emit_str_val(w, mut t, enc, v, out)?
+        return
+    }
+    if v.bits == NONE.bits { json_emit_text(w, mut t, "null", out); return }
+    if v.bits == TRUE.bits { json_emit_text(w, mut t, "true", out); return }
+    if v.bits == FALSE.bits { json_emit_text(w, mut t, "false", out); return }
+    if is_int(w, v) {
+        let s = obj_str(w, mut t, v)?
+        list_push(w, mut t, out, s)
+        return
+    }
+    if has_flag(w, v, TPF_FLOAT) {
+        json_encode_float(w, mut t, enc, v, out)?
+        return
+    }
+    if has_flag(w, v, TPF_LIST) || has_flag(w, v, TPF_TUPLE) {
+        let n = if has_flag(w, v, TPF_LIST) { list_len(w, v.bits) }
+            else { tuple_len(w, v.bits) }
+        if n == 0 { json_emit_text(w, mut t, "[]", out); return }
+        let mk_id = json_marker_enter(w, mut t, enc, v)?
+        defer json_marker_leave(w, mut t, enc, mk_id)
+        let indent_v = ldv(w, enc + JE_INDENT)
+        let item_sep = ldv(w, enc + JE_ITEM_SEP)
+        json_emit_text(w, mut t, "[", out)
+        json_emit_indent(w, mut t, indent_v, level + 1, out)?
+        for i in 0..n {
+            if i > 0 {
+                list_append(w, mut t, out, item_sep)
+                json_emit_indent(w, mut t, indent_v, level + 1, out)?
+            }
+            let elem = if has_flag(w, v, TPF_LIST) {
+                list_item(w, mut t, v, i.to_i64())?
+            } else {
+                newref(w, t, tuple_get(w, v.bits, i))
+            }
+            let ok = try {
+                json_encode_val(w, mut t, enc, elem, level + 1, depth + 1,
+                    out)?
+                true
+            } catch {
+                PyErr { .. } => false
+            }
+            decref(w, mut t, elem)
+            if !ok { fail PyErr {} }
+        }
+        json_emit_indent(w, mut t, indent_v, level, out)?
+        json_emit_text(w, mut t, "]", out)
+        return
+    }
+    if has_flag(w, v, TPF_DICT) {
+        if dict_len(w, v.bits) == 0 {
+            json_emit_text(w, mut t, "{}", out)
+            return
+        }
+        let mk_id = json_marker_enter(w, mut t, enc, v)?
+        defer json_marker_leave(w, mut t, enc, mk_id)
+        let items_list = if is_exact(w, v, T_DICT) {
+            let lst = list_new(w, mut t)
+            let lk = obj_lock(w, mut t, v.bits)
+            let p: u64 = 0
+            loop {
+                let (e, np) = dict_next(w, v.bits, p)
+                if e == 0 { break }
+                let tup = tuple_alloc(w, mut t, 2)
+                tuple_put(w, tup, 0, newref(w, t, ldv(w, e + E_KEY)))
+                tuple_put(w, tup, 1, newref(w, t, ldv(w, e + E_VALUE)))
+                list_push(w, mut t, lst.bits, ptr(tup))
+                p = np
+            }
+            obj_unlock(w, mut t, v.bits, lk)
+            lst
+        } else {
+            let it_res = call_method0(w, mut t, v, S_ITEMS)?
+            defer decref(w, mut t, it_res)
+            let it = try {
+                obj_iter(w, mut t, it_res)?
+            } catch {
+                PyErr { .. } => {
+                    if err_is(w, t, T_TYPE_ERROR) {
+                        err_clear(w, mut t)
+                        fail type_error(w, mut t,
+                            "${tname(w, v)}.items() returned a non-iterable (type ${tname(w, it_res)})")
+                    }
+                    fail PyErr {}
+                }
+            }
+            defer decref(w, mut t, it)
+            let lst = list_new(w, mut t)
+            errdefer decref(w, mut t, lst)
+            loop {
+                let item = iter_next(w, mut t, it)?
+                if item.bits == 0 { break }
+                list_push(w, mut t, lst.bits, item)
+            }
+            lst
+        }
+        defer decref(w, mut t, items_list)
+        if ld(w, enc + JE_SORT_KEYS) != 0 {
+            let r = call_method0(w, mut t, items_list, S_SORT)?
+            decref(w, mut t, r)
+        }
+        let indent_v = ldv(w, enc + JE_INDENT)
+        let item_sep = ldv(w, enc + JE_ITEM_SEP)
+        let key_sep = ldv(w, enc + JE_KEY_SEP)
+        json_emit_text(w, mut t, "{", out)
+        let n = list_len(w, items_list.bits)
+        let emitted: u64 = 0
+        for i in 0..n {
+            let pair = list_item(w, mut t, items_list, i.to_i64())?
+            defer decref(w, mut t, pair)
+            if !has_flag(w, pair, TPF_TUPLE) || tuple_len(w, pair.bits) != 2 {
+                fail value_error(w, mut t,
+                    "items must return 2-tuples")
+            }
+            let k = tuple_get(w, pair.bits, 0)
+            let val = tuple_get(w, pair.bits, 1)
+            let ks = json_encode_key(w, mut t, enc, k)?
+            if ks.bits == 0 { continue }
+            if emitted == 0 {
+                json_emit_indent(w, mut t, indent_v, level + 1, out)?
+            } else {
+                list_append(w, mut t, out, item_sep)
+                json_emit_indent(w, mut t, indent_v, level + 1, out)?
+            }
+            list_push(w, mut t, out, ks)
+            list_append(w, mut t, out, key_sep)
+            json_encode_val(w, mut t, enc, val, level + 1, depth + 1, out)?
+            emitted += 1
+        }
+        if emitted > 0 {
+            json_emit_indent(w, mut t, indent_v, level, out)?
+        }
+        json_emit_text(w, mut t, "}", out)
+        return
+    }
+    // Fallback to `default(v)`.
+    let mk_id = json_marker_enter(w, mut t, enc, v)?
+    defer json_marker_leave(w, mut t, enc, mk_id)
+    let nv = call1(w, mut t, ldv(w, enc + JE_DEFAULT), v)?
+    defer decref(w, mut t, nv)
+    json_encode_val(w, mut t, enc, nv, level, depth + 1, out)?
+}
+
+// @slot T_JSON_ENCODER.tp_call
+pub fn json_encoder_call(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "Encoder", 2, 2)?
+    let obj = arg(w, args, 0)
+    let level = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    let lvl: u64 = if level < 0 { 0 } else { level.to_u64() }
+    let out = list_new(w, mut t)
+    errdefer decref(w, mut t, out)
+    json_encode_val(w, mut t, slf.bits, obj, lvl, 0, out.bits)?
+    out
+}
