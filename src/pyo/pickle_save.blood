@@ -1,0 +1,1635 @@
+/// Native `_pickle` serializer (`Modules/_pickle.c`): `PickleBuffer`,
+/// `Pickler`, `dump`, `dumps`, and module setup/init. Supports protocols 0..5.
+namespace bpython
+
+const PK_DEFAULT_PROTO: i64 = 4
+const PK_HIGHEST_PROTO: i64 = 5
+const PK_FRAME_SIZE_TARGET: u64 = 65536
+
+// ---- PickleBuffer layout -----------------------------------------------
+
+const PB_VIEW: u64 = 3   // memoryview Val (NULL when released)
+const PB_WORDS: u64 = 4
+
+// ---- Pickler layout ----------------------------------------------------
+
+const PK_WRITE: u64 = 3          // write callable Val (NULL when dumps or uninit)
+const PK_PROTO: u64 = 4          // i64 (0..5)
+const PK_BIN: u64 = 5            // 0 or 1
+const PK_FAST: u64 = 6           // 0 or 1
+const PK_FIX_IMPORTS: u64 = 7    // 0 or 1
+const PK_MEMO: u64 = 8           // dict Val: id(obj) -> (idx, obj)
+const PK_DISPATCH: u64 = 9       // NULL or mapping Val
+const PK_PERSISTENT_ID: u64 = 10 // NULL or callable Val
+const PK_BUF_CB: u64 = 11        // NULL or callable Val
+const PK_INITED: u64 = 12        // 0 or 1
+const PK_WORDS: u64 = 13
+
+// ---- Unpickler layout (implemented in pickle_load.blood) ---------------
+
+const UPK_READ: u64 = 3            // read callable Val
+const UPK_READLINE: u64 = 4        // readline callable Val
+const UPK_FIX_IMPORTS: u64 = 5     // 0 or 1
+const UPK_ENCODING: u64 = 6        // str Val
+const UPK_ERRORS: u64 = 7          // str Val
+const UPK_BUFFERS: u64 = 8         // NULL or iterator Val
+const UPK_MEMO: u64 = 9            // dict Val: int -> obj
+const UPK_PERSISTENT_LOAD: u64 = 10 // NULL or callable Val
+const UPK_INITED: u64 = 11         // 0 or 1
+const UPK_PROTO: u64 = 12          // current protocol seen
+const UPK_WORDS: u64 = 13
+
+// @setup
+pub fn pickle_mod_setup(w: World) {
+    type_spec(w, T_PICKLE_ERROR, EXC_WORDS, PRE_GC_DICT,
+        TPF_BASETYPE | TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_PICKLING_ERROR, EXC_WORDS, PRE_GC_DICT,
+        TPF_BASETYPE | TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_UNPICKLING_ERROR, EXC_WORDS, PRE_GC_DICT,
+        TPF_BASETYPE | TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_PICKLER, PK_WORDS, PRE_GC_DICT,
+        TPF_BASETYPE | TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_UNPICKLER, UPK_WORDS, PRE_GC_DICT,
+        TPF_BASETYPE | TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_PICKLE_BUFFER, PB_WORDS, PRE_GC, TPF_DOTTED)
+}
+
+// @modinit _pickle
+pub fn pickle_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    dict_put_text(w, mut t, d, "PickleError", ptr(T_PICKLE_ERROR))
+    dict_put_text(w, mut t, d, "PicklingError", ptr(T_PICKLING_ERROR))
+    dict_put_text(w, mut t, d, "UnpicklingError", ptr(T_UNPICKLING_ERROR))
+    dict_put_text(w, mut t, d, "Pickler", ptr(T_PICKLER))
+    dict_put_text(w, mut t, d, "Unpickler", ptr(T_UNPICKLER))
+    dict_put_text(w, mut t, d, "PickleBuffer", ptr(T_PICKLE_BUFFER))
+    let doc = str_new(w, mut t, "C implementation and optimization of the Python pickle module.")
+    dict_put_text(w, mut t, d, "__doc__", doc)
+}
+
+fn pk_err(w: World, mut t: Thread, msg: str) -> PyErr needs { Sys } {
+    raise_msg(w, mut t, T_PICKLING_ERROR, msg)
+}
+
+pub fn upk_err(w: World, mut t: Thread, msg: str) -> PyErr needs { Sys } {
+    raise_msg(w, mut t, T_UNPICKLING_ERROR, msg)
+}
+
+// ---- PickleBuffer ------------------------------------------------------
+
+// @slot T_PICKLE_BUFFER.tp_new
+pub fn pb_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "PickleBuffer", 1, 1)?
+    let mv = call1(w, mut t, ptr(T_MEMORYVIEW), arg(w, args, 0))?
+    let a = type_alloc(w, mut t, tp.bits, 0)
+    stv(w, a + PB_VIEW, mv)
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_PICKLE_BUFFER.tp_traverse
+pub fn pb_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    zlib_gc_push(w, ldv(w, a + PB_VIEW), mut out)
+}
+
+// @slot T_PICKLE_BUFFER.tp_clear
+pub fn pb_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + PB_VIEW)
+}
+
+// @slot T_PICKLE_BUFFER.tp_dealloc
+pub fn pb_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    pb_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_PICKLE_BUFFER.bf_getbuffer
+pub fn pb_getbuffer(w: World, mut t: Thread, a: Val, mut buf: PyBuf,
+    flags: u64) needs { Sys } fails { PyErr } {
+    let mv = ldv(w, a.bits + PB_VIEW)
+    if mv.bits == 0 {
+        fail value_error(w, mut t,
+            "operation forbidden on released PickleBuffer object")
+    }
+    memoryview_bf_getbuffer(w, mut t, mv, mut buf, flags)?
+}
+
+// @meth0 T_PICKLE_BUFFER.raw
+pub fn pb_raw_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let mv = ldv(w, slf.bits + PB_VIEW)
+    if mv.bits == 0 {
+        fail value_error(w, mut t,
+            "operation forbidden on released PickleBuffer object")
+    }
+    let b_s = str_new(w, mut t, "B")
+    defer decref(w, mut t, b_s)
+    call_method1(w, mut t, mv, S_CAST, b_s)?
+}
+
+// @meth0 T_PICKLE_BUFFER.release
+pub fn pb_release_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let mv = ldv(w, slf.bits + PB_VIEW)
+    if mv.bits != 0 {
+        let r = call_method0(w, mut t, mv, S_RELEASE)?
+        decref(w, mut t, r)
+        clear_slot(w, mut t, slf.bits + PB_VIEW)
+    }
+    NONE
+}
+
+// ---- Buffer writer with protocol 4+ framing ----------------------------
+
+struct PkOut {
+    buf: Vec<u8>,
+    frame: Vec<u8>,
+    framing: bool,
+    write_fn: Val,
+}
+
+fn pk_out_new(write_fn: Val, proto: i64) -> PkOut {
+    PkOut { buf: [], frame: [], framing: proto >= 4, write_fn: write_fn }
+}
+
+fn pk_push_u8(mut out: PkOut, b: u8) {
+    if out.framing { out.frame.push(b) } else { out.buf.push(b) }
+}
+
+fn pk_push_slice(mut out: PkOut, s: [u8]) {
+    if out.framing {
+        for b in s { out.frame.push(b) }
+    } else {
+        for b in s { out.buf.push(b) }
+    }
+}
+
+fn pk_push_str(mut out: PkOut, s: str) {
+    pk_push_slice(mut out, std.bytes.of_str(s).view_of())
+}
+
+fn pk_push_u16_le(mut out: PkOut, v: u64) {
+    pk_push_u8(mut out, (v & 0xff).to_u8())
+    pk_push_u8(mut out, ((v >> 8) & 0xff).to_u8())
+}
+
+fn pk_push_u32_le(mut out: PkOut, v: u64) {
+    pk_push_u8(mut out, (v & 0xff).to_u8())
+    pk_push_u8(mut out, ((v >> 8) & 0xff).to_u8())
+    pk_push_u8(mut out, ((v >> 16) & 0xff).to_u8())
+    pk_push_u8(mut out, ((v >> 24) & 0xff).to_u8())
+}
+
+fn pk_push_u64_le(mut out: PkOut, v: u64) {
+    for sh in 0..8 {
+        pk_push_u8(mut out, ((v >> (sh * 8)) & 0xff).to_u8())
+    }
+}
+
+fn pk_commit_frame(mut out: PkOut, force: bool) {
+    if !out.framing { return }
+    let flen = out.frame.len()
+    if flen == 0 { return }
+    if !force && flen < PK_FRAME_SIZE_TARGET { return }
+    if force && flen <= 3 && out.buf.len() <= 2 {
+        for b in out.frame { out.buf.push(b) }
+        out.frame.clear()
+        return
+    }
+    out.buf.push(0x95) // FRAME
+    for sh in 0..8 {
+        out.buf.push(((flen >> (sh * 8)) & 0xff).to_u8())
+    }
+    for b in out.frame { out.buf.push(b) }
+    out.frame.clear()
+}
+
+fn pk_flush_to_file(w: World, mut t: Thread, mut out: PkOut)
+    needs { Sys } fails { PyErr } {
+    pk_commit_frame(mut out, true)
+    if out.write_fn.bits != 0 && out.buf.len() > 0 {
+        let bv = bytes_new(w, mut t, out.buf.view_of())
+        defer decref(w, mut t, bv)
+        let r = call1(w, mut t, out.write_fn, bv)?
+        decref(w, mut t, r)
+        out.buf.clear()
+    }
+}
+
+// ---- Pickler protocol validation & init --------------------------------
+
+fn pk_parse_proto(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 || v.bits == NONE.bits { return PK_DEFAULT_PROTO }
+    let p = as_ssize(w, mut t, v, T_OVERFLOW_ERROR)?
+    if p < 0 { return PK_HIGHEST_PROTO }
+    if p > PK_HIGHEST_PROTO {
+        fail value_error(w, mut t,
+            "pickle protocol must be <= $PK_HIGHEST_PROTO")
+    }
+    p
+}
+
+// @slot T_PICKLER.tp_new
+pub fn pk_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, tp.bits, 0)
+    stv(w, a + PK_WRITE, NULL)
+    st(w, a + PK_PROTO, 0)
+    st(w, a + PK_BIN, 0)
+    st(w, a + PK_FAST, 0)
+    st(w, a + PK_FIX_IMPORTS, 0)
+    stv(w, a + PK_MEMO, dict_new(w, mut t))
+    stv(w, a + PK_DISPATCH, NULL)
+    stv(w, a + PK_PERSISTENT_ID, NULL)
+    stv(w, a + PK_BUF_CB, NULL)
+    st(w, a + PK_INITED, 0)
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_PICKLER.tp_init
+pub fn pk_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    if args.n > 4 {
+        fail type_error(w, mut t,
+            "Pickler() takes at most 4 positional arguments (${args.n} given)")
+    }
+    let file_v = if args.n >= 1 { arg(w, args, 0) } else { NULL }
+    let proto_v = if args.n >= 2 { arg(w, args, 1) } else { NULL }
+    let fix_v = if args.n >= 3 { arg(w, args, 2) } else { NULL }
+    let bufcb_v = if args.n >= 4 { arg(w, args, 3) } else { NULL }
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        if ks == "file" {
+            if args.n >= 1 {
+                fail type_error(w, mut t,
+                    "argument for Pickler() given by name ('file') and position (1)")
+            }
+            file_v = kv
+        } else if ks == "protocol" {
+            if args.n >= 2 {
+                fail type_error(w, mut t,
+                    "argument for Pickler() given by name ('protocol') and position (2)")
+            }
+            proto_v = kv
+        } else if ks == "fix_imports" {
+            if args.n >= 3 {
+                fail type_error(w, mut t,
+                    "argument for Pickler() given by name ('fix_imports') and position (3)")
+            }
+            fix_v = kv
+        } else if ks == "buffer_callback" {
+            if args.n >= 4 {
+                fail type_error(w, mut t,
+                    "argument for Pickler() given by name ('buffer_callback') and position (4)")
+            }
+            bufcb_v = kv
+        } else {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for Pickler()")
+        }
+    }
+    if file_v.bits == 0 {
+        fail type_error(w, mut t,
+            "Pickler() missing required argument 'file' (pos 1)")
+    }
+    let write_fn = try { getattr_id(w, mut t, file_v, S_WRITE)? } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            fail type_error(w, mut t,
+                "file must have a 'write' attribute")
+        }
+    }
+    errdefer decref(w, mut t, write_fn)
+    let proto = pk_parse_proto(w, mut t, proto_v)?
+    let fix = if fix_v.bits == 0 { true } else { obj_truth(w, mut t, fix_v)? }
+    if bufcb_v.bits != 0 && bufcb_v.bits != NONE.bits {
+        if proto < 5 {
+            fail value_error(w, mut t,
+                "buffer_callback needs protocol >= 5")
+        }
+        if !is_callable(w, bufcb_v) {
+            fail type_error(w, mut t,
+                "buffer_callback must be callable or None")
+        }
+    }
+    let a = slf.bits
+    set_slot(w, mut t, a + PK_WRITE, write_fn)
+    st(w, a + PK_PROTO, proto.to_u64())
+    st(w, a + PK_BIN, if proto >= 1 { 1 } else { 0 })
+    st(w, a + PK_FIX_IMPORTS, if fix && proto < 3 { 1 } else { 0 })
+    if bufcb_v.bits != 0 && bufcb_v.bits != NONE.bits {
+        set_slot(w, mut t, a + PK_BUF_CB, newref(w, t, bufcb_v))
+    } else {
+        clear_slot(w, mut t, a + PK_BUF_CB)
+    }
+    st(w, a + PK_INITED, 1)
+}
+
+// @slot T_PICKLER.tp_traverse
+pub fn pk_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    zlib_gc_push(w, ldv(w, a + PK_WRITE), mut out)
+    zlib_gc_push(w, ldv(w, a + PK_MEMO), mut out)
+    zlib_gc_push(w, ldv(w, a + PK_DISPATCH), mut out)
+    zlib_gc_push(w, ldv(w, a + PK_PERSISTENT_ID), mut out)
+    zlib_gc_push(w, ldv(w, a + PK_BUF_CB), mut out)
+}
+
+// @slot T_PICKLER.tp_clear
+pub fn pk_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + PK_WRITE)
+    clear_slot(w, mut t, a + PK_MEMO)
+    clear_slot(w, mut t, a + PK_DISPATCH)
+    clear_slot(w, mut t, a + PK_PERSISTENT_ID)
+    clear_slot(w, mut t, a + PK_BUF_CB)
+}
+
+// @slot T_PICKLER.tp_dealloc
+pub fn pk_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    pk_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// ---- Pickler properties ------------------------------------------------
+
+// @getter T_PICKLER.fast
+pub fn pk_fast_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(ld(w, slf.bits + PK_FAST).to_i64())
+}
+
+// @setter T_PICKLER.fast
+pub fn pk_fast_s(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail type_error(w, mut t, "cannot delete fast attribute")
+    }
+    let b = obj_truth(w, mut t, v)?
+    st(w, slf.bits + PK_FAST, if b { 1 } else { 0 })
+}
+
+// @getter T_PICKLER.bin
+pub fn pk_bin_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(ld(w, slf.bits + PK_BIN).to_i64())
+}
+
+// @getter T_PICKLER.memo
+pub fn pk_memo_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let m = ldv(w, slf.bits + PK_MEMO)
+    if m.bits == 0 {
+        let nm = dict_new(w, mut t)
+        set_slot(w, mut t, slf.bits + PK_MEMO, newref(w, t, nm))
+        return nm
+    }
+    newref(w, t, m)
+}
+
+// @setter T_PICKLER.memo
+pub fn pk_memo_s(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail type_error(w, mut t, "cannot delete memo attribute")
+    }
+    if !has_flag(w, v, TPF_DICT) {
+        fail type_error(w, mut t,
+            "memo must be a dict, not ${tname(w, v)}")
+    }
+    set_slot(w, mut t, slf.bits + PK_MEMO, newref(w, t, v))
+}
+
+// @getter T_PICKLER.dispatch_table
+pub fn pk_dispatch_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = ldv(w, slf.bits + PK_DISPATCH)
+    if d.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+            "'Pickler' object has no attribute 'dispatch_table'")
+    }
+    newref(w, t, d)
+}
+
+// @setter T_PICKLER.dispatch_table
+pub fn pk_dispatch_s(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        clear_slot(w, mut t, slf.bits + PK_DISPATCH)
+    } else {
+        set_slot(w, mut t, slf.bits + PK_DISPATCH, newref(w, t, v))
+    }
+}
+
+// @getter T_PICKLER.persistent_id
+pub fn pk_pid_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let p = ldv(w, slf.bits + PK_PERSISTENT_ID)
+    if p.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+            "'Pickler' object has no attribute 'persistent_id'")
+    }
+    newref(w, t, p)
+}
+
+// @setter T_PICKLER.persistent_id
+pub fn pk_pid_s(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        clear_slot(w, mut t, slf.bits + PK_PERSISTENT_ID)
+    } else {
+        if !is_callable(w, v) {
+            fail type_error(w, mut t, "persistent_id must be a callable")
+        }
+        set_slot(w, mut t, slf.bits + PK_PERSISTENT_ID, newref(w, t, v))
+    }
+}
+
+// @meth0 T_PICKLER.clear_memo
+pub fn pk_clear_memo_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let m = ldv(w, slf.bits + PK_MEMO)
+    if m.bits != 0 {
+        let r = call_method0(w, mut t, m, S_CLEAR)?
+        decref(w, mut t, r)
+    }
+    NONE
+}
+
+// ---- Pickler core serialization ----------------------------------------
+
+fn pk_memo_get(w: World, mut t: Thread, pk: u64, obj: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let memo = ldv(w, pk + PK_MEMO)
+    if memo.bits == 0 { return -1 }
+    let key = int_from_u64(w, mut t, obj.bits)
+    defer decref(w, mut t, key)
+    let hit = dict_get(w, mut t, memo.bits, key)?
+    if hit.bits == 0 { return -1 }
+    defer decref(w, mut t, hit)
+    if has_flag(w, hit, TPF_TUPLE) && tuple_len(w, hit.bits) >= 1 {
+        let idx_v = tuple_get(w, hit.bits, 0)
+        let (idx, ok) = int_as_i64(w, idx_v)
+        if ok && idx >= 0 { return idx }
+    }
+    -1
+}
+
+fn pk_emit_get(mut out: PkOut, proto: i64, idx: i64) {
+    if proto >= 1 {
+        if idx < 256 {
+            pk_push_u8(mut out, 'h') // BINGET
+            pk_push_u8(mut out, idx.to_u8())
+        } else {
+            pk_push_u8(mut out, 'j') // LONG_BINGET
+            pk_push_u32_le(mut out, idx.to_u64())
+        }
+    } else {
+        pk_push_u8(mut out, 'g') // GET
+        pk_push_str(mut out, "$idx\n")
+    }
+}
+
+fn pk_memoize(w: World, mut t: Thread, pk: u64, mut out: PkOut, obj: Val)
+    needs { Sys } fails { PyErr } {
+    if ld(w, pk + PK_FAST) != 0 { return }
+    let memo = ldv(w, pk + PK_MEMO)
+    if memo.bits == 0 { return }
+    let idx = dict_len(w, memo.bits)
+    let key = int_from_u64(w, mut t, obj.bits)
+    defer decref(w, mut t, key)
+    let tup = tuple_alloc(w, mut t, 2)
+    tuple_put(w, tup, 0, int_from_u64(w, mut t, idx))
+    tuple_put(w, tup, 1, newref(w, t, obj))
+    defer decref(w, mut t, ptr(tup))
+    dict_set(w, mut t, memo.bits, key, ptr(tup))?
+    let proto = ld(w, pk + PK_PROTO).to_i64()
+    if proto >= 4 {
+        pk_push_u8(mut out, 0x94) // MEMOIZE
+    } else if proto >= 1 {
+        if idx < 256 {
+            pk_push_u8(mut out, 'q') // BINPUT
+            pk_push_u8(mut out, idx.to_u8())
+        } else {
+            pk_push_u8(mut out, 'r') // LONG_BINPUT
+            pk_push_u32_le(mut out, idx)
+        }
+    } else {
+        pk_push_u8(mut out, 'p') // PUT
+        pk_push_str(mut out, "$idx\n")
+    }
+}
+
+fn pk_save_int(w: World, mut t: Thread, proto: i64, mut out: PkOut, v: Val)
+    needs { Sys } fails { PyErr } {
+    let (i, ok) = int_as_i64(w, v)
+    if proto >= 1 && ok {
+        if i >= 0 && i <= 255 {
+            pk_push_u8(mut out, 'K') // BININT1
+            pk_push_u8(mut out, i.to_u8())
+            return
+        }
+        if i >= 0 && i <= 65535 {
+            pk_push_u8(mut out, 'M') // BININT2
+            pk_push_u16_le(mut out, i.to_u64())
+            return
+        }
+        if i >= -2147483648 && i <= 2147483647 {
+            pk_push_u8(mut out, 'J') // BININT
+            pk_push_u32_le(mut out, i.to_u64())
+            return
+        }
+    }
+    if proto >= 2 {
+        // Encode two's-complement little-endian bytes for LONG1/LONG4
+        let b = int_big(w, v)
+        if big_is_zero(b) {
+            pk_push_u8(mut out, 0x8a) // LONG1
+            pk_push_u8(mut out, 0)
+            return
+        }
+        let nbits = big_bit_length(b)
+        let nbytes = (nbits / 8) + 1
+        // Use int_to_bytes logic: for negative exact power of 2, one byte less
+        let bytes = pk_int_to_le_signed(w, mut t, v, nbytes)?
+        // Trim redundant sign-extension bytes
+        while bytes.len() > 1 {
+            let last = bytes[bytes.len() - 1]
+            let prev = bytes[bytes.len() - 2]
+            if (last == 0 && (prev & 0x80) == 0)
+                || (last == 0xff && (prev & 0x80) != 0) {
+                let _ = bytes.pop() ?? 0
+            } else {
+                break
+            }
+        }
+        if bytes.len() < 256 {
+            pk_push_u8(mut out, 0x8a) // LONG1
+            pk_push_u8(mut out, bytes.len().to_u8())
+        } else {
+            pk_push_u8(mut out, 0x8b) // LONG4
+            pk_push_u32_le(mut out, bytes.len())
+        }
+        pk_push_slice(mut out, bytes.view_of())
+        return
+    }
+    // Protocol 0..1 text INT/LONG
+    let s = obj_str(w, mut t, v)?
+    defer decref(w, mut t, s)
+    let txt = str_text(w, s.bits)
+    if ok && i >= -2147483648 && i <= 2147483647 {
+        pk_push_u8(mut out, 'I')
+        pk_push_str(mut out, "$txt\n")
+    } else {
+        pk_push_u8(mut out, 'L')
+        pk_push_str(mut out, "${txt}L\n")
+    }
+}
+
+fn pk_int_to_le_signed(w: World, mut t: Thread, v: Val, nbytes: u64)
+    -> Vec<u8> needs { Sys } fails { PyErr } {
+    int_as_bytes(w, mut t, v, nbytes, true, true)?
+}
+
+fn pk_save_float(w: World, mut t: Thread, proto: i64, mut out: PkOut, v: Val)
+    needs { Sys } fails { PyErr } {
+    let x = float_val(w, v)
+    if proto >= 1 {
+        pk_push_u8(mut out, 'G') // BINFLOAT (IEEE 754 big-endian)
+        let bits = x.to_bits()
+        for i in 0..8 {
+            let sh = (7 - i) * 8
+            pk_push_u8(mut out, ((bits >> sh) & 0xff).to_u8())
+        }
+    } else {
+        let s = obj_repr(w, mut t, v)?
+        defer decref(w, mut t, s)
+        pk_push_u8(mut out, 'F')
+        pk_push_str(mut out, "${str_text(w, s.bits)}\n")
+    }
+}
+
+fn pk_save_bytes(w: World, mut t: Thread, pk: u64, mut out: PkOut, v: Val)
+    needs { Sys } fails { PyErr } {
+    let proto = ld(w, pk + PK_PROTO).to_i64()
+    let n = bytes_len(w, v.bits)
+    if proto < 3 {
+        if n == 0 {
+            pk_save_global_name(w, mut t, pk, mut out, "builtins", "bytes")?
+            pk_push_u8(mut out, ')') // EMPTY_TUPLE
+            pk_push_u8(mut out, 'R') // REDUCE
+        } else {
+            pk_save_global_name(w, mut t, pk, mut out, "_codecs", "encode")?
+            // Latin-1 decode to unicode string + "latin1"
+            let cps: Vec<u32> = Vec.with_capacity(n)
+            for i in 0..n { cps.push(bytes_get(w, v.bits, i).to_u32()) }
+            let us = str_from_chars(w, mut t, cps.view_of())
+            defer decref(w, mut t, us)
+            let lat = str_new(w, mut t, "latin1")
+            defer decref(w, mut t, lat)
+            let tup = tuple_alloc(w, mut t, 2)
+            tuple_put(w, tup, 0, newref(w, t, us))
+            tuple_put(w, tup, 1, newref(w, t, lat))
+            defer decref(w, mut t, ptr(tup))
+            pk_save(w, mut t, pk, mut out, ptr(tup), 0)?
+            pk_push_u8(mut out, 'R')
+        }
+        pk_memoize(w, mut t, pk, mut out, v)?
+        return
+    }
+    if n < 256 {
+        pk_push_u8(mut out, 'C') // SHORT_BINBYTES
+        pk_push_u8(mut out, n.to_u8())
+    } else if proto >= 4 && n > 0xffff_ffff {
+        pk_push_u8(mut out, 0x8e) // BINBYTES8
+        pk_push_u64_le(mut out, n)
+    } else {
+        pk_push_u8(mut out, 'B') // BINBYTES
+        pk_push_u32_le(mut out, n)
+    }
+    for i in 0..n { pk_push_u8(mut out, bytes_get(w, v.bits, i)) }
+    pk_memoize(w, mut t, pk, mut out, v)?
+}
+
+fn pk_save_str(w: World, mut t: Thread, pk: u64, mut out: PkOut, v: Val)
+    needs { Sys } fails { PyErr } {
+    let proto = ld(w, pk + PK_PROTO).to_i64()
+    if proto >= 1 {
+        // Encode UTF-8 with surrogatepass (raw codepoints)
+        let n = str_len(w, v.bits)
+        let kind = str_kind(w, v.bits)
+        let data = v.bits + STR_DATA
+        let u8s: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n {
+            let cp = str_unit(w, data, kind, i)
+            if cp < 0x80 {
+                u8s.push(cp.to_u8())
+            } else if cp < 0x800 {
+                u8s.push((0xc0u32 | (cp >> 6)).to_u8())
+                u8s.push((0x80u32 | (cp & 0x3f)).to_u8())
+            } else if cp < 0x10000 {
+                u8s.push((0xe0u32 | (cp >> 12)).to_u8())
+                u8s.push((0x80u32 | ((cp >> 6) & 0x3f)).to_u8())
+                u8s.push((0x80u32 | (cp & 0x3f)).to_u8())
+            } else {
+                u8s.push((0xf0u32 | (cp >> 18)).to_u8())
+                u8s.push((0x80u32 | ((cp >> 12) & 0x3f)).to_u8())
+                u8s.push((0x80u32 | ((cp >> 6) & 0x3f)).to_u8())
+                u8s.push((0x80u32 | (cp & 0x3f)).to_u8())
+            }
+        }
+        let blen = u8s.len()
+        if proto >= 4 && blen < 256 {
+            pk_push_u8(mut out, 0x8c) // SHORT_BINUNICODE
+            pk_push_u8(mut out, blen.to_u8())
+        } else if proto >= 4 && blen > 0xffff_ffff {
+            pk_push_u8(mut out, 0x8d) // BINUNICODE8
+            pk_push_u64_le(mut out, blen)
+        } else {
+            pk_push_u8(mut out, 'X') // BINUNICODE
+            pk_push_u32_le(mut out, blen)
+        }
+        pk_push_slice(mut out, u8s.view_of())
+    } else {
+        // Protocol 0: raw-unicode-escape with \u000a / \u000d / \u001a / \u005c escaped
+        pk_push_u8(mut out, 'V')
+        let n = str_len(w, v.bits)
+        let kind = str_kind(w, v.bits)
+        let data = v.bits + STR_DATA
+        for i in 0..n {
+            let cp = str_unit(w, data, kind, i)
+            if cp == '\\' {
+                pk_push_str(mut out, "\\u005c")
+            } else if cp == 0 {
+                pk_push_str(mut out, "\\u0000")
+            } else if cp == 10 {
+                pk_push_str(mut out, "\\u000a")
+            } else if cp == 13 {
+                pk_push_str(mut out, "\\u000d")
+            } else if cp == 26 {
+                pk_push_str(mut out, "\\u001a")
+            } else if cp < 0x80 {
+                pk_push_u8(mut out, cp.to_u8())
+            } else if cp < 0x10000 {
+                pk_push_str(mut out, "\\u")
+                let shifts: [u32; 4] = [12, 8, 4, 0]
+                for sh in shifts {
+                    let d = ((cp >> sh) & 15u32).to_u8()
+                    pk_push_u8(mut out, if d < 10 { '0' + d } else { 'a' + (d - 10) })
+                }
+            } else {
+                pk_push_str(mut out, "\\U")
+                let shifts: [u32; 8] = [28, 24, 20, 16, 12, 8, 4, 0]
+                for sh in shifts {
+                    let d = ((cp >> sh) & 15u32).to_u8()
+                    pk_push_u8(mut out, if d < 10 { '0' + d } else { 'a' + (d - 10) })
+                }
+            }
+        }
+        pk_push_u8(mut out, '\n')
+    }
+    pk_memoize(w, mut t, pk, mut out, v)?
+}
+
+fn pk_save_global_name(w: World, mut t: Thread, pk: u64, mut out: PkOut,
+    mod_s0: str, name_s0: str) needs { Sys } fails { PyErr } {
+    let proto = ld(w, pk + PK_PROTO).to_i64()
+    let mod_s = mod_s0.clone()
+    let name_s = name_s0.clone()
+    if ld(w, pk + PK_FIX_IMPORTS) != 0 && proto < 3 {
+        let cmap = try { import_module(w, mut t, "_compat_pickle")? } catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        if cmap.bits != 0 {
+            defer decref(w, mut t, cmap)
+            let rnm_k = str_new(w, mut t, "REVERSE_NAME_MAPPING")
+            defer decref(w, mut t, rnm_k)
+            let rnm = try { obj_getattr(w, mut t, cmap, rnm_k)? } catch {
+                PyErr { .. } => { err_clear(w, mut t); NULL }
+            }
+            if rnm.bits != 0 {
+                defer decref(w, mut t, rnm)
+                let pair = tuple_alloc(w, mut t, 2)
+                tuple_put(w, pair, 0, str_new(w, mut t, mod_s))
+                tuple_put(w, pair, 1, str_new(w, mut t, name_s))
+                defer decref(w, mut t, ptr(pair))
+                let hit = dict_get(w, mut t, rnm.bits, ptr(pair))?
+                if hit.bits != 0 {
+                    defer decref(w, mut t, hit)
+                    if has_flag(w, hit, TPF_TUPLE) && tuple_len(w, hit.bits) == 2 {
+                        mod_s = str_text(w, tuple_get(w, hit.bits, 0).bits)
+                        name_s = str_text(w, tuple_get(w, hit.bits, 1).bits)
+                    }
+                } else {
+                    let rim_k = str_new(w, mut t, "REVERSE_IMPORT_MAPPING")
+                    defer decref(w, mut t, rim_k)
+                    let rim = try { obj_getattr(w, mut t, cmap, rim_k)? } catch {
+                        PyErr { .. } => { err_clear(w, mut t); NULL }
+                    }
+                    if rim.bits != 0 {
+                        defer decref(w, mut t, rim)
+                        let mk = str_new(w, mut t, mod_s)
+                        defer decref(w, mut t, mk)
+                        let mh = dict_get(w, mut t, rim.bits, mk)?
+                        if mh.bits != 0 {
+                            defer decref(w, mut t, mh)
+                            if is_str(w, mh) { mod_s = str_text(w, mh.bits) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if proto >= 4 {
+        let mv = str_new(w, mut t, mod_s)
+        defer decref(w, mut t, mv)
+        let nv = str_new(w, mut t, name_s)
+        defer decref(w, mut t, nv)
+        pk_save_str(w, mut t, pk, mut out, mv)?
+        pk_save_str(w, mut t, pk, mut out, nv)?
+        pk_push_u8(mut out, 0x93) // STACK_GLOBAL
+    } else {
+        pk_push_u8(mut out, 'c') // GLOBAL
+        pk_push_str(mut out, "$mod_s\n$name_s\n")
+    }
+}
+
+fn pk_save_global(w: World, mut t: Thread, pk: u64, mut out: PkOut, obj: Val)
+    needs { Sys } fails { PyErr } {
+    let proto = ld(w, pk + PK_PROTO).to_i64()
+    let name_v = try {
+        if proto >= 4 {
+            getattr_id(w, mut t, obj, SD_QUALNAME)?
+        } else {
+            getattr_id(w, mut t, obj, SD_NAME)?
+        }
+    } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            getattr_id(w, mut t, obj, SD_NAME)?
+        }
+    }
+    defer decref(w, mut t, name_v)
+    let mod_v = try { getattr_id(w, mut t, obj, SD_MODULE)? } catch {
+        PyErr { .. } => { err_clear(w, mut t); NONE }
+    }
+    defer decref(w, mut t, mod_v)
+    if !is_str(w, name_v) || !is_str(w, mod_v) {
+        fail pk_err(w, mut t, "Can't pickle ${tname(w, obj)}: attribute lookup failed")
+    }
+    let mod_s = str_text(w, mod_v.bits)
+    let name_s = str_text(w, name_v.bits)
+    // Verify obj is actually reachable via mod.name
+    let m = try { import_module(w, mut t, mod_s)? } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            fail pk_err(w, mut t,
+                "Can't pickle $name_s: import of module '$mod_s' failed")
+        }
+    }
+    defer decref(w, mut t, m)
+    let cur = newref(w, t, m)
+    let parts = pk_split_dots(name_s)
+    for part in parts {
+        let pk_s = str_new(w, mut t, part)
+        defer decref(w, mut t, pk_s)
+        let nxt = try { obj_getattr(w, mut t, cur, pk_s)? } catch {
+            PyErr { .. } => {
+                err_clear(w, mut t)
+                decref(w, mut t, cur)
+                fail pk_err(w, mut t,
+                    "Can't pickle $name_s: attribute lookup $name_s on $mod_s failed")
+            }
+        }
+        decref(w, mut t, cur)
+        cur = nxt
+    }
+    let same = cur.bits == obj.bits
+    decref(w, mut t, cur)
+    if !same {
+        fail pk_err(w, mut t,
+            "Can't pickle $name_s: it's not the same object as $mod_s.$name_s")
+    }
+    pk_save_global_name(w, mut t, pk, mut out, mod_s, name_s)?
+    pk_memoize(w, mut t, pk, mut out, obj)?
+}
+
+pub fn pk_split_dots(s: str) -> Vec<str> {
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..n {
+        if bs[i] == '.' {
+            out.push(std.text.from_utf8_lossy(bs[start..i]))
+            start = i + 1
+        }
+    }
+    out.push(std.text.from_utf8_lossy(bs[start..n]))
+    out
+}
+
+fn pk_save_tuple(w: World, mut t: Thread, pk: u64, mut out: PkOut, v: Val,
+    depth: u64) needs { Sys } fails { PyErr } {
+    let proto = ld(w, pk + PK_PROTO).to_i64()
+    let n = tuple_len(w, v.bits)
+    if n == 0 {
+        pk_push_u8(mut out, ')') // EMPTY_TUPLE
+        return
+    }
+    if proto >= 2 && n <= 3 {
+        for i in 0..n {
+            let el = tuple_get(w, v.bits, i)
+            pk_save(w, mut t, pk, mut out, el, depth + 1)?
+        }
+        let hit = pk_memo_get(w, mut t, pk, v)?
+        if hit >= 0 {
+            for _ in 0..n { pk_push_u8(mut out, '0') } // POP
+            pk_emit_get(mut out, proto, hit)
+            return
+        }
+        if n == 1 { pk_push_u8(mut out, 0x85) }
+        else if n == 2 { pk_push_u8(mut out, 0x86) }
+        else { pk_push_u8(mut out, 0x87) }
+        pk_memoize(w, mut t, pk, mut out, v)?
+        return
+    }
+    pk_push_u8(mut out, '(') // MARK
+    for i in 0..n {
+        let el = tuple_get(w, v.bits, i)
+        pk_save(w, mut t, pk, mut out, el, depth + 1)?
+    }
+    let hit = pk_memo_get(w, mut t, pk, v)?
+    if hit >= 0 {
+        pk_push_u8(mut out, '1') // POP_MARK
+        pk_emit_get(mut out, proto, hit)
+        return
+    }
+    pk_push_u8(mut out, 't') // TUPLE
+    pk_memoize(w, mut t, pk, mut out, v)?
+}
+
+fn pk_save_list(w: World, mut t: Thread, pk: u64, mut out: PkOut, v: Val,
+    depth: u64) needs { Sys } fails { PyErr } {
+    let proto = ld(w, pk + PK_PROTO).to_i64()
+    if proto >= 1 {
+        pk_push_u8(mut out, ']') // EMPTY_LIST
+    } else {
+        pk_push_u8(mut out, '(')
+        pk_push_u8(mut out, 'l') // LIST
+    }
+    pk_memoize(w, mut t, pk, mut out, v)?
+    let n = list_len(w, v.bits)
+    if n == 0 { return }
+    let i: u64 = 0
+    while i < n {
+        let batch = if n - i > 1000 { 1000 } else { n - i }
+        if batch == 1 {
+            let el = list_item(w, mut t, v, i.to_i64())?
+            defer decref(w, mut t, el)
+            pk_save(w, mut t, pk, mut out, el, depth + 1)?
+            pk_push_u8(mut out, 'a') // APPEND
+        } else {
+            pk_push_u8(mut out, '(') // MARK
+            for k in 0..batch {
+                let el = list_item(w, mut t, v, (i + k).to_i64())?
+                defer decref(w, mut t, el)
+                pk_save(w, mut t, pk, mut out, el, depth + 1)?
+            }
+            pk_push_u8(mut out, 'e') // APPENDS
+        }
+        i += batch
+    }
+}
+
+fn pk_save_dict(w: World, mut t: Thread, pk: u64, mut out: PkOut, v: Val,
+    depth: u64) needs { Sys } fails { PyErr } {
+    let proto = ld(w, pk + PK_PROTO).to_i64()
+    if proto >= 1 {
+        pk_push_u8(mut out, '}') // EMPTY_DICT
+    } else {
+        pk_push_u8(mut out, '(')
+        pk_push_u8(mut out, 'd') // DICT
+    }
+    pk_memoize(w, mut t, pk, mut out, v)?
+    // Snapshot items
+    let pairs = list_new(w, mut t)
+    defer decref(w, mut t, pairs)
+    let lk = obj_lock(w, mut t, v.bits)
+    let p: u64 = 0
+    loop {
+        let (e, np) = dict_next(w, v.bits, p)
+        if e == 0 { break }
+        let tup = tuple_alloc(w, mut t, 2)
+        tuple_put(w, tup, 0, newref(w, t, ldv(w, e + E_KEY)))
+        tuple_put(w, tup, 1, newref(w, t, ldv(w, e + E_VALUE)))
+        list_push(w, mut t, pairs.bits, ptr(tup))
+        p = np
+    }
+    obj_unlock(w, mut t, v.bits, lk)
+    let n = list_len(w, pairs.bits)
+    let i: u64 = 0
+    while i < n {
+        let batch = if n - i > 1000 { 1000 } else { n - i }
+        if batch == 1 {
+            let pair = list_item(w, mut t, pairs, i.to_i64())?
+            defer decref(w, mut t, pair)
+            pk_save(w, mut t, pk, mut out, tuple_get(w, pair.bits, 0), depth + 1)?
+            pk_save(w, mut t, pk, mut out, tuple_get(w, pair.bits, 1), depth + 1)?
+            pk_push_u8(mut out, 's') // SETITEM
+        } else {
+            pk_push_u8(mut out, '(') // MARK
+            for k in 0..batch {
+                let pair = list_item(w, mut t, pairs, (i + k).to_i64())?
+                defer decref(w, mut t, pair)
+                pk_save(w, mut t, pk, mut out, tuple_get(w, pair.bits, 0), depth + 1)?
+                pk_save(w, mut t, pk, mut out, tuple_get(w, pair.bits, 1), depth + 1)?
+            }
+            pk_push_u8(mut out, 'u') // SETITEMS
+        }
+        i += batch
+    }
+}
+
+fn pk_save_set(w: World, mut t: Thread, pk: u64, mut out: PkOut, v: Val,
+    is_frozen: bool, depth: u64) needs { Sys } fails { PyErr } {
+    let proto = ld(w, pk + PK_PROTO).to_i64()
+    // Collect elements via iterator
+    let it = obj_iter(w, mut t, v)?
+    defer decref(w, mut t, it)
+    let elems = list_new(w, mut t)
+    defer decref(w, mut t, elems)
+    loop {
+        let el = iter_next(w, mut t, it)?
+        if el.bits == 0 { break }
+        list_push(w, mut t, elems.bits, el)
+    }
+    let n = list_len(w, elems.bits)
+    if proto < 4 {
+        pk_save_global_name(w, mut t, pk, mut out, "builtins",
+            if is_frozen { "frozenset" } else { "set" })?
+        let tup = tuple_alloc(w, mut t, 1)
+        tuple_put(w, tup, 0, newref(w, t, elems))
+        defer decref(w, mut t, ptr(tup))
+        pk_save(w, mut t, pk, mut out, ptr(tup), depth + 1)?
+        pk_push_u8(mut out, 'R')
+        pk_memoize(w, mut t, pk, mut out, v)?
+        return
+    }
+    if is_frozen {
+        pk_push_u8(mut out, '(')
+        for i in 0..n {
+            let el = list_item(w, mut t, elems, i.to_i64())?
+            defer decref(w, mut t, el)
+            pk_save(w, mut t, pk, mut out, el, depth + 1)?
+        }
+        let hit = pk_memo_get(w, mut t, pk, v)?
+        if hit >= 0 {
+            pk_push_u8(mut out, '1') // POP_MARK
+            pk_emit_get(mut out, proto, hit)
+            return
+        }
+        pk_push_u8(mut out, 0x91) // FROZENSET
+        pk_memoize(w, mut t, pk, mut out, v)?
+    } else {
+        pk_push_u8(mut out, 0x8f) // EMPTY_SET
+        pk_memoize(w, mut t, pk, mut out, v)?
+        let i: u64 = 0
+        while i < n {
+            let batch = if n - i > 1000 { 1000 } else { n - i }
+            pk_push_u8(mut out, '(')
+            for k in 0..batch {
+                let el = list_item(w, mut t, elems, (i + k).to_i64())?
+                defer decref(w, mut t, el)
+                pk_save(w, mut t, pk, mut out, el, depth + 1)?
+            }
+            pk_push_u8(mut out, 0x90) // ADDITEMS
+            i += batch
+        }
+    }
+}
+
+fn pk_save_bytearray(w: World, mut t: Thread, pk: u64, mut out: PkOut, v: Val,
+    depth: u64) needs { Sys } fails { PyErr } {
+    let proto = ld(w, pk + PK_PROTO).to_i64()
+    let bs = buf_to_bytes_simple(w, mut t, v)?
+    if proto < 5 {
+        pk_save_global_name(w, mut t, pk, mut out, "builtins", "bytearray")?
+        let bv = bytes_new(w, mut t, bs.view_of())
+        defer decref(w, mut t, bv)
+        let tup = tuple_alloc(w, mut t, 1)
+        tuple_put(w, tup, 0, newref(w, t, bv))
+        defer decref(w, mut t, ptr(tup))
+        pk_save(w, mut t, pk, mut out, ptr(tup), depth + 1)?
+        pk_push_u8(mut out, 'R')
+        pk_memoize(w, mut t, pk, mut out, v)?
+        return
+    }
+    pk_push_u8(mut out, 0x96) // BYTEARRAY8
+    pk_push_u64_le(mut out, bs.len())
+    pk_push_slice(mut out, bs.view_of())
+    pk_memoize(w, mut t, pk, mut out, v)?
+}
+
+fn pk_save_picklebuffer(w: World, mut t: Thread, pk: u64, mut out: PkOut,
+    v: Val) needs { Sys } fails { PyErr } {
+    let proto = ld(w, pk + PK_PROTO).to_i64()
+    if proto < 5 {
+        fail value_error(w, mut t, "PickleBuffer can only be pickled with protocol >= 5")
+    }
+    let cb = ldv(w, pk + PK_BUF_CB)
+    let in_band = true
+    if cb.bits != 0 {
+        let r = call1(w, mut t, cb, v)?
+        let truth = obj_truth(w, mut t, r)?
+        decref(w, mut t, r)
+        in_band = truth
+    }
+    if in_band {
+        let mv = pb_raw_m(w, mut t, v)?
+        defer decref(w, mut t, mv)
+        let ro_v = getattr_id(w, mut t, mv, S_READONLY)?
+        let ro = obj_truth(w, mut t, ro_v)?
+        decref(w, mut t, ro_v)
+        let bs = buf_to_bytes_simple(w, mut t, mv)?
+        if ro {
+            let bv = bytes_new(w, mut t, bs.view_of())
+            defer decref(w, mut t, bv)
+            pk_save_bytes(w, mut t, pk, mut out, bv)?
+        } else {
+            pk_push_u8(mut out, 0x96) // BYTEARRAY8
+            pk_push_u64_le(mut out, bs.len())
+            pk_push_slice(mut out, bs.view_of())
+            pk_memoize(w, mut t, pk, mut out, v)?
+        }
+    } else {
+        pk_push_u8(mut out, 0x97) // NEXT_BUFFER
+        let mv = pb_raw_m(w, mut t, v)?
+        defer decref(w, mut t, mv)
+        let ro_v = getattr_id(w, mut t, mv, S_READONLY)?
+        let ro = obj_truth(w, mut t, ro_v)?
+        decref(w, mut t, ro_v)
+        if ro { pk_push_u8(mut out, 0x98) } // READONLY_BUFFER
+    }
+}
+
+fn pk_save_reduce(w: World, mut t: Thread, pk: u64, mut out: PkOut, obj: Val,
+    rv: Val, depth: u64) needs { Sys } fails { PyErr } {
+    if is_str(w, rv) {
+        pk_save_global(w, mut t, pk, mut out, obj)?
+        return
+    }
+    if !has_flag(w, rv, TPF_TUPLE) {
+        fail pk_err(w, mut t, "__reduce__ must return a string or tuple")
+    }
+    let rlen = tuple_len(w, rv.bits)
+    if rlen < 2 || rlen > 6 {
+        fail pk_err(w, mut t,
+            "tuple returned by __reduce__ must contain 2 through 6 elements")
+    }
+    let func = tuple_get(w, rv.bits, 0)
+    let args = tuple_get(w, rv.bits, 1)
+    if !is_callable(w, func) {
+        fail pk_err(w, mut t, "func from __reduce__ must be callable")
+    }
+    if !has_flag(w, args, TPF_TUPLE) {
+        fail pk_err(w, mut t, "args from __reduce__ must be a tuple")
+    }
+    let state = if rlen >= 3 { tuple_get(w, rv.bits, 2) } else { NONE }
+    let listitems = if rlen >= 4 { tuple_get(w, rv.bits, 3) } else { NONE }
+    let dictitems = if rlen >= 5 { tuple_get(w, rv.bits, 4) } else { NONE }
+    let state_setter = if rlen >= 6 { tuple_get(w, rv.bits, 5) } else { NONE }
+    let proto = ld(w, pk + PK_PROTO).to_i64()
+
+    // Check __newobj__ / __newobj_ex__
+    let fn_name = try { getattr_id(w, mut t, func, SD_NAME)? } catch {
+        PyErr { .. } => { err_clear(w, mut t); NULL }
+    }
+    let fn_s = if fn_name.bits != 0 && is_str(w, fn_name) {
+        str_text(w, fn_name.bits)
+    } else { "" }
+    decref(w, mut t, fn_name)
+
+    if proto >= 2 && fn_s == "__newobj__" && tuple_len(w, args.bits) >= 1 {
+        let cls = tuple_get(w, args.bits, 0)
+        let rest_n = tuple_len(w, args.bits) - 1
+        let rest = tuple_alloc(w, mut t, rest_n)
+        for i in 0..rest_n {
+            tuple_put(w, rest, i, newref(w, t, tuple_get(w, args.bits, i + 1)))
+        }
+        defer decref(w, mut t, ptr(rest))
+        pk_save(w, mut t, pk, mut out, cls, depth + 1)?
+        pk_save(w, mut t, pk, mut out, ptr(rest), depth + 1)?
+        pk_push_u8(mut out, 0x81) // NEWOBJ
+    } else if proto >= 4 && fn_s == "__newobj_ex__"
+        && tuple_len(w, args.bits) == 3 {
+        pk_save(w, mut t, pk, mut out, tuple_get(w, args.bits, 0), depth + 1)?
+        pk_save(w, mut t, pk, mut out, tuple_get(w, args.bits, 1), depth + 1)?
+        pk_save(w, mut t, pk, mut out, tuple_get(w, args.bits, 2), depth + 1)?
+        pk_push_u8(mut out, 0x92) // NEWOBJ_EX
+    } else {
+        pk_save(w, mut t, pk, mut out, func, depth + 1)?
+        pk_save(w, mut t, pk, mut out, args, depth + 1)?
+        pk_push_u8(mut out, 'R') // REDUCE
+    }
+    if obj.bits != 0 {
+        if pk_memo_get(w, mut t, pk, obj)? < 0 {
+            pk_memoize(w, mut t, pk, mut out, obj)?
+        }
+    }
+
+    if listitems.bits != NONE.bits {
+        let it = obj_iter(w, mut t, listitems)?
+        defer decref(w, mut t, it)
+        let items = list_new(w, mut t)
+        defer decref(w, mut t, items)
+        loop {
+            let el = iter_next(w, mut t, it)?
+            if el.bits == 0 { break }
+            list_push(w, mut t, items.bits, el)
+        }
+        let n = list_len(w, items.bits)
+        if n == 1 {
+            let el = list_item(w, mut t, items, 0)?
+            defer decref(w, mut t, el)
+            pk_save(w, mut t, pk, mut out, el, depth + 1)?
+            pk_push_u8(mut out, 'a')
+        } else if n > 1 {
+            pk_push_u8(mut out, '(')
+            for i in 0..n {
+                let el = list_item(w, mut t, items, i.to_i64())?
+                defer decref(w, mut t, el)
+                pk_save(w, mut t, pk, mut out, el, depth + 1)?
+            }
+            pk_push_u8(mut out, 'e')
+        }
+    }
+
+    if dictitems.bits != NONE.bits {
+        let it = obj_iter(w, mut t, dictitems)?
+        defer decref(w, mut t, it)
+        let items = list_new(w, mut t)
+        defer decref(w, mut t, items)
+        loop {
+            let el = iter_next(w, mut t, it)?
+            if el.bits == 0 { break }
+            list_push(w, mut t, items.bits, el)
+        }
+        let n = list_len(w, items.bits)
+        if n > 0 {
+            pk_push_u8(mut out, '(')
+            for i in 0..n {
+                let pair = list_item(w, mut t, items, i.to_i64())?
+                defer decref(w, mut t, pair)
+                let pit = obj_iter(w, mut t, pair)?
+                defer decref(w, mut t, pit)
+                let k = iter_next(w, mut t, pit)?
+                if k.bits == 0 {
+                    fail value_error(w, mut t, "dictitems must yield 2-tuples")
+                }
+                defer decref(w, mut t, k)
+                let val = iter_next(w, mut t, pit)?
+                if val.bits == 0 {
+                    fail value_error(w, mut t, "dictitems must yield 2-tuples")
+                }
+                defer decref(w, mut t, val)
+                pk_save(w, mut t, pk, mut out, k, depth + 1)?
+                pk_save(w, mut t, pk, mut out, val, depth + 1)?
+            }
+            pk_push_u8(mut out, 'u')
+        }
+    }
+
+    if state.bits != NONE.bits {
+        if state_setter.bits == NONE.bits {
+            pk_save(w, mut t, pk, mut out, state, depth + 1)?
+            pk_push_u8(mut out, 'b') // BUILD
+        } else {
+            pk_save(w, mut t, pk, mut out, state_setter, depth + 1)?
+            if proto < 2 { pk_push_u8(mut out, '(') }
+            pk_save(w, mut t, pk, mut out, obj, depth + 1)?
+            pk_save(w, mut t, pk, mut out, state, depth + 1)?
+            if proto >= 2 {
+                pk_push_u8(mut out, 0x86) // TUPLE2
+            } else {
+                pk_push_u8(mut out, 't')
+            }
+            pk_push_u8(mut out, 'R')  // REDUCE
+            pk_push_u8(mut out, '0')  // POP
+        }
+    }
+}
+
+fn pk_save(w: World, mut t: Thread, pk: u64, mut out: PkOut, obj: Val,
+    depth: u64) needs { Sys } fails { PyErr } {
+    if depth > 400 {
+        fail raise_msg(w, mut t, T_RECURSION_ERROR,
+            "maximum recursion depth exceeded while pickling an object")
+    }
+    pk_commit_frame(mut out, false)
+    let proto = ld(w, pk + PK_PROTO).to_i64()
+
+    // persistent_id hook
+    let pid_fn = ldv(w, pk + PK_PERSISTENT_ID)
+    if pid_fn.bits == 0 && !is_exact(w, ptr(pk), T_PICKLER) {
+        pid_fn = try { getattr_id(w, mut t, ptr(pk), S_PERSISTENT_ID)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        if pid_fn.bits != 0 {
+            let pid = try { call1(w, mut t, pid_fn, obj)? } catch {
+                PyErr { .. } => { decref(w, mut t, pid_fn); fail PyErr {} }
+            }
+            decref(w, mut t, pid_fn)
+            if pid.bits != NONE.bits {
+                defer decref(w, mut t, pid)
+                if proto >= 1 {
+                    pk_save(w, mut t, pk, mut out, pid, depth + 1)?
+                    pk_push_u8(mut out, 'Q') // BINPERSID
+                } else {
+                    let s = obj_str(w, mut t, pid)?
+                    defer decref(w, mut t, s)
+                    pk_push_u8(mut out, 'P') // PERSID
+                    pk_push_str(mut out, "${str_text(w, s.bits)}\n")
+                }
+                return
+            }
+            decref(w, mut t, pid)
+        }
+    } else if pid_fn.bits != 0 {
+        let pid = call1(w, mut t, pid_fn, obj)?
+        if pid.bits != NONE.bits {
+            defer decref(w, mut t, pid)
+            if proto >= 1 {
+                pk_save(w, mut t, pk, mut out, pid, depth + 1)?
+                pk_push_u8(mut out, 'Q')
+            } else {
+                let s = obj_str(w, mut t, pid)?
+                defer decref(w, mut t, s)
+                pk_push_u8(mut out, 'P')
+                pk_push_str(mut out, "${str_text(w, s.bits)}\n")
+            }
+            return
+        }
+        decref(w, mut t, pid)
+    }
+
+    // Check memo
+    let hit = pk_memo_get(w, mut t, pk, obj)?
+    if hit >= 0 {
+        pk_emit_get(mut out, proto, hit)
+        return
+    }
+
+    let tp = type_of(w, obj)
+
+    // Builtin fast dispatch (exact types)
+    if obj.bits == NONE.bits {
+        pk_push_u8(mut out, 'N')
+        return
+    }
+    if obj.bits == TRUE.bits {
+        if proto >= 2 { pk_push_u8(mut out, 0x88) }
+        else { pk_push_str(mut out, "I01\n") }
+        return
+    }
+    if obj.bits == FALSE.bits {
+        if proto >= 2 { pk_push_u8(mut out, 0x89) }
+        else { pk_push_str(mut out, "I00\n") }
+        return
+    }
+    if tp == T_INT {
+        pk_save_int(w, mut t, proto, mut out, obj)?
+        return
+    }
+    if tp == T_FLOAT {
+        pk_save_float(w, mut t, proto, mut out, obj)?
+        return
+    }
+    if tp == T_BYTES {
+        pk_save_bytes(w, mut t, pk, mut out, obj)?
+        return
+    }
+    if tp == T_BYTEARRAY {
+        pk_save_bytearray(w, mut t, pk, mut out, obj, depth)?
+        return
+    }
+    if tp == T_STR {
+        pk_save_str(w, mut t, pk, mut out, obj)?
+        return
+    }
+    if tp == T_TUPLE {
+        pk_save_tuple(w, mut t, pk, mut out, obj, depth)?
+        return
+    }
+    if tp == T_LIST {
+        pk_save_list(w, mut t, pk, mut out, obj, depth)?
+        return
+    }
+    if tp == T_DICT {
+        pk_save_dict(w, mut t, pk, mut out, obj, depth)?
+        return
+    }
+    if tp == T_SET {
+        pk_save_set(w, mut t, pk, mut out, obj, false, depth)?
+        return
+    }
+    if tp == T_FROZENSET {
+        pk_save_set(w, mut t, pk, mut out, obj, true, depth)?
+        return
+    }
+    if tp == T_PICKLE_BUFFER {
+        pk_save_picklebuffer(w, mut t, pk, mut out, obj)?
+        return
+    }
+    if tp == T_FUNCTION || tp == T_BUILTIN || tp == T_TYPE
+        || is_type(w, obj) {
+        // Check custom dispatch_table before save_global for types
+        let disp = ldv(w, pk + PK_DISPATCH)
+        if disp.bits != 0 {
+            let rf = try { obj_getitem(w, mut t, disp, ptr(tp))? } catch {
+                PyErr { .. } => { err_clear(w, mut t); NULL }
+            }
+            if rf.bits != 0 {
+                defer decref(w, mut t, rf)
+                let rv = call1(w, mut t, rf, obj)?
+                defer decref(w, mut t, rv)
+                pk_save_reduce(w, mut t, pk, mut out, obj, rv, depth)?
+                return
+            }
+        }
+        pk_save_global(w, mut t, pk, mut out, obj)?
+        return
+    }
+
+    // Check Pickler.dispatch_table
+    let disp = ldv(w, pk + PK_DISPATCH)
+    if disp.bits != 0 {
+        let rf = try { obj_getitem(w, mut t, disp, ptr(tp))? } catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        if rf.bits != 0 {
+            defer decref(w, mut t, rf)
+            let rv = call1(w, mut t, rf, obj)?
+            defer decref(w, mut t, rv)
+            pk_save_reduce(w, mut t, pk, mut out, obj, rv, depth)?
+            return
+        }
+    }
+
+    // Check copyreg.dispatch_table
+    let cr_mod = try { import_module(w, mut t, "copyreg")? } catch {
+        PyErr { .. } => { err_clear(w, mut t); NULL }
+    }
+    if cr_mod.bits != 0 {
+        defer decref(w, mut t, cr_mod)
+        let dt_k = str_new(w, mut t, "dispatch_table")
+        defer decref(w, mut t, dt_k)
+        let cr_dt = try { obj_getattr(w, mut t, cr_mod, dt_k)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        if cr_dt.bits != 0 {
+            defer decref(w, mut t, cr_dt)
+            let rf = dict_get(w, mut t, cr_dt.bits, ptr(tp))?
+            if rf.bits != 0 {
+                defer decref(w, mut t, rf)
+                let rv = call1(w, mut t, rf, obj)?
+                defer decref(w, mut t, rv)
+                pk_save_reduce(w, mut t, pk, mut out, obj, rv, depth)?
+                return
+            }
+        }
+    }
+
+    // Fallback to __reduce_ex__(proto) or __reduce__()
+    let pv = imm(proto)
+    let rv = call_method1(w, mut t, obj, SD_REDUCE_EX, pv)?
+    defer decref(w, mut t, rv)
+    pk_save_reduce(w, mut t, pk, mut out, obj, rv, depth)?
+}
+
+fn pk_dump_impl(w: World, mut t: Thread, pk: u64, obj: Val, mut out: PkOut)
+    needs { Sys } fails { PyErr } {
+    let proto = ld(w, pk + PK_PROTO).to_i64()
+    if proto >= 2 {
+        out.buf.push(0x80) // PROTO
+        out.buf.push(proto.to_u8())
+    }
+    pk_save(w, mut t, pk, mut out, obj, 0)?
+    pk_push_u8(mut out, '.') // STOP
+    pk_flush_to_file(w, mut t, mut out)?
+}
+
+// @meth1 T_PICKLER.dump
+pub fn pk_dump_m(w: World, mut t: Thread, slf: Val, obj: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if ld(w, slf.bits + PK_INITED) == 0 {
+        fail pk_err(w, mut t,
+            "Pickler.__init__() was not called by ${tname(w, slf)}.__init__()")
+    }
+    let out = pk_out_new(ldv(w, slf.bits + PK_WRITE),
+        ld(w, slf.bits + PK_PROTO).to_i64())
+    pk_dump_impl(w, mut t, slf.bits, obj, mut out)?
+    NONE
+}
+
+// ---- Module-level dump & dumps -----------------------------------------
+
+// @func _pickle.dump
+pub fn pickle_dump_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n > 3 {
+        fail type_error(w, mut t,
+            "dump() takes at most 3 positional arguments (${args.n} given)")
+    }
+    let obj = if args.n >= 1 { arg(w, args, 0) } else { NULL }
+    let file_v = if args.n >= 2 { arg(w, args, 1) } else { NULL }
+    let proto_v = if args.n >= 3 { arg(w, args, 2) } else { NULL }
+    let fix_v = NULL
+    let bufcb_v = NULL
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        if ks == "obj" {
+            if args.n >= 1 {
+                fail type_error(w, mut t,
+                    "argument for dump() given by name ('obj') and position (1)")
+            }
+            obj = kv
+        } else if ks == "file" {
+            if args.n >= 2 {
+                fail type_error(w, mut t,
+                    "argument for dump() given by name ('file') and position (2)")
+            }
+            file_v = kv
+        } else if ks == "protocol" {
+            if args.n >= 3 {
+                fail type_error(w, mut t,
+                    "argument for dump() given by name ('protocol') and position (3)")
+            }
+            proto_v = kv
+        } else if ks == "fix_imports" { fix_v = kv }
+        else if ks == "buffer_callback" { bufcb_v = kv }
+        else {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for dump()")
+        }
+    }
+    if obj.bits == 0 {
+        fail type_error(w, mut t,
+            "dump() missing required argument 'obj' (pos 1)")
+    }
+    if file_v.bits == 0 {
+        fail type_error(w, mut t,
+            "dump() missing required argument 'file' (pos 2)")
+    }
+    let write_fn = try { getattr_id(w, mut t, file_v, S_WRITE)? } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            fail type_error(w, mut t, "file must have a 'write' attribute")
+        }
+    }
+    errdefer decref(w, mut t, write_fn)
+    let proto = pk_parse_proto(w, mut t, proto_v)?
+    let fix = if fix_v.bits == 0 { true } else { obj_truth(w, mut t, fix_v)? }
+    if bufcb_v.bits != 0 && bufcb_v.bits != NONE.bits {
+        if proto < 5 { fail value_error(w, mut t, "buffer_callback needs protocol >= 5") }
+        if !is_callable(w, bufcb_v) {
+            fail type_error(w, mut t, "buffer_callback must be callable or None")
+        }
+    }
+    let a = type_alloc(w, mut t, T_PICKLER, 0)
+    stv(w, a + PK_WRITE, write_fn)
+    st(w, a + PK_PROTO, proto.to_u64())
+    st(w, a + PK_BIN, if proto >= 1 { 1 } else { 0 })
+    st(w, a + PK_FAST, 0)
+    st(w, a + PK_FIX_IMPORTS, if fix && proto < 3 { 1 } else { 0 })
+    stv(w, a + PK_MEMO, dict_new(w, mut t))
+    stv(w, a + PK_DISPATCH, NULL)
+    stv(w, a + PK_PERSISTENT_ID, NULL)
+    stv(w, a + PK_BUF_CB,
+        if bufcb_v.bits != 0 && bufcb_v.bits != NONE.bits {
+            newref(w, t, bufcb_v)
+        } else { NULL })
+    st(w, a + PK_INITED, 1)
+    gc_track(w, a)
+    defer decref(w, mut t, ptr(a))
+    let out = pk_out_new(write_fn, proto)
+    pk_dump_impl(w, mut t, a, obj, mut out)?
+    NONE
+}
+
+// @func _pickle.dumps
+pub fn pickle_dumps_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n > 2 {
+        fail type_error(w, mut t,
+            "dumps() takes at most 2 positional arguments (${args.n} given)")
+    }
+    let obj = if args.n >= 1 { arg(w, args, 0) } else { NULL }
+    let proto_v = if args.n >= 2 { arg(w, args, 1) } else { NULL }
+    let fix_v = NULL
+    let bufcb_v = NULL
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        let kv = ldv(w, args.base + args.n + j)
+        let ks = str_text(w, kn.bits)
+        if ks == "obj" {
+            if args.n >= 1 {
+                fail type_error(w, mut t,
+                    "argument for dumps() given by name ('obj') and position (1)")
+            }
+            obj = kv
+        } else if ks == "protocol" {
+            if args.n >= 2 {
+                fail type_error(w, mut t,
+                    "argument for dumps() given by name ('protocol') and position (2)")
+            }
+            proto_v = kv
+        } else if ks == "fix_imports" { fix_v = kv }
+        else if ks == "buffer_callback" { bufcb_v = kv }
+        else {
+            fail type_error(w, mut t,
+                "'$ks' is an invalid keyword argument for dumps()")
+        }
+    }
+    if obj.bits == 0 {
+        fail type_error(w, mut t,
+            "dumps() missing required argument 'obj' (pos 1)")
+    }
+    let proto = pk_parse_proto(w, mut t, proto_v)?
+    let fix = if fix_v.bits == 0 { true } else { obj_truth(w, mut t, fix_v)? }
+    if bufcb_v.bits != 0 && bufcb_v.bits != NONE.bits {
+        if proto < 5 { fail value_error(w, mut t, "buffer_callback needs protocol >= 5") }
+        if !is_callable(w, bufcb_v) {
+            fail type_error(w, mut t, "buffer_callback must be callable or None")
+        }
+    }
+    let a = type_alloc(w, mut t, T_PICKLER, 0)
+    stv(w, a + PK_WRITE, NULL)
+    st(w, a + PK_PROTO, proto.to_u64())
+    st(w, a + PK_BIN, if proto >= 1 { 1 } else { 0 })
+    st(w, a + PK_FAST, 0)
+    st(w, a + PK_FIX_IMPORTS, if fix && proto < 3 { 1 } else { 0 })
+    stv(w, a + PK_MEMO, dict_new(w, mut t))
+    stv(w, a + PK_DISPATCH, NULL)
+    stv(w, a + PK_PERSISTENT_ID, NULL)
+    stv(w, a + PK_BUF_CB,
+        if bufcb_v.bits != 0 && bufcb_v.bits != NONE.bits {
+            newref(w, t, bufcb_v)
+        } else { NULL })
+    st(w, a + PK_INITED, 1)
+    gc_track(w, a)
+    defer decref(w, mut t, ptr(a))
+    let out = pk_out_new(NULL, proto)
+    pk_dump_impl(w, mut t, a, obj, mut out)?
+    bytes_new(w, mut t, out.buf.view_of())
+}
