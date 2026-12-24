@@ -63,6 +63,9 @@ CLASSES = {
     "clear": ("a: u64", "()", "a", "()", "sys"),
     "traverse": ("a: u64, mut out: Vec<u64>", "()", "a, mut out", "()",
                  "pure"),
+    "getbuffer": ("a: Val, mut buf: PyBuf, flags: u64", "()",
+                  "a, mut buf, flags", "()", "py"),
+    "releasebuffer": ("a: Val, buf: PyBuf", "()", "a, buf", "()", "sys"),
 }
 
 METH_KINDS = {"meth": "MK_VAR", "meth0": "MK_NOARGS", "meth1": "MK_ONE"}
@@ -110,6 +113,8 @@ SLOTS = {
     "sq_contains": ("SQ_CONTAINS", "contains"),
     "sq_inplace_concat": ("SQ_ICONCAT", "binary"),
     "sq_inplace_repeat": ("SQ_IREPEAT", "ssizearg"),
+    "bf_getbuffer": ("BF_GETBUFFER", "getbuffer"),
+    "bf_releasebuffer": ("BF_RELEASEBUFFER", "releasebuffer"),
 }
 for _name, _field in [
         ("add", "ADD"), ("subtract", "SUB"), ("multiply", "MUL"),

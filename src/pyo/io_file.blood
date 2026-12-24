@@ -26,10 +26,15 @@ pub const BIO_BUF: u64 = 3
 pub const BIO_POS: u64 = 4
 pub const BIO_WORDS: u64 = 5
 
+pub const BIOB_IO: u64 = 3
+pub const BIOB_WORDS: u64 = 4
+
 // @setup
 pub fn io_file_setup(w: World) {
     type_spec(w, T_FILE_IO, FIO_WORDS, PRE_GC_DICT, IO_TYPE_FLAGS)
     type_spec(w, T_BYTES_IO, BIO_WORDS, PRE_GC_DICT, IO_TYPE_FLAGS)
+    type_spec(w, T_BYTES_IO_BUFFER, BIOB_WORDS, PRE_GC,
+        TPF_NO_INSTANCES | TPF_DOTTED)
 }
 
 // ---- FileIO helpers ----------------------------------------------------
@@ -681,12 +686,14 @@ pub fn fileio_readinto(w: World, mut t: Thread, slf: Val, b: Val) -> Val
     if (fio_flags(w, a) & FIO_F_READABLE) == 0 {
         fail io_unsupported(w, mut t, "File not open for reading")
     }
-    let (blk, off, blen) = io_writable_buf(w, mut t, b)?
+    let dst = io_writable_buf(w, mut t, b)?
+    defer buffer_release(w, mut t, mut dst)
+    let blen = dst.len
     if blen == 0 { return imm(0) }
     let buf = std.bytes.Bytes.with_capacity(
         if blen < 65536 { blen } else { 65536 })
     let got = fio_read_chunk(w, mut t, a, blen, mut buf)?
-    if got > 0 { bytes_in(w, blk, off, buf.view_of()) }
+    if got > 0 { bytes_in(w, dst.base, dst.off.to_u64(), buf.view_of()) }
     imm(got.to_i64())
 }
 
@@ -831,6 +838,10 @@ fn bio_buf(w: World, mut t: Thread, a: u64) -> u64
 fn bio_write_bytes(w: World, mut t: Thread, a: u64, data: [u8]) -> u64
     needs { Sys } fails { PyErr } {
     let buf = bio_buf(w, mut t, a)?
+    if ld(w, buf + BA_EXPORTS) != 0 {
+        fail raise_msg2(w, mut t, T_BUFFER_ERROR,
+            "Existing exports of data: object ", "cannot be re-sized")
+    }
     let n = data.len()
     if n == 0 { return 0 }
     let pos = ld(w, a + BIO_POS)
@@ -910,6 +921,11 @@ pub fn bytesio_get_closed(w: World, mut t: Thread, slf: Val) -> Val
 // @meth0 T_BYTES_IO.close
 pub fn bytesio_close(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
+    let buf = ld(w, slf.bits + BIO_BUF)
+    if buf != 0 && ld(w, buf + BA_EXPORTS) != 0 {
+        fail raise_msg2(w, mut t, T_BUFFER_ERROR,
+            "Existing exports of data: object ", "cannot be re-sized")
+    }
     clear_slot(w, mut t, slf.bits + BIO_BUF)
     NONE
 }
@@ -954,12 +970,55 @@ pub fn bytesio_getvalue(w: World, mut t: Thread, slf: Val) -> Val
     bytes_new(w, mut t, out.view_of())
 }
 
+// @slot T_BYTES_IO_BUFFER.tp_traverse
+pub fn biob_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let io = ld(w, a + BIOB_IO)
+    if io != 0 { out.push(io) }
+}
+
+// @slot T_BYTES_IO_BUFFER.tp_clear
+pub fn biob_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + BIOB_IO)
+}
+
+// @slot T_BYTES_IO_BUFFER.tp_dealloc
+pub fn biob_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + BIOB_IO)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_BYTES_IO_BUFFER.bf_getbuffer
+pub fn biob_bf_getbuffer(w: World, mut t: Thread, a: Val, mut buf: PyBuf,
+    flags: u64) needs { Sys } fails { PyErr } {
+    let bio = ld(w, a.bits + BIOB_IO)
+    let ba = bio_buf(w, mut t, bio)?
+    let view = bytearray_view(w, ba)
+    bytearray_export(w, ba)
+    errdefer bytearray_release(w, ba)
+    buffer_fill_1d(w, mut t, mut buf, a, view.base, view.off.to_i64(),
+        view.len, 1, NULL, false, flags)?
+}
+
+// @slot T_BYTES_IO_BUFFER.bf_releasebuffer
+pub fn biob_bf_releasebuffer(w: World, mut t: Thread, a: Val, buf: PyBuf)
+    needs { Sys } {
+    let bio = ld(w, a.bits + BIOB_IO)
+    if bio != 0 {
+        let ba = ld(w, bio + BIO_BUF)
+        if ba != 0 { bytearray_release(w, ba) }
+    }
+}
+
 // @meth0 T_BYTES_IO.getbuffer
 pub fn bytesio_getbuffer(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let _ = bio_buf(w, mut t, slf.bits)?
-    fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
-        "memoryview is not implemented")
+    let biob = type_alloc(w, mut t, T_BYTES_IO_BUFFER, 0)
+    st(w, biob + BIOB_IO, newref(w, t, slf).bits)
+    let bval = ptr(biob)
+    defer decref(w, mut t, bval)
+    mv_from_object(w, mut t, bval, PYBUF_FULL_RO, false)?
 }
 
 // @meth T_BYTES_IO.read
@@ -1046,14 +1105,17 @@ pub fn bytesio_readinto(w: World, mut t: Thread, slf: Val, b: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
     let buf = bio_buf(w, mut t, a)?
-    let (blk, off, blen) = io_writable_buf(w, mut t, b)?
+    let dst = io_writable_buf(w, mut t, b)?
+    defer buffer_release(w, mut t, mut dst)
+    let blen = dst.len
     let pos = ld(w, a + BIO_POS)
     let len = bytearray_len(w, buf)
     if pos >= len || blen == 0 { return imm(0) }
     let avail = len - pos
     let take = if blen < avail { blen } else { avail }
     let bv = bytearray_view(w, buf)
-    bytes_data_copy(w, blk, off, bv.base, bv.off + pos, take)
+    bytes_data_copy(w, dst.base, dst.off.to_u64(), bv.base, bv.off + pos,
+        take)
     st(w, a + BIO_POS, pos + take)
     imm(take.to_i64())
 }
