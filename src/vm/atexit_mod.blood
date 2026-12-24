@@ -1,0 +1,166 @@
+/// Native `atexit` module matching CPython 3.12 (`Modules/atexitmodule.c`).
+namespace bpython
+
+fn atexit_ensure_list(w: World, mut t: Thread) -> u64 needs { Sys } {
+    let cur = ld_acq(w, G_ATEXIT_LIST)
+    if cur != 0 { return cur }
+    let fresh = list_new(w, mut t)
+    spin_lock(w, G_ATEXIT_LOCK)
+    let again = ld_acq(w, G_ATEXIT_LIST)
+    if again != 0 {
+        spin_unlock(w, G_ATEXIT_LOCK)
+        decref(w, mut t, fresh)
+        return again
+    }
+    st_rel(w, G_ATEXIT_LIST, fresh.bits)
+    spin_unlock(w, G_ATEXIT_LOCK)
+    fresh.bits
+}
+
+// @func atexit.register
+pub fn atexit_register(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n < 1 {
+        fail type_error(w, mut t,
+            "register() takes at least 1 argument (0 given)")
+    }
+    let func = arg(w, args, 0)
+    if ld(w, type_of(w, func) + TP_CALL) == 0 {
+        fail type_error(w, mut t, "the first argument must be callable")
+    }
+    let pos_n = args.n - 1
+    let pos = tuple_alloc(w, mut t, pos_n)
+    for i in 0..pos_n {
+        tuple_put(w, pos, i, newref(w, t, arg(w, args, i + 1)))
+    }
+    let nkw = args_nkw(w, args)
+    let kw = if nkw == 0 { NULL } else {
+        let d = dict_new(w, mut t)
+        for j in 0..nkw {
+            let k = tuple_get(w, args.kw.bits, j)
+            let v = arg(w, args, args.n + j)
+            dict_set_str(w, mut t, d.bits, k, v)
+        }
+        d
+    }
+    let entry = tuple_alloc(w, mut t, 3)
+    tuple_put(w, entry, 0, newref(w, t, func))
+    tuple_put(w, entry, 1, ptr(pos))
+    tuple_put(w, entry, 2, if kw.bits == 0 { NONE } else { kw })
+    let list = atexit_ensure_list(w, mut t)
+    spin_lock(w, G_ATEXIT_LOCK)
+    list_push(w, mut t, list, ptr(entry))
+    spin_unlock(w, G_ATEXIT_LOCK)
+    newref(w, t, func)
+}
+
+// @func1 atexit.unregister
+pub fn atexit_unregister(w: World, mut t: Thread, slf: Val, func: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let list = ld_acq(w, G_ATEXIT_LIST)
+    if list == 0 { return NONE }
+    let i: u64 = 0
+    loop {
+        spin_lock(w, G_ATEXIT_LOCK)
+        let n = list_len(w, list)
+        if i >= n {
+            spin_unlock(w, G_ATEXIT_LOCK)
+            break
+        }
+        let entry = newref(w, t, list_get(w, list, i))
+        spin_unlock(w, G_ATEXIT_LOCK)
+        let cb = tuple_get(w, entry.bits, 0)
+        let eq = try { obj_eq(w, mut t, cb, func)? } catch {
+            PyErr { .. } => {
+                decref(w, mut t, entry)
+                fail PyErr {}
+            }
+        }
+        decref(w, mut t, entry)
+        if eq {
+            spin_lock(w, G_ATEXIT_LOCK)
+            if i < list_len(w, list) {
+                let _ = try {
+                    list_ass_item(w, mut t, ptr(list), i.to_i64(), NULL)?
+                    true
+                } catch { PyErr { .. } => { err_clear(w, mut t); false } }
+            }
+            spin_unlock(w, G_ATEXIT_LOCK)
+        } else {
+            i += 1
+        }
+    }
+    NONE
+}
+
+// @func0 atexit._clear
+pub fn atexit_clear(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let list = ld_acq(w, G_ATEXIT_LIST)
+    if list == 0 { return NONE }
+    let drained: Vec<Val> = []
+    spin_lock(w, G_ATEXIT_LOCK)
+    let n = list_len(w, list)
+    for i in 0..n { drained.push(newref(w, t, list_get(w, list, i))) }
+    let _ = try { list_clear_method(w, mut t, ptr(list))?; true }
+        catch { PyErr { .. } => { err_clear(w, mut t); false } }
+    spin_unlock(w, G_ATEXIT_LOCK)
+    for i in 0..drained.len() { decref(w, mut t, drained[i]) }
+    NONE
+}
+
+// @func0 atexit._ncallbacks
+pub fn atexit_ncallbacks(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let list = ld_acq(w, G_ATEXIT_LIST)
+    if list == 0 { return imm(0) }
+    spin_lock(w, G_ATEXIT_LOCK)
+    let n = list_len(w, list)
+    spin_unlock(w, G_ATEXIT_LOCK)
+    imm(n.to_i64())
+}
+
+/// Runs registered atexit callbacks in LIFO order, printing any uncaught
+/// exceptions via `sys.unraisablehook` / `print_exception`.
+pub fn atexit_run_all(w: World, mut t: Thread) needs { Sys } {
+    let list = ld_acq(w, G_ATEXIT_LIST)
+    if list == 0 { return }
+    loop {
+        spin_lock(w, G_ATEXIT_LOCK)
+        let n = list_len(w, list)
+        if n == 0 {
+            spin_unlock(w, G_ATEXIT_LOCK)
+            break
+        }
+        let entry = newref(w, t, list_get(w, list, n - 1))
+        let _ = try {
+            list_ass_item(w, mut t, ptr(list), (n - 1).to_i64(), NULL)?
+            true
+        } catch { PyErr { .. } => { err_clear(w, mut t); false } }
+        spin_unlock(w, G_ATEXIT_LOCK)
+        let func = tuple_get(w, entry.bits, 0)
+        let pos = tuple_get(w, entry.bits, 1)
+        let kw_v = tuple_get(w, entry.bits, 2)
+        let kw = if kw_v.bits == NONE.bits { NULL } else { kw_v }
+        let r = try { call_tuple_dict(w, mut t, func, pos, kw)? } catch {
+            PyErr { .. } => {
+                let exc = err_take(mut t)
+                if exc.bits != 0 && !type_is_subtype(w, type_of(w, exc),
+                    T_SYSTEM_EXIT) {
+                    print_exception(w, mut t, exc)
+                }
+                decref(w, mut t, exc)
+                NULL
+            }
+        }
+        decref(w, mut t, r)
+        decref(w, mut t, entry)
+    }
+}
+
+// @func0 atexit._run_exitfuncs
+pub fn atexit_run_exitfuncs(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    atexit_run_all(w, mut t)
+    NONE
+}
