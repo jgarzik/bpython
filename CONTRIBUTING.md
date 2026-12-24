@@ -144,6 +144,7 @@ pub fn list_append_m(w: World, mut t: Thread, slf: Val, x: Val) -> Val
 | `@setter T_X.name` | `slf: Val, v: Val)`; `v` is NULL for delete |
 | `@slot T_X.slot` | the slot's class, listed in `tools/gen.py` |
 | `@native CLASS` | a native that generated code does not install |
+| `@modinit mod` | `d: u64)`, may fail; adds constants and types to the dict of native module `mod` |
 
 Add `class` or `static` after a `@meth` name for a classmethod or a
 staticmethod. Several annotations may share one function.
