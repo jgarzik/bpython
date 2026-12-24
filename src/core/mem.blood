@@ -1,0 +1,168 @@
+/// Word memory: the one heap every thread shares.
+///
+/// Every Python-visible object lives in `World.mem`, a fixed array of atomic
+/// 64-bit words addressed by index. Safe Blood has no raw pointers, and a
+/// free-threaded runtime needs storage that several threads may read and
+/// write while holding only a shared borrow; an atomic word array is that
+/// storage. A relaxed load or store compiles to a plain move.
+namespace bpython
+
+pub struct World {
+    pub mem: Vec<std.sync.Atomic<u64>>
+}
+
+/// The services a runtime function may reach. Every member is shareable, so
+/// a function that needs `Sys` can run on any interpreter thread.
+pub bundle Sys = {
+    std.sys.SystemFs,
+    std.sys.SystemStdio,
+    std.sys.Clock.Live,
+    std.sys.SystemProcess,
+    std.sys.Random.Live,
+}
+
+/// The failure every runtime function raises. The exception object itself
+/// is in `Thread.exc`; this marker only unwinds the native stack.
+@derive(Copy)
+pub struct PyErr {}
+
+@inline(always)
+pub fn ld(w: World, at: u64) -> u64 {
+    let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+    m[at].load(.Relaxed)
+}
+
+@inline(always)
+pub fn st(w: World, at: u64, x: u64) {
+    let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+    m[at].store(x, .Relaxed)
+}
+
+@inline(always)
+pub fn ldv(w: World, at: u64) -> Val { Val { bits: ld(w, at) } }
+
+@inline(always)
+pub fn stv(w: World, at: u64, v: Val) { st(w, at, v.bits) }
+
+@inline(always)
+pub fn ldi(w: World, at: u64) -> i64 { ld(w, at).to_i64() }
+
+@inline(always)
+pub fn sti(w: World, at: u64, x: i64) { st(w, at, x.to_u64()) }
+
+/// Atomic add, for words that several threads update.
+@inline(always)
+pub fn mem_add(w: World, at: u64, x: u64) -> u64 {
+    let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+    m[at].fetch_add(x, .AcqRel)
+}
+
+@inline(always)
+pub fn mem_cas(w: World, at: u64, old: u64, new: u64) -> bool {
+    let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+    let (_, ok) = m[at].compare_exchange(old, new, .AcqRel, .Acquire)
+    ok
+}
+
+// Bytes pack eight to a word, least significant first, so a byte offset
+// splits into a word index and a shift on any host.
+
+@inline(always)
+pub fn ldb(w: World, base: u64, i: u64) -> u8 {
+    (ld(w, base + (i >> 3)) >> ((i & 7) << 3)).to_u8()
+}
+
+@inline(always)
+pub fn stb(w: World, base: u64, i: u64, b: u8) {
+    let at = base + (i >> 3)
+    let sh = (i & 7) << 3
+    let keep = ld(w, at) & ~(0xFF << sh)
+    st(w, at, keep | (b.to_u64() << sh))
+}
+
+@inline(always)
+pub fn ld16(w: World, base: u64, i: u64) -> u32 {
+    (ld(w, base + (i >> 2)) >> ((i & 3) << 4)).to_u32() & 0xFFFF
+}
+
+@inline(always)
+pub fn st16(w: World, base: u64, i: u64, c: u32) {
+    let at = base + (i >> 2)
+    let sh = (i & 3) << 4
+    let keep = ld(w, at) & ~(0xFFFF << sh)
+    st(w, at, keep | ((c.to_u64() & 0xFFFF) << sh))
+}
+
+@inline(always)
+pub fn ld32(w: World, base: u64, i: u64) -> u32 {
+    (ld(w, base + (i >> 1)) >> ((i & 1) << 5)).to_u32()
+}
+
+@inline(always)
+pub fn st32(w: World, base: u64, i: u64, c: u32) {
+    let at = base + (i >> 1)
+    let sh = (i & 1) << 5
+    let keep = ld(w, at) & ~(0xFFFF_FFFF << sh)
+    st(w, at, keep | (c.to_u64() << sh))
+}
+
+@inline(always)
+pub fn words_for_bytes(n: u64) -> u64 { (n + 7) >> 3 }
+
+pub fn mem_copy(w: World, dst: u64, src: u64, n: u64) {
+    for i in 0..n { st(w, dst + i, ld(w, src + i)) }
+}
+
+/// Copies overlapping ranges correctly, as `memmove` does.
+pub fn mem_move(w: World, dst: u64, src: u64, n: u64) {
+    if dst <= src {
+        mem_copy(w, dst, src, n)
+        return
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        st(w, dst + i, ld(w, src + i))
+    }
+}
+
+pub fn mem_fill(w: World, at: u64, n: u64, x: u64) {
+    for i in 0..n { st(w, at + i, x) }
+}
+
+/// Appends `len` bytes starting at byte `off` of the block at `base`.
+pub fn bytes_out(w: World, base: u64, off: u64, len: u64,
+                 mut out: std.bytes.Bytes) {
+    let i = off
+    let end = off + len
+    while i < end && (i & 7) != 0 {
+        out.push_byte(ldb(w, base, i))
+        i += 1
+    }
+    while i + 8 <= end {
+        out.push_u64_le(ld(w, base + (i >> 3)))
+        i += 8
+    }
+    while i < end {
+        out.push_byte(ldb(w, base, i))
+        i += 1
+    }
+}
+
+/// Stores `data` starting at byte `off` of the block at `base`.
+pub fn bytes_in(w: World, base: u64, off: u64, data: [u8]) {
+    let n = data.len()
+    let i: u64 = 0
+    while i < n && ((off + i) & 7) != 0 {
+        stb(w, base, off + i, data[i])
+        i += 1
+    }
+    while i + 8 <= n {
+        st(w, base + ((off + i) >> 3), std.bytes.load_u64_le(data, i))
+        i += 8
+    }
+    while i < n {
+        stb(w, base, off + i, data[i])
+        i += 1
+    }
+}
