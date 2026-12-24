@@ -1,0 +1,919 @@
+/// The `_typing` native module, typing parameter types (`TypeVar`,
+/// `ParamSpec`, `ParamSpecArgs`, `ParamSpecKwargs`, `TypeVarTuple`,
+/// `TypeAliasType`, `Generic`), and PEP 695 `typing_intrinsic`.
+namespace bpython
+
+// ---- layouts ---------------------------------------------------------------
+
+pub const TV_NAME: u64 = 3
+pub const TV_BOUND: u64 = 4
+pub const TV_EVAL_BOUND: u64 = 5
+pub const TV_CONSTRAINTS: u64 = 6
+pub const TV_EVAL_CONSTRAINTS: u64 = 7
+pub const TV_FLAGS: u64 = 8
+pub const TV_WORDS: u64 = 9
+
+const TVF_COVARIANT: u64 = 1
+const TVF_CONTRAVARIANT: u64 = 2
+const TVF_INFER_VARIANCE: u64 = 4
+
+pub const PS_NAME: u64 = 3
+pub const PS_BOUND: u64 = 4
+pub const PS_FLAGS: u64 = 5
+pub const PS_WORDS: u64 = 6
+
+pub const PSA_ORIGIN: u64 = 3
+pub const PSA_WORDS: u64 = 4
+
+pub const TVT_NAME: u64 = 3
+pub const TVT_WORDS: u64 = 4
+
+pub const TA_NAME: u64 = 3
+pub const TA_TYPE_PARAMS: u64 = 4
+pub const TA_COMPUTE_VALUE: u64 = 5
+pub const TA_VALUE: u64 = 6
+pub const TA_MODULE: u64 = 7
+pub const TA_WORDS: u64 = 8
+
+// @setup
+pub fn typing_mod_setup(w: World) {
+    type_spec(w, T_TYPEVAR, TV_WORDS, PRE_GC_DICT,
+        TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_PARAMSPEC, PS_WORDS, PRE_GC_DICT,
+        TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_PARAMSPEC_ARGS, PSA_WORDS, PRE_GC,
+        TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_PARAMSPEC_KWARGS, PSA_WORDS, PRE_GC,
+        TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_TYPEVARTUPLE, TVT_WORDS, PRE_GC_DICT,
+        TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_TYPEALIASTYPE, TA_WORDS, PRE_GC, TPF_DOTTED)
+    type_spec(w, T_GENERIC, OB_HEAD, PRE_PLAIN, TPF_BASETYPE | TPF_DOTTED)
+    // Generic is mutable and has no instance layout of its own, so classes
+    // may combine Generic with built-in solid bases like list or dict.
+    st(w, T_GENERIC + TP_FLAGS,
+        ld(w, T_GENERIC + TP_FLAGS) & ~(TPF_SOLID | TPF_IMMUTABLE))
+}
+
+// ---- shared helpers --------------------------------------------------------
+
+fn call_typing_func(w: World, mut t: Thread, name: str, vals: [Val]) -> Val
+    needs { Sys } fails { PyErr } {
+    let typing = import_module(w, mut t, "typing")?
+    defer decref(w, mut t, typing)
+    let attr = str_new(w, mut t, name)
+    defer decref(w, mut t, attr)
+    let func = obj_getattr(w, mut t, typing, attr)?
+    defer decref(w, mut t, func)
+    let n = vals.len()
+    let base = args_push(w, mut t, n)?
+    defer args_pop(mut t, base)
+    for i in 0..n { stv(w, base + i, vals[i]) }
+    obj_call(w, mut t, func, Args { base, n, kw: NULL })?
+}
+
+fn call_typing_cls_args(w: World, mut t: Thread, name: str, cls: Val,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    let typing = import_module(w, mut t, "typing")?
+    defer decref(w, mut t, typing)
+    let attr = str_new(w, mut t, name)
+    defer decref(w, mut t, attr)
+    let func = obj_getattr(w, mut t, typing, attr)?
+    defer decref(w, mut t, func)
+    call_prepend(w, mut t, func, cls, args)?
+}
+
+fn typing_type_check(w: World, mut t: Thread, a: Val, msg: str) -> Val
+    needs { Sys } fails { PyErr } {
+    if a.bits == NONE.bits { return ptr(T_NONE) }
+    let m = str_new(w, mut t, msg)
+    defer decref(w, mut t, m)
+    call_typing_func(w, mut t, "_type_check", [a, m])?
+}
+
+/// The calling function's `__module__`, or None.
+fn typing_caller(w: World, mut t: Thread) -> Val needs { Sys } {
+    if t.frame == 0 { return NONE }
+    let f = ld(w, t.frame + F_FUNC)
+    if f == 0 || !is_exact(w, ptr(f), T_FUNCTION) { return NONE }
+    let m = ldv(w, f + FN_MODULE)
+    if m.bits == 0 { NONE } else { newref(w, t, m) }
+}
+
+fn typing_set_module(w: World, mut t: Thread, obj: Val, module: Val)
+    needs { Sys } fails { PyErr } {
+    if module.bits != 0 { setattr_id(w, mut t, obj, SD_MODULE, module)? }
+}
+
+fn typing_variance_flags(w: World, mut t: Thread, cov: bool, contra: bool,
+    infer: bool) -> u64 needs { Sys } fails { PyErr } {
+    if cov && contra {
+        fail value_error(w, mut t, "Bivariant types are not supported.")
+    }
+    if infer && (cov || contra) {
+        fail value_error(w, mut t,
+            "Variance cannot be specified with infer_variance.")
+    }
+    let flags: u64 = 0
+    if cov { flags |= TVF_COVARIANT }
+    if contra { flags |= TVF_CONTRAVARIANT }
+    if infer { flags |= TVF_INFER_VARIANCE }
+    flags
+}
+
+fn typing_repr_variance(w: World, mut t: Thread, name: Val, flags: u64)
+    -> Val needs { Sys } {
+    if (flags & TVF_INFER_VARIANCE) != 0 { return newref(w, t, name) }
+    let prefix: u32 = if (flags & TVF_COVARIANT) != 0 { '+' }
+        else if (flags & TVF_CONTRAVARIANT) != 0 { '-' } else { '~' }
+    let out: Vec<u32> = [prefix]
+    str_chars(w, name.bits, mut out)
+    str_from_chars(w, mut t, out)
+}
+
+fn typing_tvt_unpack(w: World, mut t: Thread, tvt: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let typing = import_module(w, mut t, "typing")?
+    defer decref(w, mut t, typing)
+    let attr = str_new(w, mut t, "Unpack")
+    defer decref(w, mut t, attr)
+    let unpack = obj_getattr(w, mut t, typing, attr)?
+    defer decref(w, mut t, unpack)
+    obj_getitem(w, mut t, unpack, tvt)?
+}
+
+fn typing_unpack_tvts(w: World, mut t: Thread, params: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let n = tuple_len(w, params.bits)
+    let has_tvt = false
+    for i in 0..n {
+        if is_exact(w, tuple_get(w, params.bits, i), T_TYPEVARTUPLE) {
+            has_tvt = true
+            break
+        }
+    }
+    if !has_tvt { return newref(w, t, params) }
+    let out = list_new(w, mut t)
+    defer decref(w, mut t, out)
+    for i in 0..n {
+        let p = tuple_get(w, params.bits, i)
+        if is_exact(w, p, T_TYPEVARTUPLE) {
+            let u = typing_tvt_unpack(w, mut t, p)?
+            list_append(w, mut t, out.bits, u)
+            decref(w, mut t, u)
+        } else {
+            list_append(w, mut t, out.bits, p)
+        }
+    }
+    list_to_tuple(w, mut t, out.bits)
+}
+
+// @slot T_TYPEVAR.nb_or
+// @slot T_PARAMSPEC.nb_or
+pub fn typing_make_union(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    call_typing_func(w, mut t, "_make_union", [a, b])?
+}
+
+// ---- TypeVar ---------------------------------------------------------------
+
+fn typevar_alloc(w: World, mut t: Thread, name: Val, bound: Val,
+    eval_bound: Val, constraints: Val, eval_constraints: Val, flags: u64,
+    module: Val) -> Val needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, T_TYPEVAR, 0)
+    stv(w, a + TV_NAME, newref(w, t, name))
+    stv(w, a + TV_BOUND, newref(w, t, bound))
+    stv(w, a + TV_EVAL_BOUND, newref(w, t, eval_bound))
+    stv(w, a + TV_CONSTRAINTS, newref(w, t, constraints))
+    stv(w, a + TV_EVAL_CONSTRAINTS, newref(w, t, eval_constraints))
+    st(w, a + TV_FLAGS, flags)
+    let tv = ptr(a)
+    errdefer decref(w, mut t, tv)
+    typing_set_module(w, mut t, tv, module)?
+    tv
+}
+
+// @slot T_TYPEVAR.tp_dealloc
+pub fn typevar_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    typevar_clear(w, mut t, a)
+    clear_slot(w, mut t, a + TV_NAME)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_TYPEVAR.tp_traverse
+pub fn typevar_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + TV_BOUND))
+    out.push(ld(w, a + TV_EVAL_BOUND))
+    out.push(ld(w, a + TV_CONSTRAINTS))
+    out.push(ld(w, a + TV_EVAL_CONSTRAINTS))
+    out.push(ld(w, a - PRE_DICT))
+}
+
+// @slot T_TYPEVAR.tp_clear
+pub fn typevar_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + TV_BOUND)
+    clear_slot(w, mut t, a + TV_EVAL_BOUND)
+    clear_slot(w, mut t, a + TV_CONSTRAINTS)
+    clear_slot(w, mut t, a + TV_EVAL_CONSTRAINTS)
+    clear_slot(w, mut t, a - PRE_DICT)
+}
+
+// @slot T_TYPEVAR.tp_repr
+pub fn typevar_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    typing_repr_variance(w, mut t, ldv(w, slf.bits + TV_NAME),
+        ld(w, slf.bits + TV_FLAGS))
+}
+
+fn typevar_parse_kw(w: World, mut t: Thread, args: Args)
+    -> (Val, Val, Val, Val, Val) needs { Sys } fails { PyErr } {
+    let name = if args.n >= 1 { arg(w, args, 0) } else { NULL }
+    let bound = NONE
+    let cov = NULL
+    let contra = NULL
+    let infer = NULL
+    for j in 0..args_nkw(w, args) {
+        let k = tuple_get(w, args.kw.bits, j)
+        let v = ldv(w, args.base + args.n + j)
+        if str_is(w, k.bits, "name") {
+            if name.bits != 0 {
+                fail type_error2(w, mut t,
+                    "argument for typevar() given by name ('name') ",
+                    "and position (1)")
+            }
+            name = v
+        } else if str_is(w, k.bits, "bound") {
+            bound = v
+        } else if str_is(w, k.bits, "covariant") {
+            cov = v
+        } else if str_is(w, k.bits, "contravariant") {
+            contra = v
+        } else if str_is(w, k.bits, "infer_variance") {
+            infer = v
+        } else {
+            fail type_error2(w, mut t, "'${str_text(w, k.bits)}' is an ",
+                "invalid keyword argument for typevar()")
+        }
+    }
+    if name.bits == 0 {
+        fail type_error(w, mut t,
+            "typevar() missing required argument 'name' (pos 1)")
+    }
+    (name, bound, cov, contra, infer)
+}
+
+// @slot T_TYPEVAR.tp_new
+pub fn typevar_tp_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (name, raw_bound, cov_v, contra_v, infer_v) =
+        typevar_parse_kw(w, mut t, args)?
+    if !has_flag(w, name, TPF_STR) {
+        fail bad_arg(w, mut t, "typevar", "argument 'name'", "str", name)
+    }
+    let cov = if cov_v.bits != 0 { obj_truth(w, mut t, cov_v)? } else { false }
+    let contra = if contra_v.bits != 0 { obj_truth(w, mut t, contra_v)? }
+        else { false }
+    let infer = if infer_v.bits != 0 { obj_truth(w, mut t, infer_v)? }
+        else { false }
+    let flags = typing_variance_flags(w, mut t, cov, contra, infer)?
+    let bound = if raw_bound.bits == NONE.bits { NULL } else {
+        typing_type_check(w, mut t, raw_bound, "Bound must be a type.")?
+    }
+    defer decref(w, mut t, bound)
+    let ncon = if args.n > 1 { args.n - 1 } else { 0 }
+    if ncon == 1 {
+        fail type_error(w, mut t, "A single constraint is not allowed")
+    }
+    if ncon > 1 && bound.bits != 0 {
+        fail type_error(w, mut t,
+            "Constraints cannot be combined with bound=...")
+    }
+    let cons = if ncon > 1 {
+        tuple_from_words(w, mut t, args.base + 1, ncon)
+    } else {
+        NULL
+    }
+    defer decref(w, mut t, cons)
+    let modu = typing_caller(w, mut t)
+    defer decref(w, mut t, modu)
+    typevar_alloc(w, mut t, name, bound, NULL, cons, NULL, flags, modu)?
+}
+
+// @getter T_TYPEVAR.__name__
+pub fn typevar_get_name(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + TV_NAME))
+}
+
+// @getter T_TYPEVAR.__covariant__
+pub fn typevar_get_covariant(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val((ld(w, slf.bits + TV_FLAGS) & TVF_COVARIANT) != 0)
+}
+
+// @getter T_TYPEVAR.__contravariant__
+pub fn typevar_get_contravariant(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val((ld(w, slf.bits + TV_FLAGS) & TVF_CONTRAVARIANT) != 0)
+}
+
+// @getter T_TYPEVAR.__infer_variance__
+pub fn typevar_get_infer_variance(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val((ld(w, slf.bits + TV_FLAGS) & TVF_INFER_VARIANCE) != 0)
+}
+
+// @getter T_TYPEVAR.__bound__
+pub fn typevar_get_bound(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let b = ldv(w, slf.bits + TV_BOUND)
+    if b.bits != 0 { return newref(w, t, b) }
+    let eval_fn = ldv(w, slf.bits + TV_EVAL_BOUND)
+    if eval_fn.bits == 0 { return NONE }
+    let res = call0(w, mut t, eval_fn)?
+    set_slot(w, mut t, slf.bits + TV_BOUND, newref(w, t, res))
+    res
+}
+
+// @getter T_TYPEVAR.__constraints__
+pub fn typevar_get_constraints(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let c = ldv(w, slf.bits + TV_CONSTRAINTS)
+    if c.bits != 0 { return newref(w, t, c) }
+    let eval_fn = ldv(w, slf.bits + TV_EVAL_CONSTRAINTS)
+    if eval_fn.bits == 0 { return tuple_empty(w) }
+    let res = call0(w, mut t, eval_fn)?
+    set_slot(w, mut t, slf.bits + TV_CONSTRAINTS, newref(w, t, res))
+    res
+}
+
+// @meth T_TYPEVAR.__typing_subst__
+pub fn typevar_typing_subst(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_ARG]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "__typing_subst__", names, 0, 1, 1, mut out)?
+    call_typing_func(w, mut t, "_typevar_subst", [slf, out[0]])?
+}
+
+// @meth0 T_TYPEVAR.__reduce__
+pub fn typevar_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + TV_NAME))
+}
+
+// @meth1 T_TYPEVAR.__mro_entries__
+pub fn typevar_mro_entries(w: World, mut t: Thread, slf: Val, bases: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    fail type_error(w, mut t, "Cannot subclass an instance of TypeVar")
+}
+
+// ---- ParamSpecArgs & ParamSpecKwargs ---------------------------------------
+
+fn paramspecattr_alloc(w: World, mut t: Thread, tp: u64, origin: Val) -> Val
+    needs { Sys } {
+    let a = type_alloc(w, mut t, tp, 0)
+    stv(w, a + PSA_ORIGIN, newref(w, t, origin))
+    ptr(a)
+}
+
+// @slot T_PARAMSPEC_ARGS.tp_dealloc
+// @slot T_PARAMSPEC_KWARGS.tp_dealloc
+pub fn paramspecattr_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    clear_slot(w, mut t, a + PSA_ORIGIN)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_PARAMSPEC_ARGS.tp_traverse
+// @slot T_PARAMSPEC_KWARGS.tp_traverse
+pub fn paramspecattr_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + PSA_ORIGIN))
+}
+
+// @slot T_PARAMSPEC_ARGS.tp_clear
+// @slot T_PARAMSPEC_KWARGS.tp_clear
+pub fn paramspecattr_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + PSA_ORIGIN)
+}
+
+// @slot T_PARAMSPEC_ARGS.tp_richcompare
+// @slot T_PARAMSPEC_KWARGS.tp_richcompare
+pub fn paramspecattr_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64)
+    -> Val needs { Sys } fails { PyErr } {
+    if type_of(w, a) != type_of(w, b) || (op != CMP_EQ && op != CMP_NE) {
+        return NOTIMPL
+    }
+    obj_richcmp(w, mut t, ldv(w, a.bits + PSA_ORIGIN),
+        ldv(w, b.bits + PSA_ORIGIN), op)?
+}
+
+// @getter T_PARAMSPEC_ARGS.__origin__
+// @getter T_PARAMSPEC_KWARGS.__origin__
+pub fn paramspecattr_get_origin(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + PSA_ORIGIN))
+}
+
+fn paramspecattr_repr(w: World, mut t: Thread, slf: Val, suffix: str) -> Val
+    needs { Sys } fails { PyErr } {
+    let origin = ldv(w, slf.bits + PSA_ORIGIN)
+    let out: Vec<u32> = []
+    if is_exact(w, origin, T_PARAMSPEC) {
+        str_chars(w, ld(w, origin.bits + PS_NAME), mut out)
+    } else {
+        seq_push_repr(w, mut t, origin, mut out)?
+    }
+    seq_push_text(mut out, suffix)
+    str_from_chars(w, mut t, out)
+}
+
+// @slot T_PARAMSPEC_ARGS.tp_repr
+pub fn paramspecargs_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    paramspecattr_repr(w, mut t, slf, ".args")?
+}
+
+// @slot T_PARAMSPEC_KWARGS.tp_repr
+pub fn paramspeckwargs_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    paramspecattr_repr(w, mut t, slf, ".kwargs")?
+}
+
+// @slot T_PARAMSPEC_ARGS.tp_new
+pub fn paramspecargs_tp_new(w: World, mut t: Thread, tp: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_ORIGIN]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "paramspecargs", names, 0, 1, 1, mut out)?
+    paramspecattr_alloc(w, mut t, tp.bits, out[0])
+}
+
+// @slot T_PARAMSPEC_KWARGS.tp_new
+pub fn paramspeckwargs_tp_new(w: World, mut t: Thread, tp: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_ORIGIN]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "paramspeckwargs", names, 0, 1, 1, mut out)?
+    paramspecattr_alloc(w, mut t, tp.bits, out[0])
+}
+
+// @meth1 T_PARAMSPEC_ARGS.__mro_entries__
+pub fn paramspecargs_mro_entries(w: World, mut t: Thread, slf: Val,
+    bases: Val) -> Val needs { Sys } fails { PyErr } {
+    fail type_error(w, mut t, "Cannot subclass an instance of ParamSpecArgs")
+}
+
+// @meth1 T_PARAMSPEC_KWARGS.__mro_entries__
+pub fn paramspeckwargs_mro_entries(w: World, mut t: Thread, slf: Val,
+    bases: Val) -> Val needs { Sys } fails { PyErr } {
+    fail type_error(w, mut t,
+        "Cannot subclass an instance of ParamSpecKwargs")
+}
+
+// ---- ParamSpec -------------------------------------------------------------
+
+fn paramspec_alloc(w: World, mut t: Thread, name: Val, bound: Val, flags: u64,
+    module: Val) -> Val needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, T_PARAMSPEC, 0)
+    stv(w, a + PS_NAME, newref(w, t, name))
+    stv(w, a + PS_BOUND, newref(w, t, bound))
+    st(w, a + PS_FLAGS, flags)
+    let ps = ptr(a)
+    errdefer decref(w, mut t, ps)
+    typing_set_module(w, mut t, ps, module)?
+    ps
+}
+
+// @slot T_PARAMSPEC.tp_dealloc
+pub fn paramspec_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    paramspec_clear(w, mut t, a)
+    clear_slot(w, mut t, a + PS_NAME)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_PARAMSPEC.tp_traverse
+pub fn paramspec_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + PS_BOUND))
+    out.push(ld(w, a - PRE_DICT))
+}
+
+// @slot T_PARAMSPEC.tp_clear
+pub fn paramspec_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + PS_BOUND)
+    clear_slot(w, mut t, a - PRE_DICT)
+}
+
+// @slot T_PARAMSPEC.tp_repr
+pub fn paramspec_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    typing_repr_variance(w, mut t, ldv(w, slf.bits + PS_NAME),
+        ld(w, slf.bits + PS_FLAGS))
+}
+
+// @slot T_PARAMSPEC.tp_new
+pub fn paramspec_tp_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_NAME, S_BOUND, S_COVARIANT, S_CONTRAVARIANT,
+        S_INFER_VARIANCE]
+    let out: Vec<Val> = [NULL, NULL, NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "paramspec", names, 0, 1, 1, mut out)?
+    if !has_flag(w, out[0], TPF_STR) {
+        fail bad_arg(w, mut t, "paramspec", "argument 'name'", "str", out[0])
+    }
+    let cov = if out[2].bits != 0 { obj_truth(w, mut t, out[2])? }
+        else { false }
+    let contra = if out[3].bits != 0 { obj_truth(w, mut t, out[3])? }
+        else { false }
+    let infer = if out[4].bits != 0 { obj_truth(w, mut t, out[4])? }
+        else { false }
+    let flags = typing_variance_flags(w, mut t, cov, contra, infer)?
+    let raw_bound = if out[1].bits == 0 { NONE } else { out[1] }
+    let bound = typing_type_check(w, mut t, raw_bound,
+        "Bound must be a type.")?
+    defer decref(w, mut t, bound)
+    let modu = typing_caller(w, mut t)
+    defer decref(w, mut t, modu)
+    paramspec_alloc(w, mut t, out[0], bound, flags, modu)?
+}
+
+// @getter T_PARAMSPEC.__name__
+pub fn paramspec_get_name(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + PS_NAME))
+}
+
+// @getter T_PARAMSPEC.__bound__
+pub fn paramspec_get_bound(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let b = ldv(w, slf.bits + PS_BOUND)
+    if b.bits == 0 { NONE } else { newref(w, t, b) }
+}
+
+// @getter T_PARAMSPEC.__covariant__
+pub fn paramspec_get_covariant(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val((ld(w, slf.bits + PS_FLAGS) & TVF_COVARIANT) != 0)
+}
+
+// @getter T_PARAMSPEC.__contravariant__
+pub fn paramspec_get_contravariant(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val((ld(w, slf.bits + PS_FLAGS) & TVF_CONTRAVARIANT) != 0)
+}
+
+// @getter T_PARAMSPEC.__infer_variance__
+pub fn paramspec_get_infer_variance(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val((ld(w, slf.bits + PS_FLAGS) & TVF_INFER_VARIANCE) != 0)
+}
+
+// @getter T_PARAMSPEC.args
+pub fn paramspec_get_args(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    paramspecattr_alloc(w, mut t, T_PARAMSPEC_ARGS, slf)
+}
+
+// @getter T_PARAMSPEC.kwargs
+pub fn paramspec_get_kwargs(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    paramspecattr_alloc(w, mut t, T_PARAMSPEC_KWARGS, slf)
+}
+
+// @meth T_PARAMSPEC.__typing_subst__
+pub fn paramspec_typing_subst(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_ARG]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "__typing_subst__", names, 0, 1, 1, mut out)?
+    call_typing_func(w, mut t, "_paramspec_subst", [slf, out[0]])?
+}
+
+// @meth T_PARAMSPEC.__typing_prepare_subst__
+pub fn paramspec_typing_prepare_subst(w: World, mut t: Thread, slf: Val,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_ALIAS, S_ARGS]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "__typing_prepare_subst__", names, 0, 2, 2,
+        mut out)?
+    call_typing_func(w, mut t, "_paramspec_prepare_subst",
+        [slf, out[0], out[1]])?
+}
+
+// @meth0 T_PARAMSPEC.__reduce__
+pub fn paramspec_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + PS_NAME))
+}
+
+// @meth1 T_PARAMSPEC.__mro_entries__
+pub fn paramspec_mro_entries(w: World, mut t: Thread, slf: Val, bases: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    fail type_error(w, mut t, "Cannot subclass an instance of ParamSpec")
+}
+
+// ---- TypeVarTuple ----------------------------------------------------------
+
+fn typevartuple_alloc(w: World, mut t: Thread, name: Val, module: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, T_TYPEVARTUPLE, 0)
+    stv(w, a + TVT_NAME, newref(w, t, name))
+    let tvt = ptr(a)
+    errdefer decref(w, mut t, tvt)
+    typing_set_module(w, mut t, tvt, module)?
+    tvt
+}
+
+// @slot T_TYPEVARTUPLE.tp_dealloc
+pub fn typevartuple_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    clear_slot(w, mut t, a + TVT_NAME)
+    clear_slot(w, mut t, a - PRE_DICT)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_TYPEVARTUPLE.tp_traverse
+pub fn typevartuple_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a - PRE_DICT))
+}
+
+// @slot T_TYPEVARTUPLE.tp_clear
+pub fn typevartuple_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a - PRE_DICT)
+}
+
+// @slot T_TYPEVARTUPLE.tp_repr
+pub fn typevartuple_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + TVT_NAME))
+}
+
+// @slot T_TYPEVARTUPLE.tp_iter
+pub fn typevartuple_iter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let unpacked = typing_tvt_unpack(w, mut t, slf)?
+    defer decref(w, mut t, unpacked)
+    let tup = tuple1(w, mut t, unpacked)
+    defer decref(w, mut t, tup)
+    obj_iter(w, mut t, tup)?
+}
+
+// @slot T_TYPEVARTUPLE.tp_new
+pub fn typevartuple_tp_new(w: World, mut t: Thread, tp: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_NAME]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "typevartuple", names, 0, 1, 1, mut out)?
+    if !has_flag(w, out[0], TPF_STR) {
+        fail bad_arg(w, mut t, "typevartuple", "argument 'name'", "str",
+            out[0])
+    }
+    let modu = typing_caller(w, mut t)
+    defer decref(w, mut t, modu)
+    typevartuple_alloc(w, mut t, out[0], modu)?
+}
+
+// @getter T_TYPEVARTUPLE.__name__
+pub fn typevartuple_get_name(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + TVT_NAME))
+}
+
+// @meth T_TYPEVARTUPLE.__typing_subst__
+pub fn typevartuple_typing_subst(w: World, mut t: Thread, slf: Val,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_ARG]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "__typing_subst__", names, 0, 1, 1, mut out)?
+    fail type_error(w, mut t,
+        "Substitution of bare TypeVarTuple is not supported")
+}
+
+// @meth T_TYPEVARTUPLE.__typing_prepare_subst__
+pub fn typevartuple_typing_prepare_subst(w: World, mut t: Thread, slf: Val,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_ALIAS, S_ARGS]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "__typing_prepare_subst__", names, 0, 2, 2,
+        mut out)?
+    call_typing_func(w, mut t, "_typevartuple_prepare_subst",
+        [slf, out[0], out[1]])?
+}
+
+// @meth0 T_TYPEVARTUPLE.__reduce__
+pub fn typevartuple_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + TVT_NAME))
+}
+
+// @meth1 T_TYPEVARTUPLE.__mro_entries__
+pub fn typevartuple_mro_entries(w: World, mut t: Thread, slf: Val, bases: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    fail type_error(w, mut t, "Cannot subclass an instance of TypeVarTuple")
+}
+
+// ---- TypeAliasType ---------------------------------------------------------
+
+fn typealias_alloc(w: World, mut t: Thread, name: Val, type_params: Val,
+    compute_value: Val, value: Val, module: Val) -> Val needs { Sys } {
+    let a = type_alloc(w, mut t, T_TYPEALIASTYPE, 0)
+    stv(w, a + TA_NAME, newref(w, t, name))
+    let empty_tp = type_params.bits == 0 || type_params.bits == NONE.bits
+        || (has_flag(w, type_params, TPF_TUPLE)
+            && tuple_len(w, type_params.bits) == 0)
+    if !empty_tp { stv(w, a + TA_TYPE_PARAMS, newref(w, t, type_params)) }
+    stv(w, a + TA_COMPUTE_VALUE, newref(w, t, compute_value))
+    stv(w, a + TA_VALUE, newref(w, t, value))
+    stv(w, a + TA_MODULE, newref(w, t, module))
+    ptr(a)
+}
+
+// @slot T_TYPEALIASTYPE.tp_dealloc
+pub fn typealias_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    typealias_clear(w, mut t, a)
+    clear_slot(w, mut t, a + TA_NAME)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_TYPEALIASTYPE.tp_traverse
+pub fn typealias_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + TA_TYPE_PARAMS))
+    out.push(ld(w, a + TA_COMPUTE_VALUE))
+    out.push(ld(w, a + TA_VALUE))
+    out.push(ld(w, a + TA_MODULE))
+}
+
+// @slot T_TYPEALIASTYPE.tp_clear
+pub fn typealias_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + TA_TYPE_PARAMS)
+    clear_slot(w, mut t, a + TA_COMPUTE_VALUE)
+    clear_slot(w, mut t, a + TA_VALUE)
+    clear_slot(w, mut t, a + TA_MODULE)
+}
+
+// @slot T_TYPEALIASTYPE.tp_repr
+pub fn typealias_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + TA_NAME))
+}
+
+// @slot T_TYPEALIASTYPE.mp_subscript
+pub fn typealias_subscript(w: World, mut t: Thread, slf: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if ld(w, slf.bits + TA_TYPE_PARAMS) == 0 {
+        fail type_error(w, mut t, "Only generic type aliases are subscriptable")
+    }
+    generic_alias_new(w, mut t, slf, key)
+}
+
+// @slot T_TYPEALIASTYPE.tp_new
+pub fn typealias_tp_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_NAME, S_VALUE, S_TYPE_PARAMS]
+    let out: Vec<Val> = [NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "typealias", names, 0, 2, 2, mut out)?
+    if !has_flag(w, out[0], TPF_STR) {
+        fail bad_arg(w, mut t, "typealias", "argument 'name'", "str", out[0])
+    }
+    if out[2].bits != 0 && !has_flag(w, out[2], TPF_TUPLE) {
+        fail type_error(w, mut t, "type_params must be a tuple")
+    }
+    let modu = typing_caller(w, mut t)
+    defer decref(w, mut t, modu)
+    typealias_alloc(w, mut t, out[0], out[2], NULL, out[1], modu)
+}
+
+// @getter T_TYPEALIASTYPE.__name__
+pub fn typealias_get_name(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + TA_NAME))
+}
+
+// @getter T_TYPEALIASTYPE.__type_params__
+pub fn typealias_get_type_params(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tp = ldv(w, slf.bits + TA_TYPE_PARAMS)
+    if tp.bits == 0 { tuple_empty(w) } else { newref(w, t, tp) }
+}
+
+// @getter T_TYPEALIASTYPE.__parameters__
+pub fn typealias_get_parameters(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tp = ldv(w, slf.bits + TA_TYPE_PARAMS)
+    if tp.bits == 0 { return tuple_empty(w) }
+    typing_unpack_tvts(w, mut t, tp)?
+}
+
+// @getter T_TYPEALIASTYPE.__value__
+pub fn typealias_get_value(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let v = ldv(w, slf.bits + TA_VALUE)
+    if v.bits != 0 { return newref(w, t, v) }
+    let cv = ldv(w, slf.bits + TA_COMPUTE_VALUE)
+    if cv.bits == 0 { return NONE }
+    let res = call0(w, mut t, cv)?
+    set_slot(w, mut t, slf.bits + TA_VALUE, newref(w, t, res))
+    res
+}
+
+// @getter T_TYPEALIASTYPE.__module__
+pub fn typealias_get_module(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let m = ldv(w, slf.bits + TA_MODULE)
+    if m.bits != 0 { return newref(w, t, m) }
+    let cv = ldv(w, slf.bits + TA_COMPUTE_VALUE)
+    if cv.bits != 0 && is_exact(w, cv, T_FUNCTION) {
+        let fm = ldv(w, cv.bits + FN_MODULE)
+        if fm.bits != 0 { return newref(w, t, fm) }
+    }
+    NONE
+}
+
+// @meth0 T_TYPEALIASTYPE.__reduce__
+pub fn typealias_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + TA_NAME))
+}
+
+// ---- Generic ---------------------------------------------------------------
+
+// @slot T_GENERIC.tp_new
+pub fn generic_tp_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    object_new(w, mut t, tp, args)?
+}
+
+// @meth T_GENERIC.__class_getitem__ class
+pub fn generic_class_getitem(w: World, mut t: Thread, cls: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    call_typing_cls_args(w, mut t, "_generic_class_getitem", cls, args)?
+}
+
+// @meth T_GENERIC.__init_subclass__ class
+pub fn generic_init_subclass(w: World, mut t: Thread, cls: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    call_typing_cls_args(w, mut t, "_generic_init_subclass", cls, args)?
+}
+
+// ---- PEP 695 intrinsics ----------------------------------------------------
+
+/// Dispatches the typing CALL_INTRINSIC_1 and CALL_INTRINSIC_2 (offset +100)
+/// intrinsics used by PEP 695 type parameter syntax.
+pub fn typing_intrinsic(w: World, mut t: Thread, which: u64, a: Val, b: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    match which {
+        INTRINSIC_TYPEVAR =>
+            typevar_alloc(w, mut t, a, NULL, NULL, NULL, NULL,
+                TVF_INFER_VARIANCE, NULL)?,
+        INTRINSIC_PARAMSPEC =>
+            paramspec_alloc(w, mut t, a, NULL, TVF_INFER_VARIANCE, NULL)?,
+        INTRINSIC_TYPEVARTUPLE =>
+            typevartuple_alloc(w, mut t, a, NULL)?,
+        INTRINSIC_SUBSCRIPT_GENERIC => {
+            let params = typing_unpack_tvts(w, mut t, a)?
+            defer decref(w, mut t, params)
+            call_typing_func(w, mut t, "_GenericAlias",
+                [ptr(T_GENERIC), params])?
+        },
+        INTRINSIC_TYPEALIAS => {
+            let name = tuple_get(w, a.bits, 0)
+            let tp = tuple_get(w, a.bits, 1)
+            let cv = tuple_get(w, a.bits, 2)
+            typealias_alloc(w, mut t, name, tp, cv, NULL, NULL)
+        },
+        102 =>
+            typevar_alloc(w, mut t, a, NULL, b, NULL, NULL,
+                TVF_INFER_VARIANCE, NULL)?,
+        103 =>
+            typevar_alloc(w, mut t, a, NULL, NULL, NULL, b,
+                TVF_INFER_VARIANCE, NULL)?,
+        _ => { fail system_error(w, mut t, "invalid intrinsic function") },
+    }
+}
+
+// ---- _typing module --------------------------------------------------------
+
+// @func1 _typing._idfunc
+pub fn typing_idfunc(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, x)
+}
+
+// @modinit _typing
+pub fn typing_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    dict_put_text(w, mut t, d, "TypeVar", ptr(T_TYPEVAR))
+    dict_put_text(w, mut t, d, "TypeVarTuple", ptr(T_TYPEVARTUPLE))
+    dict_put_text(w, mut t, d, "ParamSpec", ptr(T_PARAMSPEC))
+    dict_put_text(w, mut t, d, "ParamSpecArgs", ptr(T_PARAMSPEC_ARGS))
+    dict_put_text(w, mut t, d, "ParamSpecKwargs", ptr(T_PARAMSPEC_KWARGS))
+    dict_put_text(w, mut t, d, "Generic", ptr(T_GENERIC))
+    dict_put_text(w, mut t, d, "TypeAliasType", ptr(T_TYPEALIASTYPE))
+}

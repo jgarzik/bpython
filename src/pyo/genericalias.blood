@@ -1,0 +1,947 @@
+/// `types.GenericAlias`, `generic_alias_iterator`, `types.UnionType`,
+/// `type_subscript`, and `|`-union construction, matching CPython 3.12.
+namespace bpython
+
+// ---- layouts ---------------------------------------------------------------
+
+pub const GA_ORIGIN: u64 = 3
+pub const GA_ARGS: u64 = 4
+pub const GA_PARAMETERS: u64 = 5    // cached tuple or 0
+pub const GA_STARRED: u64 = 6       // 0 or 1
+pub const GA_WORDS: u64 = 7
+
+pub const GAI_OBJ: u64 = 3          // GenericAlias or 0 once exhausted
+pub const GAI_WORDS: u64 = 4
+
+pub const UNION_ARGS: u64 = 3
+pub const UNION_PARAMETERS: u64 = 4 // cached tuple or 0
+pub const UNION_WORDS: u64 = 5
+
+// @setup
+pub fn genericalias_setup(w: World) {
+    type_spec(w, T_GENERIC_ALIAS, GA_WORDS, PRE_GC,
+        TPF_BASETYPE | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_GENERIC_ALIAS_ITER, GAI_WORDS, PRE_GC, 0)
+    type_spec(w, T_UNION, UNION_WORDS, PRE_GC, TPF_DOTTED)
+}
+
+/// True when `v` is a `types.GenericAlias` or subclass instance.
+@inline
+pub fn is_generic_alias(w: World, v: Val) -> bool {
+    v.is_ptr() && type_is_subtype(w, obj_type(w, v.bits), T_GENERIC_ALIAS)
+}
+
+/// Allocates a GenericAlias of type `tp` with `origin`, `args` and `starred`.
+pub fn generic_alias_alloc(w: World, mut t: Thread, tp: u64, origin: Val,
+    args: Val, starred: u64) -> Val needs { Sys } {
+    let tup = if has_flag(w, args, TPF_TUPLE) {
+        newref(w, t, args)
+    } else {
+        tuple1(w, mut t, args)
+    }
+    let a = type_alloc(w, mut t, tp, 0)
+    stv(w, a + GA_ORIGIN, newref(w, t, origin))
+    stv(w, a + GA_ARGS, tup)
+    st(w, a + GA_PARAMETERS, 0)
+    st(w, a + GA_STARRED, starred)
+    ptr(a)
+}
+
+/// Creates a `types.GenericAlias(origin, args)`.
+pub fn generic_alias_new(w: World, mut t: Thread, origin: Val, args: Val)
+    -> Val needs { Sys } {
+    generic_alias_alloc(w, mut t, T_GENERIC_ALIAS, origin, args, 0)
+}
+
+/// Subscripting a type object: `type[T]` or `cls.__class_getitem__(key)`.
+pub fn type_subscript(w: World, mut t: Thread, tv: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if tv.bits == T_TYPE { return generic_alias_new(w, mut t, tv, key) }
+    let meth = lookup_attr_id(w, mut t, tv, SD_CLASS_GETITEM)?
+    if meth.bits != 0 {
+        defer decref(w, mut t, meth)
+        if meth.bits != NONE.bits { return call1(w, mut t, meth, key)? }
+    }
+    fail type_error(w, mut t,
+        "type '${type_name(w, tv.bits)}' is not subscriptable")
+}
+
+// @meth1 T_WEAKREF.__class_getitem__ class
+// @meth1 T_ENUMERATE.__class_getitem__ class
+// @meth1 T_ASYNC_GEN.__class_getitem__ class
+// @meth1 T_BASE_EXCEPTION_GROUP.__class_getitem__ class
+pub fn generic_alias_class_getitem(w: World, mut t: Thread, cls: Val,
+    key: Val) -> Val needs { Sys } fails { PyErr } {
+    generic_alias_new(w, mut t, cls, key)
+}
+
+// ---- repr helpers ----------------------------------------------------------
+
+/// Formats one type item into `out`, matching CPython's `ga_repr_item` and
+/// `union_repr_item`.
+fn type_repr_item(w: World, mut t: Thread, p: Val, is_union: bool,
+    mut out: Vec<u32>) needs { Sys } fails { PyErr } {
+    if !is_union && p.bits == ELLIPSIS.bits {
+        seq_push_text(mut out, "...")
+        return
+    }
+    if is_union && p.bits == T_NONE {
+        seq_push_text(mut out, "None")
+        return
+    }
+    let orig = lookup_attr_id(w, mut t, p, SD_ORIGIN)?
+    if orig.bits != 0 {
+        decref(w, mut t, orig)
+        let args = lookup_attr_id(w, mut t, p, SD_ARGS)?
+        if args.bits != 0 {
+            decref(w, mut t, args)
+            seq_push_repr(w, mut t, p, mut out)?
+            return
+        }
+    }
+    let qual = lookup_attr_id(w, mut t, p, SD_QUALNAME)?
+    if qual.bits == 0 {
+        seq_push_repr(w, mut t, p, mut out)?
+        return
+    }
+    defer decref(w, mut t, qual)
+    let modu = lookup_attr_id(w, mut t, p, SD_MODULE)?
+    if modu.bits == 0 || modu.bits == NONE.bits {
+        decref(w, mut t, modu)
+        seq_push_repr(w, mut t, p, mut out)?
+        return
+    }
+    defer decref(w, mut t, modu)
+    if has_flag(w, modu, TPF_STR) && str_is(w, modu.bits, "builtins") {
+        let qs = obj_str(w, mut t, qual)?
+        str_chars(w, qs.bits, mut out)
+        decref(w, mut t, qs)
+        return
+    }
+    let ms = obj_str(w, mut t, modu)?
+    defer decref(w, mut t, ms)
+    let qs = obj_str(w, mut t, qual)?
+    defer decref(w, mut t, qs)
+    str_chars(w, ms.bits, mut out)
+    out.push('.')
+    str_chars(w, qs.bits, mut out)
+}
+
+fn ga_repr_items_list(w: World, mut t: Thread, p: Val, mut out: Vec<u32>)
+    needs { Sys } fails { PyErr } {
+    out.push('[')
+    let n = list_len(w, p.bits)
+    for i in 0..n {
+        if i > 0 { seq_push_text(mut out, ", ") }
+        let item = newref(w, t, list_get(w, p.bits, i))
+        defer decref(w, mut t, item)
+        type_repr_item(w, mut t, item, false, mut out)?
+    }
+    out.push(']')
+}
+
+// ---- parameter extraction & substitution -----------------------------------
+
+fn list_has_ptr(w: World, l: u64, item: Val) -> bool {
+    for i in 0..list_len(w, l) {
+        if list_get(w, l, i).bits == item.bits { return true }
+    }
+    false
+}
+
+fn list_add_unique(w: World, mut t: Thread, l: u64, item: Val) needs { Sys } {
+    if !list_has_ptr(w, l, item) { list_append(w, mut t, l, item) }
+}
+
+fn tuple_ptr_index(w: World, tup: u64, item: Val) -> i64 {
+    for i in 0..tuple_len(w, tup) {
+        if tuple_get(w, tup, i).bits == item.bits { return i.to_i64() }
+    }
+    -1
+}
+
+/// Collects unique type parameters from `args`, matching `_Py_make_parameters`.
+pub fn ga_make_parameters(w: World, mut t: Thread, args: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let out = list_new(w, mut t)
+    defer decref(w, mut t, out)
+    for i in 0..tuple_len(w, args.bits) {
+        let item = tuple_get(w, args.bits, i)
+        if is_type(w, item) { continue }
+        let subst = lookup_attr_id(w, mut t, item, SD_TYPING_SUBST)?
+        if subst.bits != 0 {
+            decref(w, mut t, subst)
+            list_add_unique(w, mut t, out.bits, item)
+            continue
+        }
+        let sub = lookup_attr_id(w, mut t, item, SD_PARAMETERS)?
+        if sub.bits == 0 { continue }
+        defer decref(w, mut t, sub)
+        if has_flag(w, sub, TPF_TUPLE) {
+            for j in 0..tuple_len(w, sub.bits) {
+                list_add_unique(w, mut t, out.bits, tuple_get(w, sub.bits, j))
+            }
+        }
+    }
+    list_to_tuple(w, mut t, out.bits)
+}
+
+fn ga_is_unpacked_tvt(w: World, mut t: Thread, a: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    if is_type(w, a) { return false }
+    let tmp = lookup_attr_id(w, mut t, a,
+        SD_TYPING_IS_UNPACKED_TYPEVARTUPLE)?
+    if tmp.bits == 0 { return false }
+    defer decref(w, mut t, tmp)
+    obj_truth(w, mut t, tmp)?
+}
+
+fn ga_unpacked_tuple_args(w: World, mut t: Thread, a: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if is_generic_alias(w, a) && ld(w, a.bits + GA_STARRED) != 0
+        && ld(w, a.bits + GA_ORIGIN) == T_TUPLE {
+        return newref(w, t, ldv(w, a.bits + GA_ARGS))
+    }
+    let res = lookup_attr_id(w, mut t, a, SD_TYPING_UNPACKED_TUPLE_ARGS)?
+    if res.bits == 0 || res.bits == NONE.bits { return NULL }
+    res
+}
+
+fn ga_unpack_args(w: World, mut t: Thread, item: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let out = list_new(w, mut t)
+    defer decref(w, mut t, out)
+    let is_tup = has_flag(w, item, TPF_TUPLE)
+    let n = if is_tup { tuple_len(w, item.bits) } else { 1 }
+    for i in 0..n {
+        let elem = if is_tup { tuple_get(w, item.bits, i) } else { item }
+        if !is_type(w, elem) {
+            let sub = ga_unpacked_tuple_args(w, mut t, elem)?
+            if sub.bits != 0 {
+                defer decref(w, mut t, sub)
+                if has_flag(w, sub, TPF_TUPLE) {
+                    let sn = tuple_len(w, sub.bits)
+                    let varlen = sn > 0
+                        && tuple_get(w, sub.bits, sn - 1).bits == ELLIPSIS.bits
+                    if !varlen {
+                        for k in 0..sn {
+                            list_append(w, mut t, out.bits,
+                                tuple_get(w, sub.bits, k))
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+        list_append(w, mut t, out.bits, elem)
+    }
+    list_to_tuple(w, mut t, out.bits)
+}
+
+fn ga_arg_at(w: World, item: Val, is_tup: bool, i: u64) -> Val {
+    if is_tup { tuple_get(w, item.bits, i) } else { item }
+}
+
+fn ga_subs_tvars(w: World, mut t: Thread, obj: Val, params: Val,
+    item: Val, is_tup: bool) -> Val needs { Sys } fails { PyErr } {
+    let subparams = lookup_attr_id(w, mut t, obj, SD_PARAMETERS)?
+    if subparams.bits == 0 { return newref(w, t, obj) }
+    defer decref(w, mut t, subparams)
+    if !has_flag(w, subparams, TPF_TUPLE)
+        || tuple_len(w, subparams.bits) == 0 {
+        return newref(w, t, obj)
+    }
+    let subargs = list_new(w, mut t)
+    defer decref(w, mut t, subargs)
+    for i in 0..tuple_len(w, subparams.bits) {
+        let a = tuple_get(w, subparams.bits, i)
+        let idx = tuple_ptr_index(w, params.bits, a)
+        if idx >= 0 {
+            let ip = idx.to_u64()
+            let param = tuple_get(w, params.bits, ip)
+            let rep = ga_arg_at(w, item, is_tup, ip)
+            if ld(w, type_of(w, param) + TP_ITER) != 0
+                && has_flag(w, rep, TPF_TUPLE) {
+                for k in 0..tuple_len(w, rep.bits) {
+                    list_append(w, mut t, subargs.bits,
+                        tuple_get(w, rep.bits, k))
+                }
+                continue
+            }
+            list_append(w, mut t, subargs.bits, rep)
+        } else {
+            list_append(w, mut t, subargs.bits, a)
+        }
+    }
+    let tup = list_to_tuple(w, mut t, subargs.bits)
+    defer decref(w, mut t, tup)
+    obj_getitem(w, mut t, obj, tup)?
+}
+
+fn ga_prepare_subst(w: World, mut t: Thread, slf: Val, params: Val,
+    item: Val) -> Val needs { Sys } fails { PyErr } {
+    let cur = ga_unpack_args(w, mut t, item)?
+    for i in 0..tuple_len(w, params.bits) {
+        let param = tuple_get(w, params.bits, i)
+        let prep = try {
+            lookup_attr_id(w, mut t, param, SD_TYPING_PREPARE_SUBST)?
+        } catch {
+            PyErr { .. } => {
+                decref(w, mut t, cur)
+                fail PyErr {}
+            }
+        }
+        if prep.bits == 0 || prep.bits == NONE.bits { continue }
+        let arg = if has_flag(w, cur, TPF_TUPLE) {
+            newref(w, t, cur)
+        } else {
+            tuple1(w, mut t, cur)
+        }
+        let next = try { call2(w, mut t, prep, slf, arg)? } catch {
+            PyErr { .. } => NULL
+        }
+        decref(w, mut t, arg)
+        decref(w, mut t, prep)
+        decref(w, mut t, cur)
+        if next.bits == 0 { fail PyErr {} }
+        cur = next
+    }
+    cur
+}
+
+/// Substitutes `item` for `parameters` in `args`, matching
+/// `_Py_subs_parameters`.
+pub fn ga_subs_parameters(w: World, mut t: Thread, slf: Val, args: Val,
+    parameters: Val, item: Val) -> Val needs { Sys } fails { PyErr } {
+    let nparams = tuple_len(w, parameters.bits)
+    if nparams == 0 {
+        let r = repr_text(w, mut t, slf)?
+        fail type_error(w, mut t, "$r is not a generic class")
+    }
+    let cur = ga_prepare_subst(w, mut t, slf, parameters, item)?
+    defer decref(w, mut t, cur)
+    let is_tup = has_flag(w, cur, TPF_TUPLE)
+    let nitems = if is_tup { tuple_len(w, cur.bits) } else { 1 }
+    if nitems != nparams {
+        let word = if nitems > nparams { "many" } else { "few" }
+        let r = repr_text(w, mut t, slf)?
+        fail type_error2(w, mut t, "Too $word arguments for $r; ",
+            "actual $nitems, expected $nparams")
+    }
+    let out = list_new(w, mut t)
+    defer decref(w, mut t, out)
+    for i in 0..tuple_len(w, args.bits) {
+        let a = tuple_get(w, args.bits, i)
+        if is_type(w, a) {
+            list_append(w, mut t, out.bits, a)
+            continue
+        }
+        let unpack = ga_is_unpacked_tvt(w, mut t, a)?
+        let subst = lookup_attr_id(w, mut t, a, SD_TYPING_SUBST)?
+        let rep = if subst.bits != 0 {
+            let idx = tuple_ptr_index(w, parameters.bits, a)
+            if idx < 0 {
+                decref(w, mut t, subst)
+                fail system_error(w, mut t, "missing type parameter")
+            }
+            let r = try {
+                call1(w, mut t, subst,
+                    ga_arg_at(w, cur, is_tup, idx.to_u64()))?
+            } catch {
+                PyErr { .. } => NULL
+            }
+            decref(w, mut t, subst)
+            if r.bits == 0 { fail PyErr {} }
+            r
+        } else {
+            ga_subs_tvars(w, mut t, a, parameters, cur, is_tup)?
+        }
+        defer decref(w, mut t, rep)
+        if unpack {
+            if !has_flag(w, rep, TPF_TUPLE) {
+                fail type_error2(w, mut t,
+                    "unpacked substitution must return a tuple, not ",
+                    "'${tname(w, rep)}'")
+            }
+            for k in 0..tuple_len(w, rep.bits) {
+                list_append(w, mut t, out.bits, tuple_get(w, rep.bits, k))
+            }
+        } else {
+            list_append(w, mut t, out.bits, rep)
+        }
+    }
+    list_to_tuple(w, mut t, out.bits)
+}
+
+// ---- GenericAlias slots & methods ------------------------------------------
+
+// @slot T_GENERIC_ALIAS.tp_new
+pub fn ga_tp_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "GenericAlias", 2, 2)?
+    generic_alias_alloc(w, mut t, tp.bits, arg(w, args, 0),
+        arg(w, args, 1), 0)
+}
+
+// @slot T_GENERIC_ALIAS.tp_dealloc
+pub fn ga_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    ga_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_GENERIC_ALIAS.tp_traverse
+pub fn ga_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + GA_ORIGIN))
+    out.push(ld(w, a + GA_ARGS))
+    out.push(ld(w, a + GA_PARAMETERS))
+}
+
+// @slot T_GENERIC_ALIAS.tp_clear
+pub fn ga_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + GA_ORIGIN)
+    clear_slot(w, mut t, a + GA_ARGS)
+    clear_slot(w, mut t, a + GA_PARAMETERS)
+}
+
+// @slot T_GENERIC_ALIAS.tp_repr
+pub fn ga_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let out: Vec<u32> = []
+    if ld(w, slf.bits + GA_STARRED) != 0 { out.push('*') }
+    type_repr_item(w, mut t, ldv(w, slf.bits + GA_ORIGIN), false, mut out)?
+    out.push('[')
+    let args = ldv(w, slf.bits + GA_ARGS)
+    let n = tuple_len(w, args.bits)
+    for i in 0..n {
+        if i > 0 { seq_push_text(mut out, ", ") }
+        let p = tuple_get(w, args.bits, i)
+        if is_exact(w, p, T_LIST) {
+            ga_repr_items_list(w, mut t, p, mut out)?
+        } else {
+            type_repr_item(w, mut t, p, false, mut out)?
+        }
+    }
+    if n == 0 { seq_push_text(mut out, "()") }
+    out.push(']')
+    str_from_chars(w, mut t, out)
+}
+
+// @slot T_GENERIC_ALIAS.tp_hash
+pub fn ga_hash(w: World, mut t: Thread, slf: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let h0 = obj_hash(w, mut t, ldv(w, slf.bits + GA_ORIGIN))?
+    let h1 = obj_hash(w, mut t, ldv(w, slf.bits + GA_ARGS))?
+    hash_imm(h0 ^ h1)
+}
+
+// @slot T_GENERIC_ALIAS.tp_richcompare
+pub fn ga_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_generic_alias(w, a) || !is_generic_alias(w, b)
+        || (op != CMP_EQ && op != CMP_NE) {
+        return NOTIMPL
+    }
+    if op == CMP_NE {
+        let eq = ga_richcmp(w, mut t, a, b, CMP_EQ)?
+        defer decref(w, mut t, eq)
+        return bool_val(!obj_truth(w, mut t, eq)?)
+    }
+    if ld(w, a.bits + GA_STARRED) != ld(w, b.bits + GA_STARRED) {
+        return FALSE
+    }
+    let eq = obj_eq(w, mut t, ldv(w, a.bits + GA_ORIGIN),
+        ldv(w, b.bits + GA_ORIGIN))?
+    if !eq { return FALSE }
+    obj_richcmp(w, mut t, ldv(w, a.bits + GA_ARGS),
+        ldv(w, b.bits + GA_ARGS), CMP_EQ)?
+}
+
+// @slot T_GENERIC_ALIAS.tp_call
+pub fn ga_call(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let obj = obj_call(w, mut t, ldv(w, slf.bits + GA_ORIGIN), args)?
+    let ok = try {
+        setattr_id(w, mut t, obj, SD_ORIG_CLASS, slf)?
+        true
+    } catch {
+        PyErr { .. } => {
+            if err_is(w, t, T_ATTRIBUTE_ERROR) || err_is(w, t, T_TYPE_ERROR) {
+                err_clear(w, mut t)
+                true
+            } else {
+                false
+            }
+        }
+    }
+    if !ok {
+        decref(w, mut t, obj)
+        fail PyErr {}
+    }
+    obj
+}
+
+fn ga_is_own_attr(w: World, name: u64) -> bool {
+    str_is(w, name, "__class__")
+        || str_is(w, name, "__origin__")
+        || str_is(w, name, "__args__")
+        || str_is(w, name, "__unpacked__")
+        || str_is(w, name, "__parameters__")
+        || str_is(w, name, "__typing_unpacked_tuple_args__")
+        || str_is(w, name, "__mro_entries__")
+        || str_is(w, name, "__reduce_ex__")
+        || str_is(w, name, "__reduce__")
+        || str_is(w, name, "__copy__")
+        || str_is(w, name, "__deepcopy__")
+}
+
+// @slot T_GENERIC_ALIAS.tp_getattro
+pub fn ga_getattro(w: World, mut t: Thread, slf: Val, name: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if has_flag(w, name, TPF_STR) && !ga_is_own_attr(w, name.bits) {
+        return obj_getattr(w, mut t, ldv(w, slf.bits + GA_ORIGIN), name)?
+    }
+    generic_getattr(w, mut t, slf, name)?
+}
+
+fn ga_ensure_params(w: World, mut t: Thread, a: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let p = ldv(w, a + GA_PARAMETERS)
+    if p.bits != 0 { return newref(w, t, p) }
+    let made = ga_make_parameters(w, mut t, ldv(w, a + GA_ARGS))?
+    set_slot(w, mut t, a + GA_PARAMETERS, newref(w, t, made))
+    made
+}
+
+// @slot T_GENERIC_ALIAS.mp_subscript
+pub fn ga_getitem(w: World, mut t: Thread, slf: Val, item: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let params = ga_ensure_params(w, mut t, slf.bits)?
+    defer decref(w, mut t, params)
+    let newargs = ga_subs_parameters(w, mut t, slf,
+        ldv(w, slf.bits + GA_ARGS), params, item)?
+    defer decref(w, mut t, newargs)
+    generic_alias_alloc(w, mut t, T_GENERIC_ALIAS,
+        ldv(w, slf.bits + GA_ORIGIN), newargs, ld(w, slf.bits + GA_STARRED))
+}
+
+// @getter T_GENERIC_ALIAS.__origin__
+pub fn ga_get_origin(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + GA_ORIGIN))
+}
+
+// @getter T_GENERIC_ALIAS.__args__
+pub fn ga_get_args(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + GA_ARGS))
+}
+
+// @getter T_GENERIC_ALIAS.__unpacked__
+pub fn ga_get_unpacked(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    bool_val(ld(w, slf.bits + GA_STARRED) != 0)
+}
+
+// @getter T_GENERIC_ALIAS.__parameters__
+pub fn ga_get_parameters(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    ga_ensure_params(w, mut t, slf.bits)?
+}
+
+// @getter T_GENERIC_ALIAS.__typing_unpacked_tuple_args__
+pub fn ga_get_unpacked_tuple_args(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if ld(w, slf.bits + GA_STARRED) != 0
+        && ld(w, slf.bits + GA_ORIGIN) == T_TUPLE {
+        return newref(w, t, ldv(w, slf.bits + GA_ARGS))
+    }
+    NONE
+}
+
+// @meth1 T_GENERIC_ALIAS.__mro_entries__
+pub fn ga_mro_entries(w: World, mut t: Thread, slf: Val, bases: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    tuple1(w, mut t, ldv(w, slf.bits + GA_ORIGIN))
+}
+
+// @meth1 T_GENERIC_ALIAS.__instancecheck__
+pub fn ga_instancecheck(w: World, mut t: Thread, slf: Val, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    fail type_error(w, mut t,
+        "isinstance() argument 2 cannot be a parameterized generic")
+}
+
+// @meth1 T_GENERIC_ALIAS.__subclasscheck__
+pub fn ga_subclasscheck(w: World, mut t: Thread, slf: Val, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    fail type_error(w, mut t,
+        "issubclass() argument 2 cannot be a parameterized generic")
+}
+
+fn ga_get_builtin(w: World, mut t: Thread, name: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let b = if t.frame != 0 {
+        ldv(w, t.frame + F_BUILTINS)
+    } else {
+        ldv(w, G_BUILTINS)
+    }
+    let key = nm(w, name)
+    let v = ns_get(w, mut t, b, key)?
+    if v.bits == 0 {
+        fail raise_arg(w, mut t, T_ATTRIBUTE_ERROR, key)
+    }
+    v
+}
+
+// @meth0 T_GENERIC_ALIAS.__reduce__
+pub fn ga_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let origin = ldv(w, slf.bits + GA_ORIGIN)
+    let args = ldv(w, slf.bits + GA_ARGS)
+    if ld(w, slf.bits + GA_STARRED) != 0 {
+        let tmp = generic_alias_new(w, mut t, origin, args)
+        let it = try { obj_iter(w, mut t, tmp)? } catch {
+            PyErr { .. } => NULL
+        }
+        decref(w, mut t, tmp)
+        if it.bits == 0 { fail PyErr {} }
+        defer decref(w, mut t, it)
+        let next_fn = ga_get_builtin(w, mut t, S_NEXT)?
+        defer decref(w, mut t, next_fn)
+        let tup = tuple1(w, mut t, it)
+        defer decref(w, mut t, tup)
+        return tuple2(w, mut t, next_fn, tup)
+    }
+    let pair = tuple2(w, mut t, origin, args)
+    defer decref(w, mut t, pair)
+    tuple2(w, mut t, ptr(type_of(w, slf)), pair)
+}
+
+fn dir_add_dict(w: World, mut t: Thread, seen: u64, d: u64)
+    needs { Sys } fails { PyErr } {
+    if d == 0 { return }
+    let pos: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, d, pos)
+        if e == 0 { return }
+        pos = next
+        set_add(w, mut t, seen, ldv(w, e + E_KEY))?
+    }
+}
+
+fn dir_add_mro(w: World, mut t: Thread, seen: u64, tp: u64)
+    needs { Sys } fails { PyErr } {
+    let mro = ld(w, tp + TP_MRO)
+    if mro == 0 { return }
+    for i in 0..tuple_len(w, mro) {
+        let base = ld(w, mro + TUPLE_ITEMS + i)
+        dir_add_dict(w, mut t, seen, ld(w, base + TP_DICT))?
+    }
+}
+
+fn ga_dir_origin(w: World, mut t: Thread, obj: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let custom = lookup_special(w, mut t, obj, SD_DIR)?
+    if custom.bits != 0 {
+        defer decref(w, mut t, custom)
+        let raw = call0(w, mut t, custom)?
+        defer decref(w, mut t, raw)
+        let l = seq_to_list(w, mut t, raw)?
+        errdefer decref(w, mut t, l)
+        list_sort(w, mut t, l.bits, NULL, false)?
+        return l
+    }
+    let seen = set_new(w, mut t)
+    defer decref(w, mut t, seen)
+    if is_type(w, obj) {
+        dir_add_mro(w, mut t, seen.bits, obj.bits)?
+    } else {
+        let slot = dict_slot(w, obj)
+        if slot != 0 { dir_add_dict(w, mut t, seen.bits, ld(w, slot))? }
+        dir_add_mro(w, mut t, seen.bits, type_of(w, obj))?
+    }
+    let l = seq_to_list(w, mut t, seen)?
+    errdefer decref(w, mut t, l)
+    list_sort(w, mut t, l.bits, NULL, false)?
+    l
+}
+
+// @meth0 T_GENERIC_ALIAS.__dir__
+pub fn ga_dir(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let dir = ga_dir_origin(w, mut t, ldv(w, slf.bits + GA_ORIGIN))?
+    errdefer decref(w, mut t, dir)
+    let extras: Vec<str> = [
+        "__class__", "__origin__", "__args__", "__unpacked__",
+        "__parameters__", "__typing_unpacked_tuple_args__",
+        "__mro_entries__", "__reduce_ex__", "__reduce__",
+        "__copy__", "__deepcopy__",
+    ]
+    for name in extras {
+        let entry = str_new(w, mut t, name)
+        defer decref(w, mut t, entry)
+        if !obj_contains(w, mut t, dir, entry)? {
+            list_append(w, mut t, dir.bits, entry)
+        }
+    }
+    dir
+}
+
+// ---- generic_alias_iterator ------------------------------------------------
+
+// @slot T_GENERIC_ALIAS.tp_iter
+pub fn ga_iter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, T_GENERIC_ALIAS_ITER, 0)
+    stv(w, a + GAI_OBJ, newref(w, t, slf))
+    ptr(a)
+}
+
+// @slot T_GENERIC_ALIAS_ITER.tp_iter
+pub fn ga_iter_self(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, it)
+}
+
+// @slot T_GENERIC_ALIAS_ITER.tp_iternext
+pub fn ga_iter_next(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let obj = ldv(w, it.bits + GAI_OBJ)
+    if obj.bits == 0 { return NULL }
+    let starred = generic_alias_alloc(w, mut t, T_GENERIC_ALIAS,
+        ldv(w, obj.bits + GA_ORIGIN), ldv(w, obj.bits + GA_ARGS), 1)
+    clear_slot(w, mut t, it.bits + GAI_OBJ)
+    starred
+}
+
+// @slot T_GENERIC_ALIAS_ITER.tp_dealloc
+pub fn ga_iter_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + GAI_OBJ)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_GENERIC_ALIAS_ITER.tp_traverse
+pub fn ga_iter_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + GAI_OBJ))
+}
+
+// @slot T_GENERIC_ALIAS_ITER.tp_clear
+pub fn ga_iter_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + GAI_OBJ)
+}
+
+// @meth0 T_GENERIC_ALIAS_ITER.__reduce__
+pub fn ga_iter_reduce(w: World, mut t: Thread, it: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let iter_fn = ga_get_builtin(w, mut t, S_ITER)?
+    defer decref(w, mut t, iter_fn)
+    let obj = ldv(w, it.bits + GAI_OBJ)
+    let arg = if obj.bits != 0 {
+        tuple1(w, mut t, obj)
+    } else {
+        tuple1(w, mut t, tuple_empty(w))
+    }
+    defer decref(w, mut t, arg)
+    tuple2(w, mut t, iter_fn, arg)
+}
+
+// ---- types.UnionType -------------------------------------------------------
+
+/// The `__args__` tuple of a `types.UnionType`, borrowed.
+@inline
+pub fn union_args(w: World, a: u64) -> Val { ldv(w, a + UNION_ARGS) }
+
+fn union_make(w: World, mut t: Thread, args: Val) -> Val needs { Sys } {
+    let a = type_alloc(w, mut t, T_UNION, 0)
+    stv(w, a + UNION_ARGS, newref(w, t, args))
+    st(w, a + UNION_PARAMETERS, 0)
+    ptr(a)
+}
+
+fn union_is_unionable(w: World, v: Val) -> bool {
+    v.bits == NONE.bits
+        || is_type(w, v)
+        || is_generic_alias(w, v)
+        || is_exact(w, v, T_UNION)
+        || is_exact(w, v, T_TYPEALIASTYPE)
+}
+
+fn union_is_same(w: World, mut t: Thread, a: Val, b: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    if is_generic_alias(w, a) && is_generic_alias(w, b) {
+        return obj_eq(w, mut t, a, b)?
+    }
+    a.bits == b.bits
+}
+
+fn union_contains(w: World, mut t: Thread, base: u64, n: u64, item: Val)
+    -> bool needs { Sys } fails { PyErr } {
+    for i in 0..n {
+        if union_is_same(w, mut t, ldv(w, base + i), item)? { return true }
+    }
+    false
+}
+
+/// `a | b` for types, GenericAlias, UnionType, TypeAliasType and None.
+// @slot T_TYPE.nb_or
+// @slot T_GENERIC_ALIAS.nb_or
+// @slot T_UNION.nb_or
+// @slot T_TYPEALIASTYPE.nb_or
+pub fn union_type_or(w: World, mut t: Thread, a: Val, b: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !union_is_unionable(w, a) || !union_is_unionable(w, b) {
+        return NOTIMPL
+    }
+    let lhs = if a.bits == NONE.bits { ptr(T_NONE) } else { a }
+    let rhs = if b.bits == NONE.bits { ptr(T_NONE) } else { b }
+    let out = list_new(w, mut t)
+    defer decref(w, mut t, out)
+    let lhs_union = is_exact(w, lhs, T_UNION)
+    let rhs_union = is_exact(w, rhs, T_UNION)
+    let n1 = if lhs_union { tuple_len(w, union_args(w, lhs.bits).bits) }
+        else { 1 }
+    let n2 = if rhs_union { tuple_len(w, union_args(w, rhs.bits).bits) }
+        else { 1 }
+    let added = false
+    for i in 0..n2 {
+        let arg = if rhs_union {
+            tuple_get(w, union_args(w, rhs.bits).bits, i)
+        } else {
+            rhs
+        }
+        let dup = if lhs_union {
+            union_contains(w, mut t,
+                union_args(w, lhs.bits).bits + TUPLE_ITEMS, n1, arg)?
+        } else {
+            union_is_same(w, mut t, lhs, arg)?
+        }
+        if dup { continue }
+        if !added {
+            added = true
+            for k in 0..n1 {
+                let x = if lhs_union {
+                    tuple_get(w, union_args(w, lhs.bits).bits, k)
+                } else {
+                    lhs
+                }
+                list_append(w, mut t, out.bits, x)
+            }
+        }
+        list_append(w, mut t, out.bits, arg)
+    }
+    if !added { return newref(w, t, lhs) }
+    let tup = list_to_tuple(w, mut t, out.bits)
+    defer decref(w, mut t, tup)
+    union_make(w, mut t, tup)
+}
+
+// @slot T_UNION.tp_dealloc
+pub fn union_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    union_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_UNION.tp_traverse
+pub fn union_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + UNION_ARGS))
+    out.push(ld(w, a + UNION_PARAMETERS))
+}
+
+// @slot T_UNION.tp_clear
+pub fn union_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + UNION_ARGS)
+    clear_slot(w, mut t, a + UNION_PARAMETERS)
+}
+
+// @slot T_UNION.tp_hash
+pub fn union_hash(w: World, mut t: Thread, slf: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let fs = set_make(w, mut t, T_FROZENSET, union_args(w, slf.bits))?
+    defer decref(w, mut t, fs)
+    obj_hash(w, mut t, fs)?
+}
+
+// @slot T_UNION.tp_richcompare
+pub fn union_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_exact(w, a, T_UNION) || !is_exact(w, b, T_UNION)
+        || (op != CMP_EQ && op != CMP_NE) {
+        return NOTIMPL
+    }
+    let sa = set_make(w, mut t, T_SET, union_args(w, a.bits))?
+    defer decref(w, mut t, sa)
+    let sb = set_make(w, mut t, T_SET, union_args(w, b.bits))?
+    defer decref(w, mut t, sb)
+    obj_richcmp(w, mut t, sa, sb, op)?
+}
+
+// @slot T_UNION.tp_repr
+pub fn union_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let args = union_args(w, slf.bits)
+    let out: Vec<u32> = []
+    for i in 0..tuple_len(w, args.bits) {
+        if i > 0 { seq_push_text(mut out, " | ") }
+        type_repr_item(w, mut t, tuple_get(w, args.bits, i), true, mut out)?
+    }
+    str_from_chars(w, mut t, out)
+}
+
+fn union_ensure_params(w: World, mut t: Thread, a: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let p = ldv(w, a + UNION_PARAMETERS)
+    if p.bits != 0 { return newref(w, t, p) }
+    let made = ga_make_parameters(w, mut t, union_args(w, a))?
+    set_slot(w, mut t, a + UNION_PARAMETERS, newref(w, t, made))
+    made
+}
+
+// @slot T_UNION.mp_subscript
+pub fn union_getitem(w: World, mut t: Thread, slf: Val, item: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let params = union_ensure_params(w, mut t, slf.bits)?
+    defer decref(w, mut t, params)
+    let newargs = ga_subs_parameters(w, mut t, slf, union_args(w, slf.bits),
+        params, item)?
+    defer decref(w, mut t, newargs)
+    let n = tuple_len(w, newargs.bits)
+    if n == 0 { return union_make(w, mut t, newargs) }
+    let res = newref(w, t, tuple_get(w, newargs.bits, 0))
+    for i in 1..n {
+        let next = try {
+            number_binop(w, mut t, res, tuple_get(w, newargs.bits, i),
+                NB_OR, "|")?
+        } catch {
+            PyErr { .. } => NULL
+        }
+        decref(w, mut t, res)
+        if next.bits == 0 { fail PyErr {} }
+        res = next
+    }
+    res
+}
+
+// @slot T_UNION.tp_getattro
+pub fn union_getattro(w: World, mut t: Thread, slf: Val, name: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if has_flag(w, name, TPF_STR) && str_is(w, name.bits, "__module__") {
+        return obj_getattr(w, mut t, ptr(type_of(w, slf)), name)?
+    }
+    generic_getattr(w, mut t, slf, name)?
+}
+
+// @getter T_UNION.__args__
+pub fn union_get_args(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, union_args(w, slf.bits))
+}
+
+// @getter T_UNION.__parameters__
+pub fn union_get_parameters(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    union_ensure_params(w, mut t, slf.bits)?
+}
