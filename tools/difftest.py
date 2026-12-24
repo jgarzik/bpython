@@ -38,14 +38,19 @@ def run(argv):
 
 
 def run_case(name, bpython):
-    """Returns (name, passed, report)."""
+    """Returns (name, passed, report); passed is None for a test that
+    cannot be judged."""
     src = os.path.join(TESTS, name + ".py")
     pyc = os.path.join(BUILD, name + ".pyc")
     try:
         py_compile.compile(src, cfile=pyc, dfile=name + ".py", doraise=True)
     except py_compile.PyCompileError as e:
         return name, False, f"does not compile: {e.msg.strip()}"
-    want_out, want_rc, _ = run([sys.executable, src])
+    want_out, want_rc, want_err = run([sys.executable, src])
+    if want_rc != 0 and b"Traceback (most recent call last)" in want_err:
+        # Not a usable reference: bpython failing too would look like
+        # agreement.
+        return name, None, "fails under CPython"
     got_out, got_rc, got_err = run([bpython, pyc])
     if (want_out, want_rc) == (got_out, got_rc):
         return name, True, ""
@@ -93,19 +98,22 @@ def main():
         results = list(pool.map(lambda n: run_case(n, args.bpython), names))
 
     passed = {n for n, ok, _ in results if ok}
+    unusable = sorted(n for n, ok, _ in results if ok is None)
     floor = read_floor()
     regressions = sorted(n for n, ok, _ in results if not ok and n in floor)
     gained = sorted(passed - floor)
     for name, ok, report in results:
         if not ok and (args.names or name in floor):
             print(f"FAIL {name}\n{report}\n")
+    if unusable:
+        print("skipped, fail under CPython: " + " ".join(unusable))
     if args.update and not args.names:
         with open(FLOOR, "w") as f:
             f.writelines(n + "\n" for n in sorted(passed))
         print(f"wrote {len(passed)} names to tests/passing.txt")
     elif gained:
         print("passing but not listed: " + " ".join(gained))
-    print(f"{len(passed)} of {len(results)} passed, "
+    print(f"{len(passed)} of {len(results) - len(unusable)} passed, "
           f"{len(regressions)} regression(s)")
     return 1 if regressions or (args.names and len(passed) != len(names)) \
         else 0
