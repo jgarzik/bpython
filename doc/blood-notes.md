@@ -1,0 +1,60 @@
+# Blood notes
+
+Idioms and limits of Blood that shape this code base. The language
+reference is the `blood` skill in the Blood repository; this page lists
+only what bpython code trips over.
+
+## Syntax and types
+
+- `let` bindings are mutable. There is no `let mut`.
+- A bare literal with no type from its context is refused: write
+  `let n: u64 = 0`.
+- There is no `as`. Convert with `x.to_u64()`, `x.to_i64()`, `x.to_u8()`.
+  A `bool` has no integer conversion; write `if b { 1 } else { 0 }`.
+- A character literal takes the integer type of its slot: `c == 'a'`
+  works for `u8` and `u32`.
+- Integer arithmetic traps on overflow. Mark a function `@overflow(wrap)`
+  when wrapping is intended; division stays checked.
+- `~x` is bitwise not. Shifts by the width or more trap.
+- Strings have no `+`. Interpolate: `"$name: ${expr}"`. `$$` is a dollar.
+  A string literal cannot continue across lines.
+- A slice of a `str` kept in a local needs `let s: view str = x[a..b]`.
+- `match` works on integer `const`s. An enum payload cannot be mutated in
+  place.
+
+## Ownership
+
+- A parameter is a read borrow unless it says `mut` or `move`; the call
+  site repeats the keyword: `f(w, mut t)`.
+- A call that takes `mut t` cannot have an argument that is itself a call
+  taking `mut t`. Bind the inner result first:
+
+  ```blood
+  let e = exc_new(w, mut t, tp, args)
+  raise_obj(w, mut t, e)
+  ```
+
+- `Vec<T>` auto-borrows to a `[T]` parameter. `a.to_vec()` copies a slice.
+- `v.truncate(n)` drops the tail; `v.pop()` and `v.remove(i)` can fail
+  with `NotFound`, so prefer indexing and `truncate`.
+
+## Failures and services
+
+- `fails { PyErr }` lists what a function may raise; `?` propagates.
+  `expr ?? default` substitutes a default for any failure.
+- `try { ... } catch { PyErr { .. } => value }` handles a failure. The
+  `try` block is an expression; bind it with `let` before using it.
+- `defer call(...)` runs at scope exit, including when a failure
+  propagates, and once per iteration inside a loop body.
+- Every runtime function needs `needs { Sys }`. A test wraps its body in
+  `provide { Sys } { ... }`.
+
+## What safe Blood cannot do
+
+- A function pointer type cannot carry `needs` or `fails`, and closures
+  cannot be stored. Natives are dispatched by generated `match`.
+- There are no raw pointers; all shared mutable state is the atomic word
+  array in `World`.
+- A native stack overflow kills the process, so recursion that follows
+  user data must be bounded with `enter` and `leave`.
+- There is no tail-call guarantee.
