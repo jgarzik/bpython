@@ -1,0 +1,773 @@
+/// The `_abc` native accelerator module for `abc.ABCMeta`.
+///
+/// Matches CPython 3.12's `Modules/_abc.c`: weak-referenced registry and
+/// positive/negative caches stored on each ABC's `_abc_impl` (`_abc._abc_data`)
+/// instance, global invalidation counter, `__abc_tpflags__` handling for
+/// pattern matching, and spoofed-`__class__` instance checks.
+namespace bpython
+
+// Hidden `Val` slots on `_abc._abc_data` instances (allocated after OB_HEAD).
+// Because `TP_BASICSIZE` is set to `ABC_DATA_WORDS`, `subtype_dealloc`,
+// `subtype_traverse`, and `subtype_clear` manage all four words automatically.
+const ABC_DATA_REG: u64 = OB_HEAD
+const ABC_DATA_CACHE: u64 = OB_HEAD + 1
+const ABC_DATA_NEG: u64 = OB_HEAD + 2
+const ABC_DATA_VER: u64 = OB_HEAD + 3
+const ABC_DATA_WORDS: u64 = OB_HEAD + 4
+
+// CPython 3.12's Py_TPFLAGS_SEQUENCE / Py_TPFLAGS_MAPPING bit positions, as
+// written in `stdlib/_collections_abc.py`'s `__abc_tpflags__` attributes.
+const ABC_PY_TPF_SEQUENCE: u64 = 1 << 5
+const ABC_PY_TPF_MAPPING: u64 = 1 << 6
+const ABC_COLL_FLAGS: u64 = TPF_SEQUENCE | TPF_MAPPING
+
+// ---- module state helpers -----------------------------------------------
+
+/// Extracts a non-negative `u64` from an int created by `int_from_u64`.
+fn abc_val_to_u64(w: World, v: Val) -> u64 {
+    if v.bits == 0 { return 0 }
+    if v.is_int() { return v.int().to_u64() }
+    let info = ld(w, v.bits + INT_INFO)
+    if (info >> 1) == 0 { return 0 }
+    ld(w, v.bits + INT_LIMBS)
+}
+
+@overflow(wrap)
+fn abc_inc_u64(n: u64) -> u64 { n + 1 }
+
+@overflow(wrap)
+fn abc_i64_to_u64(x: i64) -> u64 { x.to_u64() }
+
+/// Reads the current global invalidation counter from module state.
+fn abc_counter_get(w: World, mut t: Thread, state: Val) -> u64
+    needs { Sys } {
+    if state.bits == 0 { return 0 }
+    let sd = module_dict(w, mut t, state.bits)
+    let cl = dict_get_str(w, t, sd, nm(w, S_ABC_COUNTER))
+    if cl.bits == 0 { return 0 }
+    defer decref(w, mut t, cl)
+    let lk = obj_lock(w, mut t, cl.bits)
+    let n = abc_val_to_u64(w, list_get(w, cl.bits, 0))
+    obj_unlock(w, mut t, cl.bits, lk)
+    n
+}
+
+/// Increments the global invalidation counter in module state.
+fn abc_counter_bump(w: World, mut t: Thread, state: Val) needs { Sys } {
+    if state.bits == 0 { return }
+    let sd = module_dict(w, mut t, state.bits)
+    let cl = dict_get_str(w, t, sd, nm(w, S_ABC_COUNTER))
+    if cl.bits == 0 { return }
+    defer decref(w, mut t, cl)
+    let lk = obj_lock(w, mut t, cl.bits)
+    let old = list_get(w, cl.bits, 0)
+    let next = int_from_u64(w, mut t, abc_inc_u64(abc_val_to_u64(w, old)))
+    stv(w, list_buf(w, cl.bits), next)
+    obj_unlock(w, mut t, cl.bits, lk)
+    decref(w, mut t, old)
+}
+
+/// Returns the borrowed address of `_abc._abc_data` from module state.
+fn abc_data_type(w: World, mut t: Thread, state: Val) -> u64 needs { Sys } {
+    if state.bits == 0 { return 0 }
+    let sd = module_dict(w, mut t, state.bits)
+    let tp = dict_get_str(w, t, sd, nm(w, S_ABC_DATA))
+    let addr = tp.bits
+    decref(w, mut t, tp)
+    addr
+}
+
+/// Fetches a cached interned string from module state (new reference).
+fn abc_state_str(w: World, mut t: Thread, state: Val, key: u64,
+    fallback: str) -> Val needs { Sys } {
+    if state.bits != 0 {
+        let sd = module_dict(w, mut t, state.bits)
+        let s = dict_get_str(w, t, sd, nm(w, key))
+        if s.bits != 0 { return s }
+    }
+    intern_new(w, mut t, fallback)
+}
+
+// ---- _abc_data helpers --------------------------------------------------
+
+fn abc_data_alloc(w: World, mut t: Thread, data_tp: u64, ver: u64) -> Val
+    needs { Sys } {
+    let a = type_alloc(w, mut t, data_tp, 0)
+    stv(w, a + ABC_DATA_VER, int_from_u64(w, mut t, ver))
+    ptr(a)
+}
+
+// @native call
+pub fn abc_data_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let state = ld(w, tv.bits + TP_CACHE)
+    let ver = if state != 0 {
+        abc_counter_get(w, mut t, ptr(state))
+    } else {
+        0
+    }
+    abc_data_alloc(w, mut t, tv.bits, ver)
+}
+
+/// Fetches `self._abc_impl` and verifies it is an `_abc._abc_data` instance.
+fn abc_get_impl(w: World, mut t: Thread, state: Val, obj: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let key = abc_state_str(w, mut t, state, S_ABC_IMPL_KEY, "_abc_impl")
+    defer decref(w, mut t, key)
+    let impl = obj_getattr(w, mut t, obj, key)?
+    let data_tp = abc_data_type(w, mut t, state)
+    if data_tp == 0 || !is_exact(w, impl, data_tp) {
+        decref(w, mut t, impl)
+        fail type_error(w, mut t, "_abc_impl is set to a wrong type")
+    }
+    impl
+}
+
+/// Reads a set slot on `_abc_data` under lock, returning a newref or NULL.
+fn abc_load_set(w: World, mut t: Thread, impl: u64, off: u64) -> Val
+    needs { Sys } {
+    let lk = obj_lock(w, mut t, impl)
+    let s = newref(w, t, ldv(w, impl + off))
+    obj_unlock(w, mut t, impl, lk)
+    s
+}
+
+/// Ensures a set slot on `_abc_data` is initialized and returns a newref.
+fn abc_ensure_set(w: World, mut t: Thread, impl: u64, off: u64) -> Val
+    needs { Sys } {
+    let lk = obj_lock(w, mut t, impl)
+    let s = ldv(w, impl + off)
+    if s.bits == 0 {
+        s = set_new(w, mut t)
+        stv(w, impl + off, s)
+    }
+    incref(w, t, s)
+    obj_unlock(w, mut t, impl, lk)
+    s
+}
+
+fn abc_get_ver(w: World, mut t: Thread, impl: u64) -> u64 needs { Sys } {
+    let lk = obj_lock(w, mut t, impl)
+    let v = abc_val_to_u64(w, ldv(w, impl + ABC_DATA_VER))
+    obj_unlock(w, mut t, impl, lk)
+    v
+}
+
+fn abc_set_ver(w: World, mut t: Thread, impl: u64, ver: u64) needs { Sys } {
+    let nv = int_from_u64(w, mut t, ver)
+    let lk = obj_lock(w, mut t, impl)
+    let old = ldv(w, impl + ABC_DATA_VER)
+    stv(w, impl + ABC_DATA_VER, nv)
+    obj_unlock(w, mut t, impl, lk)
+    decref(w, mut t, old)
+}
+
+// ---- weak-reference set helpers -----------------------------------------
+
+/// Callback fired when a weakly-referenced class dies; discards its weakref
+/// from the registry or cache set if that set is still alive.
+// @native meth1
+pub fn abc_weak_destroy(w: World, mut t: Thread, setwr: Val, objwr: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let s = weakref_get(w, t, setwr.bits)
+    if s.bits == 0 { return NONE }
+    defer decref(w, mut t, s)
+    let _ = set_discard(w, mut t, s.bits, objwr)?
+    NONE
+}
+
+/// True if a weakref to `obj` is in `s`. Non-weakrefable objects return false.
+fn abc_in_weak_set(w: World, mut t: Thread, s: Val, obj: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    if s.bits == 0 || set_len(w, s.bits) == 0 { return false }
+    let r = try { weakref_new(w, mut t, T_WEAKREF, obj, NULL)? } catch {
+        PyErr { .. } => {
+            if !err_is(w, t, T_TYPE_ERROR) { fail PyErr {} }
+            err_clear(w, mut t)
+            NULL
+        }
+    }
+    if r.bits == 0 { return false }
+    defer decref(w, mut t, r)
+    set_contains(w, mut t, s.bits, r)?
+}
+
+/// Inserts a weakref to `obj` (with auto-removal callback) into `impl[off]`.
+fn abc_add_to_weak_set(w: World, mut t: Thread, impl: u64, off: u64, obj: Val)
+    needs { Sys } fails { PyErr } {
+    let s = abc_ensure_set(w, mut t, impl, off)
+    defer decref(w, mut t, s)
+    let wr = weakref_new(w, mut t, T_WEAKREF, s, NULL)?
+    defer decref(w, mut t, wr)
+    let dname = intern_new(w, mut t, "_destroy")
+    defer decref(w, mut t, dname)
+    let cb = builtin_new(w, mut t, N_ABC_WEAK_DESTROY, MK_ONE, wr, dname,
+        NULL)
+    defer decref(w, mut t, cb)
+    let r = weakref_new(w, mut t, T_WEAKREF, obj, cb)?
+    defer decref(w, mut t, r)
+    set_add(w, mut t, s.bits, r)?
+}
+
+// ---- abstract method calculation ----------------------------------------
+
+fn abc_is_abstract(w: World, mut t: Thread, obj: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, obj, SD_ISABSTRACTMETHOD)?
+    if v.bits == 0 { return false }
+    defer decref(w, mut t, v)
+    obj_truth(w, mut t, v)?
+}
+
+/// Unpacks one item from `ns.items()` into a 2-element tuple.
+fn abc_item_pair(w: World, mut t: Thread, entry: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let pair = if is_exact(w, entry, T_TUPLE) {
+        newref(w, t, entry)
+    } else {
+        try { seq_to_tuple(w, mut t, entry)? } catch {
+            PyErr { .. } => {
+                if !err_is(w, t, T_TYPE_ERROR) { fail PyErr {} }
+                err_clear(w, mut t)
+                fail type_error(w, mut t, "items() returned non-iterable")
+            }
+        }
+    }
+    if tuple_len(w, pair.bits) != 2 {
+        decref(w, mut t, pair)
+        fail type_error(w, mut t,
+            "items() returned item which size is not 2")
+    }
+    pair
+}
+
+/// Stage 1 of `compute_abstract_methods`: direct attributes in `self.__dict__`.
+fn abc_abstracts_direct(w: World, mut t: Thread, obj: Val, abstracts: u64)
+    needs { Sys } fails { PyErr } {
+    let ns = getattr_id(w, mut t, obj, SD_DICT)?
+    defer decref(w, mut t, ns)
+    let raw = call_method0(w, mut t, ns, S_ITEMS)?
+    defer decref(w, mut t, raw)
+    // Snapshot as a list because checking `__isabstractmethod__` may mutate ns.
+    let items = seq_to_list(w, mut t, raw)?
+    defer decref(w, mut t, items)
+    for pos in 0..list_len(w, items.bits) {
+        let entry = newref(w, t, list_get(w, items.bits, pos))
+        defer decref(w, mut t, entry)
+        let pair = abc_item_pair(w, mut t, entry)?
+        defer decref(w, mut t, pair)
+        let key = newref(w, t, tuple_get(w, pair.bits, 0))
+        defer decref(w, mut t, key)
+        let val = newref(w, t, tuple_get(w, pair.bits, 1))
+        defer decref(w, mut t, val)
+        if abc_is_abstract(w, mut t, val)? {
+            set_add(w, mut t, abstracts, key)?
+        }
+    }
+}
+
+/// Stage 2 of `compute_abstract_methods`: inherited abstract methods.
+fn abc_abstracts_bases(w: World, mut t: Thread, obj: Val, abstracts: u64)
+    needs { Sys } fails { PyErr } {
+    let bases = getattr_id(w, mut t, obj, SD_BASES)?
+    defer decref(w, mut t, bases)
+    if !has_flag(w, bases, TPF_TUPLE) {
+        fail type_error(w, mut t, "__bases__ is not tuple")
+    }
+    for pos in 0..tuple_len(w, bases.bits) {
+        let base = tuple_get(w, bases.bits, pos)
+        let base_abs = lookup_attr_id(w, mut t, base, SD_ABSTRACTMETHODS)?
+        if base_abs.bits == 0 { continue }
+        defer decref(w, mut t, base_abs)
+        let it = obj_iter(w, mut t, base_abs)?
+        defer decref(w, mut t, it)
+        loop {
+            let key = iter_next(w, mut t, it)?
+            if key.bits == 0 { break }
+            defer decref(w, mut t, key)
+            let val = obj_lookup_attr(w, mut t, obj, key)?
+            if val.bits == 0 { continue }
+            defer decref(w, mut t, val)
+            if abc_is_abstract(w, mut t, val)? {
+                set_add(w, mut t, abstracts, key)?
+            }
+        }
+    }
+}
+
+fn abc_compute_abstract_methods(w: World, mut t: Thread, obj: Val)
+    needs { Sys } fails { PyErr } {
+    let abstracts = frozenset_new(w, mut t)
+    defer decref(w, mut t, abstracts)
+    abc_abstracts_direct(w, mut t, obj, abstracts.bits)?
+    abc_abstracts_bases(w, mut t, obj, abstracts.bits)?
+    setattr_id(w, mut t, obj, SD_ABSTRACTMETHODS, abstracts)?
+}
+
+// ---- collection tpflags (PEP 634 pattern matching) ----------------------
+
+fn abc_is_exact_int(w: World, v: Val) -> bool {
+    v.is_int() || is_exact(w, v, T_INT)
+}
+
+/// Applies and removes `__abc_tpflags__` from a newly-created ABC type.
+fn abc_apply_tpflags(w: World, mut t: Thread, cls: u64)
+    needs { Sys } fails { PyErr } {
+    let dict = ld(w, cls + TP_DICT)
+    let key = nm(w, SD_ABC_TPFLAGS)
+    let flags = dict_get_str(w, t, dict, key)
+    if flags.bits == 0 { return }
+    defer decref(w, mut t, flags)
+    if abc_is_exact_int(w, flags) {
+        let (val, fits) = int_as_i64(w, flags)
+        if !fits {
+            fail overflow_error(w, mut t,
+                "Python int too large to convert to C long")
+        }
+        let u = abc_i64_to_u64(val)
+        let coll: u64 = 0
+        if (u & ABC_COLL_FLAGS) != 0 {
+            coll = u & ABC_COLL_FLAGS
+        } else {
+            if (u & ABC_PY_TPF_SEQUENCE) != 0 { coll |= TPF_SEQUENCE }
+            if (u & ABC_PY_TPF_MAPPING) != 0 { coll |= TPF_MAPPING }
+        }
+        if coll == ABC_COLL_FLAGS {
+            fail type_error2(w, mut t, "__abc_tpflags__ cannot be both ",
+                "Py_TPFLAGS_SEQUENCE and Py_TPFLAGS_MAPPING")
+        }
+        if coll != 0 {
+            st(w, cls + TP_FLAGS, ld(w, cls + TP_FLAGS) | coll)
+        }
+    }
+    let _ = dict_del_str(w, mut t, dict, key)
+    type_modified(w, cls)
+}
+
+/// Propagates `TPF_SEQUENCE` or `TPF_MAPPING` to `child` and its mutable
+/// descendants upon virtual subclass registration.
+fn abc_set_coll_flag_rec(w: World, child: u64, flag: u64) {
+    let cur = type_flags(w, child)
+    if (cur & TPF_IMMUTABLE) != 0 || (cur & ABC_COLL_FLAGS) == flag {
+        return
+    }
+    st(w, child + TP_FLAGS, (cur & ~ABC_COLL_FLAGS) | flag)
+    let subs: Vec<u64> = []
+    type_subclasses(w, child, mut subs)
+    for i in 0..subs.len() {
+        abc_set_coll_flag_rec(w, subs[i], flag)
+    }
+}
+
+// ---- module functions ---------------------------------------------------
+
+// @func0 _abc.get_cache_token
+pub fn abc_get_cache_token(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let n = abc_counter_get(w, mut t, slf)
+    int_from_u64(w, mut t, n)
+}
+
+// @func1 _abc._abc_init
+pub fn abc_init(w: World, mut t: Thread, slf: Val, obj: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    abc_compute_abstract_methods(w, mut t, obj)?
+    let data_tp = abc_data_type(w, mut t, slf)
+    let ver = abc_counter_get(w, mut t, slf)
+    let data = abc_data_alloc(w, mut t, data_tp, ver)
+    defer decref(w, mut t, data)
+    let key = abc_state_str(w, mut t, slf, S_ABC_IMPL_KEY, "_abc_impl")
+    defer decref(w, mut t, key)
+    obj_setattr(w, mut t, obj, key, data)?
+    if is_type(w, obj) {
+        abc_apply_tpflags(w, mut t, obj.bits)?
+    }
+    NONE
+}
+
+// @func1 _abc._reset_registry
+pub fn abc_reset_registry(w: World, mut t: Thread, slf: Val, obj: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let impl = abc_get_impl(w, mut t, slf, obj)?
+    defer decref(w, mut t, impl)
+    let reg = abc_load_set(w, mut t, impl.bits, ABC_DATA_REG)
+    if reg.bits != 0 {
+        defer decref(w, mut t, reg)
+        set_clear_internal(w, mut t, reg.bits)
+    }
+    NONE
+}
+
+// @func1 _abc._reset_caches
+pub fn abc_reset_caches(w: World, mut t: Thread, slf: Val, obj: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let impl = abc_get_impl(w, mut t, slf, obj)?
+    defer decref(w, mut t, impl)
+    let cache = abc_load_set(w, mut t, impl.bits, ABC_DATA_CACHE)
+    if cache.bits != 0 {
+        defer decref(w, mut t, cache)
+        set_clear_internal(w, mut t, cache.bits)
+    }
+    let neg = abc_load_set(w, mut t, impl.bits, ABC_DATA_NEG)
+    if neg.bits != 0 {
+        defer decref(w, mut t, neg)
+        set_clear_internal(w, mut t, neg.bits)
+    }
+    NONE
+}
+
+// @func1 _abc._get_dump
+pub fn abc_get_dump(w: World, mut t: Thread, slf: Val, obj: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let impl = abc_get_impl(w, mut t, slf, obj)?
+    defer decref(w, mut t, impl)
+    let reg_src = abc_load_set(w, mut t, impl.bits, ABC_DATA_REG)
+    defer decref(w, mut t, reg_src)
+    let reg = set_make(w, mut t, T_SET, reg_src)?
+    errdefer decref(w, mut t, reg)
+
+    let cache_src = abc_load_set(w, mut t, impl.bits, ABC_DATA_CACHE)
+    defer decref(w, mut t, cache_src)
+    let cache = set_make(w, mut t, T_SET, cache_src)?
+    errdefer decref(w, mut t, cache)
+
+    let neg_src = abc_load_set(w, mut t, impl.bits, ABC_DATA_NEG)
+    defer decref(w, mut t, neg_src)
+    let neg = set_make(w, mut t, T_SET, neg_src)?
+    errdefer decref(w, mut t, neg)
+
+    let v = abc_get_ver(w, mut t, impl.bits)
+    let ver = int_from_u64(w, mut t, v)
+    let tup = tuple_alloc(w, mut t, 4)
+    tuple_put(w, tup, 0, reg)
+    tuple_put(w, tup, 1, cache)
+    tuple_put(w, tup, 2, neg)
+    tuple_put(w, tup, 3, ver)
+    ptr(tup)
+}
+
+// @func _abc._abc_register
+pub fn abc_register(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "_abc_register", 2, 2)?
+    let cls = arg(w, args, 0)
+    let subclass = arg(w, args, 1)
+    if !is_type(w, subclass) {
+        fail type_error(w, mut t, "Can only register classes")
+    }
+    if obj_is_subclass(w, mut t, subclass, cls)? {
+        return newref(w, t, subclass)
+    }
+    // Check cycles after "already a subclass" so X.register(X) is a no-op.
+    if obj_is_subclass(w, mut t, cls, subclass)? {
+        fail runtime_error(w, mut t,
+            "Refusing to create an inheritance cycle")
+    }
+    let impl = abc_get_impl(w, mut t, slf, cls)?
+    defer decref(w, mut t, impl)
+    abc_add_to_weak_set(w, mut t, impl.bits, ABC_DATA_REG, subclass)?
+    abc_counter_bump(w, mut t, slf)
+    if is_type(w, cls) {
+        let cf = type_flags(w, cls.bits) & ABC_COLL_FLAGS
+        if cf != 0 {
+            abc_set_coll_flag_rec(w, subclass.bits, cf)
+        }
+    }
+    newref(w, t, subclass)
+}
+
+// @func _abc._abc_instancecheck
+pub fn abc_instancecheck(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "_abc_instancecheck", 2, 2)?
+    let cls = arg(w, args, 0)
+    let instance = arg(w, args, 1)
+    let impl = abc_get_impl(w, mut t, slf, cls)?
+    defer decref(w, mut t, impl)
+    let subclass = getattr_id(w, mut t, instance, SD_CLASS)?
+    defer decref(w, mut t, subclass)
+
+    let cache = abc_load_set(w, mut t, impl.bits, ABC_DATA_CACHE)
+    if cache.bits != 0 {
+        let hit = try { abc_in_weak_set(w, mut t, cache, subclass)? } catch {
+            PyErr { .. } => { decref(w, mut t, cache); fail PyErr {} }
+        }
+        decref(w, mut t, cache)
+        if hit { return TRUE }
+    }
+
+    let subtype = ptr(type_of(w, instance))
+    if subtype.bits == subclass.bits {
+        let ver = abc_get_ver(w, mut t, impl.bits)
+        if ver == abc_counter_get(w, mut t, slf) {
+            let neg = abc_load_set(w, mut t, impl.bits, ABC_DATA_NEG)
+            if neg.bits != 0 {
+                let hit = try {
+                    abc_in_weak_set(w, mut t, neg, subclass)?
+                } catch {
+                    PyErr { .. } => { decref(w, mut t, neg); fail PyErr {} }
+                }
+                decref(w, mut t, neg)
+                if hit { return FALSE }
+            }
+        }
+        return call_method1(w, mut t, cls, SD_SUBCLASSCHECK, subclass)?
+    }
+
+    let res = call_method1(w, mut t, cls, SD_SUBCLASSCHECK, subclass)?
+    let truth = try { obj_truth(w, mut t, res)? } catch {
+        PyErr { .. } => { decref(w, mut t, res); fail PyErr {} }
+    }
+    if truth { return res }
+    decref(w, mut t, res)
+    call_method1(w, mut t, cls, SD_SUBCLASSCHECK, subtype)?
+}
+
+/// Checks one weakref entry from `_abc_registry` against `subclass`.
+fn abc_check_reg_entry(w: World, mut t: Thread, impl: u64, subclass: Val,
+    entry: Val) -> bool needs { Sys } fails { PyErr } {
+    if !is_weakref(w, entry) {
+        fail system_error(w, mut t, "non-weakref in _abc_registry")
+    }
+    let rkey = weakref_get(w, t, entry.bits)
+    if rkey.bits == 0 { return false }
+    defer decref(w, mut t, rkey)
+    if obj_is_subclass(w, mut t, subclass, rkey)? {
+        abc_add_to_weak_set(w, mut t, impl, ABC_DATA_CACHE, subclass)?
+        return true
+    }
+    false
+}
+
+/// Step 5 of `_abc_subclasscheck`: check registered virtual subclasses.
+fn abc_check_registry(w: World, mut t: Thread, impl: u64, subclass: Val)
+    -> bool needs { Sys } fails { PyErr } {
+    let reg = abc_load_set(w, mut t, impl, ABC_DATA_REG)
+    if reg.bits == 0 { return false }
+    defer decref(w, mut t, reg)
+    if abc_in_weak_set(w, mut t, reg, subclass)? { return true }
+    if set_len(w, reg.bits) == 0 { return false }
+
+    // Weakref callbacks or __subclasscheck__ may mutate the registry;
+    // take an owned snapshot before running Python code.
+    let snap: Vec<Val> = []
+    let lk = obj_lock(w, mut t, reg.bits)
+    let pos: u64 = 0
+    loop {
+        let (key, next) = set_next(w, reg.bits, pos)
+        if key.bits == 0 { break }
+        pos = next
+        snap.push(newref(w, t, key))
+    }
+    obj_unlock(w, mut t, reg.bits, lk)
+
+    let found = false
+    let failed = false
+    for i in 0..snap.len() {
+        if !found && !failed {
+            let r = try {
+                abc_check_reg_entry(w, mut t, impl, subclass, snap[i])?
+            } catch {
+                PyErr { .. } => {
+                    failed = true
+                    false
+                }
+            }
+            if r { found = true }
+        }
+        decref(w, mut t, snap[i])
+    }
+    if failed { fail PyErr {} }
+    found
+}
+
+/// Step 6 of `_abc_subclasscheck`: check direct subclasses recursively.
+fn abc_check_subclasses(w: World, mut t: Thread, cls: Val, impl: u64,
+    subclass: Val) -> bool needs { Sys } fails { PyErr } {
+    let subs = call_method0(w, mut t, cls, SD_SUBCLASSES)?
+    defer decref(w, mut t, subs)
+    if !has_flag(w, subs, TPF_LIST) {
+        fail type_error(w, mut t, "__subclasses__() must return a list")
+    }
+    let pos: u64 = 0
+    while pos < list_len(w, subs.bits) {
+        let scls = newref(w, t, list_get(w, subs.bits, pos))
+        let r = try { obj_is_subclass(w, mut t, subclass, scls)? } catch {
+            PyErr { .. } => { decref(w, mut t, scls); fail PyErr {} }
+        }
+        decref(w, mut t, scls)
+        if r {
+            abc_add_to_weak_set(w, mut t, impl, ABC_DATA_CACHE, subclass)?
+            return true
+        }
+        pos += 1
+    }
+    false
+}
+
+// @func _abc._abc_subclasscheck
+pub fn abc_subclasscheck(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "_abc_subclasscheck", 2, 2)?
+    let cls = arg(w, args, 0)
+    let subclass = arg(w, args, 1)
+    if !is_type(w, subclass) {
+        fail type_error(w, mut t, "issubclass() arg 1 must be a class")
+    }
+    let impl = abc_get_impl(w, mut t, slf, cls)?
+    defer decref(w, mut t, impl)
+
+    // 1. Positive cache.
+    let cache = abc_load_set(w, mut t, impl.bits, ABC_DATA_CACHE)
+    if cache.bits != 0 {
+        let hit = try { abc_in_weak_set(w, mut t, cache, subclass)? } catch {
+            PyErr { .. } => { decref(w, mut t, cache); fail PyErr {} }
+        }
+        decref(w, mut t, cache)
+        if hit { return TRUE }
+    }
+
+    // 2. Negative cache; invalidate if the global token advanced.
+    let cur = abc_counter_get(w, mut t, slf)
+    if abc_get_ver(w, mut t, impl.bits) < cur {
+        let neg = abc_load_set(w, mut t, impl.bits, ABC_DATA_NEG)
+        if neg.bits != 0 {
+            set_clear_internal(w, mut t, neg.bits)
+            decref(w, mut t, neg)
+        }
+        abc_set_ver(w, mut t, impl.bits, cur)
+    } else {
+        let neg = abc_load_set(w, mut t, impl.bits, ABC_DATA_NEG)
+        if neg.bits != 0 {
+            let hit = try {
+                abc_in_weak_set(w, mut t, neg, subclass)?
+            } catch {
+                PyErr { .. } => { decref(w, mut t, neg); fail PyErr {} }
+            }
+            decref(w, mut t, neg)
+            if hit { return FALSE }
+        }
+    }
+
+    // 3. __subclasshook__.
+    let ok = call_method1(w, mut t, cls, SD_SUBCLASSHOOK, subclass)?
+    if ok.bits == TRUE.bits {
+        decref(w, mut t, ok)
+        abc_add_to_weak_set(w, mut t, impl.bits, ABC_DATA_CACHE, subclass)?
+        return TRUE
+    }
+    if ok.bits == FALSE.bits {
+        decref(w, mut t, ok)
+        abc_add_to_weak_set(w, mut t, impl.bits, ABC_DATA_NEG, subclass)?
+        return FALSE
+    }
+    if ok.bits != NOTIMPL.bits {
+        decref(w, mut t, ok)
+        fail raise_msg2(w, mut t, T_ASSERTION_ERROR,
+            "__subclasshook__ must return either ",
+            "False, True, or NotImplemented")
+    }
+    decref(w, mut t, ok)
+
+    // 4. Direct subclass via MRO.
+    let mro = ld(w, subclass.bits + TP_MRO)
+    if mro != 0 {
+        for pos in 0..tuple_len(w, mro) {
+            if ld(w, mro + TUPLE_ITEMS + pos) == cls.bits {
+                abc_add_to_weak_set(w, mut t, impl.bits, ABC_DATA_CACHE,
+                    subclass)?
+                return TRUE
+            }
+        }
+    }
+
+    // 5. Subclass of a registered virtual subclass.
+    if abc_check_registry(w, mut t, impl.bits, subclass)? {
+        return TRUE
+    }
+
+    // 6. Subclass of a direct subclass.
+    if abc_check_subclasses(w, mut t, cls, impl.bits, subclass)? {
+        return TRUE
+    }
+
+    // 7. No match; record in negative cache.
+    abc_add_to_weak_set(w, mut t, impl.bits, ABC_DATA_NEG, subclass)?
+    FALSE
+}
+
+// ---- module initialization ----------------------------------------------
+
+fn abc_rebind_func(w: World, mut t: Thread, d: u64, state: Val, modname: Val,
+    name: u64, id: u64, kind: u64) needs { Sys } {
+    let f = builtin_new(w, mut t, id, kind, state, nm(w, name), modname)
+    dict_set_str(w, mut t, d, nm(w, name), f)
+    decref(w, mut t, f)
+}
+
+/// Builds the `_abc._abc_data` type with 4 hidden slots and no `__dict__`.
+fn abc_make_data_type(w: World, mut t: Thread, state: Val, modname: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let name = str_new(w, mut t, "_abc_data")
+    defer decref(w, mut t, name)
+    let bases = tuple1(w, mut t, ptr(T_OBJECT))
+    defer decref(w, mut t, bases)
+    let ns = dict_new(w, mut t)
+    defer decref(w, mut t, ns)
+    dict_set_str(w, mut t, ns.bits, nm(w, SD_MODULE), modname)
+    let doc = str_new(w, mut t, "Internal state held by ABC machinery.")
+    dict_set_str(w, mut t, ns.bits, nm(w, SD_DOC), doc)
+    decref(w, mut t, doc)
+    dict_set_str(w, mut t, ns.bits, nm(w, SD_SLOTS), tuple_empty(w))
+    let tp = call3(w, mut t, ptr(T_TYPE), name, bases, ns)?
+    st(w, tp.bits + TP_FLAGS, ld(w, tp.bits + TP_FLAGS) & ~TPF_BASETYPE)
+    st(w, tp.bits + TP_BASICSIZE, ABC_DATA_WORDS)
+    st(w, tp.bits + TP_NEW, N_ABC_DATA_NEW)
+    st(w, tp.bits + TP_CACHE, state.bits)
+    tp
+}
+
+// @modinit _abc
+pub fn abc_modinit(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    let doc = str_new(w, mut t,
+        "Module contains faster C implementation of abc.ABCMeta")
+    dict_set_str(w, mut t, d, nm(w, SD_DOC), doc)
+    decref(w, mut t, doc)
+
+    let modname = intern_new(w, mut t, "_abc")
+    defer decref(w, mut t, modname)
+    let state = module_new(w, mut t, modname)
+    defer decref(w, mut t, state)
+    let sd = module_dict(w, mut t, state.bits)
+
+    let impl_key = intern_new(w, mut t, "_abc_impl")
+    dict_set_str(w, mut t, sd, nm(w, S_ABC_IMPL_KEY), impl_key)
+    decref(w, mut t, impl_key)
+
+    let counter = list_new(w, mut t)
+    list_append(w, mut t, counter.bits, imm(0))
+    dict_set_str(w, mut t, sd, nm(w, S_ABC_COUNTER), counter)
+    decref(w, mut t, counter)
+
+    let data_tp = abc_make_data_type(w, mut t, state, modname)?
+    dict_set_str(w, mut t, sd, nm(w, S_ABC_DATA), data_tp)
+    decref(w, mut t, data_tp)
+
+    abc_rebind_func(w, mut t, d, state, modname, S_GET_CACHE_TOKEN,
+        N_ABC_GET_CACHE_TOKEN, MK_NOARGS)
+    abc_rebind_func(w, mut t, d, state, modname, S__ABC_INIT, N_ABC_INIT,
+        MK_ONE)
+    abc_rebind_func(w, mut t, d, state, modname, S__RESET_REGISTRY,
+        N_ABC_RESET_REGISTRY, MK_ONE)
+    abc_rebind_func(w, mut t, d, state, modname, S__RESET_CACHES,
+        N_ABC_RESET_CACHES, MK_ONE)
+    abc_rebind_func(w, mut t, d, state, modname, S__GET_DUMP, N_ABC_GET_DUMP,
+        MK_ONE)
+    abc_rebind_func(w, mut t, d, state, modname, S__ABC_REGISTER,
+        N_ABC_REGISTER, MK_VAR)
+    abc_rebind_func(w, mut t, d, state, modname, S__ABC_INSTANCECHECK,
+        N_ABC_INSTANCECHECK, MK_VAR)
+    abc_rebind_func(w, mut t, d, state, modname, S__ABC_SUBCLASSCHECK,
+        N_ABC_SUBCLASSCHECK, MK_VAR)
+}
