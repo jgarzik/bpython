@@ -487,6 +487,10 @@ int32_t bp_zlib_decomp_decompress(uint64_t handle, const uint8_t *data,
     bp_zlib_ctx_t *ctx = (bp_zlib_ctx_t *)(uintptr_t)handle;
     ctx->out_len = 0;
 
+    if (!ctx->active) {
+        bp_zlib_set_err(ctx, Z_STREAM_ERROR, "decompressing data");
+        return BP_ZLIB_ERR_ZLIB;
+    }
     if (ctx->eof) {
         if (ctx->is_zdecomp) {
             return BP_ZLIB_ERR_EOF;
@@ -495,19 +499,18 @@ int32_t bp_zlib_decomp_decompress(uint64_t handle, const uint8_t *data,
         ctx->tail_len = 0;
         return bp_zlib_unused_append(ctx, data, len);
     }
-    if (!ctx->active) {
-        bp_zlib_set_err(ctx, Z_STREAM_ERROR, "decompressing data");
-        return BP_ZLIB_ERR_ZLIB;
-    }
 
     if (ctx->is_zdecomp) {
         if (max_length == 0) {
-            int prc = bp_zlib_tail_set(ctx, ctx->tail_buf + ctx->tail_off,
-                                       ctx->tail_len, data, len);
+            const uint8_t *prev = ctx->tail_len > 0
+                ? (ctx->tail_buf + ctx->tail_off) : NULL;
+            int prc = bp_zlib_tail_set(ctx, prev, ctx->tail_len, data, len);
             if (prc != BP_ZLIB_OK) {
                 return prc;
             }
-            ctx->needs_input = (ctx->tail_len == 0) ? 1 : 0;
+            if (ctx->tail_len > 0) {
+                ctx->needs_input = 0;
+            }
             return BP_ZLIB_OK;
         }
         const uint8_t *in_ptr = data;
@@ -542,8 +545,8 @@ int32_t bp_zlib_decomp_decompress(uint64_t handle, const uint8_t *data,
                 ctx->tail_off = consumed;
                 ctx->tail_len = rem;
             } else {
-                int prc = bp_zlib_tail_set(ctx, in_ptr + consumed, rem,
-                                           NULL, 0);
+                const uint8_t *rem_ptr = rem > 0 ? (in_ptr + consumed) : NULL;
+                int prc = bp_zlib_tail_set(ctx, rem_ptr, rem, NULL, 0);
                 if (prc != BP_ZLIB_OK) {
                     return prc;
                 }
@@ -572,7 +575,8 @@ int32_t bp_zlib_decomp_decompress(uint64_t handle, const uint8_t *data,
             }
         }
     } else if (rc == BP_ZLIB_OK) {
-        int prc = bp_zlib_tail_set(ctx, data + consumed, rem, NULL, 0);
+        const uint8_t *rem_ptr = rem > 0 ? (data + consumed) : NULL;
+        int prc = bp_zlib_tail_set(ctx, rem_ptr, rem, NULL, 0);
         if (prc != BP_ZLIB_OK) {
             return prc;
         }

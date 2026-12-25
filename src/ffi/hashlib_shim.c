@@ -4,6 +4,7 @@
 #include <string.h>
 #include <openssl/core_names.h>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/params.h>
 
@@ -72,10 +73,12 @@ uint64_t bp_hl_new(int32_t algo) {
     }
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     if (!ctx) {
+        ERR_clear_error();
         return 0;
     }
     if (EVP_DigestInit_ex2(ctx, md, NULL) != 1) {
         EVP_MD_CTX_free(ctx);
+        ERR_clear_error();
         return 0;
     }
     return (uint64_t)(uintptr_t)ctx;
@@ -96,7 +99,11 @@ int32_t bp_hl_update(uint64_t handle, const uint8_t *data, size_t len) {
         return 0;
     }
     EVP_MD_CTX *ctx = (EVP_MD_CTX *)(uintptr_t)handle;
-    return EVP_DigestUpdate(ctx, data, len) == 1 ? 0 : -1;
+    if (EVP_DigestUpdate(ctx, data, len) != 1) {
+        ERR_clear_error();
+        return -1;
+    }
+    return 0;
 }
 
 uint64_t bp_hl_copy(uint64_t handle) {
@@ -106,10 +113,12 @@ uint64_t bp_hl_copy(uint64_t handle) {
     EVP_MD_CTX *src = (EVP_MD_CTX *)(uintptr_t)handle;
     EVP_MD_CTX *dst = EVP_MD_CTX_new();
     if (!dst) {
+        ERR_clear_error();
         return 0;
     }
     if (EVP_MD_CTX_copy_ex(dst, src) != 1) {
         EVP_MD_CTX_free(dst);
+        ERR_clear_error();
         return 0;
     }
     return (uint64_t)(uintptr_t)dst;
@@ -122,10 +131,12 @@ int32_t bp_hl_digest(uint64_t handle, uint8_t *dst, size_t len) {
     EVP_MD_CTX *src = (EVP_MD_CTX *)(uintptr_t)handle;
     EVP_MD_CTX *tmp = EVP_MD_CTX_new();
     if (!tmp) {
+        ERR_clear_error();
         return -1;
     }
     if (EVP_MD_CTX_copy_ex(tmp, src) != 1) {
         EVP_MD_CTX_free(tmp);
+        ERR_clear_error();
         return -1;
     }
     unsigned char buf[EVP_MAX_MD_SIZE];
@@ -133,6 +144,7 @@ int32_t bp_hl_digest(uint64_t handle, uint8_t *dst, size_t len) {
     int ok = EVP_DigestFinal_ex(tmp, buf, &outl);
     EVP_MD_CTX_free(tmp);
     if (ok != 1) {
+        ERR_clear_error();
         return -1;
     }
     size_t copy = (size_t)outl < len ? (size_t)outl : len;
@@ -149,15 +161,21 @@ int32_t bp_hl_digest_xof(uint64_t handle, uint8_t *dst, size_t len) {
     EVP_MD_CTX *src = (EVP_MD_CTX *)(uintptr_t)handle;
     EVP_MD_CTX *tmp = EVP_MD_CTX_new();
     if (!tmp) {
+        ERR_clear_error();
         return -1;
     }
     if (EVP_MD_CTX_copy_ex(tmp, src) != 1) {
         EVP_MD_CTX_free(tmp);
+        ERR_clear_error();
         return -1;
     }
     int ok = EVP_DigestFinalXOF(tmp, dst, len);
     EVP_MD_CTX_free(tmp);
-    return ok == 1 ? 0 : -1;
+    if (ok != 1) {
+        ERR_clear_error();
+        return -1;
+    }
+    return 0;
 }
 
 /* ---- Streaming OpenSSL 3 EVP_MAC HMAC ---------------------------------- */
@@ -179,12 +197,14 @@ uint64_t bp_hl_hmac_new(int32_t algo, const uint8_t *key, size_t key_len) {
     hm->mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
     if (!hm->mac) {
         free(hm);
+        ERR_clear_error();
         return 0;
     }
     hm->ctx = EVP_MAC_CTX_new(hm->mac);
     if (!hm->ctx) {
         EVP_MAC_free(hm->mac);
         free(hm);
+        ERR_clear_error();
         return 0;
     }
     OSSL_PARAM params[2];
@@ -197,6 +217,7 @@ uint64_t bp_hl_hmac_new(int32_t algo, const uint8_t *key, size_t key_len) {
         EVP_MAC_CTX_free(hm->ctx);
         EVP_MAC_free(hm->mac);
         free(hm);
+        ERR_clear_error();
         return 0;
     }
     return (uint64_t)(uintptr_t)hm;
@@ -220,7 +241,11 @@ int32_t bp_hl_hmac_update(uint64_t handle, const uint8_t *data, size_t len) {
         return 0;
     }
     bp_hm_ctx_t *hm = (bp_hm_ctx_t *)(uintptr_t)handle;
-    return EVP_MAC_update(hm->ctx, data, len) == 1 ? 0 : -1;
+    if (EVP_MAC_update(hm->ctx, data, len) != 1) {
+        ERR_clear_error();
+        return -1;
+    }
+    return 0;
 }
 
 uint64_t bp_hl_hmac_copy(uint64_t handle) {
@@ -234,6 +259,7 @@ uint64_t bp_hl_hmac_copy(uint64_t handle) {
     }
     if (EVP_MAC_up_ref(src->mac) != 1) {
         free(dst);
+        ERR_clear_error();
         return 0;
     }
     dst->mac = src->mac;
@@ -241,6 +267,7 @@ uint64_t bp_hl_hmac_copy(uint64_t handle) {
     if (!dst->ctx) {
         EVP_MAC_free(dst->mac);
         free(dst);
+        ERR_clear_error();
         return 0;
     }
     return (uint64_t)(uintptr_t)dst;
@@ -253,6 +280,7 @@ int32_t bp_hl_hmac_digest(uint64_t handle, uint8_t *dst, size_t len) {
     bp_hm_ctx_t *hm = (bp_hm_ctx_t *)(uintptr_t)handle;
     EVP_MAC_CTX *tmp = EVP_MAC_CTX_dup(hm->ctx);
     if (!tmp) {
+        ERR_clear_error();
         return -1;
     }
     unsigned char buf[EVP_MAX_MD_SIZE];
@@ -260,6 +288,7 @@ int32_t bp_hl_hmac_digest(uint64_t handle, uint8_t *dst, size_t len) {
     int ok = EVP_MAC_final(tmp, buf, &outl, sizeof(buf));
     EVP_MAC_CTX_free(tmp);
     if (ok != 1) {
+        ERR_clear_error();
         return -1;
     }
     size_t copy = outl < len ? outl : len;
@@ -282,6 +311,7 @@ int32_t bp_hl_hmac_oneshot(int32_t algo, const uint8_t *key, size_t key_len,
     size_t outl = 0;
     if (!EVP_Q_mac(NULL, "HMAC", NULL, digest, NULL, kptr, key_len,
                    mptr, msg_len, dst, dst_len, &outl)) {
+        ERR_clear_error();
         return -1;
     }
     return (int32_t)outl;
@@ -302,7 +332,11 @@ int32_t bp_hl_pbkdf2_hmac(int32_t algo, const uint8_t *pw, size_t pw_len,
     const unsigned char *sptr = salt_len > 0 ? salt : (const unsigned char *)&empty;
     int ok = PKCS5_PBKDF2_HMAC(pptr, (int)pw_len, sptr, (int)salt_len,
                                (int)iters, md, (int)dklen, dst);
-    return ok == 1 ? 0 : -1;
+    if (ok != 1) {
+        ERR_clear_error();
+        return -1;
+    }
+    return 0;
 }
 
 int32_t bp_hl_scrypt(const uint8_t *pw, size_t pw_len,
@@ -314,7 +348,11 @@ int32_t bp_hl_scrypt(const uint8_t *pw, size_t pw_len,
     const unsigned char *sptr = salt_len > 0 ? salt : (const unsigned char *)&empty;
     int ok = EVP_PBE_scrypt(pptr, pw_len, sptr, salt_len, n, r, p, maxmem,
                             dst, dklen);
-    return ok == 1 ? 0 : -1;
+    if (ok != 1) {
+        ERR_clear_error();
+        return -1;
+    }
+    return 0;
 }
 
 int32_t bp_hl_const_eq(const uint8_t *a, size_t alen,

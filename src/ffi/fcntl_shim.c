@@ -432,6 +432,10 @@ int32_t bp_mkfifo(const uint8_t *path, size_t len, uint32_t mode) {
 }
 
 int32_t bp_fchown(int32_t fd, int64_t uid, int64_t gid) {
+    if (uid < -1 || uid > 0xFFFFFFFFLL || gid < -1 || gid > 0xFFFFFFFFLL) {
+        errno = EINVAL;
+        return -1;
+    }
     return (int32_t)fchown((int)fd, (uid_t)uid, (gid_t)gid);
 }
 
