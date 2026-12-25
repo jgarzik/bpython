@@ -191,7 +191,9 @@ pub fn object_set_class(w: World, mut t: Thread, v: Val, cls: Val)
     }
     let old = type_of(w, v)
     let new = cls.bits
-    if !type_is_heap(w, old) || !type_is_heap(w, new) {
+    if !type_is_heap(w, old) || !type_is_heap(w, new)
+        || (type_flags(w, old) & TPF_IMMUTABLE) != 0
+        || (type_flags(w, new) & TPF_IMMUTABLE) != 0 {
         fail type_error2(w, mut t, "__class__ assignment only supported ",
             "for mutable types or ModuleType subclasses")
     }
@@ -559,22 +561,21 @@ fn type_new_init_subclass(w: World, mut t: Thread, tp: u64, args: Args)
     }
 }
 
-/// Builds the method resolution order, through the metaclass's `mro`
-/// method when it overrides `type.mro`.
-fn type_new_mro(w: World, mut t: Thread, tp: u64, meta: u64)
+/// Computes the MRO tuple for `tp` (honoring custom metaclass `mro()`
+/// overrides). Marks `tp` with `TPF_NO_VERSION` when a custom `mro()` is
+/// used so inline caches never rely on `TP_SUBCLASSES` for injected classes.
+fn type_compute_mro(w: World, mut t: Thread, tp: u64, meta: u64) -> Val
     needs { Sys } fails { PyErr } {
     let bases = ld(w, tp + TP_BASES)
     if meta == T_TYPE {
-        stv(w, tp + TP_MRO, mro_compute(w, mut t, tp, bases)?)
-        return
+        return mro_compute(w, mut t, tp, bases)?
     }
     let custom = type_lookup_id(w, t, meta, S_MRO)
     decref(w, mut t, custom)
     let plain = type_lookup_id(w, t, T_TYPE, S_MRO)
     decref(w, mut t, plain)
     if custom.bits == plain.bits {
-        stv(w, tp + TP_MRO, mro_compute(w, mut t, tp, bases)?)
-        return
+        return mro_compute(w, mut t, tp, bases)?
     }
     let r = call_method0(w, mut t, ptr(tp), S_MRO)?
     defer decref(w, mut t, r)
@@ -586,6 +587,16 @@ fn type_new_mro(w: World, mut t: Thread, tp: u64, meta: u64)
                 "mro() returned a non-class")
         }
     }
+    st(w, tp + TP_FLAGS, ld(w, tp + TP_FLAGS) | TPF_NO_VERSION)
+    st(w, tp + TP_VERSION, 0)
+    order
+}
+
+/// Builds the method resolution order, through the metaclass's `mro`
+/// method when it overrides `type.mro`.
+fn type_new_mro(w: World, mut t: Thread, tp: u64, meta: u64)
+    needs { Sys } fails { PyErr } {
+    let order = type_compute_mro(w, mut t, tp, meta)?
     stv(w, tp + TP_MRO, order)
 }
 
@@ -1003,6 +1014,14 @@ fn type_resync_slots(w: World, mut t: Thread, tp: u64) needs { Sys } {
 }
 
 fn type_bases_compatible(w: World, old_base: u64, new_base: u64) -> bool {
+    if old_base == new_base { return true }
+    if type_is_heap(w, old_base) != type_is_heap(w, new_base) { return false }
+    if ld(w, old_base + TP_BASICSIZE) != ld(w, new_base + TP_BASICSIZE)
+        || ld(w, old_base + TP_PRE) != ld(w, new_base + TP_PRE)
+        || (type_flags(w, old_base) & (TPF_MANAGED_DICT | TPF_WEAKREFABLE))
+            != (type_flags(w, new_base) & (TPF_MANAGED_DICT | TPF_WEAKREFABLE)) {
+        return false
+    }
     let os = solid_base(w, old_base)
     let ns = solid_base(w, new_base)
     if os == ns { return true }
@@ -1013,6 +1032,59 @@ fn type_bases_compatible(w: World, old_base: u64, new_base: u64) -> bool {
             == (type_flags(w, ns) & (TPF_MANAGED_DICT | TPF_WEAKREFABLE))
         && ld(w, os + TP_NMEMBERS) == 0
         && ld(w, ns + TP_NMEMBERS) == 0
+}
+
+/// Topologically orders `raw` (a set of live descendants of `tp`) so every
+/// ancestor in `raw` precedes all of its children, even in non-uniform
+/// diamond hierarchies.
+fn type_topo_sort_desc(w: World, raw: Vec<u64>) -> Vec<u64> {
+    let m = raw.len()
+    let indeg: Vec<u64> = Vec.with_capacity(m)
+    for i in 0..m {
+        let sub = raw[i]
+        let bs = ld(w, sub + TP_BASES)
+        let deg: u64 = 0
+        if bs != 0 {
+            for k in 0..tuple_len(w, bs) {
+                let b = ld(w, bs + TUPLE_ITEMS + k)
+                for j in 0..m {
+                    if j != i && raw[j] == b {
+                        deg += 1
+                        break
+                    }
+                }
+            }
+        }
+        indeg.push(deg)
+    }
+    let ready: Vec<u64> = []
+    for i in 0..m {
+        if indeg[i] == 0 { ready.push(i) }
+    }
+    let ordered: Vec<u64> = Vec.with_capacity(m)
+    let ri: u64 = 0
+    while ri < ready.len() {
+        let idx = ready[ri]
+        ri += 1
+        let cur = raw[idx]
+        ordered.push(cur)
+        for j in 0..m {
+            if indeg[j] == 0 { continue }
+            let bs = ld(w, raw[j] + TP_BASES)
+            if bs == 0 { continue }
+            for k in 0..tuple_len(w, bs) {
+                if ld(w, bs + TUPLE_ITEMS + k) == cur {
+                    indeg[j] -= 1
+                    if indeg[j] == 0 { ready.push(j) }
+                }
+            }
+        }
+    }
+    // Append any unvisited entries defensively (cannot occur in an acyclic DAG).
+    for i in 0..m {
+        if indeg[i] != 0 { ordered.push(raw[i]) }
+    }
+    ordered
 }
 
 // @setter T_TYPE.__bases__
@@ -1059,11 +1131,10 @@ pub fn type_set_bases(w: World, mut t: Thread, tv: Val, v: Val)
         fail type_error(w, mut t,
             "__bases__ assignment: '${type_name(w, new_base)}' object layout differs from '${type_name(w, old_base)}'")
     }
-    let new_mro = mro_compute(w, mut t, tp, v.bits)?
-    errdefer decref(w, mut t, new_mro)
 
-    // Collect all live descendants in BFS order (topological: parents before children).
-    let desc: Vec<u64> = []
+    // Collect all live descendants and topologically sort so parents always
+    // precede children across diamond hierarchies.
+    let raw_desc: Vec<u64> = []
     let queue: Vec<u64> = []
     type_subclasses_live(w, tp, mut queue)
     let qi: u64 = 0
@@ -1071,32 +1142,46 @@ pub fn type_set_bases(w: World, mut t: Thread, tv: Val, v: Val)
         let sub = queue[qi]
         qi += 1
         let seen = false
-        for di in 0..desc.len() {
-            if desc[di] == sub { seen = true; break }
+        for di in 0..raw_desc.len() {
+            if raw_desc[di] == sub { seen = true; break }
         }
         if seen {
             decref(w, mut t, ptr(sub))
             continue
         }
-        desc.push(sub)
+        raw_desc.push(sub)
         type_subclasses_live(w, sub, mut queue)
     }
+    let desc = type_topo_sort_desc(w, raw_desc)
     defer {
         for di in 0..desc.len() { decref(w, mut t, ptr(desc[di])) }
     }
 
     let old_bases = ldv(w, tp + TP_BASES)
     let old_mro = ldv(w, tp + TP_MRO)
+    let old_flags = ld(w, tp + TP_FLAGS)
     let saved_mros: Vec<Val> = []
+    let saved_flags: Vec<u64> = []
     st(w, tp + TP_BASE, new_base)
     stv(w, tp + TP_BASES, newref(w, t, v))
+    let new_mro = try { type_compute_mro(w, mut t, tp, meta)? } catch {
+        PyErr { .. } => {
+            let nb = ldv(w, tp + TP_BASES)
+            st(w, tp + TP_BASE, old_base)
+            stv(w, tp + TP_BASES, old_bases)
+            st(w, tp + TP_FLAGS, old_flags)
+            decref(w, mut t, nb)
+            fail PyErr {}
+        }
+    }
     stv(w, tp + TP_MRO, new_mro)
 
     let ok = true
     for i in 0..desc.len() {
         let sub = desc[i]
+        let sf = ld(w, sub + TP_FLAGS)
         let sub_mro = try {
-            mro_compute(w, mut t, sub, ld(w, sub + TP_BASES))?
+            type_compute_mro(w, mut t, sub, obj_type(w, sub))?
         } catch {
             PyErr { .. } => {
                 ok = false
@@ -1105,6 +1190,7 @@ pub fn type_set_bases(w: World, mut t: Thread, tv: Val, v: Val)
         }
         if !ok { break }
         saved_mros.push(ldv(w, sub + TP_MRO))
+        saved_flags.push(sf)
         stv(w, sub + TP_MRO, sub_mro)
     }
     if !ok {
@@ -1113,15 +1199,31 @@ pub fn type_set_bases(w: World, mut t: Thread, tv: Val, v: Val)
             let sub = desc[i]
             let bad = ldv(w, sub + TP_MRO)
             stv(w, sub + TP_MRO, saved_mros[i])
+            st(w, sub + TP_FLAGS, saved_flags[i])
             decref(w, mut t, bad)
         }
         let nb = ldv(w, tp + TP_BASES)
         st(w, tp + TP_BASE, old_base)
         stv(w, tp + TP_BASES, old_bases)
         stv(w, tp + TP_MRO, old_mro)
+        st(w, tp + TP_FLAGS, old_flags)
         decref(w, mut t, nb)
-        // new_mro will be decref'd by errdefer.
+        decref(w, mut t, new_mro)
         fail PyErr {}
+    }
+
+    // Propagate TPF_NO_VERSION to descendants if tp or any base carries it.
+    let inherit_nv = (ld(w, tp + TP_FLAGS) & TPF_NO_VERSION) != 0
+    for i in 0..n {
+        if (type_flags(w, ld(w, v.bits + TUPLE_ITEMS + i)) & TPF_NO_VERSION) != 0 {
+            inherit_nv = true
+        }
+    }
+    if inherit_nv {
+        st(w, tp + TP_FLAGS, ld(w, tp + TP_FLAGS) | TPF_NO_VERSION)
+        for di in 0..desc.len() {
+            st(w, desc[di] + TP_FLAGS, ld(w, desc[di] + TP_FLAGS) | TPF_NO_VERSION)
+        }
     }
 
     // Commit subclass lists, resync slots, and invalidate type caches.
@@ -1179,7 +1281,7 @@ pub fn type_get_dictoffset(w: World, mut t: Thread, tv: Val) -> Val
 pub fn type_get_annotations(w: World, mut t: Thread, tv: Val) -> Val
     needs { Sys } fails { PyErr } {
     let tp = tv.bits
-    if !type_is_heap(w, tp) {
+    if !type_is_heap(w, tp) || (type_flags(w, tp) & TPF_IMMUTABLE) != 0 {
         fail attribute_error(w, mut t,
             "type object '${type_name(w, tp)}' has no attribute '__annotations__'",
             tv, nm(w, SD_ANNOTATIONS))

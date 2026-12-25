@@ -105,7 +105,10 @@ fn count_kinds(w: World, kinds: u64, mask: u8) -> u64 {
 fn predecode(w: World, mut t: Thread, code: u64) -> (u64, u64)
     needs { Sys } {
     let n = bytes_len(w, code) / 2
-    let block = alloc_raw(w, mut t, if n == 0 { 1 } else { n })
+    // Pad by max op_caches (9) so crafted bytecode lacking trailing CACHE
+    // units cannot read or write past the predecoded instruction block.
+    let alloc_n = n + 9
+    let block = alloc_raw(w, mut t, alloc_n)
     let i: u64 = 0
     let ext: u64 = 0
     while i < n {
@@ -125,16 +128,19 @@ fn predecode(w: World, mut t: Thread, code: u64) -> (u64, u64)
             i += 1
         }
     }
+    for k in n..alloc_n { st(w, block + k, OP_CACHE) }
     (block, n)
 }
 
 /// Reads one 6-bit-per-byte big-endian varint of the exception table.
 fn exc_varint(raw: [u8], at: u64) -> (u64, u64) {
+    if at >= raw.len() { return (0, raw.len()) }
     let i = at
     let b = raw[i].to_u64()
     let v = b & 63
     while (b & 64) != 0 {
         i += 1
+        if i >= raw.len() { return (v, raw.len()) }
         b = raw[i].to_u64()
         v = (v << 6) | (b & 63)
     }
@@ -694,6 +700,20 @@ fn code_build_localsplus(w: World, mut t: Thread, vn: Val, cv: Val, fv: Val)
     (ptr(lpnames_a), lpkinds)
 }
 
+fn code_validate_counts(w: World, mut t: Thread, argcount: u64, posonly: u64,
+    kwonly: u64, flags: u64, vn_len: u64) needs { Sys } fails { PyErr } {
+    if posonly > argcount {
+        fail value_error(w, mut t,
+            "code: posonlyargcount cannot be greater than argcount")
+    }
+    let total = argcount + kwonly
+        + (if (flags & CO_VARARGS) != 0 { 1u64 } else { 0u64 })
+        + (if (flags & CO_VARKEYWORDS) != 0 { 1u64 } else { 0u64 })
+    if total > vn_len {
+        fail value_error(w, mut t, "code: co_varnames is too small")
+    }
+}
+
 // @slot T_CODE.tp_new
 pub fn code_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
@@ -733,10 +753,12 @@ pub fn code_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
     } else {
         tuple_empty(w)
     }
-    if nlocals != tuple_len(w, varnames.bits) {
+    let vn_len = tuple_len(w, varnames.bits)
+    if nlocals != vn_len {
         fail value_error(w, mut t,
             "code: varnames tuple length does not match nlocals")
     }
+    code_validate_counts(w, mut t, argcount, posonly, kwonly, flags, vn_len)?
     let (lpnames, lpkinds) = code_build_localsplus(w, mut t, varnames,
         cellvars, freevars)
     defer decref(w, mut t, lpnames)
@@ -836,6 +858,7 @@ pub fn code_replace(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         fail value_error(w, mut t,
             "code: varnames tuple length does not match nlocals")
     }
+    code_validate_counts(w, mut t, argcount, posonly, kwonly, flags, vn_len)?
 
     if !lp_changed {
         return code_new(w, mut t, CodeInit {
@@ -872,7 +895,17 @@ fn code_const_eq(w: World, mut t: Thread, a: Val, b: Val) -> bool
     needs { Sys } fails { PyErr } {
     if type_of(w, a) != type_of(w, b) { return false }
     if is_exact(w, a, T_FLOAT) {
-        return float_val(w, a).to_bits() == float_val(w, b).to_bits()
+        let fa = float_val(w, a)
+        let fb = float_val(w, b)
+        return fa == fb && fa.to_bits() == fb.to_bits()
+    }
+    if is_exact(w, a, T_COMPLEX) {
+        let ra = std.f64.from_bits(ld(w, a.bits + COMPLEX_REAL))
+        let ia = std.f64.from_bits(ld(w, a.bits + COMPLEX_IMAG))
+        let rb = std.f64.from_bits(ld(w, b.bits + COMPLEX_REAL))
+        let ib = std.f64.from_bits(ld(w, b.bits + COMPLEX_IMAG))
+        return ra == rb && ia == ib
+            && ra.to_bits() == rb.to_bits() && ia.to_bits() == ib.to_bits()
     }
     if is_exact(w, a, T_TUPLE) {
         let n = tuple_len(w, a.bits)
@@ -922,9 +955,12 @@ pub fn code_richcmp(w: World, mut t: Thread, av: Val, bv: Val, op: u64) -> Val
     } else if !obj_eq(w, mut t, ldv(w, a + CODE_LPNAMES),
         ldv(w, b + CODE_LPNAMES))? {
         false
+    } else if !obj_eq(w, mut t, ldv(w, a + CODE_LPKINDS),
+        ldv(w, b + CODE_LPKINDS))? {
+        false
     } else {
-        obj_eq(w, mut t, ldv(w, a + CODE_LPKINDS),
-            ldv(w, b + CODE_LPKINDS))?
+        obj_eq(w, mut t, ldv(w, a + CODE_LINETABLE),
+            ldv(w, b + CODE_LINETABLE))?
     }
     bool_val(if op == CMP_EQ { eq } else { !eq })
 }
@@ -939,6 +975,7 @@ pub fn code_hash(w: World, mut t: Thread, slf: Val) -> i64
     h ^= obj_hash(w, mut t, ldv(w, a + CODE_NAMES))?
     h ^= obj_hash(w, mut t, ldv(w, a + CODE_LPNAMES))?
     h ^= obj_hash(w, mut t, ldv(w, a + CODE_LPKINDS))?
+    h ^= obj_hash(w, mut t, ldv(w, a + CODE_LINETABLE))?
     h ^= ldi(w, a + CODE_ARGCOUNT) ^ ldi(w, a + CODE_POSONLY)
         ^ ldi(w, a + CODE_KWONLY) ^ ldi(w, a + CODE_NLOCALS)
         ^ ldi(w, a + CODE_FLAGS) ^ ldi(w, a + CODE_FIRSTLINENO)
