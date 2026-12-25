@@ -50,11 +50,32 @@ Completed in Milestone 4:
   at startup (`_frozen_importlib`, `_frozen_importlib_external`,
   `sys.meta_path`, `sys.path_hooks`, `ModuleSpec`, `_module_repr`).
 
-Remaining (Milestone 5+):
-- Remaining stdlib native modules: `_ssl` (over `std.tls`), `unicodedata`,
-  `fcntl`, `mmap`, `_bz2`/`_lzma`, `_sqlite3`, `_decimal`,
-  `_sysconfigdata` shim.
-- CPython's own `Lib/test/` suite as the primary conformance gate.
+Completed in Milestone 5:
+- Core runtime hardening (all 16 findings from the 2026-12-24 core review):
+  thread-safe `ThreadState` & allocator freelist, `FileIO` locking, `WeakRef`
+  race fixes, `unicodedata` (full Unicode 15.1 database with NFC/NFD/NFKC/NFKD
+  normalization, `lookup`/`name`, `category`/`bidirectional`/`combining`/
+  `east_asian_width`/`mirrored`/`decimal`/`digit`/`numeric`), `_sysconfigdata`
+  native module, `sys.stdlib_module_names`, and `_imp._override_frozen_modules_for_tests`.
+- Native OS & system-library modules via isolated C11 FFI shims (`src/ffi/`):
+  `fcntl` (`fcntl`, `ioctl`, `flock`, `lockf`), `mmap` (anonymous & file-backed
+  mappings with PEP 3118 buffer protocol), `_bz2` (`libbz2`), `_lzma`
+  (`liblzma`), `pyexpat` (`libexpat` with pthread-coroutine handler bridge,
+  unlocking `xml.etree.ElementTree`, `xml.dom.minidom`, `xml.sax`, `plistlib`,
+  and `xmlrpc.client`), `_sqlite3` (`libsqlite3` with full DB-API 2.0, UDFs,
+  aggregates, window functions, collations, trace/authorizer/progress hooks,
+  `Row`, `Blob`, `backup`, `serialize`/`deserialize`, `iterdump`), and `_ssl`
+  (OpenSSL 3 `libssl`/`libcrypto` with `_SSLContext`, `_SSLSocket`, `MemoryBIO`,
+  `SSLSession`, X.509 verification, ALPN, SNI callback bridge, session reuse,
+  unlocking `ssl`, `http.client` HTTPS, and `urllib.request` HTTPS).
+- CPython `Lib/test/` conformance harness (`tools/run_cpython_tests.py`)
+  running 17 unmodified CPython 3.12 test suites directly against `stdlib/test/`.
+
+Remaining (Milestone 6+):
+- `_decimal` native module (pure-Python `_pydecimal` currently backs `decimal`).
+- Conformance burn-down across CPython's `Lib/test/` suite (including
+  remaining failures in `test_sqlite3`, `test_pyexpat`, `test_zlib`,
+  `test_mmap`, `test_json`, and `test_ssl`).
 
 ## 2. Final work
 

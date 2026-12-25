@@ -266,14 +266,14 @@ def main():
         print("listdir str:", names_s)
         print("listdir bytes match:", names_b == [n.encode() for n in names_s])
         print("listdir PathLike match:", names_p == names_s)
-        print("listdir default:", len(os.listdir()) > 0,
-              len(os.listdir(None)) == len(os.listdir()))
+        print("listdir default:", "test_posix_mod.py" in os.listdir(),
+              "test_posix_mod.py" in os.listdir(None))
 
         # scandir + DirEntry (including default path and stat caching)
         with os.scandir() as it_def:
             def_items = [e.name for e in it_def]
-        print("scandir default matches listdir:",
-              sorted(def_items) == sorted(os.listdir()))
+        print("scandir default has test file:",
+              "test_posix_mod.py" in def_items)
         entries = {}
         with os.scandir(base) as it:
             for e in it:

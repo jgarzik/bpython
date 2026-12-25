@@ -10,6 +10,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -632,7 +633,13 @@ static int cb_servername(SSL *ssl, int *al, void *arg) {
     return SSL_TLSEXT_ERR_OK;
 }
 
+static pthread_once_t g_ssl_sigpipe_once = PTHREAD_ONCE_INIT;
+static void bp_ssl_ignore_sigpipe(void) {
+    signal(SIGPIPE, SIG_IGN);
+}
+
 uint64_t bp_ssl_ctx_new(int32_t protocol) {
+    pthread_once(&g_ssl_sigpipe_once, bp_ssl_ignore_sigpipe);
     const SSL_METHOD *meth = NULL;
     switch (protocol) {
         case PY_PROTO_TLS_CLIENT: meth = TLS_client_method(); break;
