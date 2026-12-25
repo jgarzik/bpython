@@ -9,12 +9,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/times.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <dlfcn.h>
 #include <limits.h>
 #include <sched.h>
@@ -815,7 +818,277 @@ static const struct bp_kv g_posix_consts[] = {
     {"CLD_DUMPED", CLD_DUMPED}, {"CLD_TRAPPED", CLD_TRAPPED},
     {"CLD_STOPPED", CLD_STOPPED}, {"CLD_CONTINUED", CLD_CONTINUED},
     {"NGROUPS_MAX", NGROUPS_MAX}, {"TMP_MAX", TMP_MAX},
+    {"O_ACCMODE", O_ACCMODE},
+#ifdef O_FSYNC
+    {"O_FSYNC", O_FSYNC},
+#endif
+    {"O_SYNC", O_SYNC}, {"O_DSYNC", O_DSYNC},
+#ifdef O_RSYNC
+    {"O_RSYNC", O_RSYNC},
+#endif
+#ifdef O_DIRECT
+    {"O_DIRECT", O_DIRECT},
+#endif
+#ifdef O_NOATIME
+    {"O_NOATIME", O_NOATIME},
+#endif
+#ifdef O_PATH
+    {"O_PATH", O_PATH},
+#endif
+#ifdef O_TMPFILE
+    {"O_TMPFILE", O_TMPFILE},
+#endif
+    {"O_NDELAY", O_NDELAY}, {"O_NOCTTY", O_NOCTTY},
+    {"O_NOFOLLOW", O_NOFOLLOW}, {"O_DIRECTORY", O_DIRECTORY},
+    {"O_CLOEXEC", O_CLOEXEC},
+#ifdef O_LARGEFILE
+    {"O_LARGEFILE", O_LARGEFILE},
+#endif
 };
+
+int32_t bp_utimensat(int32_t dirfd, const uint8_t *path, size_t plen,
+    int32_t has_times, int64_t a_sec, int64_t a_nsec,
+    int64_t m_sec, int64_t m_nsec, int32_t follow) {
+    char *pb = (char *)malloc(plen + 1);
+    if (!pb) { errno = ENOMEM; return -1; }
+    if (plen > 0 && path != NULL) { memcpy(pb, path, plen); }
+    pb[plen] = '\0';
+    struct timespec ts[2];
+    const struct timespec *tsp = NULL;
+    if (has_times) {
+        ts[0].tv_sec = (time_t)a_sec;
+        ts[0].tv_nsec = (long)a_nsec;
+        ts[1].tv_sec = (time_t)m_sec;
+        ts[1].tv_nsec = (long)m_nsec;
+        tsp = ts;
+    }
+    int dfd = (dirfd == -100) ? AT_FDCWD : dirfd;
+    int flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
+    int rc = utimensat(dfd, pb, tsp, flags);
+    free(pb);
+    return (rc == 0) ? 0 : -1;
+}
+
+int32_t bp_futimens(int32_t fd, int32_t has_times, int64_t a_sec,
+    int64_t a_nsec, int64_t m_sec, int64_t m_nsec) {
+    struct timespec ts[2];
+    const struct timespec *tsp = NULL;
+    if (has_times) {
+        ts[0].tv_sec = (time_t)a_sec;
+        ts[0].tv_nsec = (long)a_nsec;
+        ts[1].tv_sec = (time_t)m_sec;
+        ts[1].tv_nsec = (long)m_nsec;
+        tsp = ts;
+    }
+    return (futimens(fd, tsp) == 0) ? 0 : -1;
+}
+
+int32_t bp_chown(int32_t dirfd, const uint8_t *path, size_t plen,
+    int64_t uid, int64_t gid, int32_t follow) {
+    char *pb = (char *)malloc(plen + 1);
+    if (!pb) { errno = ENOMEM; return -1; }
+    if (plen > 0 && path != NULL) { memcpy(pb, path, plen); }
+    pb[plen] = '\0';
+    int dfd = (dirfd == -100) ? AT_FDCWD : dirfd;
+    int flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
+    int rc = fchownat(dfd, pb, (uid_t)uid, (gid_t)gid, flags);
+    free(pb);
+    return (rc == 0) ? 0 : -1;
+}
+
+int32_t bp_isatty(int32_t fd) {
+    return isatty(fd) ? 1 : 0;
+}
+
+int32_t bp_clock_gettime(int32_t clk_id, int64_t *out2, size_t cap) {
+    struct timespec ts;
+    if (clock_gettime((clockid_t)clk_id, &ts) != 0) { return -1; }
+    if (out2 != NULL && cap >= 2) {
+        out2[0] = (int64_t)ts.tv_sec;
+        out2[1] = (int64_t)ts.tv_nsec;
+    }
+    return 0;
+}
+
+int32_t bp_clock_getres(int32_t clk_id, int64_t *out2, size_t cap) {
+    struct timespec ts;
+    if (clock_getres((clockid_t)clk_id, &ts) != 0) { return -1; }
+    if (out2 != NULL && cap >= 2) {
+        out2[0] = (int64_t)ts.tv_sec;
+        out2[1] = (int64_t)ts.tv_nsec;
+    }
+    return 0;
+}
+
+int32_t bp_clock_settime(int32_t clk_id, int64_t sec, int64_t nsec) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)sec;
+    ts.tv_nsec = (long)nsec;
+    return (clock_settime((clockid_t)clk_id, &ts) == 0) ? 0 : -1;
+}
+
+int32_t bp_sock_info(int32_t fd, int32_t *out3, size_t cap) {
+    int dom = -1, st = -1, pr = 0;
+    socklen_t len = sizeof(int);
+    if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &dom, &len) != 0) { return -1; }
+    len = sizeof(int);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &st, &len) != 0) { return -1; }
+    len = sizeof(int);
+    if (getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &pr, &len) != 0) { pr = 0; }
+    if (out3 != NULL && cap >= 3) {
+        out3[0] = dom;
+        out3[1] = st;
+        out3[2] = pr;
+    }
+    return 0;
+}
+
+int32_t bp_unix_socket(int32_t stype) {
+    int fd = socket(AF_UNIX, stype | SOCK_CLOEXEC, 0);
+    return (fd >= 0) ? fd : -1;
+}
+
+int32_t bp_unix_bind(int32_t fd, const uint8_t *addr, size_t alen) {
+    struct sockaddr_un su;
+    memset(&su, 0, sizeof(su));
+    su.sun_family = AF_UNIX;
+    socklen_t slen;
+    if (alen == 0) {
+        /* Linux autobind */
+        slen = (socklen_t)offsetof(struct sockaddr_un, sun_path);
+    } else if (addr[0] == 0) {
+        /* Abstract namespace: no trailing NUL terminator */
+        if (alen > sizeof(su.sun_path)) { errno = EINVAL; return -1; }
+        memcpy(su.sun_path, addr, alen);
+        slen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + alen);
+    } else {
+        if (alen >= sizeof(su.sun_path)) { errno = EINVAL; return -1; }
+        memcpy(su.sun_path, addr, alen);
+        su.sun_path[alen] = '\0';
+        slen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + alen + 1);
+    }
+    return (bind(fd, (struct sockaddr *)&su, slen) == 0) ? 0 : -1;
+}
+
+int32_t bp_unix_connect(int32_t fd, const uint8_t *addr, size_t alen) {
+    struct sockaddr_un su;
+    memset(&su, 0, sizeof(su));
+    su.sun_family = AF_UNIX;
+    socklen_t slen;
+    if (alen > 0 && addr[0] == 0) {
+        if (alen > sizeof(su.sun_path)) { errno = EINVAL; return -1; }
+        memcpy(su.sun_path, addr, alen);
+        slen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + alen);
+    } else {
+        if (alen >= sizeof(su.sun_path)) { errno = EINVAL; return -1; }
+        if (alen > 0) { memcpy(su.sun_path, addr, alen); }
+        su.sun_path[alen] = '\0';
+        slen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + alen + 1);
+    }
+    return (connect(fd, (struct sockaddr *)&su, slen) == 0) ? 0 : -1;
+}
+
+int32_t bp_unix_listen(int32_t fd, int32_t backlog) {
+    return (listen(fd, backlog) == 0) ? 0 : -1;
+}
+
+int32_t bp_unix_getsockname(int32_t fd, uint8_t *out, size_t cap) {
+    struct sockaddr_un su;
+    memset(&su, 0, sizeof(su));
+    socklen_t slen = sizeof(su);
+    if (getsockname(fd, (struct sockaddr *)&su, &slen) != 0) { return -1; }
+    size_t hdr = offsetof(struct sockaddr_un, sun_path);
+    if (slen <= hdr) { return 0; }
+    size_t plen = (size_t)slen - hdr;
+    if (su.sun_path[0] == '\0') {
+        /* Abstract socket: exact length */
+        if (plen > cap) { plen = cap; }
+        if (out != NULL && plen > 0) { memcpy(out, su.sun_path, plen); }
+        return (int32_t)plen;
+    }
+    /* Pathname socket: strip trailing NUL(s) */
+    size_t n = strnlen(su.sun_path, plen);
+    if (n > cap) { n = cap; }
+    if (out != NULL && n > 0) { memcpy(out, su.sun_path, n); }
+    return (int32_t)n;
+}
+
+static void bp_fill_stat13(const struct stat *st, int64_t *out13, size_t cap) {
+    if (out13 == NULL || cap < 13) { return; }
+    out13[0] = (int64_t)st->st_mode;
+    out13[1] = (int64_t)st->st_ino;
+    out13[2] = (int64_t)st->st_dev;
+    out13[3] = (int64_t)st->st_nlink;
+    out13[4] = (int64_t)st->st_uid;
+    out13[5] = (int64_t)st->st_gid;
+    out13[6] = (int64_t)st->st_size;
+    out13[7] = (int64_t)st->st_atim.tv_sec;
+    out13[8] = (int64_t)st->st_atim.tv_nsec;
+    out13[9] = (int64_t)st->st_mtim.tv_sec;
+    out13[10] = (int64_t)st->st_mtim.tv_nsec;
+    out13[11] = (int64_t)st->st_ctim.tv_sec;
+    out13[12] = (int64_t)st->st_ctim.tv_nsec;
+}
+
+int32_t bp_stat_at(int32_t dirfd, const uint8_t *path, size_t plen,
+    int32_t follow, int64_t *out13, size_t cap) {
+    char *pb = (char *)malloc(plen + 1);
+    if (!pb) { errno = ENOMEM; return -1; }
+    if (plen > 0 && path != NULL) { memcpy(pb, path, plen); }
+    pb[plen] = '\0';
+    int dfd = (dirfd == -100) ? AT_FDCWD : dirfd;
+    int flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
+    struct stat st;
+    int rc = fstatat(dfd, pb, &st, flags);
+    free(pb);
+    if (rc != 0) { return -1; }
+    bp_fill_stat13(&st, out13, cap);
+    return 0;
+}
+
+int32_t bp_fstat(int32_t fd, int64_t *out13, size_t cap) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) { return -1; }
+    bp_fill_stat13(&st, out13, cap);
+    return 0;
+}
+
+int32_t bp_tzset_info(int64_t *out3, size_t ocap, uint8_t *names_buf,
+    size_t ncap) {
+    tzset();
+    if (out3 != NULL && ocap >= 3) {
+        out3[0] = (int64_t)timezone;
+        out3[1] = (int64_t)(daylight ? timezone - 3600 : timezone);
+        out3[2] = (int64_t)(daylight ? 1 : 0);
+    }
+    size_t pos = 0;
+    if (names_buf != NULL && ncap > 0) {
+        if (bp_pack_str(names_buf, ncap, &pos, tzname[0]) != 0
+            || bp_pack_str(names_buf, ncap, &pos, tzname[1]) != 0) {
+            return -1;
+        }
+    }
+    return (int32_t)pos;
+}
+
+int32_t bp_localtime_off(int64_t secs, int64_t *out2, size_t ocap,
+    uint8_t *zbuf, size_t zcap) {
+    time_t t = (time_t)secs;
+    struct tm tm;
+    if (localtime_r(&t, &tm) == NULL) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    if (out2 != NULL && ocap >= 2) {
+        out2[0] = (int64_t)tm.tm_gmtoff;
+        out2[1] = (int64_t)tm.tm_isdst;
+    }
+    const char *zn = (tm.tm_zone != NULL) ? tm.tm_zone : "";
+    size_t len = strlen(zn);
+    if (len > zcap) { len = zcap; }
+    if (zbuf != NULL && len > 0) { memcpy(zbuf, zn, len); }
+    return (int32_t)len;
+}
 
 int32_t bp_posix_const_count(void) {
     return (int32_t)(sizeof(g_posix_consts) / sizeof(g_posix_consts[0]));
