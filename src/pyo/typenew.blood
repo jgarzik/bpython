@@ -975,6 +975,173 @@ pub fn type_get_bases(w: World, mut t: Thread, tv: Val) -> Val
     newref(w, t, ldv(w, tv.bits + TP_BASES))
 }
 
+fn type_resync_slots(w: World, mut t: Thread, tp: u64) needs { Sys } {
+    let base = ld(w, tp + TP_BASE)
+    let mro_v = ld(w, tp + TP_MRO)
+    let coll: u64 = 0
+    for i in 1..tuple_len(w, mro_v) {
+        let cf = type_flags(w, ld(w, mro_v + TUPLE_ITEMS + i))
+            & (TPF_SEQUENCE | TPF_MAPPING)
+        if cf != 0 {
+            coll = cf
+            break
+        }
+    }
+    let fl = (ld(w, tp + TP_FLAGS)
+        & ~(TPF_SEQUENCE | TPF_MAPPING | TPF_HAS_FINALIZE)) | coll
+    st(w, tp + TP_FLAGS, fl)
+    for off in TP_DEALLOC..TP_SLOTS_END {
+        st(w, tp + off, ld(w, base + off))
+    }
+    fixup_slots(w, mut t, tp)
+    st(w, tp + TP_DEALLOC, N_SUBTYPE_DEALLOC)
+    st(w, tp + TP_TRAVERSE, N_SUBTYPE_TRAVERSE)
+    st(w, tp + TP_CLEAR, N_SUBTYPE_CLEAR)
+    if ld(w, tp + TP_FINALIZE) != 0 {
+        st(w, tp + TP_FLAGS, ld(w, tp + TP_FLAGS) | TPF_HAS_FINALIZE)
+    }
+}
+
+fn type_bases_compatible(w: World, old_base: u64, new_base: u64) -> bool {
+    let os = solid_base(w, old_base)
+    let ns = solid_base(w, new_base)
+    if os == ns { return true }
+    static_base(w, os) == static_base(w, ns)
+        && ld(w, os + TP_BASICSIZE) == ld(w, ns + TP_BASICSIZE)
+        && ld(w, os + TP_PRE) == ld(w, ns + TP_PRE)
+        && (type_flags(w, os) & (TPF_MANAGED_DICT | TPF_WEAKREFABLE))
+            == (type_flags(w, ns) & (TPF_MANAGED_DICT | TPF_WEAKREFABLE))
+        && ld(w, os + TP_NMEMBERS) == 0
+        && ld(w, ns + TP_NMEMBERS) == 0
+}
+
+// @setter T_TYPE.__bases__
+pub fn type_set_bases(w: World, mut t: Thread, tv: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    let tp = tv.bits
+    type_mutable(w, mut t, tp, "__bases__")?
+    if v.bits == 0 {
+        fail type_error(w, mut t, "cannot delete '__bases__' attribute")
+    }
+    if !has_flag(w, v, TPF_TUPLE) {
+        fail type_error(w, mut t,
+            "can only assign tuple to ${type_name(w, tp)}.__bases__, not ${tname(w, v)}")
+    }
+    let n = tuple_len(w, v.bits)
+    if n == 0 {
+        fail type_error(w, mut t,
+            "can only assign non-empty tuple to ${type_name(w, tp)}.__bases__, not ()")
+    }
+    for i in 0..n {
+        let b = tuple_get(w, v.bits, i)
+        if !is_type(w, b) {
+            fail type_error(w, mut t, "bases must be types")
+        }
+        if (type_flags(w, b.bits) & TPF_BASETYPE) == 0 {
+            fail type_error2(w, mut t, "type '${type_name(w, b.bits)}' is ",
+                "not an acceptable base type")
+        }
+        if type_is_subtype(w, b.bits, tp) {
+            fail type_error(w, mut t,
+                "a __bases__ item causes an inheritance cycle")
+        }
+    }
+    let meta = obj_type(w, tp)
+    let win = winning_metaclass(w, mut t, meta, v.bits)?
+    if win != meta {
+        fail type_error3(w, mut t, "metaclass conflict: the metaclass of a ",
+            "derived class must be a (non-strict) subclass of the ",
+            "metaclasses of all its bases")
+    }
+    let new_base = best_base(w, mut t, v.bits)?
+    let old_base = ld(w, tp + TP_BASE)
+    if !type_bases_compatible(w, old_base, new_base) {
+        fail type_error(w, mut t,
+            "__bases__ assignment: '${type_name(w, new_base)}' object layout differs from '${type_name(w, old_base)}'")
+    }
+    let new_mro = mro_compute(w, mut t, tp, v.bits)?
+    errdefer decref(w, mut t, new_mro)
+
+    // Collect all live descendants in BFS order (topological: parents before children).
+    let desc: Vec<u64> = []
+    let queue: Vec<u64> = []
+    type_subclasses_live(w, tp, mut queue)
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let sub = queue[qi]
+        qi += 1
+        let seen = false
+        for di in 0..desc.len() {
+            if desc[di] == sub { seen = true; break }
+        }
+        if seen {
+            decref(w, mut t, ptr(sub))
+            continue
+        }
+        desc.push(sub)
+        type_subclasses_live(w, sub, mut queue)
+    }
+    defer {
+        for di in 0..desc.len() { decref(w, mut t, ptr(desc[di])) }
+    }
+
+    let old_bases = ldv(w, tp + TP_BASES)
+    let old_mro = ldv(w, tp + TP_MRO)
+    let saved_mros: Vec<Val> = []
+    st(w, tp + TP_BASE, new_base)
+    stv(w, tp + TP_BASES, newref(w, t, v))
+    stv(w, tp + TP_MRO, new_mro)
+
+    let ok = true
+    for i in 0..desc.len() {
+        let sub = desc[i]
+        let sub_mro = try {
+            mro_compute(w, mut t, sub, ld(w, sub + TP_BASES))?
+        } catch {
+            PyErr { .. } => {
+                ok = false
+                NULL
+            }
+        }
+        if !ok { break }
+        saved_mros.push(ldv(w, sub + TP_MRO))
+        stv(w, sub + TP_MRO, sub_mro)
+    }
+    if !ok {
+        // Roll back tp and any updated descendants.
+        for i in 0..saved_mros.len() {
+            let sub = desc[i]
+            let bad = ldv(w, sub + TP_MRO)
+            stv(w, sub + TP_MRO, saved_mros[i])
+            decref(w, mut t, bad)
+        }
+        let nb = ldv(w, tp + TP_BASES)
+        st(w, tp + TP_BASE, old_base)
+        stv(w, tp + TP_BASES, old_bases)
+        stv(w, tp + TP_MRO, old_mro)
+        decref(w, mut t, nb)
+        // new_mro will be decref'd by errdefer.
+        fail PyErr {}
+    }
+
+    // Commit subclass lists, resync slots, and invalidate type caches.
+    for i in 0..tuple_len(w, old_bases.bits) {
+        type_remove_subclass(w, ld(w, old_bases.bits + TUPLE_ITEMS + i), tp)
+    }
+    for i in 0..n {
+        type_add_subclass(w, mut t, ld(w, v.bits + TUPLE_ITEMS + i), tp)
+    }
+    type_resync_slots(w, mut t, tp)
+    for di in 0..desc.len() {
+        type_resync_slots(w, mut t, desc[di])
+    }
+    type_modified(w, tp)
+
+    decref(w, mut t, old_bases)
+    decref(w, mut t, old_mro)
+    for om in saved_mros { decref(w, mut t, om) }
+}
+
 // @getter T_TYPE.__base__
 pub fn type_get_base(w: World, mut t: Thread, tv: Val) -> Val
     needs { Sys } {
