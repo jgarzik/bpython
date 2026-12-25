@@ -1,0 +1,2619 @@
+/// Native `_decimal` module: Context, SignalDict, ContextManager,
+/// exceptions, ContextVar-backed current context, and module init.
+namespace bpython
+
+// ---- Object layouts ----------------------------------------------------
+
+// T_DECIMAL (PRE_PLAIN, TPF_BASETYPE | TPF_DOTTED)
+pub const DEC_META: u64 = OB_HEAD       // kind | (sign << 8) | (has_payload << 16)
+pub const DEC_EXP: u64 = OB_HEAD + 1    // i64 exponent
+pub const DEC_COEFF: u64 = OB_HEAD + 2  // Val (non-negative T_INT)
+pub const DEC_WORDS: u64 = OB_HEAD + 3
+
+// T_DECIMAL_CTX (PRE_PLAIN, TPF_BASETYPE | TPF_DOTTED)
+pub const DCTX_PREC: u64 = OB_HEAD
+pub const DCTX_EMIN: u64 = OB_HEAD + 1
+pub const DCTX_EMAX: u64 = OB_HEAD + 2
+pub const DCTX_META: u64 = OB_HEAD + 3  // rounding | (capitals << 8) | (clamp << 16)
+pub const DCTX_FLAGS: u64 = OB_HEAD + 4
+pub const DCTX_TRAPS: u64 = OB_HEAD + 5
+pub const DCTX_WORDS: u64 = OB_HEAD + 6
+
+// T_DECIMAL_SIGDICT (PRE_GC, TPF_MAPPING)
+pub const DSD_CTX: u64 = OB_HEAD        // Val (Context, or NULL if uninitialized)
+pub const DSD_KIND: u64 = OB_HEAD + 1   // 0 = flags, 1 = traps
+pub const DSD_WORDS: u64 = OB_HEAD + 2
+
+// T_DECIMAL_CTX_MGR (PRE_GC, TPF_DOTTED | TPF_NO_INSTANCES)
+pub const DCM_NEW: u64 = OB_HEAD        // Val (Context to enter)
+pub const DCM_OLD: u64 = OB_HEAD + 1    // Val (saved Context, or NULL)
+pub const DCM_WORDS: u64 = OB_HEAD + 2
+
+// ---- Setup -------------------------------------------------------------
+
+// @setup
+pub fn decimal_setup(w: World) {
+    let ef = TPF_BASETYPE | TPF_BASE_EXC | TPF_MANAGED_DICT
+        | TPF_WEAKREFABLE | TPF_DOTTED
+    type_spec(w, T_DECIMAL, DEC_WORDS, PRE_PLAIN, TPF_BASETYPE | TPF_DOTTED)
+    type_spec(w, T_DECIMAL_CTX, DCTX_WORDS, PRE_PLAIN,
+        TPF_BASETYPE | TPF_DOTTED)
+    type_spec(w, T_DECIMAL_CTX_MGR, DCM_WORDS, PRE_GC,
+        TPF_DOTTED | TPF_NO_INSTANCES)
+    type_spec(w, T_DECIMAL_SIGDICT, DSD_WORDS, PRE_GC, TPF_MAPPING)
+    coll_unhashable(w, T_DECIMAL_SIGDICT)
+    let excs: [u64; 9] = [
+        T_DECIMAL_EXC, T_DECIMAL_CLAMPED, T_DECIMAL_ROUNDED,
+        T_DECIMAL_INEXACT, T_DECIMAL_SUBNORMAL, T_DECIMAL_INVALID_OP,
+        T_DECIMAL_CONV_SYNTAX, T_DECIMAL_DIV_IMP, T_DECIMAL_INVALID_CTX,
+    ]
+    for e in excs {
+        st(w, e + TP_FLAGS, ld(w, e + TP_FLAGS) | ef)
+    }
+}
+
+pub fn args_kwname(w: World, args: Args, i: u64) -> Val {
+    tuple_get(w, args.kw.bits, i)
+}
+
+pub fn args_kwval(w: World, args: Args, i: u64) -> Val {
+    ldv(w, args.base + args.n + i)
+}
+
+// ---- DecVal <-> T_DECIMAL conversions ----------------------------------
+
+pub fn is_decimal(w: World, v: Val) -> bool {
+    v.is_ptr() && type_is_subtype(w, type_of(w, v), T_DECIMAL)
+}
+
+pub fn is_dec_ctx(w: World, v: Val) -> bool {
+    v.is_ptr() && type_is_subtype(w, type_of(w, v), T_DECIMAL_CTX)
+}
+
+pub fn dec_alloc_type(w: World, mut t: Thread, tp: u64, v: DecVal) -> Val
+    needs { Sys } {
+    let cv = int_from_big(w, mut t, big_abs(v.coeff))
+    let a = type_alloc(w, mut t, tp, 0)
+    let meta = v.kind.to_u64() | (v.sign.to_u64() << 8)
+        | (if v.has_payload { 1u64 << 16 } else { 0u64 })
+    st(w, a + DEC_META, meta)
+    sti(w, a + DEC_EXP, v.exp)
+    stv(w, a + DEC_COEFF, cv)
+    ptr(a)
+}
+
+pub fn dec_new_val(w: World, mut t: Thread, v: DecVal) -> Val needs { Sys } {
+    dec_alloc_type(w, mut t, T_DECIMAL, v)
+}
+
+pub fn dec_read(w: World, v: Val) -> DecVal {
+    let a = v.bits
+    let meta = ld(w, a + DEC_META)
+    let kind = (meta & 0xFF).to_u8()
+    let sign = ((meta >> 8) & 0xFF).to_u8()
+    let has_payload = ((meta >> 16) & 1) != 0
+    let exp = ldi(w, a + DEC_EXP)
+    let coeff = int_big(w, ldv(w, a + DEC_COEFF))
+    DecVal { kind, sign, exp, coeff, has_payload }
+}
+
+// ---- DecCtx <-> T_DECIMAL_CTX conversions ------------------------------
+
+pub fn dctx_alloc_type(w: World, mut t: Thread, tp: u64, c: DecCtx) -> Val
+    needs { Sys } {
+    let a = type_alloc(w, mut t, tp, 0)
+    dctx_write(w, a, c)
+    ptr(a)
+}
+
+pub fn dctx_new(w: World, mut t: Thread, c: DecCtx) -> Val needs { Sys } {
+    dctx_alloc_type(w, mut t, T_DECIMAL_CTX, c)
+}
+
+pub fn dctx_read(w: World, a: u64) -> DecCtx {
+    let meta = ld(w, a + DCTX_META)
+    DecCtx {
+        prec: ldi(w, a + DCTX_PREC),
+        rounding: (meta & 0xFF).to_u8(),
+        emin: ldi(w, a + DCTX_EMIN),
+        emax: ldi(w, a + DCTX_EMAX),
+        capitals: ((meta >> 8) & 0xFF).to_u8(),
+        clamp: ((meta >> 16) & 0xFF).to_u8(),
+        flags: ld(w, a + DCTX_FLAGS).to_u32(),
+        traps: ld(w, a + DCTX_TRAPS).to_u32(),
+    }
+}
+
+pub fn dctx_write(w: World, a: u64, c: DecCtx) {
+    sti(w, a + DCTX_PREC, c.prec)
+    sti(w, a + DCTX_EMIN, c.emin)
+    sti(w, a + DCTX_EMAX, c.emax)
+    let meta = c.rounding.to_u64() | (c.capitals.to_u64() << 8)
+        | (c.clamp.to_u64() << 16)
+    st(w, a + DCTX_META, meta)
+    st(w, a + DCTX_FLAGS, c.flags.to_u64())
+    st(w, a + DCTX_TRAPS, c.traps.to_u64())
+}
+
+// ---- Multiple-inheritance exceptions & globals -------------------------
+
+fn dec_make_exc(w: World, mut t: Thread, gslot: u64, name: str,
+    bases: Val) -> Val needs { Sys } fails { PyErr } {
+    let existing = ld_acq(w, gslot)
+    if existing != 0 { return newref(w, t, Val { bits: existing }) }
+    let nmv = str_new(w, mut t, name)
+    defer decref(w, mut t, nmv)
+    let ns = dict_new(w, mut t)
+    defer decref(w, mut t, ns)
+    let mv = str_new(w, mut t, "decimal")
+    dict_put_text(w, mut t, ns.bits, "__module__", mv)
+    let cls = call3(w, mut t, ptr(T_TYPE), nmv, bases, ns)?
+    let pinned = newref(w, t, cls)
+    if !mem_cas(w, gslot, 0, pinned.bits) {
+        decref(w, mut t, pinned)
+        decref(w, mut t, cls)
+        return newref(w, t, Val { bits: ld_acq(w, gslot) })
+    }
+    cls
+}
+
+fn dec_tup2(w: World, mut t: Thread, a: Val, b: Val) -> Val needs { Sys } {
+    let tp = tuple_alloc(w, mut t, 2)
+    tuple_put(w, tp, 0, newref(w, t, a))
+    tuple_put(w, tp, 1, newref(w, t, b))
+    ptr(tp)
+}
+
+fn dec_tup3(w: World, mut t: Thread, a: Val, b: Val, c: Val) -> Val
+    needs { Sys } {
+    let tp = tuple_alloc(w, mut t, 3)
+    tuple_put(w, tp, 0, newref(w, t, a))
+    tuple_put(w, tp, 1, newref(w, t, b))
+    tuple_put(w, tp, 2, newref(w, t, c))
+    ptr(tp)
+}
+
+pub fn dec_exc_overflow(w: World, mut t: Thread) -> Val
+    needs { Sys } fails { PyErr } {
+    let b = dec_tup2(w, mut t, ptr(T_DECIMAL_INEXACT), ptr(T_DECIMAL_ROUNDED))
+    defer decref(w, mut t, b)
+    dec_make_exc(w, mut t, G_DEC_OVERFLOW, "Overflow", b)?
+}
+
+pub fn dec_exc_underflow(w: World, mut t: Thread) -> Val
+    needs { Sys } fails { PyErr } {
+    let b = dec_tup3(w, mut t, ptr(T_DECIMAL_INEXACT), ptr(T_DECIMAL_ROUNDED),
+        ptr(T_DECIMAL_SUBNORMAL))
+    defer decref(w, mut t, b)
+    dec_make_exc(w, mut t, G_DEC_UNDERFLOW, "Underflow", b)?
+}
+
+pub fn dec_exc_div_by_zero(w: World, mut t: Thread) -> Val
+    needs { Sys } fails { PyErr } {
+    let b = dec_tup2(w, mut t, ptr(T_DECIMAL_EXC), ptr(T_ZERO_DIVISION_ERROR))
+    defer decref(w, mut t, b)
+    dec_make_exc(w, mut t, G_DEC_DIV_BY_ZERO, "DivisionByZero", b)?
+}
+
+pub fn dec_exc_div_undef(w: World, mut t: Thread) -> Val
+    needs { Sys } fails { PyErr } {
+    let b = dec_tup2(w, mut t, ptr(T_DECIMAL_INVALID_OP),
+        ptr(T_ZERO_DIVISION_ERROR))
+    defer decref(w, mut t, b)
+    dec_make_exc(w, mut t, G_DEC_DIV_UNDEF, "DivisionUndefined", b)?
+}
+
+pub fn dec_exc_float_op(w: World, mut t: Thread) -> Val
+    needs { Sys } fails { PyErr } {
+    let b = dec_tup2(w, mut t, ptr(T_DECIMAL_EXC), ptr(T_TYPE_ERROR))
+    defer decref(w, mut t, b)
+    dec_make_exc(w, mut t, G_DEC_FLOAT_OP, "FloatOperation", b)?
+}
+
+pub fn dec_tuple_cls(w: World, mut t: Thread) -> Val
+    needs { Sys } fails { PyErr } {
+    let existing = ld_acq(w, G_DEC_TUPLE)
+    if existing != 0 { return newref(w, t, Val { bits: existing }) }
+    let coll = import_module(w, mut t, "collections")?
+    defer decref(w, mut t, coll)
+    let nt = getattr_id(w, mut t, coll, S_NAMEDTUPLE)?
+    defer decref(w, mut t, nt)
+    let n1 = str_new(w, mut t, "DecimalTuple")
+    let n2 = str_new(w, mut t, "sign digits exponent")
+    let pos = tuple_alloc(w, mut t, 2)
+    tuple_put(w, pos, 0, n1)
+    tuple_put(w, pos, 1, n2)
+    defer decref(w, mut t, ptr(pos))
+    let kw = dict_new(w, mut t)
+    defer decref(w, mut t, kw)
+    let mv = str_new(w, mut t, "decimal")
+    dict_put_text(w, mut t, kw.bits, "module", mv)
+    let cls = call_tuple_dict(w, mut t, nt, ptr(pos), kw)?
+    let pinned = newref(w, t, cls)
+    if !mem_cas(w, G_DEC_TUPLE, 0, pinned.bits) {
+        decref(w, mut t, pinned)
+        decref(w, mut t, cls)
+        return newref(w, t, Val { bits: ld_acq(w, G_DEC_TUPLE) })
+    }
+    cls
+}
+
+fn dec_ctxvar(w: World, mut t: Thread) -> Val needs { Sys } fails { PyErr } {
+    let existing = ld_acq(w, G_DEC_CTXVAR)
+    if existing != 0 { return newref(w, t, Val { bits: existing }) }
+    let cv = cv_make_var(w, mut t, "decimal_context")?
+    let pinned = newref(w, t, cv)
+    if !mem_cas(w, G_DEC_CTXVAR, 0, pinned.bits) {
+        decref(w, mut t, pinned)
+        decref(w, mut t, cv)
+        return newref(w, t, Val { bits: ld_acq(w, G_DEC_CTXVAR) })
+    }
+    cv
+}
+
+fn dec_default_ctx_obj(w: World, mut t: Thread) -> Val needs { Sys } {
+    let existing = ld_acq(w, G_DEC_DEFAULT_CTX)
+    if existing != 0 { return newref(w, t, Val { bits: existing }) }
+    let c = dctx_new(w, mut t, dec_default_ctx())
+    let pinned = newref(w, t, c)
+    if !mem_cas(w, G_DEC_DEFAULT_CTX, 0, pinned.bits) {
+        decref(w, mut t, pinned)
+        decref(w, mut t, c)
+        return newref(w, t, Val { bits: ld_acq(w, G_DEC_DEFAULT_CTX) })
+    }
+    c
+}
+
+fn dec_basic_ctx_obj(w: World, mut t: Thread) -> Val needs { Sys } {
+    let existing = ld_acq(w, G_DEC_BASIC_CTX)
+    if existing != 0 { return newref(w, t, Val { bits: existing }) }
+    let c = dctx_new(w, mut t, dec_basic_ctx())
+    let pinned = newref(w, t, c)
+    if !mem_cas(w, G_DEC_BASIC_CTX, 0, pinned.bits) {
+        decref(w, mut t, pinned)
+        decref(w, mut t, c)
+        return newref(w, t, Val { bits: ld_acq(w, G_DEC_BASIC_CTX) })
+    }
+    c
+}
+
+fn dec_extended_ctx_obj(w: World, mut t: Thread) -> Val needs { Sys } {
+    let existing = ld_acq(w, G_DEC_EXTENDED_CTX)
+    if existing != 0 { return newref(w, t, Val { bits: existing }) }
+    let c = dctx_new(w, mut t, dec_extended_ctx())
+    let pinned = newref(w, t, c)
+    if !mem_cas(w, G_DEC_EXTENDED_CTX, 0, pinned.bits) {
+        decref(w, mut t, pinned)
+        decref(w, mut t, c)
+        return newref(w, t, Val { bits: ld_acq(w, G_DEC_EXTENDED_CTX) })
+    }
+    c
+}
+
+// ---- Signal helpers & trapping -----------------------------------------
+
+const SIG_ERR_MSG: str = "valid values for signals are:\n  [InvalidOperation, FloatOperation, DivisionByZero,\n   Overflow, Underflow, Subnormal, Inexact, Rounded,\n   Clamped]"
+
+const RND_ERR_MSG: str = "valid values for rounding are:\n  [ROUND_CEILING, ROUND_FLOOR, ROUND_UP, ROUND_DOWN,\n   ROUND_HALF_UP, ROUND_HALF_DOWN, ROUND_HALF_EVEN,\n   ROUND_05UP]"
+
+fn dec_sig_from_cls(w: World, cls: Val) -> u32 {
+    if !cls.is_ptr() { return 0 }
+    let a = cls.bits
+    if a == T_DECIMAL_INVALID_OP { return SIG_INVALID_OP }
+    if a == T_DECIMAL_CLAMPED { return SIG_CLAMPED }
+    if a == T_DECIMAL_ROUNDED { return SIG_ROUNDED }
+    if a == T_DECIMAL_INEXACT { return SIG_INEXACT }
+    if a == T_DECIMAL_SUBNORMAL { return SIG_SUBNORMAL }
+    if a == ld_acq(w, G_DEC_OVERFLOW) && a != 0 { return SIG_OVERFLOW }
+    if a == ld_acq(w, G_DEC_UNDERFLOW) && a != 0 { return SIG_UNDERFLOW }
+    if a == ld_acq(w, G_DEC_DIV_BY_ZERO) && a != 0 { return SIG_DIV_BY_ZERO }
+    if a == ld_acq(w, G_DEC_FLOAT_OP) && a != 0 { return SIG_FLOAT_OP }
+    0
+}
+
+fn dec_sig_cls(w: World, mut t: Thread, bit: u32) -> Val
+    needs { Sys } fails { PyErr } {
+    if bit == SIG_INVALID_OP { return newref(w, t, ptr(T_DECIMAL_INVALID_OP)) }
+    if bit == SIG_FLOAT_OP { return dec_exc_float_op(w, mut t)? }
+    if bit == SIG_DIV_BY_ZERO { return dec_exc_div_by_zero(w, mut t)? }
+    if bit == SIG_OVERFLOW { return dec_exc_overflow(w, mut t)? }
+    if bit == SIG_UNDERFLOW { return dec_exc_underflow(w, mut t)? }
+    if bit == SIG_SUBNORMAL { return newref(w, t, ptr(T_DECIMAL_SUBNORMAL)) }
+    if bit == SIG_INEXACT { return newref(w, t, ptr(T_DECIMAL_INEXACT)) }
+    if bit == SIG_ROUNDED { return newref(w, t, ptr(T_DECIMAL_ROUNDED)) }
+    if bit == SIG_CLAMPED { return newref(w, t, ptr(T_DECIMAL_CLAMPED)) }
+    if bit == SIG_CONV_SYNTAX { return newref(w, t, ptr(T_DECIMAL_CONV_SYNTAX)) }
+    if bit == SIG_DIV_IMP { return newref(w, t, ptr(T_DECIMAL_DIV_IMP)) }
+    if bit == SIG_DIV_UNDEF { return dec_exc_div_undef(w, mut t)? }
+    if bit == SIG_INVALID_CTX { return newref(w, t, ptr(T_DECIMAL_INVALID_CTX)) }
+    newref(w, t, ptr(T_DECIMAL_EXC))
+}
+
+fn dec_sig_name(bit: u32) -> str {
+    if bit == SIG_CLAMPED { return "Clamped" }
+    if bit == SIG_INVALID_OP { return "InvalidOperation" }
+    if bit == SIG_DIV_BY_ZERO { return "DivisionByZero" }
+    if bit == SIG_INEXACT { return "Inexact" }
+    if bit == SIG_FLOAT_OP { return "FloatOperation" }
+    if bit == SIG_OVERFLOW { return "Overflow" }
+    if bit == SIG_ROUNDED { return "Rounded" }
+    if bit == SIG_SUBNORMAL { return "Subnormal" }
+    if bit == SIG_UNDERFLOW { return "Underflow" }
+    "DecimalException"
+}
+
+fn dec_sigdict_order() -> [u32; 9] {
+    [
+        SIG_INVALID_OP, SIG_FLOAT_OP, SIG_DIV_BY_ZERO,
+        SIG_OVERFLOW, SIG_UNDERFLOW, SIG_SUBNORMAL,
+        SIG_INEXACT, SIG_ROUNDED, SIG_CLAMPED,
+    ]
+}
+
+fn dec_ctx_repr_order() -> [u32; 9] {
+    [
+        SIG_CLAMPED, SIG_INVALID_OP, SIG_DIV_BY_ZERO,
+        SIG_INEXACT, SIG_FLOAT_OP, SIG_OVERFLOW,
+        SIG_ROUNDED, SIG_SUBNORMAL, SIG_UNDERFLOW,
+    ]
+}
+
+/// Applies signals produced by an operation to `ctx_addr`, updating flags
+/// and raising the highest-priority trapped exception if any.
+pub fn dec_apply_signals(w: World, mut t: Thread, ctx_addr: u64, sigs: u32)
+    needs { Sys } fails { PyErr } {
+    if sigs == 0 { return }
+    let s = sigs
+    // Map InvalidOperation sub-conditions into SIG_INVALID_OP for flags/traps
+    let sub_inv = s & (SIG_CONV_SYNTAX | SIG_DIV_IMP | SIG_DIV_UNDEF | SIG_INVALID_CTX)
+    if sub_inv != 0 { s |= SIG_INVALID_OP }
+    if (s & SIG_OVERFLOW) != 0 { s |= SIG_INEXACT | SIG_ROUNDED }
+    if (s & SIG_UNDERFLOW) != 0 { s |= SIG_SUBNORMAL | SIG_INEXACT | SIG_ROUNDED }
+
+    let primary = s & SIG_ALL_PRIMARY
+    let cur_flags = ld(w, ctx_addr + DCTX_FLAGS).to_u32()
+    st(w, ctx_addr + DCTX_FLAGS, (cur_flags | primary).to_u64())
+
+    let traps = ld(w, ctx_addr + DCTX_TRAPS).to_u32()
+    let trapped = primary & traps
+    if trapped == 0 { return }
+
+    // Determine exception class and condition list
+    let exc_cls = if (trapped & SIG_INVALID_OP) != 0 {
+        newref(w, t, ptr(T_DECIMAL_INVALID_OP))
+    } else if (trapped & SIG_FLOAT_OP) != 0 {
+        dec_exc_float_op(w, mut t)?
+    } else if (trapped & SIG_DIV_BY_ZERO) != 0 {
+        dec_exc_div_by_zero(w, mut t)?
+    } else if (trapped & SIG_OVERFLOW) != 0 {
+        dec_exc_overflow(w, mut t)?
+    } else if (trapped & SIG_UNDERFLOW) != 0 {
+        dec_exc_underflow(w, mut t)?
+    } else if (trapped & SIG_SUBNORMAL) != 0 {
+        newref(w, t, ptr(T_DECIMAL_SUBNORMAL))
+    } else if (trapped & SIG_INEXACT) != 0 {
+        newref(w, t, ptr(T_DECIMAL_INEXACT))
+    } else if (trapped & SIG_ROUNDED) != 0 {
+        newref(w, t, ptr(T_DECIMAL_ROUNDED))
+    } else {
+        newref(w, t, ptr(T_DECIMAL_CLAMPED))
+    }
+    defer decref(w, mut t, exc_cls)
+
+    let conds = list_new(w, mut t)
+    defer decref(w, mut t, conds)
+    if (trapped & SIG_INVALID_OP) != 0 && sub_inv != 0 {
+        let sub_bit = if (sub_inv & SIG_CONV_SYNTAX) != 0 { SIG_CONV_SYNTAX }
+            else if (sub_inv & SIG_DIV_UNDEF) != 0 { SIG_DIV_UNDEF }
+            else if (sub_inv & SIG_DIV_IMP) != 0 { SIG_DIV_IMP }
+            else { SIG_INVALID_CTX }
+        let sc = dec_sig_cls(w, mut t, sub_bit)?
+        list_push(w, mut t, conds.bits, sc)
+        let inst = call1(w, mut t, exc_cls, conds)?
+        fail raise_obj(w, mut t, inst)
+    }
+    list_append(w, mut t, conds.bits, exc_cls)
+    let inst = call1(w, mut t, exc_cls, conds)?
+    fail raise_obj(w, mut t, inst)
+}
+
+/// Raises a decimal signal error (sets flag on current context and traps).
+pub fn dec_signal_flag_only(w: World, ctx_addr: u64, sigs: u32) {
+    let cur = ld(w, ctx_addr + DCTX_FLAGS).to_u32()
+    st(w, ctx_addr + DCTX_FLAGS, (cur | (sigs & SIG_ALL_PRIMARY)).to_u64())
+}
+
+// ---- Current context (ContextVar-backed) -------------------------------
+
+pub fn dec_current_ctx(w: World, mut t: Thread) -> Val
+    needs { Sys } fails { PyErr } {
+    let cv = dec_ctxvar(w, mut t)?
+    defer decref(w, mut t, cv)
+    let cur = cv_get_or_null(w, mut t, cv)?
+    if cur.bits != 0 { return cur }
+    let def_obj = dec_default_ctx_obj(w, mut t)
+    defer decref(w, mut t, def_obj)
+    let c = dctx_read(w, def_obj.bits)
+    let fresh = dctx_new(w, mut t, c)
+    errdefer decref(w, mut t, fresh)
+    cv_set_direct(w, mut t, cv, fresh)?
+    fresh
+}
+
+// @func0 _decimal.getcontext
+pub fn dec_getcontext(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dec_current_ctx(w, mut t)?
+}
+
+// @func1 _decimal.setcontext
+pub fn dec_setcontext(w: World, mut t: Thread, slf: Val, ctx: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_dec_ctx(w, ctx) {
+        fail type_error(w, mut t, "argument must be a context")
+    }
+    let cv = dec_ctxvar(w, mut t)?
+    defer decref(w, mut t, cv)
+    let target = if ctx.bits == ld_acq(w, G_DEC_DEFAULT_CTX)
+        || ctx.bits == ld_acq(w, G_DEC_BASIC_CTX)
+        || ctx.bits == ld_acq(w, G_DEC_EXTENDED_CTX) {
+        let c = dctx_read(w, ctx.bits)
+        let copy = dctx_new(w, mut t, c)
+        copy
+    } else {
+        newref(w, t, ctx)
+    }
+    defer decref(w, mut t, target)
+    cv_set_direct(w, mut t, cv, target)?
+    NONE
+}
+
+// @func _decimal.localcontext
+pub fn dec_localcontext(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let nkw = args_nkw(w, args)
+    if args.n > 1 {
+        fail type_error(w, mut t,
+            "localcontext() takes at most 1 positional argument (${args.n} given)")
+    }
+    let base_ctx = NULL
+    if args.n == 1 {
+        let v = arg(w, args, 0)
+        if v.bits != NONE.bits {
+            if !is_dec_ctx(w, v) {
+                fail type_error(w, mut t, "optional argument must be a context")
+            }
+            base_ctx = newref(w, t, v)
+        }
+    }
+    // Check kwarg `ctx`
+    let has_ctx_kw = false
+    for i in 0u64..nkw {
+        let k = args_kwname(w, args, i)
+        if str_text(w, k.bits) == "ctx" {
+            if args.n >= 1 {
+                decref(w, mut t, base_ctx)
+                fail type_error(w, mut t,
+                    "argument for localcontext() given by name ('ctx') and position (1)")
+            }
+            let v = args_kwval(w, args, i)
+            if v.bits != NONE.bits {
+                if !is_dec_ctx(w, v) {
+                    decref(w, mut t, base_ctx)
+                    fail type_error(w, mut t,
+                        "optional argument must be a context")
+                }
+                base_ctx = newref(w, t, v)
+            }
+            has_ctx_kw = true
+        }
+    }
+    let _ = has_ctx_kw
+    if base_ctx.bits == 0 {
+        base_ctx = dec_current_ctx(w, mut t)?
+    }
+    defer decref(w, mut t, base_ctx)
+    let copy_ctx = dctx_new(w, mut t, dctx_read(w, base_ctx.bits))
+    errdefer decref(w, mut t, copy_ctx)
+    // Apply any context keyword overrides
+    for i in 0u64..nkw {
+        let k = args_kwname(w, args, i)
+        let kn = str_text(w, k.bits)
+        let v = args_kwval(w, args, i)
+        if kn == "ctx" { continue }
+        if kn == "prec" {
+            if v.bits != NONE.bits { dctx_set_prec(w, mut t, copy_ctx, v)? }
+        } else if kn == "rounding" {
+            if v.bits != NONE.bits { dctx_set_rounding(w, mut t, copy_ctx, v)? }
+        } else if kn == "Emin" {
+            if v.bits != NONE.bits { dctx_set_emin(w, mut t, copy_ctx, v)? }
+        } else if kn == "Emax" {
+            if v.bits != NONE.bits { dctx_set_emax(w, mut t, copy_ctx, v)? }
+        } else if kn == "capitals" {
+            if v.bits != NONE.bits { dctx_set_capitals(w, mut t, copy_ctx, v)? }
+        } else if kn == "clamp" {
+            if v.bits != NONE.bits { dctx_set_clamp(w, mut t, copy_ctx, v)? }
+        } else if kn == "flags" {
+            if v.bits != NONE.bits { dctx_set_flags(w, mut t, copy_ctx, v)? }
+        } else if kn == "traps" {
+            if v.bits != NONE.bits { dctx_set_traps(w, mut t, copy_ctx, v)? }
+        } else {
+            fail type_error(w, mut t,
+                "'$kn' is an invalid keyword argument for this function")
+        }
+    }
+    let m = type_alloc(w, mut t, T_DECIMAL_CTX_MGR, 0)
+    stv(w, m + DCM_NEW, copy_ctx)
+    stv(w, m + DCM_OLD, NULL)
+    gc_track(w, m)
+    ptr(m)
+}
+
+// ---- ContextManager ----------------------------------------------------
+
+// @slot T_DECIMAL_CTX_MGR.tp_traverse
+pub fn dcm_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let n = ld(w, a + DCM_NEW)
+    if n != 0 { out.push(n) }
+    let o = ld(w, a + DCM_OLD)
+    if o != 0 { out.push(o) }
+}
+
+// @slot T_DECIMAL_CTX_MGR.tp_clear
+pub fn dcm_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + DCM_NEW)
+    clear_slot(w, mut t, a + DCM_OLD)
+}
+
+// @slot T_DECIMAL_CTX_MGR.tp_dealloc
+pub fn dcm_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    dcm_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @meth0 T_DECIMAL_CTX_MGR.__enter__
+pub fn dcm_enter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let old = dec_current_ctx(w, mut t)?
+    let prev = ldv(w, slf.bits + DCM_OLD)
+    stv(w, slf.bits + DCM_OLD, old)
+    decref(w, mut t, prev)
+    let nc = ldv(w, slf.bits + DCM_NEW)
+    let cv = dec_ctxvar(w, mut t)?
+    defer decref(w, mut t, cv)
+    cv_set_direct(w, mut t, cv, nc)?
+    newref(w, t, nc)
+}
+
+// @meth T_DECIMAL_CTX_MGR.__exit__
+pub fn dcm_exit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let old = ldv(w, slf.bits + DCM_OLD)
+    if old.bits != 0 {
+        let cv = dec_ctxvar(w, mut t)?
+        defer decref(w, mut t, cv)
+        cv_set_direct(w, mut t, cv, old)?
+        clear_slot(w, mut t, slf.bits + DCM_OLD)
+    }
+    NONE
+}
+
+// ---- SignalDict --------------------------------------------------------
+
+fn dsd_new(w: World, mut t: Thread, ctx: Val, kind: u64) -> Val
+    needs { Sys } {
+    let a = type_alloc(w, mut t, T_DECIMAL_SIGDICT, 0)
+    stv(w, a + DSD_CTX, newref(w, t, ctx))
+    st(w, a + DSD_KIND, kind)
+    gc_track(w, a)
+    ptr(a)
+}
+
+fn dsd_check_valid(w: World, mut t: Thread, slf: Val) -> u64
+    needs { Sys } fails { PyErr } {
+    let c = ldv(w, slf.bits + DSD_CTX)
+    if c.bits == 0 {
+        fail value_error(w, mut t, "invalid signal dict")
+    }
+    c.bits
+}
+
+fn dsd_mask(w: World, slf: Val, ctx_a: u64) -> u32 {
+    let off = if ld(w, slf.bits + DSD_KIND) == 0 { DCTX_FLAGS } else { DCTX_TRAPS }
+    ld(w, ctx_a + off).to_u32()
+}
+
+fn dsd_set_mask(w: World, slf: Val, ctx_a: u64, mask: u32) {
+    let off = if ld(w, slf.bits + DSD_KIND) == 0 { DCTX_FLAGS } else { DCTX_TRAPS }
+    st(w, ctx_a + off, mask.to_u64())
+}
+
+// @slot T_DECIMAL_SIGDICT.tp_new
+pub fn dsd_tp_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, tp.bits, 0)
+    stv(w, a + DSD_CTX, NULL)
+    st(w, a + DSD_KIND, 0)
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_DECIMAL_SIGDICT.tp_traverse
+pub fn dsd_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let c = ld(w, a + DSD_CTX)
+    if c != 0 { out.push(c) }
+}
+
+// @slot T_DECIMAL_SIGDICT.tp_clear
+pub fn dsd_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + DSD_CTX)
+}
+
+// @slot T_DECIMAL_SIGDICT.tp_dealloc
+pub fn dsd_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    dsd_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_DECIMAL_SIGDICT.mp_length
+pub fn dsd_len(w: World, mut t: Thread, slf: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let _ = dsd_check_valid(w, mut t, slf)?
+    9
+}
+
+// @slot T_DECIMAL_SIGDICT.mp_subscript
+pub fn dsd_getitem(w: World, mut t: Thread, slf: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let ca = dsd_check_valid(w, mut t, slf)?
+    let bit = dec_sig_from_cls(w, key)
+    if bit == 0 {
+        let msg = str_new(w, mut t, SIG_ERR_MSG)
+        defer decref(w, mut t, msg)
+        fail raise_arg(w, mut t, T_KEY_ERROR, msg)
+    }
+    bool_val((dsd_mask(w, slf, ca) & bit) != 0)
+}
+
+// @slot T_DECIMAL_SIGDICT.mp_ass_subscript
+pub fn dsd_setitem(w: World, mut t: Thread, slf: Val, key: Val, val: Val)
+    needs { Sys } fails { PyErr } {
+    let ca = dsd_check_valid(w, mut t, slf)?
+    if val.bits == 0 {
+        fail value_error(w, mut t, "signal keys cannot be deleted")
+    }
+    let bit = dec_sig_from_cls(w, key)
+    if bit == 0 {
+        let msg = str_new(w, mut t, SIG_ERR_MSG)
+        defer decref(w, mut t, msg)
+        fail raise_arg(w, mut t, T_KEY_ERROR, msg)
+    }
+    let on = obj_truth(w, mut t, val)?
+    let m = dsd_mask(w, slf, ca)
+    let nm = if on { m | bit } else { m & ~bit }
+    dsd_set_mask(w, slf, ca, nm)
+}
+
+// @slot T_DECIMAL_SIGDICT.sq_contains
+pub fn dsd_contains(w: World, mut t: Thread, slf: Val, key: Val) -> bool
+    needs { Sys } fails { PyErr } {
+    let _ = dsd_check_valid(w, mut t, slf)?
+    dec_sig_from_cls(w, key) != 0
+}
+
+fn dsd_as_dict(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let ca = dsd_check_valid(w, mut t, slf)?
+    let mask = dsd_mask(w, slf, ca)
+    let d = dict_new(w, mut t)
+    errdefer decref(w, mut t, d)
+    let order = dec_sigdict_order()
+    for i in 0u64..9u64 {
+        let bit = order[i]
+        let cls = dec_sig_cls(w, mut t, bit)?
+        defer decref(w, mut t, cls)
+        dict_set(w, mut t, d.bits, cls, bool_val((mask & bit) != 0))?
+    }
+    d
+}
+
+// @slot T_DECIMAL_SIGDICT.tp_iter
+pub fn dsd_iter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = dsd_check_valid(w, mut t, slf)?
+    let ks = list_new(w, mut t)
+    errdefer decref(w, mut t, ks)
+    let order = dec_sigdict_order()
+    for i in 0u64..9u64 {
+        let cls = dec_sig_cls(w, mut t, order[i])?
+        list_push(w, mut t, ks.bits, cls)
+    }
+    let it = obj_iter(w, mut t, ks)?
+    decref(w, mut t, ks)
+    it
+}
+
+// @slot T_DECIMAL_SIGDICT.tp_repr
+pub fn dsd_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let ca = dsd_check_valid(w, mut t, slf)?
+    let mask = dsd_mask(w, slf, ca)
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let order = dec_sigdict_order()
+    for i in 0u64..9u64 {
+        if i > 0 { b.push_str(", ") }
+        let bit = order[i]
+        let cls = dec_sig_cls(w, mut t, bit)?
+        let r = obj_repr(w, mut t, cls)?
+        decref(w, mut t, cls)
+        b.push_str(str_text(w, r.bits))
+        decref(w, mut t, r)
+        b.push_byte(':')
+        b.push_str(if (mask & bit) != 0 { "True" } else { "False" })
+    }
+    b.push_byte('}')
+    str_new(w, mut t, std.bytes.Bytes.into_str_lossy(move b))
+}
+
+// @slot T_DECIMAL_SIGDICT.tp_richcompare
+pub fn dsd_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if op != CMP_EQ && op != CMP_NE { return NOTIMPL }
+    let ca = dsd_check_valid(w, mut t, a)?
+    if is_exact(w, b, T_DECIMAL_SIGDICT) {
+        let cb = dsd_check_valid(w, mut t, b)?
+        let eq = dsd_mask(w, a, ca) == dsd_mask(w, b, cb)
+        return bool_val(if op == CMP_EQ { eq } else { !eq })
+    }
+    if has_flag(w, b, TPF_DICT) {
+        let da = dsd_as_dict(w, mut t, a)?
+        defer decref(w, mut t, da)
+        return obj_richcmp(w, mut t, da, b, op)?
+    }
+    NOTIMPL
+}
+
+// @meth0 T_DECIMAL_SIGDICT.copy
+pub fn dsd_copy(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dsd_as_dict(w, mut t, slf)?
+}
+
+// @meth0 T_DECIMAL_SIGDICT.keys
+pub fn dsd_keys(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = dsd_as_dict(w, mut t, slf)?
+    defer decref(w, mut t, d)
+    call_method0(w, mut t, d, S_KEYS)?
+}
+
+// @meth0 T_DECIMAL_SIGDICT.values
+pub fn dsd_values(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = dsd_as_dict(w, mut t, slf)?
+    defer decref(w, mut t, d)
+    call_method0(w, mut t, d, S_VALUES)?
+}
+
+// @meth0 T_DECIMAL_SIGDICT.items
+pub fn dsd_items(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = dsd_as_dict(w, mut t, slf)?
+    defer decref(w, mut t, d)
+    call_method0(w, mut t, d, S_ITEMS)?
+}
+
+// @meth T_DECIMAL_SIGDICT.get
+pub fn dsd_get(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let ca = dsd_check_valid(w, mut t, slf)?
+    no_kwargs(w, mut t, args, "get")?
+    if args.n < 1 || args.n > 2 {
+        fail type_error(w, mut t, "get expected 1 or 2 arguments")
+    }
+    let bit = dec_sig_from_cls(w, arg(w, args, 0))
+    if bit == 0 {
+        return if args.n == 2 { newref(w, t, arg(w, args, 1)) } else { NONE }
+    }
+    bool_val((dsd_mask(w, slf, ca) & bit) != 0)
+}
+
+// ---- Signal mask parsing for Context.flags / Context.traps -------------
+
+fn dctx_parse_signals(w: World, mut t: Thread, v: Val) -> u32
+    needs { Sys } fails { PyErr } {
+    if is_exact(w, v, T_DECIMAL_SIGDICT) {
+        let ca = dsd_check_valid(w, mut t, v)?
+        return dsd_mask(w, v, ca)
+    }
+    if has_flag(w, v, TPF_DICT) {
+        if dict_len(w, v.bits) != 9 {
+            let msg = str_new(w, mut t, "invalid signal dict")
+            defer decref(w, mut t, msg)
+            fail raise_arg(w, mut t, T_KEY_ERROR, msg)
+        }
+        let mask: u32 = 0
+        let order = dec_sigdict_order()
+        for i in 0u64..9u64 {
+            let bit = order[i]
+            let cls = dec_sig_cls(w, mut t, bit)?
+            defer decref(w, mut t, cls)
+            let got = dict_get(w, mut t, v.bits, cls)?
+            if got.bits == 0 {
+                let msg = str_new(w, mut t, "invalid signal dict")
+                defer decref(w, mut t, msg)
+                fail raise_arg(w, mut t, T_KEY_ERROR, msg)
+            }
+            let on = obj_truth(w, mut t, got)?
+            decref(w, mut t, got)
+            if on { mask |= bit }
+        }
+        return mask
+    }
+    if has_flag(w, v, TPF_LIST) || has_flag(w, v, TPF_TUPLE) {
+        let it = obj_iter(w, mut t, v)?
+        defer decref(w, mut t, it)
+        let mask: u32 = 0
+        loop {
+            let item = iter_next(w, mut t, it)?
+            if item.bits == 0 { break }
+            let bit = dec_sig_from_cls(w, item)
+            decref(w, mut t, item)
+            if bit == 0 {
+                let msg = str_new(w, mut t, SIG_ERR_MSG)
+                defer decref(w, mut t, msg)
+                fail raise_arg(w, mut t, T_KEY_ERROR, msg)
+            }
+            mask |= bit
+        }
+        return mask
+    }
+    fail type_error(w, mut t, "argument must be a signal dict")
+}
+
+// ---- Context integer validation ----------------------------------------
+
+fn dctx_as_i64(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    if !is_int(w, v) {
+        fail type_error(w, mut t, "an integer is required")
+    }
+    let (n, ok) = int_as_i64(w, v)
+    if !ok {
+        fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
+            "Python int too large to convert to C ssize_t")
+    }
+    n
+}
+
+// ---- Context slots & properties ----------------------------------------
+
+// @slot T_DECIMAL_CTX.tp_getattro
+pub fn dctx_getattro(w: World, mut t: Thread, obj: Val, name: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    generic_getattr(w, mut t, obj, name)?
+}
+
+// @slot T_DECIMAL_CTX.tp_setattro
+pub fn dctx_setattro(w: World, mut t: Thread, obj: Val, name: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    generic_setattr(w, mut t, obj, name, v)?
+}
+
+// @slot T_DECIMAL_CTX.tp_dealloc
+pub fn dctx_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    obj_free(w, mut t, a)
+}
+
+// @slot T_DECIMAL_CTX.tp_new
+pub fn dctx_tp_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    dctx_alloc_type(w, mut t, tp.bits, dec_default_ctx())
+}
+
+// @slot T_DECIMAL_CTX.tp_init
+pub fn dctx_tp_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    // Initialize from current context (or DefaultContext if none)
+    let base = dec_default_ctx()
+    let cv = dec_ctxvar(w, mut t)?
+    defer decref(w, mut t, cv)
+    let cur = cv_get_or_null(w, mut t, cv)?
+    if cur.bits != 0 {
+        base = dctx_read(w, cur.bits)
+        decref(w, mut t, cur)
+    }
+    dctx_write(w, slf.bits, base)
+
+    if args.n > 8 {
+        fail type_error(w, mut t,
+            "function takes at most 8 arguments (${args.n} given)")
+    }
+    let v_prec = NULL
+    let v_rounding = NULL
+    let v_emin = NULL
+    let v_emax = NULL
+    let v_capitals = NULL
+    let v_clamp = NULL
+    let v_flags = NULL
+    let v_traps = NULL
+    let v_clear_flags = false
+
+    if args.n >= 1 { v_prec = arg(w, args, 0) }
+    if args.n >= 2 { v_rounding = arg(w, args, 1) }
+    if args.n >= 3 { v_emin = arg(w, args, 2) }
+    if args.n >= 4 { v_emax = arg(w, args, 3) }
+    if args.n >= 5 { v_capitals = arg(w, args, 4) }
+    if args.n >= 6 { v_clamp = arg(w, args, 5) }
+    if args.n >= 7 { v_flags = arg(w, args, 6) }
+    if args.n >= 8 { v_traps = arg(w, args, 7) }
+
+    let nkw = args_nkw(w, args)
+    for i in 0u64..nkw {
+        let kn = str_text(w, args_kwname(w, args, i).bits)
+        let kv = args_kwval(w, args, i)
+        if kn == "prec" { v_prec = kv }
+        else if kn == "rounding" { v_rounding = kv }
+        else if kn == "Emin" { v_emin = kv }
+        else if kn == "Emax" { v_emax = kv }
+        else if kn == "capitals" { v_capitals = kv }
+        else if kn == "clamp" { v_clamp = kv }
+        else if kn == "flags" { v_flags = kv }
+        else if kn == "traps" { v_traps = kv }
+        else if kn == "_clamp" { v_clamp = kv }
+        else {
+            fail type_error(w, mut t,
+                "'$kn' is an invalid keyword argument for Context()")
+        }
+    }
+    let _ = v_clear_flags
+    if v_prec.bits != 0 && v_prec.bits != NONE.bits {
+        dctx_set_prec(w, mut t, slf, v_prec)?
+    }
+    if v_rounding.bits != 0 && v_rounding.bits != NONE.bits {
+        dctx_set_rounding(w, mut t, slf, v_rounding)?
+    }
+    if v_emin.bits != 0 && v_emin.bits != NONE.bits {
+        dctx_set_emin(w, mut t, slf, v_emin)?
+    }
+    if v_emax.bits != 0 && v_emax.bits != NONE.bits {
+        dctx_set_emax(w, mut t, slf, v_emax)?
+    }
+    if v_capitals.bits != 0 && v_capitals.bits != NONE.bits {
+        dctx_set_capitals(w, mut t, slf, v_capitals)?
+    }
+    if v_clamp.bits != 0 && v_clamp.bits != NONE.bits {
+        dctx_set_clamp(w, mut t, slf, v_clamp)?
+    }
+    if v_flags.bits != 0 && v_flags.bits != NONE.bits {
+        dctx_set_flags(w, mut t, slf, v_flags)?
+    } else {
+        st(w, slf.bits + DCTX_FLAGS, 0)
+    }
+    if v_traps.bits != 0 && v_traps.bits != NONE.bits {
+        dctx_set_traps(w, mut t, slf, v_traps)?
+    }
+}
+
+fn dctx_fmt_siglist(mask: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    let order = dec_ctx_repr_order()
+    let first = true
+    for i in 0u64..9u64 {
+        let bit = order[i]
+        if (mask & bit) != 0 {
+            if !first { b.push_str(", ") }
+            b.push_str(dec_sig_name(bit))
+            first = false
+        }
+    }
+    b.push_byte(']')
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+// @slot T_DECIMAL_CTX.tp_repr
+pub fn dctx_repr(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let c = dctx_read(w, v.bits)
+    let rname = dec_rounding_name(c.rounding)
+    let fl = dctx_fmt_siglist(c.flags)
+    let tr = dctx_fmt_siglist(c.traps)
+    str_new(w, mut t,
+        "Context(prec=${c.prec}, rounding=$rname, Emin=${c.emin}, Emax=${c.emax}, capitals=${c.capitals}, clamp=${c.clamp}, flags=$fl, traps=$tr)")
+}
+
+// @getter T_DECIMAL_CTX.prec
+pub fn dctx_get_prec(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ldi(w, slf.bits + DCTX_PREC))
+}
+
+// @setter T_DECIMAL_CTX.prec
+pub fn dctx_set_prec(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+            "context attributes cannot be deleted")
+    }
+    let n = dctx_as_i64(w, mut t, v)?
+    if n < 1 || n > DEC_MAX_PREC {
+        fail value_error(w, mut t, "valid range for prec is [1, MAX_PREC]")
+    }
+    sti(w, slf.bits + DCTX_PREC, n)
+}
+
+// @getter T_DECIMAL_CTX.Emin
+pub fn dctx_get_emin(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ldi(w, slf.bits + DCTX_EMIN))
+}
+
+// @setter T_DECIMAL_CTX.Emin
+pub fn dctx_set_emin(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+            "context attributes cannot be deleted")
+    }
+    let n = dctx_as_i64(w, mut t, v)?
+    if n < DEC_MIN_EMIN || n > 0 {
+        fail value_error(w, mut t, "valid range for Emin is [MIN_EMIN, 0]")
+    }
+    sti(w, slf.bits + DCTX_EMIN, n)
+}
+
+// @getter T_DECIMAL_CTX.Emax
+pub fn dctx_get_emax(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ldi(w, slf.bits + DCTX_EMAX))
+}
+
+// @setter T_DECIMAL_CTX.Emax
+pub fn dctx_set_emax(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+            "context attributes cannot be deleted")
+    }
+    let n = dctx_as_i64(w, mut t, v)?
+    if n < 0 || n > DEC_MAX_EMAX {
+        fail value_error(w, mut t, "valid range for Emax is [0, MAX_EMAX]")
+    }
+    sti(w, slf.bits + DCTX_EMAX, n)
+}
+
+// @getter T_DECIMAL_CTX.rounding
+pub fn dctx_get_rounding(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let r = (ld(w, slf.bits + DCTX_META) & 0xFF).to_u8()
+    str_new(w, mut t, dec_rounding_name(r))
+}
+
+// @setter T_DECIMAL_CTX.rounding
+pub fn dctx_set_rounding(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+            "context attributes cannot be deleted")
+    }
+    if !has_flag(w, v, TPF_STR) {
+        fail type_error(w, mut t, RND_ERR_MSG)
+    }
+    match dec_parse_rounding(str_text(w, v.bits)) {
+        .Some(r) => {
+            let meta = ld(w, slf.bits + DCTX_META) & ~0xFFu64
+            st(w, slf.bits + DCTX_META, meta | r.to_u64())
+        }
+        .None => fail type_error(w, mut t, RND_ERR_MSG),
+    }
+}
+
+// @getter T_DECIMAL_CTX.capitals
+pub fn dctx_get_capitals(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ((ld(w, slf.bits + DCTX_META) >> 8) & 0xFF).to_i64())
+}
+
+// @setter T_DECIMAL_CTX.capitals
+pub fn dctx_set_capitals(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+            "context attributes cannot be deleted")
+    }
+    let n = dctx_as_i64(w, mut t, v)?
+    if n != 0 && n != 1 {
+        fail value_error(w, mut t, "valid values for capitals are 0 or 1")
+    }
+    let meta = ld(w, slf.bits + DCTX_META) & ~(0xFFu64 << 8)
+    st(w, slf.bits + DCTX_META, meta | (n.to_u64() << 8))
+}
+
+// @getter T_DECIMAL_CTX.clamp
+pub fn dctx_get_clamp(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ((ld(w, slf.bits + DCTX_META) >> 16) & 0xFF).to_i64())
+}
+
+// @setter T_DECIMAL_CTX.clamp
+pub fn dctx_set_clamp(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+            "context attributes cannot be deleted")
+    }
+    let n = dctx_as_i64(w, mut t, v)?
+    if n != 0 && n != 1 {
+        fail value_error(w, mut t, "valid values for clamp are 0 or 1")
+    }
+    let meta = ld(w, slf.bits + DCTX_META) & ~(0xFFu64 << 16)
+    st(w, slf.bits + DCTX_META, meta | (n.to_u64() << 16))
+}
+
+// @getter T_DECIMAL_CTX.flags
+pub fn dctx_get_flags(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dsd_new(w, mut t, slf, 0)
+}
+
+// @setter T_DECIMAL_CTX.flags
+pub fn dctx_set_flags(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+            "context attributes cannot be deleted")
+    }
+    let m = dctx_parse_signals(w, mut t, v)?
+    st(w, slf.bits + DCTX_FLAGS, m.to_u64())
+}
+
+// @getter T_DECIMAL_CTX.traps
+pub fn dctx_get_traps(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dsd_new(w, mut t, slf, 1)
+}
+
+// @setter T_DECIMAL_CTX.traps
+pub fn dctx_set_traps(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+            "context attributes cannot be deleted")
+    }
+    let m = dctx_parse_signals(w, mut t, v)?
+    st(w, slf.bits + DCTX_TRAPS, m.to_u64())
+}
+
+// ---- Context utility methods -------------------------------------------
+
+// @meth0 T_DECIMAL_CTX.Etiny
+pub fn dctx_etiny(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, dec_etiny(dctx_read(w, slf.bits)))
+}
+
+// @meth0 T_DECIMAL_CTX.Etop
+pub fn dctx_etop(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, dec_etop(dctx_read(w, slf.bits)))
+}
+
+// @meth0 T_DECIMAL_CTX.radix
+pub fn dctx_radix(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dec_new_val(w, mut t, dec_finite(0, big_from_u64(10), 0))
+}
+
+// @meth0 T_DECIMAL_CTX.clear_flags
+pub fn dctx_clear_flags(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    st(w, slf.bits + DCTX_FLAGS, 0)
+    NONE
+}
+
+// @meth0 T_DECIMAL_CTX.clear_traps
+pub fn dctx_clear_traps(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    st(w, slf.bits + DCTX_TRAPS, 0)
+    NONE
+}
+
+// @meth0 T_DECIMAL_CTX.copy
+// @meth0 T_DECIMAL_CTX.__copy__
+pub fn dctx_copy(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    dctx_alloc_type(w, mut t, type_of(w, slf), dctx_read(w, slf.bits))
+}
+
+// @meth0 T_DECIMAL_CTX.__reduce__
+pub fn dctx_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let c = dctx_read(w, slf.bits)
+    let fl = list_new(w, mut t)
+    let tr = list_new(w, mut t)
+    errdefer decref(w, mut t, fl)
+    errdefer decref(w, mut t, tr)
+    let order = dec_sigdict_order()
+    for i in 0u64..9u64 {
+        let bit = order[i]
+        if (c.flags & bit) != 0 {
+            let cls = dec_sig_cls(w, mut t, bit)?
+            list_push(w, mut t, fl.bits, cls)
+        }
+        if (c.traps & bit) != 0 {
+            let cls = dec_sig_cls(w, mut t, bit)?
+            list_push(w, mut t, tr.bits, cls)
+        }
+    }
+    let atup = tuple_alloc(w, mut t, 8)
+    tuple_put(w, atup, 0, int_from_i64(w, mut t, c.prec))
+    tuple_put(w, atup, 1, str_new(w, mut t, dec_rounding_name(c.rounding)))
+    tuple_put(w, atup, 2, int_from_i64(w, mut t, c.emin))
+    tuple_put(w, atup, 3, int_from_i64(w, mut t, c.emax))
+    tuple_put(w, atup, 4, int_from_i64(w, mut t, c.capitals.to_i64()))
+    tuple_put(w, atup, 5, int_from_i64(w, mut t, c.clamp.to_i64()))
+    tuple_put(w, atup, 6, fl)
+    tuple_put(w, atup, 7, tr)
+    let res = tuple_alloc(w, mut t, 2)
+    tuple_put(w, res, 0, newref(w, t, ptr(type_of(w, slf))))
+    tuple_put(w, res, 1, ptr(atup))
+    ptr(res)
+}
+
+// ---- Operand conversion helpers for Context methods --------------------
+
+pub fn dec_coerce_operand(w: World, mut t: Thread, v: Val) -> DecVal
+    needs { Sys } fails { PyErr } {
+    if is_decimal(w, v) { return dec_read(w, v) }
+    if is_int(w, v) {
+        let b = int_big(w, v)
+        return dec_finite(if b.neg { 1 } else { 0 }, big_abs(b), 0)
+    }
+    fail type_error(w, mut t,
+        "conversion from ${tname(w, v)} to Decimal is not supported")
+}
+
+fn dec_require_decimal(w: World, mut t: Thread, v: Val) -> DecVal
+    needs { Sys } fails { PyErr } {
+    if !is_decimal(w, v) {
+        fail type_error(w, mut t, "argument must be a Decimal")
+    }
+    dec_read(w, v)
+}
+
+fn dctx_check_2args(w: World, mut t: Thread, args: Args) -> (Val, Val)
+    needs { Sys } fails { PyErr } {
+    if args_nkw(w, args) != 0 {
+        fail type_error(w, mut t, "function takes no keyword arguments")
+    }
+    if args.n != 2 {
+        fail type_error(w, mut t,
+            "function takes exactly 2 arguments (${args.n} given)")
+    }
+    (arg(w, args, 0), arg(w, args, 1))
+}
+
+// ---- Context arithmetic, conversion & predicate methods ----------------
+
+// @meth1 T_DECIMAL_CTX._apply
+pub fn dctx_apply(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let sigs: u32 = 0
+    let r = dec_finalize(a, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.create_decimal
+pub fn dctx_create_decimal(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args_nkw(w, args) != 0 {
+        fail type_error(w, mut t,
+            "Context.create_decimal() takes no keyword arguments")
+    }
+    if args.n > 1 {
+        fail type_error(w, mut t,
+            "function takes at most 1 argument (${args.n} given)")
+    }
+    if args.n == 0 {
+        return dec_new_val(w, mut t, dec_zero(0, 0))
+    }
+    let v = arg(w, args, 0)
+    let raw = dec_from_pyobj(w, mut t, v, slf.bits, true, false)?
+    let sigs: u32 = 0
+    let r = dec_finalize(raw, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.create_decimal_from_float
+pub fn dctx_create_decimal_from_float(w: World, mut t: Thread, slf: Val,
+    f: Val) -> Val needs { Sys } fails { PyErr } {
+    let raw = dec_from_float_val(w, mut t, f)?
+    let sigs: u32 = 0
+    let r = dec_finalize(raw, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.abs
+pub fn dctx_abs(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let sigs: u32 = 0
+    let c = dctx_read(w, slf.bits)
+    let r = match dec_check_nan1(a, mut sigs) {
+        .Some(nr) => nr,
+        .None => {
+            let b = dec_clone(a)
+            b.sign = 0
+            dec_finalize(b, c, mut sigs)
+        }
+    }
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.plus
+pub fn dctx_plus(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let sigs: u32 = 0
+    let c = dctx_read(w, slf.bits)
+    let r = match dec_check_nan1(a, mut sigs) {
+        .Some(nr) => nr,
+        .None => {
+            let b = dec_clone(a)
+            if dec_is_zero(b) && c.rounding != RND_FLOOR { b.sign = 0 }
+            dec_finalize(b, c, mut sigs)
+        }
+    }
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.minus
+pub fn dctx_minus(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let sigs: u32 = 0
+    let c = dctx_read(w, slf.bits)
+    let r = match dec_check_nan1(a, mut sigs) {
+        .Some(nr) => nr,
+        .None => {
+            let b = dec_clone(a)
+            if dec_is_zero(b) {
+                b.sign = if c.rounding == RND_FLOOR { 1 } else { 0 }
+            } else {
+                b.sign = if b.sign == 0 { 1 } else { 0 }
+            }
+            dec_finalize(b, c, mut sigs)
+        }
+    }
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.canonical
+pub fn dctx_canonical(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_require_decimal(w, mut t, x)?
+    dec_new_val(w, mut t, a)
+}
+
+// @meth1 T_DECIMAL_CTX.copy_decimal
+pub fn dctx_copy_decimal(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    dec_new_val(w, mut t, a)
+}
+
+// @meth1 T_DECIMAL_CTX.copy_abs
+pub fn dctx_copy_abs(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    a.sign = 0
+    dec_new_val(w, mut t, a)
+}
+
+// @meth1 T_DECIMAL_CTX.copy_negate
+pub fn dctx_copy_negate(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    a.sign = if a.sign == 0 { 1 } else { 0 }
+    dec_new_val(w, mut t, a)
+}
+
+// @meth T_DECIMAL_CTX.copy_sign
+pub fn dctx_copy_sign(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    a.sign = b.sign
+    dec_new_val(w, mut t, a)
+}
+
+// @meth T_DECIMAL_CTX.add
+pub fn dctx_add(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_add(a, b, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.subtract
+pub fn dctx_subtract(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_sub(a, b, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.multiply
+pub fn dctx_multiply(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_mul(a, b, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.divide
+pub fn dctx_divide(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_div(a, b, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.divide_int
+pub fn dctx_divide_int(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let (q, _) = dec_divmod(a, b, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, q)
+}
+
+// @meth T_DECIMAL_CTX.remainder
+pub fn dctx_remainder(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let (_, r) = dec_divmod(a, b, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.divmod
+pub fn dctx_divmod(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let (q, r) = dec_divmod(a, b, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    let tup = tuple_alloc(w, mut t, 2)
+    tuple_put(w, tup, 0, dec_new_val(w, mut t, q))
+    tuple_put(w, tup, 1, dec_new_val(w, mut t, r))
+    ptr(tup)
+}
+
+// @meth T_DECIMAL_CTX.remainder_near
+pub fn dctx_remainder_near(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_rem_near(a, b, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.fma
+pub fn dctx_fma(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args_nkw(w, args) != 0 {
+        fail type_error(w, mut t, "function takes no keyword arguments")
+    }
+    if args.n != 3 {
+        fail type_error(w, mut t,
+            "function takes exactly 3 arguments (${args.n} given)")
+    }
+    let a = dec_coerce_operand(w, mut t, arg(w, args, 0))?
+    let b = dec_coerce_operand(w, mut t, arg(w, args, 1))?
+    let c = dec_coerce_operand(w, mut t, arg(w, args, 2))?
+    let sigs: u32 = 0
+    let r = dec_fma(a, b, c, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.power
+pub fn dctx_power(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n > 3 {
+        fail type_error(w, mut t,
+            "function takes at most 3 arguments (${args.n} given)")
+    }
+    let va = NULL
+    let vb = NULL
+    let vm = NONE
+    if args.n >= 1 { va = arg(w, args, 0) }
+    if args.n >= 2 { vb = arg(w, args, 1) }
+    if args.n >= 3 { vm = arg(w, args, 2) }
+    let nkw = args_nkw(w, args)
+    for i in 0u64..nkw {
+        let kn = str_text(w, args_kwname(w, args, i).bits)
+        let kv = args_kwval(w, args, i)
+        if kn == "a" { va = kv }
+        else if kn == "b" { vb = kv }
+        else if kn == "modulo" { vm = kv }
+        else {
+            fail type_error(w, mut t,
+                "'$kn' is an invalid keyword argument for power()")
+        }
+    }
+    if va.bits == 0 || vb.bits == 0 {
+        fail type_error(w, mut t, "power() missing required arguments")
+    }
+    let a = dec_coerce_operand(w, mut t, va)?
+    let b = dec_coerce_operand(w, mut t, vb)?
+    let sigs: u32 = 0
+    let r = if vm.bits == NONE.bits {
+        dec_power(a, b, dctx_read(w, slf.bits), mut sigs)
+    } else {
+        let m = dec_coerce_operand(w, mut t, vm)?
+        dec_power_mod(a, b, m, dctx_read(w, slf.bits), mut sigs)
+    }
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.sqrt
+pub fn dctx_sqrt(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let sigs: u32 = 0
+    let r = dec_sqrt(a, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.exp
+pub fn dctx_exp(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let sigs: u32 = 0
+    let r = dec_exp(a, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.ln
+pub fn dctx_ln(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let sigs: u32 = 0
+    let r = dec_ln(a, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.log10
+pub fn dctx_log10(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let sigs: u32 = 0
+    let r = dec_log10(a, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.logb
+pub fn dctx_logb(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let sigs: u32 = 0
+    let r = dec_logb_op(a, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+pub fn dec_cmp_to_val(c: i64) -> DecVal {
+    if c < 0 { dec_finite(1, big_from_u64(1), 0) }
+    else if c > 0 { dec_finite(0, big_from_u64(1), 0) }
+    else { dec_zero(0, 0) }
+}
+
+// @meth T_DECIMAL_CTX.compare
+pub fn dctx_compare(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_compare(a, b, dctx_read(w, slf.bits), false, mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.compare_signal
+pub fn dctx_compare_signal(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_compare(a, b, dctx_read(w, slf.bits), true, mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.compare_total
+pub fn dctx_compare_total(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    dec_new_val(w, mut t, dec_cmp_to_val(dec_compare_total(a, b)))
+}
+
+// @meth T_DECIMAL_CTX.compare_total_mag
+pub fn dctx_compare_total_mag(w: World, mut t: Thread, slf: Val,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    a.sign = 0
+    b.sign = 0
+    dec_new_val(w, mut t, dec_cmp_to_val(dec_compare_total(a, b)))
+}
+
+// @meth T_DECIMAL_CTX.quantize
+pub fn dctx_quantize(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let c = dctx_read(w, slf.bits)
+    let sigs: u32 = 0
+    let r = dec_quantize(a, b, c, c.rounding, mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.same_quantum
+pub fn dctx_same_quantum(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    bool_val(dec_same_quantum_val(a, b))
+}
+
+// @meth1 T_DECIMAL_CTX.normalize
+pub fn dctx_normalize(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let sigs: u32 = 0
+    let r = dec_normalize(a, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.to_integral
+// @meth1 T_DECIMAL_CTX.to_integral_value
+pub fn dctx_to_integral(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let sigs: u32 = 0
+    let c = dctx_read(w, slf.bits)
+    let r = dec_to_integral(a, c.rounding, false, mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.to_integral_exact
+pub fn dctx_to_integral_exact(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let sigs: u32 = 0
+    let c = dctx_read(w, slf.bits)
+    let r = dec_to_integral(a, c.rounding, true, mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.max
+pub fn dctx_max(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_minmax_op(a, b, dctx_read(w, slf.bits), true, false, mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.max_mag
+pub fn dctx_max_mag(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_minmax_op(a, b, dctx_read(w, slf.bits), true, true, mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.min
+pub fn dctx_min(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_minmax_op(a, b, dctx_read(w, slf.bits), false, false, mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.min_mag
+pub fn dctx_min_mag(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_minmax_op(a, b, dctx_read(w, slf.bits), false, true, mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.next_plus
+pub fn dctx_next_plus(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let sigs: u32 = 0
+    let r = dec_next_plus(a, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.next_minus
+pub fn dctx_next_minus(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let sigs: u32 = 0
+    let r = dec_next_minus(a, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.next_toward
+pub fn dctx_next_toward(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_next_toward_op(a, b, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.logical_and
+pub fn dctx_logical_and(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_logical_op(a, b, 0, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.logical_or
+pub fn dctx_logical_or(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_logical_op(a, b, 1, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.logical_xor
+pub fn dctx_logical_xor(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_logical_op(a, b, 2, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.logical_invert
+pub fn dctx_logical_invert(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let sigs: u32 = 0
+    let r = dec_logical_op(a, dec_zero(0, 0), 3, dctx_read(w, slf.bits),
+        mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.rotate
+pub fn dctx_rotate(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_shift_rotate_op(a, b, dctx_read(w, slf.bits), true, mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.shift
+pub fn dctx_shift(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_shift_rotate_op(a, b, dctx_read(w, slf.bits), false, mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth T_DECIMAL_CTX.scaleb
+pub fn dctx_scaleb(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (vx, vy) = dctx_check_2args(w, mut t, args)?
+    let a = dec_coerce_operand(w, mut t, vx)?
+    let b = dec_coerce_operand(w, mut t, vy)?
+    let sigs: u32 = 0
+    let r = dec_scaleb_op(a, b, dctx_read(w, slf.bits), mut sigs)
+    dec_apply_signals(w, mut t, slf.bits, sigs)?
+    dec_new_val(w, mut t, r)
+}
+
+// @meth1 T_DECIMAL_CTX.number_class
+pub fn dctx_number_class(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    str_new(w, mut t, dec_number_class(a, dctx_read(w, slf.bits)))
+}
+
+// @meth1 T_DECIMAL_CTX.to_sci_string
+pub fn dctx_to_sci_string(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let caps = ((ld(w, slf.bits + DCTX_META) >> 8) & 0xFF) != 0
+    str_new(w, mut t, dec_to_sci_str(a, caps))
+}
+
+// @meth1 T_DECIMAL_CTX.to_eng_string
+pub fn dctx_to_eng_string(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    let caps = ((ld(w, slf.bits + DCTX_META) >> 8) & 0xFF) != 0
+    str_new(w, mut t, dec_to_eng_str(a, caps))
+}
+
+// @meth1 T_DECIMAL_CTX.is_canonical
+pub fn dctx_is_canonical(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = dec_require_decimal(w, mut t, x)?
+    TRUE
+}
+
+// @meth1 T_DECIMAL_CTX.is_finite
+pub fn dctx_is_finite(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    bool_val(a.kind == DK_FINITE)
+}
+
+// @meth1 T_DECIMAL_CTX.is_infinite
+pub fn dctx_is_infinite(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    bool_val(a.kind == DK_INF)
+}
+
+// @meth1 T_DECIMAL_CTX.is_nan
+pub fn dctx_is_nan(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    bool_val(dec_is_nan(a))
+}
+
+// @meth1 T_DECIMAL_CTX.is_qnan
+pub fn dctx_is_qnan(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    bool_val(a.kind == DK_QNAN)
+}
+
+// @meth1 T_DECIMAL_CTX.is_snan
+pub fn dctx_is_snan(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    bool_val(a.kind == DK_SNAN)
+}
+
+// @meth1 T_DECIMAL_CTX.is_signed
+pub fn dctx_is_signed(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    bool_val(a.sign != 0)
+}
+
+// @meth1 T_DECIMAL_CTX.is_zero
+pub fn dctx_is_zero(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    bool_val(dec_is_zero(a))
+}
+
+// @meth1 T_DECIMAL_CTX.is_normal
+pub fn dctx_is_normal(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    bool_val(dec_is_normal_in(a, dctx_read(w, slf.bits)))
+}
+
+// @meth1 T_DECIMAL_CTX.is_subnormal
+pub fn dctx_is_subnormal(w: World, mut t: Thread, slf: Val, x: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = dec_coerce_operand(w, mut t, x)?
+    bool_val(dec_is_subnormal_in(a, dctx_read(w, slf.bits)))
+}
+
+// ---- Shared core helpers for logb/minmax/next_toward/shift/scaleb ------
+
+pub fn dec_is_normal_in(a: DecVal, c: DecCtx) -> bool {
+    a.kind == DK_FINITE && !big_is_zero(a.coeff) && dec_adjusted(a) >= c.emin
+}
+
+pub fn dec_is_subnormal_in(a: DecVal, c: DecCtx) -> bool {
+    a.kind == DK_FINITE && !big_is_zero(a.coeff) && dec_adjusted(a) < c.emin
+}
+
+pub fn dec_same_quantum_val(a: DecVal, b: DecVal) -> bool {
+    if a.kind == DK_FINITE && b.kind == DK_FINITE { return a.exp == b.exp }
+    if a.kind == DK_INF && b.kind == DK_INF { return true }
+    if dec_is_nan(a) && dec_is_nan(b) { return true }
+    false
+}
+
+pub fn dec_logb_op(a: DecVal, c: DecCtx, mut sigs: u32) -> DecVal {
+    match dec_check_nan1(a, mut sigs) { .Some(r) => return r, .None => () }
+    if a.kind == DK_INF { return dec_inf(0) }
+    if dec_is_zero(a) {
+        sigs |= SIG_DIV_BY_ZERO
+        return dec_inf(1)
+    }
+    let adj = dec_adjusted(a)
+    let r = dec_finite(if adj < 0 { 1 } else { 0 }, big_abs(big_from_i64(adj)), 0)
+    dec_finalize(r, c, mut sigs)
+}
+
+pub fn dec_minmax_op(a: DecVal, b: DecVal, c: DecCtx, is_max: bool,
+    by_mag: bool, mut sigs: u32) -> DecVal {
+    if a.kind == DK_SNAN {
+        sigs |= SIG_INVALID_OP
+        return dec_qnan(a.sign, big_clone(a.coeff), a.has_payload)
+    }
+    if b.kind == DK_SNAN {
+        sigs |= SIG_INVALID_OP
+        return dec_qnan(b.sign, big_clone(b.coeff), b.has_payload)
+    }
+    if a.kind == DK_QNAN && b.kind == DK_QNAN { return dec_clone(a) }
+    if a.kind == DK_QNAN { return dec_finalize(dec_clone(b), c, mut sigs) }
+    if b.kind == DK_QNAN { return dec_finalize(dec_clone(a), c, mut sigs) }
+    let xa = dec_clone(a)
+    let xb = dec_clone(b)
+    if by_mag { xa.sign = 0; xb.sign = 0 }
+    let cmp = dec_cmp_non_nan(xa, xb)
+    let pick_a = if cmp != 0 {
+        if is_max { cmp > 0 } else { cmp < 0 }
+    } else if a.sign != b.sign {
+        if is_max { a.sign == 0 } else { a.sign != 0 }
+    } else if a.kind == DK_FINITE {
+        if a.sign == 0 {
+            if is_max { a.exp >= b.exp } else { a.exp <= b.exp }
+        } else {
+            if is_max { a.exp <= b.exp } else { a.exp >= b.exp }
+        }
+    } else {
+        true
+    }
+    dec_finalize(if pick_a { dec_clone(a) } else { dec_clone(b) }, c, mut sigs)
+}
+
+pub fn dec_next_toward_op(a: DecVal, b: DecVal, c: DecCtx,
+    mut sigs: u32) -> DecVal {
+    match dec_check_nan2(a, b, mut sigs) { .Some(r) => return r, .None => () }
+    let cmp = dec_cmp_non_nan(a, b)
+    if cmp == 0 {
+        let r = dec_clone(a)
+        r.sign = b.sign
+        return r
+    }
+    let r = if cmp < 0 {
+        dec_next_plus(a, c, mut sigs)
+    } else {
+        dec_next_minus(a, c, mut sigs)
+    }
+    if r.kind == DK_INF {
+        sigs |= SIG_OVERFLOW | SIG_INEXACT | SIG_ROUNDED
+    } else if dec_is_subnormal_in(r, c) || dec_is_zero(r) {
+        sigs |= SIG_UNDERFLOW | SIG_SUBNORMAL | SIG_INEXACT | SIG_ROUNDED
+    }
+    r
+}
+
+pub fn dec_shift_rotate_op(a: DecVal, b: DecVal, c: DecCtx, rotate: bool,
+    mut sigs: u32) -> DecVal {
+    match dec_check_nan2(a, b, mut sigs) { .Some(r) => return r, .None => () }
+    if b.kind != DK_FINITE || b.exp != 0 {
+        sigs |= SIG_INVALID_OP
+        return dec_qnan(0, big_zero(), false)
+    }
+    let sh_opt = big_to_i64(b.coeff)
+    let sh = match sh_opt {
+        .Some(v) => if b.sign != 0 { -v } else { v },
+        .None => {
+            sigs |= SIG_INVALID_OP
+            return dec_qnan(0, big_zero(), false)
+        }
+    }
+    if sh < -c.prec || sh > c.prec {
+        sigs |= SIG_INVALID_OP
+        return dec_qnan(0, big_zero(), false)
+    }
+    if a.kind == DK_INF { return dec_clone(a) }
+    if sh == 0 { return dec_clone(a) }
+    let p = c.prec.to_u64()
+    let ds = dec_coeff_digits(a)
+    let bs = std.bytes.of_str(ds)
+    let buf: Vec<u8> = Vec.with_capacity(p)
+    // Right-align last `p` digits into `buf`
+    if bs.len() >= p {
+        let off = bs.len() - p
+        for i in 0u64..p { buf.push(bs[off + i]) }
+    } else {
+        for _ in 0u64..(p - bs.len()) { buf.push(48) }
+        for i in 0u64..bs.len() { buf.push(bs[i]) }
+    }
+    let out: Vec<u8> = Vec.with_capacity(p)
+    let k = if sh < 0 { (-sh).to_u64() } else { sh.to_u64() }
+    if sh > 0 {
+        // Shift left by k
+        for i in k..p { out.push(buf[i]) }
+        for i in 0u64..k { out.push(if rotate { buf[i] } else { 48 }) }
+    } else {
+        // Shift right by k
+        for i in (p - k)..p { out.push(if rotate { buf[i] } else { 48 }) }
+        for i in 0u64..(p - k) { out.push(buf[i]) }
+    }
+    let digs: Vec<u8> = Vec.with_capacity(p)
+    for i in 0u64..p { digs.push(out[i] - 48) }
+    dec_finite(a.sign, big_from_digits(false, digs, 10), a.exp)
+}
+
+pub fn dec_scaleb_op(a: DecVal, b: DecVal, c: DecCtx, mut sigs: u32) -> DecVal {
+    match dec_check_nan2(a, b, mut sigs) { .Some(r) => return r, .None => () }
+    if b.kind != DK_FINITE || b.exp != 0 {
+        sigs |= SIG_INVALID_OP
+        return dec_qnan(0, big_zero(), false)
+    }
+    let lim = 2 * (c.emax + c.prec)
+    let s_opt = big_to_i64(b.coeff)
+    let sc = match s_opt {
+        .Some(v) => if b.sign != 0 { -v } else { v },
+        .None => {
+            sigs |= SIG_INVALID_OP
+            return dec_qnan(0, big_zero(), false)
+        }
+    }
+    if sc < -lim || sc > lim {
+        sigs |= SIG_INVALID_OP
+        return dec_qnan(0, big_zero(), false)
+    }
+    if a.kind == DK_INF { return dec_clone(a) }
+    let r = dec_clone(a)
+    r.exp += sc
+    dec_finalize(r, c, mut sigs)
+}
+
+// ---- Docstrings & text signatures setup --------------------------------
+
+fn dec_init_docs(w: World, mut t: Thread, d: u64) needs { Sys } {
+    // Type docstrings & __module__
+    let dm = str_new(w, mut t, "decimal")
+    type_dict_set(w, mut t, T_DECIMAL, SD_MODULE, dm)
+    type_dict_set(w, mut t, T_DECIMAL_CTX, SD_MODULE, dm)
+    decref(w, mut t, dm)
+    let ddoc = str_new(w, mut t,
+        "Construct a new Decimal object. 'value' can be an integer, string, tuple,\nfloat, or another Decimal object. If no value is given, return Decimal('0').\nThe context does not affect the conversion and is only passed to determine if\nthe InvalidOperation trap is active.")
+    type_dict_set(w, mut t, T_DECIMAL, SD_DOC, ddoc)
+    decref(w, mut t, ddoc)
+    let cdoc = str_new(w, mut t,
+        "The context for arithmetic is an environment specifying precision, rounding\nrules, limits on exponents, flags indicating the results of operations,\nand traps enabled which determine whether signals are treated as exceptions.")
+    type_dict_set(w, mut t, T_DECIMAL_CTX, SD_DOC, cdoc)
+    decref(w, mut t, cdoc)
+
+    // Module functions: __module__ = "decimal" + signatures
+    let f_get = dict_get_str(w, t, d, nm(w, S_GETCONTEXT))
+    if f_get.bits != 0 {
+        builtin_set_module_name(w, mut t, f_get, "decimal")
+        builtin_set_doc_sig(w, mut t, f_get,
+            "Get the current default context.\n\n", "()")
+        decref(w, mut t, f_get)
+    }
+    let f_set = dict_get_str(w, t, d, nm(w, S_SETCONTEXT))
+    if f_set.bits != 0 {
+        builtin_set_module_name(w, mut t, f_set, "decimal")
+        builtin_set_doc_sig(w, mut t, f_set,
+            "Set a new default context.\n\n", "(context, /)")
+        decref(w, mut t, f_set)
+    }
+    let f_loc = dict_get_str(w, t, d, nm(w, S_LOCALCONTEXT))
+    if f_loc.bits != 0 {
+        builtin_set_module_name(w, mut t, f_loc, "decimal")
+        builtin_set_doc_sig(w, mut t, f_loc,
+            "Return a context manager that will set the default context to a copy of ctx\non entry to the with-statement and restore the previous default context when\nexiting the with-statement. If no context is specified, a copy of the current\ndefault context is used.\n\n",
+            "(ctx=None, **kwargs)")
+        decref(w, mut t, f_loc)
+    }
+
+    // Decimal method docs & signatures
+    let tp = T_DECIMAL
+    type_set_meth_doc_sig(w, mut t, tp, "adjusted",
+        "Return the adjusted exponent of the number.  Defined as exp + digits - 1.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "as_integer_ratio",
+        "Decimal.as_integer_ratio() -> (int, int)\n\nReturn a pair of integers, whose ratio is exactly equal to the original\nDecimal and with a positive denominator. The ratio is in lowest terms.\nRaise OverflowError on infinities and a ValueError on NaNs.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "as_tuple",
+        "Return a tuple representation of the number.\n\n", "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "canonical",
+        "Return the canonical encoding of the argument.  Currently, the encoding\nof a Decimal instance is always canonical, so this operation returns its\nargument unchanged.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "compare",
+        "Compare self to other.  Return a decimal value:\n\n    a or b is a NaN ==> Decimal('NaN')\n    a < b           ==> Decimal('-1')\n    a == b          ==> Decimal('0')\n    a > b           ==> Decimal('1')\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "compare_signal",
+        "Identical to compare, except that all NaNs signal.\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "compare_total",
+        "Compare two operands using their abstract representation rather than\ntheir numerical value.  Similar to the compare() method, but the result\ngives a total ordering on Decimal instances.  Two Decimal instances with\nthe same numeric value but different representations compare unequal\nin this ordering:\n\n    >>> Decimal('12.0').compare_total(Decimal('12'))\n    Decimal('-1')\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "compare_total_mag",
+        "Compare two operands using their abstract representation rather than\ntheir value as in compare_total(), but ignoring the sign of each operand.\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "conjugate",
+        "Return self.\n\n", "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "copy_abs",
+        "Return the absolute value of the argument.  This operation is unaffected by\ncontext and is quiet: no flags are changed and no rounding is performed.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "copy_negate",
+        "Return the negation of the argument.  This operation is unaffected by\ncontext and is quiet: no flags are changed and no rounding is performed.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "copy_sign",
+        "Return a copy of the first operand with the sign set to be the same as the\nsign of the second operand. For example:\n\n    >>> Decimal('2.3').copy_sign(Decimal('-1.5'))\n    Decimal('-2.3')\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "exp",
+        "Return the value of the (natural) exponential function e**x at the given\nnumber.  The function always uses the ROUND_HALF_EVEN mode and the result\nis correctly rounded.\n\n",
+        "($$self, /, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "fma",
+        "Fused multiply-add.  Return self*other+third with no rounding of the\nintermediate product self*other.\n\n    >>> Decimal(2).fma(3, 5)\n    Decimal('11')\n\n",
+        "($$self, /, other, third, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "from_float",
+        "Class method that converts a float to a decimal number, exactly.\nSince 0.1 is not exactly representable in binary floating point,\nDecimal.from_float(0.1) is not the same as Decimal('0.1').\n\n",
+        "($$type, f, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "is_canonical",
+        "Return True if the argument is canonical and False otherwise.  Currently,\na Decimal instance is always canonical, so this operation always returns\nTrue.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "is_finite",
+        "Return True if the argument is a finite number, and False if the argument\nis infinite or a NaN.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "is_infinite",
+        "Return True if the argument is either positive or negative infinity and\nFalse otherwise.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "is_nan",
+        "Return True if the argument is a (quiet or signaling) NaN and False\notherwise.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "is_normal",
+        "Return True if the argument is a normal finite non-zero number with an\nadjusted exponent greater than or equal to Emin. Return False if the\nargument is zero, subnormal, infinite or a NaN.\n\n",
+        "($$self, /, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "is_qnan",
+        "Return True if the argument is a quiet NaN, and False otherwise.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "is_signed",
+        "Return True if the argument has a negative sign and False otherwise.\nNote that both zeros and NaNs can carry signs.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "is_snan",
+        "Return True if the argument is a signaling NaN and False otherwise.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "is_subnormal",
+        "Return True if the argument is subnormal, and False otherwise. A number is\nsubnormal if it is non-zero, finite, and has an adjusted exponent less\nthan Emin.\n\n",
+        "($$self, /, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "is_zero",
+        "Return True if the argument is a (positive or negative) zero and False\notherwise.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "ln",
+        "Return the natural (base e) logarithm of the operand. The function always\nuses the ROUND_HALF_EVEN mode and the result is correctly rounded.\n\n",
+        "($$self, /, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "log10",
+        "Return the base ten logarithm of the operand. The function always uses the\nROUND_HALF_EVEN mode and the result is correctly rounded.\n\n",
+        "($$self, /, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "logb",
+        "For a non-zero number, return the adjusted exponent of the operand as a\nDecimal instance.  If the operand is a zero, then Decimal('-Infinity') is\nreturned and the DivisionByZero condition is raised.\n\n",
+        "($$self, /, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "logical_and",
+        "Return the digit-wise 'and' of the two (logical) operands.\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "logical_invert",
+        "Return the digit-wise inversion of the (logical) operand.\n\n",
+        "($$self, /, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "logical_or",
+        "Return the digit-wise 'or' of the two (logical) operands.\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "logical_xor",
+        "Return the digit-wise 'exclusive or' of the two (logical) operands.\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "max",
+        "Maximum of self and other.  If one operand is a quiet NaN and the other is\nnumeric, the numeric operand is returned.\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "max_mag",
+        "Similar to the max() method, but the comparison is done using the absolute\nvalues of the operands.\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "min",
+        "Minimum of self and other. If one operand is a quiet NaN and the other is\nnumeric, the numeric operand is returned.\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "min_mag",
+        "Similar to the min() method, but the comparison is done using the absolute\nvalues of the operands.\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "next_minus",
+        "Return the largest number representable in the given context (or in the\ncurrent default context if no context is given) that is smaller than the\ngiven operand.\n\n",
+        "($$self, /, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "next_plus",
+        "Return the smallest number representable in the given context (or in the\ncurrent default context if no context is given) that is larger than the\ngiven operand.\n\n",
+        "($$self, /, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "next_toward",
+        "If the two operands are unequal, return the number closest to the first\noperand in the direction of the second operand.\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "normalize",
+        "Normalize the number by stripping the rightmost trailing zeros and\nconverting any result equal to Decimal('0') to Decimal('0e0').\n\n",
+        "($$self, /, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "number_class",
+        "Return a string describing the class of the operand.  The returned value\nis one of the following ten strings:\n\n    * '-Infinity', '-Normal', '-Subnormal', '-Zero', '+Zero',\n      '+Subnormal', '+Normal', '+Infinity', 'NaN', 'sNaN'.\n\n",
+        "($$self, /, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "quantize",
+        "Return a value equal to the first operand after rounding and having the\nexponent of the second operand.\n\n    >>> Decimal('1.41421356').quantize(Decimal('1.000'))\n    Decimal('1.414')\n\n",
+        "($$self, /, exp, rounding=None, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "radix",
+        "Return Decimal(10), the radix (base) in which the Decimal class does\nall its arithmetic.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, tp, "remainder_near",
+        "Return the remainder from dividing self by other.  This differs from\nself % other in that the sign of the remainder is chosen so as to minimize\nits absolute value.\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "rotate",
+        "Return the result of rotating the digits of the first operand by an amount\nspecified by the second operand.\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "same_quantum",
+        "Test whether self and other have the same exponent or whether both are NaN.\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "scaleb",
+        "Return the first operand with the exponent adjusted the second.\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "shift",
+        "Return the result of shifting the digits of the first operand by an amount\nspecified by the second operand.\n\n",
+        "($$self, /, other, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "sqrt",
+        "Return the square root of the argument to full precision. The result is\ncorrectly rounded using the ROUND_HALF_EVEN rounding mode.\n\n",
+        "($$self, /, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "to_eng_string",
+        "Convert to an engineering-type string.  Engineering notation has an exponent\nwhich is a multiple of 3, so there are up to 3 digits left of the decimal\nplace. For example, Decimal('123E+1') is converted to Decimal('1.23E+3').\n\n",
+        "($$self, /, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "to_integral",
+        "Identical to the to_integral_value() method.  The to_integral() name has\nbeen kept for compatibility with older versions.\n\n",
+        "($$self, /, rounding=None, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "to_integral_exact",
+        "Round to the nearest integer, signaling Inexact or Rounded as appropriate\nif rounding occurs.\n\n",
+        "($$self, /, rounding=None, context=None)")
+    type_set_meth_doc_sig(w, mut t, tp, "to_integral_value",
+        "Round to the nearest integer without signaling Inexact or Rounded.\n\n",
+        "($$self, /, rounding=None, context=None)")
+
+    // Context method docs & signatures
+    let ct = T_DECIMAL_CTX
+    type_set_meth_doc_sig(w, mut t, ct, "Etiny",
+        "Return a value equal to Emin - prec + 1, which is the minimum exponent\nvalue for subnormal results.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "Etop",
+        "Return a value equal to Emax - prec + 1.  This is the maximum exponent\nif the _clamp field of the context is set to 1 (IEEE clamp mode).\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "abs",
+        "Return the absolute value of x.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "add",
+        "Return the sum of x and y.\n\n", "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "canonical",
+        "Return a new instance of x.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "clear_flags",
+        "Reset all flags to False.\n\n", "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "clear_traps",
+        "Set all traps to False.\n\n", "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "compare",
+        "Compare x and y numerically.\n\n", "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "compare_signal",
+        "Compare x and y numerically.  All NaNs signal.\n\n", "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "compare_total",
+        "Compare x and y using their abstract representation.\n\n",
+        "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "compare_total_mag",
+        "Compare x and y using their abstract representation, ignoring sign.\n\n",
+        "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "copy",
+        "Return a duplicate of the context with all flags cleared.\n\n",
+        "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "copy_abs",
+        "Return a copy of x with the sign set to 0.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "copy_decimal",
+        "Return a copy of Decimal x.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "copy_negate",
+        "Return a copy of x with the sign inverted.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "copy_sign",
+        "Copy the sign from y to x.\n\n", "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "create_decimal",
+        "Create a new Decimal instance from num, using self as the context.\n\n",
+        "($$self, num='0', /)")
+    type_set_meth_doc_sig(w, mut t, ct, "create_decimal_from_float",
+        "Create a new Decimal instance from float f.  Unlike the Decimal.from_float()\nclass method, this method rounds the result to context precision.\n\n",
+        "($$self, f, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "divide",
+        "Return x divided by y.\n\n", "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "divide_int",
+        "Return x divided by y, truncated to an integer.\n\n", "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "divmod",
+        "Return quotient and remainder of the division x / y.\n\n",
+        "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "exp",
+        "Return e ** x.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "fma",
+        "Return x multiplied by y, plus z.\n\n", "($$self, x, y, z, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "is_canonical",
+        "Return True if x is canonical, False otherwise.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "is_finite",
+        "Return True if x is finite, False otherwise.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "is_infinite",
+        "Return True if x is infinite, False otherwise.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "is_nan",
+        "Return True if x is a qNaN or sNaN, False otherwise.\n\n",
+        "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "is_normal",
+        "Return True if x is a normal number, False otherwise.\n\n",
+        "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "is_qnan",
+        "Return True if x is a quiet NaN, False otherwise.\n\n",
+        "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "is_signed",
+        "Return True if x is negative, False otherwise.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "is_snan",
+        "Return True if x is a signaling NaN, False otherwise.\n\n",
+        "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "is_subnormal",
+        "Return True if x is subnormal, False otherwise.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "is_zero",
+        "Return True if x is a zero, False otherwise.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "ln",
+        "Return the natural (base e) logarithm of x.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "log10",
+        "Return the base 10 logarithm of x.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "logb",
+        "Return the exponent of the magnitude of the operand's MSD.\n\n",
+        "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "logical_and",
+        "Digit-wise and of x and y.\n\n", "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "logical_invert",
+        "Invert all digits of x.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "logical_or",
+        "Digit-wise or of x and y.\n\n", "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "logical_xor",
+        "Digit-wise xor of x and y.\n\n", "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "max",
+        "Compare the values numerically and return the maximum.\n\n",
+        "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "max_mag",
+        "Compare the values numerically with their sign ignored.\n\n",
+        "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "min",
+        "Compare the values numerically and return the minimum.\n\n",
+        "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "min_mag",
+        "Compare the values numerically with their sign ignored.\n\n",
+        "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "minus",
+        "Minus corresponds to the unary prefix minus operator in Python.\n\n",
+        "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "multiply",
+        "Return the product of x and y.\n\n", "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "next_minus",
+        "Return the largest representable number smaller than x.\n\n",
+        "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "next_plus",
+        "Return the smallest representable number larger than x.\n\n",
+        "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "next_toward",
+        "Return the number closest to x, in the direction towards y.\n\n",
+        "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "normalize",
+        "Reduce x to its simplest form. Alias for reduce(x).\n\n",
+        "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "number_class",
+        "Return an indication of the class of x.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "plus",
+        "Plus corresponds to the unary prefix plus operator in Python.\n\n",
+        "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "power",
+        "Compute a**b. If 'a' is negative, then 'b' must be integral.\n\n",
+        "($$self, /, a, b, modulo=None)")
+    type_set_meth_doc_sig(w, mut t, ct, "quantize",
+        "Return a value equal to x (rounded), having the exponent of y.\n\n",
+        "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "radix",
+        "Return 10.\n\n", "($$self, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "remainder",
+        "Return the remainder from integer division.  The sign of the result,\nif non-zero, is the same as that of the original dividend.\n\n",
+        "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "remainder_near",
+        "Return x - y * n, where n is the integer nearest the exact value of x / y\n(if the result is 0 then its sign will be the sign of x).\n\n",
+        "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "rotate",
+        "Return a copy of x, rotated by y places.\n\n", "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "same_quantum",
+        "Return True if the two operands have the same exponent.\n\n",
+        "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "scaleb",
+        "Return the first operand after adding the second value to its exp.\n\n",
+        "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "shift",
+        "Return a copy of x, shifted by y places.\n\n", "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "sqrt",
+        "Square root of a non-negative number to context precision.\n\n",
+        "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "subtract",
+        "Return the difference between x and y.\n\n", "($$self, x, y, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "to_eng_string",
+        "Convert a number to a string, using engineering notation.\n\n",
+        "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "to_integral",
+        "Identical to to_integral_value(x).\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "to_integral_exact",
+        "Round to an integer. Signal if the result is rounded or inexact.\n\n",
+        "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "to_integral_value",
+        "Round to an integer.\n\n", "($$self, x, /)")
+    type_set_meth_doc_sig(w, mut t, ct, "to_sci_string",
+        "Convert a number to a string using scientific notation.\n\n",
+        "($$self, x, /)")
+}
+
+// ---- Module init -------------------------------------------------------
+
+// @modinit _decimal
+pub fn decimal_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    // Initialize exceptions (including 5 multiple-inheritance heap types)
+    let ovf = dec_exc_overflow(w, mut t)?
+    let unf = dec_exc_underflow(w, mut t)?
+    let dbz = dec_exc_div_by_zero(w, mut t)?
+    let dvu = dec_exc_div_undef(w, mut t)?
+    let flt = dec_exc_float_op(w, mut t)?
+    let dtup = dec_tuple_cls(w, mut t)?
+    let _ = dec_ctxvar(w, mut t)?
+
+    dict_put_text(w, mut t, d, "Decimal", ptr(T_DECIMAL))
+    dict_put_text(w, mut t, d, "Context", ptr(T_DECIMAL_CTX))
+    dict_put_text(w, mut t, d, "DecimalTuple", dtup)
+    dict_put_text(w, mut t, d, "DecimalException", ptr(T_DECIMAL_EXC))
+    dict_put_text(w, mut t, d, "Clamped", ptr(T_DECIMAL_CLAMPED))
+    dict_put_text(w, mut t, d, "Rounded", ptr(T_DECIMAL_ROUNDED))
+    dict_put_text(w, mut t, d, "Inexact", ptr(T_DECIMAL_INEXACT))
+    dict_put_text(w, mut t, d, "Subnormal", ptr(T_DECIMAL_SUBNORMAL))
+    dict_put_text(w, mut t, d, "InvalidOperation", ptr(T_DECIMAL_INVALID_OP))
+    dict_put_text(w, mut t, d, "ConversionSyntax", ptr(T_DECIMAL_CONV_SYNTAX))
+    dict_put_text(w, mut t, d, "DivisionImpossible", ptr(T_DECIMAL_DIV_IMP))
+    dict_put_text(w, mut t, d, "InvalidContext", ptr(T_DECIMAL_INVALID_CTX))
+    dict_put_text(w, mut t, d, "Overflow", ovf)
+    dict_put_text(w, mut t, d, "Underflow", unf)
+    dict_put_text(w, mut t, d, "DivisionByZero", dbz)
+    dict_put_text(w, mut t, d, "DivisionUndefined", dvu)
+    dict_put_text(w, mut t, d, "FloatOperation", flt)
+
+    // Predefined contexts
+    let dc = dec_default_ctx_obj(w, mut t)
+    let bc = dec_basic_ctx_obj(w, mut t)
+    let ec = dec_extended_ctx_obj(w, mut t)
+    dict_put_text(w, mut t, d, "DefaultContext", dc)
+    dict_put_text(w, mut t, d, "BasicContext", bc)
+    dict_put_text(w, mut t, d, "ExtendedContext", ec)
+
+    // Constants
+    let v_mp = int_from_i64(w, mut t, DEC_MAX_PREC)
+    let v_mx = int_from_i64(w, mut t, DEC_MAX_EMAX)
+    let v_mn = int_from_i64(w, mut t, DEC_MIN_EMIN)
+    let v_mt = int_from_i64(w, mut t, DEC_MIN_ETINY)
+    let v_ver = str_new(w, mut t, "1.70")
+    let v_lver = str_new(w, mut t, "2.5.1")
+    dict_put_text(w, mut t, d, "MAX_PREC", v_mp)
+    dict_put_text(w, mut t, d, "MAX_EMAX", v_mx)
+    dict_put_text(w, mut t, d, "MIN_EMIN", v_mn)
+    dict_put_text(w, mut t, d, "MIN_ETINY", v_mt)
+    dict_put_text(w, mut t, d, "HAVE_THREADS", TRUE)
+    dict_put_text(w, mut t, d, "HAVE_CONTEXTVAR", TRUE)
+    dict_put_text(w, mut t, d, "__version__", v_ver)
+    dict_put_text(w, mut t, d, "__libmpdec_version__", v_lver)
+
+    // Rounding constants
+    let r_ceil = str_new(w, mut t, "ROUND_CEILING")
+    let r_down = str_new(w, mut t, "ROUND_DOWN")
+    let r_floor = str_new(w, mut t, "ROUND_FLOOR")
+    let r_hd = str_new(w, mut t, "ROUND_HALF_DOWN")
+    let r_he = str_new(w, mut t, "ROUND_HALF_EVEN")
+    let r_hu = str_new(w, mut t, "ROUND_HALF_UP")
+    let r_up = str_new(w, mut t, "ROUND_UP")
+    let r_05 = str_new(w, mut t, "ROUND_05UP")
+    dict_put_text(w, mut t, d, "ROUND_CEILING", r_ceil)
+    dict_put_text(w, mut t, d, "ROUND_DOWN", r_down)
+    dict_put_text(w, mut t, d, "ROUND_FLOOR", r_floor)
+    dict_put_text(w, mut t, d, "ROUND_HALF_DOWN", r_hd)
+    dict_put_text(w, mut t, d, "ROUND_HALF_EVEN", r_he)
+    dict_put_text(w, mut t, d, "ROUND_HALF_UP", r_hu)
+    dict_put_text(w, mut t, d, "ROUND_UP", r_up)
+    dict_put_text(w, mut t, d, "ROUND_05UP", r_05)
+
+    dec_init_docs(w, mut t, d)
+}
