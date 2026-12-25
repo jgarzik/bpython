@@ -308,3 +308,66 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   probe, the full `asyncio` and `subprocess` stacks, and 869 / 1401
   differential tests with 0 regressions and `0.78x` single-threaded
   compute geomean (`1.47x` on 4-thread compute).
+
+## Milestone 5: Core hardening, FFI system modules, and CPython `Lib/test` harness
+
+- **Hypothesis:** introducing a thin, isolated C11 FFI shim layer under
+  `src/ffi/` (linked via `package.blood` `Link` + `extern service` /
+  `Host.Live` in `bundle Sys`) unlocks the remaining high-leverage CPython
+  stdlib modules (`fcntl`, `mmap`, `_bz2`, `_lzma`, `pyexpat`, `_sqlite3`,
+  `_ssl`) alongside pure-Blood `unicodedata` and `_sysconfigdata`, reaching
+  100% cold-import coverage across a 111-module stdlib probe and passing
+  >1,000 unmodified CPython 3.12 `Lib/test/` unittest cases with zero
+  regressions on the differential suite.
+- **Method:** implement each module as a logical, bisectable commit on
+  `updates` (core hardening + `unicodedata`/`fcntl`/`mmap`/`_sysconfigdata`
+  in PR #3; `_bz2`, `_lzma`, `pyexpat`, `_sqlite3`, `_ssl`, and
+  `tools/run_cpython_tests.py` in PR #4), verify with `blood check`,
+  `blood test`, `tools/difftest.py`, `tools/run_cpython_tests.py`, and a
+  111-module cold-import probe, and benchmark release performance (median
+  of 5 runs, no `nice`) against `/usr/bin/python3.12`.
+- **Conformance progression (0 regressions throughout):**
+  - Milestone 4 baseline (`ac709c9`): 452 unit, 869 / 1401 difftest
+  - `+ core review fixes, unicodedata, fcntl, mmap, _sysconfigdata`
+    (PR #3, `ac0419f`): 452 unit, 875 / 1401 difftest
+  - `+ _bz2` (`3bfb5a7`): 452 unit, 876 / 1401 difftest
+  - `+ _lzma` (`240ab33`): 452 unit, 877 / 1401 difftest
+  - `+ pyexpat` (`3d84992`): 452 unit, 887 / 1401 difftest (+10 `test_pyexpat*`)
+  - `+ _sqlite3` (`5a85a87`): 452 unit, 889 / 1401 difftest (+2 `test_sqlite3*`)
+  - `+ _ssl` (`3dce6c4`): 452 unit, 890 / 1403 difftest (+`test_ssl_tls`)
+  - `+ conformance burn-down, sys.stdlib_module_names, _imp._override_frozen_modules_for_tests`:
+    452 unit, **902 / 1403** difftest (64.3%, +33 over Milestone 4, 0 regressions)
+- **Stdlib cold-import probe:** **111 / 111** (100%) modules cold-import
+  cleanly, now including `bz2`, `lzma`, `sqlite3`, `ssl`, `urllib.request`,
+  `http.server`, `unicodedata`, `fcntl`, `mmap`, `sysconfig`, `tarfile`,
+  `plistlib`, `xml.dom.minidom`, `xml.etree.ElementTree`,
+  `xml.parsers.expat`, `xml.sax`, and `xmlrpc.client`.
+- **CPython 3.12 `Lib/test/` harness (`python3.12 tools/run_cpython_tests.py`):**
+  1,035 passing cases across 17 unmodified suites:
+  - 100% pass (0 fail, 0 err): `test_lzma` (120/120, 1 skip), `test_bz2`
+    (100/100, 1 skip), `test_random` (98/98, 3 skip), `test_bisect` (46/46),
+    `test_unicodedata` (28/28, 1 skip), `test_select` (5/5, 1 skip).
+  - Near-complete: `test_xml_etree` (193/195, 5 skip), `test_csv` (118/120,
+    6 skip), `test_heapq` (47/51), `test_pyexpat` (39/44, 1 skip),
+    `test_binascii` (68/72, 1 skip), `test_zlib` (60/72, 4 skip),
+    `test_mmap` (32/38, 8 skip), `test_fcntl` (5/8, 3 skip),
+    `test_sqlite3` (76 pass, 2 skip, 9 fail, 20 err).
+- **Release A/B performance vs CPython 3.12 (`>1.0x` = bpython faster):**
+  - `startup_py`: 4.19 ms vs 8.76 ms (`2.09x`)
+  - `startup_pyc`: 4.08 ms vs 8.92 ms (`2.19x`)
+  - `compile_100fn`: 4.55 ms vs 9.32 ms (`2.05x`)
+  - `mt_4threads` (300k iters/thread): 36.09 ms vs 38.71 ms (`1.07x`)
+  - `dict_list`: 10.25 ms vs 14.32 ms (`1.40x`)
+  - `str_fmt`: 11.38 ms vs 13.51 ms (`1.19x`)
+  - `gen_itertools`: 11.65 ms vs 12.46 ms (`1.07x`)
+  - `int_loop`: 51.41 ms vs 38.53 ms (`0.75x`)
+  - `oop_dispatch`: 26.50 ms vs 16.97 ms (`0.64x`)
+  - `float_math`: 32.82 ms vs 19.22 ms (`0.59x`)
+  - `fib_rec`: 31.93 ms vs 14.87 ms (`0.47x`)
+  - Geometric mean (7 single-threaded compute workloads): **0.81x** (+0.03x
+    over Milestone 4).
+- **Conclusion:** linking the five system C libraries adds ~0.9 ms to cold
+  startup (`4.19 ms` vs CPython's `8.76 ms`, still >2x faster), reaches
+  111/111 stdlib cold imports and 1,035 passing CPython `Lib/test/` cases
+  with 0 difftest regressions, and improves the 7-workload single-threaded
+  compute geomean to `0.81x`.

@@ -1,0 +1,1938 @@
+/// Native `_sqlite3` Connection, Cursor, SQL execution/fetching, and
+/// callback event pump over `SqlHost`.
+namespace bpython
+
+const SEV_DONE: i32 = 0
+const SEV_FUNC: i32 = 1
+const SEV_AGG_STEP: i32 = 2
+const SEV_AGG_FINAL: i32 = 3
+const SEV_WIN_VALUE: i32 = 4
+const SEV_WIN_INV: i32 = 5
+const SEV_COLLATION: i32 = 6
+const SEV_TRACE: i32 = 7
+const SEV_AUTHORIZER: i32 = 8
+const SEV_PROGRESS: i32 = 9
+
+const SVAL_NULL: i32 = 0
+const SVAL_INT: i32 = 1
+const SVAL_FLOAT: i32 = 2
+const SVAL_TEXT: i32 = 3
+const SVAL_BLOB: i32 = 4
+const SVAL_ERROR: i32 = 5
+
+// ---- Connection checks & helpers ---------------------------------------
+
+fn sql_conn_check(w: World, mut t: Thread, ca: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    let h = ld(w, ca + SQLC_HANDLE)
+    if h == 0 {
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+            "Cannot operate on a closed database.")
+    }
+    if ld(w, ca + SQLC_CHECK_THREAD) != 0
+        && ld(w, ca + SQLC_CREATOR_TID) != t.tid {
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+            "SQLite objects created in a thread can only be used in that same thread.")
+    }
+    h
+}
+
+fn sql_is_dml_prefix(sql: str) -> bool {
+    let bs = std.bytes.of_str(sql)
+    let i: u64 = 0
+    while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\n'
+        || bs[i] == '\r') {
+        i += 1
+    }
+    let word: Vec<u8> = []
+    while i < bs.len() && word.len() < 8 {
+        let b = bs[i]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            word.push(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+            i += 1
+        } else { break }
+    }
+    let s = std.text.from_utf8_lossy(word.view_of())
+    s == "INSERT" || s == "UPDATE" || s == "DELETE" || s == "REPLACE"
+}
+
+fn sql_validate_iso(w: World, mut t: Thread, s: str) -> str
+    needs { Sys } fails { PyErr } {
+    let up = sql_ascii_upper(s)
+    if up == "" || up == "DEFERRED" || up == "IMMEDIATE" || up == "EXCLUSIVE" {
+        return up
+    }
+    fail value_error(w, mut t,
+        "isolation_level must be one of None, '', 'DEFERRED', 'IMMEDIATE', or 'EXCLUSIVE'")
+}
+
+fn sql_exec_tx_sql(w: World, mut t: Thread, ca: u64, h: u64, cmd: str)
+    needs { Sys } fails { PyErr } {
+    let bs = std.bytes.of_str(cmd)
+    let (sh, rc, _) = sql_prepare_with_cbs(w, mut t, ca, h, bs.view_of())
+    if rc != SQL_OK {
+        if sh != 0 { SqlHost.stmt_finalize(sh) }
+        fail sql_raise_conn_err(w, mut t, h, rc)
+    }
+    if sh == 0 { return }
+    let src = sql_step_with_cbs(w, mut t, ca, h, sh)
+    SqlHost.stmt_finalize(sh)
+    if src != SQL_DONE && src != SQL_OK && src != SQL_ROW {
+        fail sql_raise_conn_err(w, mut t, h, src)
+    }
+}
+
+fn sql_begin_tx_if_needed(w: World, mut t: Thread, ca: u64, h: u64, sql: str)
+    needs { Sys } fails { PyErr } {
+    let ac = ldi(w, ca + SQLC_AUTOCOMMIT)
+    if ac != SQL_LEGACY_TX { return }
+    let iso = ldv(w, ca + SQLC_ISO_LEVEL)
+    if iso.bits == 0 || iso.bits == NONE.bits { return }
+    if SqlHost.get_autocommit(h) == 0 { return }
+    if !sql_is_dml_prefix(sql) { return }
+    let iso_s = str_text(w, iso.bits)
+    let cmd = if iso_s.len() == 0 { "BEGIN" } else { "BEGIN $iso_s" }
+    sql_exec_tx_sql(w, mut t, ca, h, cmd)?
+}
+
+// ---- Callback event deserialization & dispatch -------------------------
+
+fn sevr_u64(mut r: EvReader) -> u64 {
+    if r.pos + 8 > r.data.len() { return 0 }
+    let u: u64 = 0
+    for i in 0..8u64 {
+        u |= r.data[r.pos + i].to_u64() << (i * 8)
+    }
+    r.pos += 8
+    u
+}
+
+fn sevr_val(w: World, mut t: Thread, mut r: EvReader) -> Val
+    needs { Sys } {
+    let tag = evr_i32(mut r)
+    if tag == SVAL_NULL { return NONE }
+    if tag == SVAL_INT {
+        return int_from_i64(w, mut t, sevr_u64(mut r).to_i64())
+    }
+    if tag == SVAL_FLOAT {
+        return float_new(w, mut t, f64.from_bits(sevr_u64(mut r)))
+    }
+    if tag == SVAL_TEXT {
+        match evr_bytes_opt(mut r) {
+            .Some(bs) => return str_new(w, mut t,
+                std.text.from_utf8_lossy(bs.view_of())),
+            .None => return str_new(w, mut t, ""),
+        }
+    }
+    match evr_bytes_opt(mut r) {
+        .Some(bs) => bytes_new(w, mut t, bs.view_of()),
+        .None => bytes_empty(w),
+    }
+}
+
+fn sql_reply_pyval(w: World, mut t: Thread, h: u64, v: Val) needs { Sys } {
+    let empty: [u8; 0] = []
+    if v.bits == 0 || v.bits == NONE.bits {
+        SqlHost.set_reply(h, SVAL_NULL, 0, 0.0, empty)
+        return
+    }
+    if is_int(w, v) {
+        let (iv, ok) = int_as_i64(w, v)
+        if ok {
+            SqlHost.set_reply(h, SVAL_INT, iv, 0.0, empty)
+            return
+        }
+    }
+    if is_float(w, v) {
+        SqlHost.set_reply(h, SVAL_FLOAT, 0, float_val(w, v), empty)
+        return
+    }
+    if is_str(w, v) {
+        let bs = std.bytes.of_str(str_text(w, v.bits))
+        SqlHost.set_reply(h, SVAL_TEXT, 0, 0.0, bs.view_of())
+        return
+    }
+    if buffer_check(w, v) {
+        let br: Result<Vec<u8>, PyErr> = try {
+            Result.Ok(buf_to_bytes_simple(w, mut t, v)?)
+        } catch { e => { err_clear(w, mut t); Result.Err(e) } }
+        match br {
+            Result.Ok(bs) => {
+                SqlHost.set_reply(h, SVAL_BLOB, 0, 0.0, bs.view_of())
+                return
+            }
+            Result.Err(_) => (),
+        }
+    }
+    let msg = std.bytes.of_str("user-defined function returned unsupported type")
+    SqlHost.set_reply(h, SVAL_ERROR, 0, 0.0, msg.view_of())
+}
+
+fn sql_reply_error(w: World, mut t: Thread, h: u64, msg: str) needs { Sys } {
+    if ld_acq(w, G_SQL_TRACEBACKS) != 0 && t.exc.bits != 0 {
+        let exc = err_take(mut t)
+        print_exception(w, mut t, exc)
+        decref(w, mut t, exc)
+    } else {
+        err_clear(w, mut t)
+    }
+    let bs = std.bytes.of_str(msg)
+    SqlHost.set_reply(h, SVAL_ERROR, 0, 0.0, bs.view_of())
+}
+
+fn sql_get_or_create_agg(w: World, mut t: Thread, ca: u64, cb_id: i32,
+    agg_key: u64, create: bool) -> Val needs { Sys } fails { PyErr } {
+    let insts = ldv(w, ca + SQLC_AGG_INSTS)
+    let kv = int_from_u64(w, mut t, agg_key)
+    defer decref(w, mut t, kv)
+    let found = dict_get(w, mut t, insts.bits, kv)?
+    if found.bits != 0 { return found }
+    if !create { return NULL }
+    let cbs = ldv(w, ca + SQLC_CBS)
+    let cls = dict_get(w, mut t, cbs.bits, imm(cb_id.to_i64()))?
+    if cls.bits == 0 { return NULL }
+    defer decref(w, mut t, cls)
+    let inst = call0(w, mut t, cls)?
+    errdefer decref(w, mut t, inst)
+    dict_set(w, mut t, insts.bits, kv, inst)?
+    inst
+}
+
+fn sql_dispatch_cb(w: World, mut t: Thread, ca: u64, h: u64, ev: i32)
+    needs { Sys } {
+    let elen = SqlHost.ev_len(h)
+    let ev_bytes: Vec<u8> = if elen > 0 {
+        let v: Vec<u8> = Vec.with_capacity(elen)
+        for _ in 0..elen { v.push(0) }
+        let bb = std.bytes.Bytes.from_vec(move v)
+        SqlHost.copy_ev(h, mut bb.slice_mut(0, elen))
+        std.bytes.Bytes.into_vec(move bb)
+    } else { [] }
+    let r = EvReader { data: move ev_bytes, pos: 0 }
+    let empty: [u8; 0] = []
+
+    if ev == SEV_FUNC {
+        let cb_id = evr_i32(mut r)
+        let argc = evr_i32(mut r)
+        let cbs = ldv(w, ca + SQLC_CBS)
+        let fn_v = try { dict_get(w, mut t, cbs.bits, imm(cb_id.to_i64()))? }
+            catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+        if fn_v.bits == 0 {
+            sql_reply_error(w, mut t, h, "user-defined function not found")
+            return
+        }
+        defer decref(w, mut t, fn_v)
+        let tup = tuple_alloc(w, mut t, argc.to_u64())
+        for i in 0..argc.to_u64() {
+            tuple_put(w, tup, i, sevr_val(w, mut t, mut r))
+        }
+        let tv = ptr(tup)
+        defer decref(w, mut t, tv)
+        let res = try { call_tuple_dict(w, mut t, fn_v, tv, NULL)? } catch {
+            PyErr { .. } => {
+                sql_reply_error(w, mut t, h,
+                    "user-defined function raised exception")
+                return
+            }
+        }
+        sql_reply_pyval(w, mut t, h, res)
+        decref(w, mut t, res)
+        return
+    }
+    if ev == SEV_AGG_STEP || ev == SEV_WIN_INV {
+        let cb_id = evr_i32(mut r)
+        let agg_key = sevr_u64(mut r)
+        let argc = evr_i32(mut r)
+        let inst = try { sql_get_or_create_agg(w, mut t, ca, cb_id, agg_key, true)? }
+            catch {
+                PyErr { .. } => {
+                    sql_reply_error(w, mut t, h,
+                        "user-defined aggregate's '__init__' method raised error")
+                    return
+                }
+            }
+        if inst.bits == 0 {
+            sql_reply_error(w, mut t, h, "aggregate class not found")
+            return
+        }
+        defer decref(w, mut t, inst)
+        let mname = if ev == SEV_AGG_STEP { "step" } else { "inverse" }
+        let mfn = try { getattr_text(w, mut t, inst, mname)? } catch {
+            PyErr { .. } => {
+                sql_reply_error(w, mut t, h,
+                    "user-defined aggregate's '$mname' method raised error")
+                return
+            }
+        }
+        defer decref(w, mut t, mfn)
+        let tup = tuple_alloc(w, mut t, argc.to_u64())
+        for i in 0..argc.to_u64() {
+            tuple_put(w, tup, i, sevr_val(w, mut t, mut r))
+        }
+        let tv = ptr(tup)
+        defer decref(w, mut t, tv)
+        let res = try { call_tuple_dict(w, mut t, mfn, tv, NULL)? } catch {
+            PyErr { .. } => {
+                sql_reply_error(w, mut t, h,
+                    "user-defined aggregate's '$mname' method raised error")
+                return
+            }
+        }
+        decref(w, mut t, res)
+        SqlHost.set_reply(h, SVAL_NULL, 0, 0.0, empty)
+        return
+    }
+    if ev == SEV_AGG_FINAL || ev == SEV_WIN_VALUE {
+        let cb_id = evr_i32(mut r)
+        let agg_key = sevr_u64(mut r)
+        if agg_key == 0 {
+            SqlHost.set_reply(h, SVAL_NULL, 0, 0.0, empty)
+            return
+        }
+        let inst = try { sql_get_or_create_agg(w, mut t, ca, cb_id, agg_key, false)? }
+            catch {
+                PyErr { .. } => {
+                    sql_reply_error(w, mut t, h, "aggregate lookup error")
+                    return
+                }
+            }
+        if inst.bits == 0 {
+            SqlHost.set_reply(h, SVAL_NULL, 0, 0.0, empty)
+            return
+        }
+        defer decref(w, mut t, inst)
+        if ev == SEV_AGG_FINAL {
+            let insts = ldv(w, ca + SQLC_AGG_INSTS)
+            let kv = int_from_u64(w, mut t, agg_key)
+            let _ = try { dict_del(w, mut t, insts.bits, kv)?; true }
+                catch { PyErr { .. } => { err_clear(w, mut t); false } }
+            decref(w, mut t, kv)
+        }
+        let mname = if ev == SEV_AGG_FINAL { "finalize" } else { "value" }
+        let mfn = try { getattr_text(w, mut t, inst, mname)? } catch {
+            PyErr { .. } => {
+                sql_reply_error(w, mut t, h,
+                    "user-defined aggregate's '$mname' method raised error")
+                return
+            }
+        }
+        defer decref(w, mut t, mfn)
+        let res = try { call0(w, mut t, mfn)? } catch {
+            PyErr { .. } => {
+                sql_reply_error(w, mut t, h,
+                    "user-defined aggregate's '$mname' method raised error")
+                return
+            }
+        }
+        sql_reply_pyval(w, mut t, h, res)
+        decref(w, mut t, res)
+        return
+    }
+    if ev == SEV_COLLATION {
+        let cb_id = evr_i32(mut r)
+        let s1 = evr_str_val(w, mut t, mut r)
+        defer decref(w, mut t, s1)
+        let s2 = evr_str_val(w, mut t, mut r)
+        defer decref(w, mut t, s2)
+        let cbs = ldv(w, ca + SQLC_CBS)
+        let fn_v = try { dict_get(w, mut t, cbs.bits, imm(cb_id.to_i64()))? }
+            catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+        if fn_v.bits == 0 {
+            SqlHost.set_reply(h, SVAL_INT, 0, 0.0, empty)
+            return
+        }
+        defer decref(w, mut t, fn_v)
+        let res = try { call2(w, mut t, fn_v, s1, s2)? } catch {
+            PyErr { .. } => {
+                err_clear(w, mut t)
+                SqlHost.set_reply(h, SVAL_INT, 0, 0.0, empty)
+                return
+            }
+        }
+        let cmp = try { as_ssize(w, mut t, res, T_OVERFLOW_ERROR)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); 0 }
+        }
+        decref(w, mut t, res)
+        SqlHost.set_reply(h, SVAL_INT, cmp, 0.0, empty)
+        return
+    }
+    if ev == SEV_TRACE {
+        let sql_v = evr_str_val(w, mut t, mut r)
+        defer decref(w, mut t, sql_v)
+        let cb_raw = ldv(w, ca + SQLC_TRACE_CB)
+        if cb_raw.bits != 0 && cb_raw.bits != NONE.bits {
+            let cb = newref(w, t, cb_raw)
+            defer decref(w, mut t, cb)
+            let res = try { call1(w, mut t, cb, sql_v)? } catch {
+                PyErr { .. } => { err_clear(w, mut t); NULL }
+            }
+            decref(w, mut t, res)
+        }
+        SqlHost.set_reply(h, SVAL_NULL, 0, 0.0, empty)
+        return
+    }
+    if ev == SEV_AUTHORIZER {
+        let act = imm(evr_i32(mut r).to_i64())
+        let a1 = evr_str_val(w, mut t, mut r)
+        defer decref(w, mut t, a1)
+        let a2 = evr_str_val(w, mut t, mut r)
+        defer decref(w, mut t, a2)
+        let db = evr_str_val(w, mut t, mut r)
+        defer decref(w, mut t, db)
+        let src = evr_str_val(w, mut t, mut r)
+        defer decref(w, mut t, src)
+        let cb_raw = ldv(w, ca + SQLC_AUTH_CB)
+        if cb_raw.bits == 0 || cb_raw.bits == NONE.bits {
+            SqlHost.set_reply(h, SVAL_INT, 0, 0.0, empty)
+            return
+        }
+        let cb = newref(w, t, cb_raw)
+        defer decref(w, mut t, cb)
+        let vs: Vec<Val> = [act, a1, a2, db, src]
+        let res = try { call_vec_vals(w, mut t, cb, vs.view_of())? } catch {
+            PyErr { .. } => {
+                err_clear(w, mut t)
+                SqlHost.set_reply(h, SVAL_INT, 1, 0.0, empty) // SQLITE_DENY
+                return
+            }
+        }
+        let rv = try { as_ssize(w, mut t, res, T_OVERFLOW_ERROR)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); 1 }
+        }
+        decref(w, mut t, res)
+        let safe_rv = if rv == 0 || rv == 1 || rv == 2 { rv } else { 1 }
+        SqlHost.set_reply(h, SVAL_INT, safe_rv, 0.0, empty)
+        return
+    }
+    if ev == SEV_PROGRESS {
+        let cb_raw = ldv(w, ca + SQLC_PROG_CB)
+        if cb_raw.bits == 0 || cb_raw.bits == NONE.bits {
+            SqlHost.set_reply(h, SVAL_INT, 0, 0.0, empty)
+            return
+        }
+        let cb = newref(w, t, cb_raw)
+        defer decref(w, mut t, cb)
+        let res = try { call0(w, mut t, cb)? } catch {
+            PyErr { .. } => {
+                err_clear(w, mut t)
+                SqlHost.set_reply(h, SVAL_INT, 1, 0.0, empty)
+                return
+            }
+        }
+        let rv = try { if obj_truth(w, mut t, res)? { 1i64 } else { 0i64 } }
+            catch { PyErr { .. } => { err_clear(w, mut t); 1i64 } }
+        decref(w, mut t, res)
+        SqlHost.set_reply(h, SVAL_INT, rv, 0.0, empty)
+        return
+    }
+    SqlHost.set_reply(h, SVAL_NULL, 0, 0.0, empty)
+}
+
+fn sql_prepare_with_cbs(w: World, mut t: Thread, ca: u64, h: u64,
+    sql_bytes: [u8]) -> (u64, i32, i64) needs { Sys } {
+    thread_detach(w, mut t)
+    let ev = SqlHost.prepare_start(h, sql_bytes)
+    thread_attach(w, mut t)
+    while ev != SEV_DONE {
+        sql_dispatch_cb(w, mut t, ca, h, ev)
+        thread_detach(w, mut t)
+        ev = SqlHost.op_continue(h)
+        thread_attach(w, mut t)
+    }
+    let out_rc: [i32; 1] = [0i32]
+    let out_tail: [i64; 1] = [0i64]
+    let st_h = SqlHost.prepare_finish(h, mut out_rc, mut out_tail)
+    (st_h, out_rc[0], out_tail[0])
+}
+
+fn sql_step_with_cbs(w: World, mut t: Thread, ca: u64, h: u64,
+    stmt_h: u64) -> i32 needs { Sys } {
+    thread_detach(w, mut t)
+    let ev = SqlHost.step_start(stmt_h)
+    thread_attach(w, mut t)
+    while ev != SEV_DONE {
+        sql_dispatch_cb(w, mut t, ca, h, ev)
+        thread_detach(w, mut t)
+        ev = SqlHost.op_continue(h)
+        thread_attach(w, mut t)
+    }
+    SqlHost.step_result(h)
+}
+
+// ---- Parameter binding & column reading --------------------------------
+
+fn sql_bind_one(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val)
+    needs { Sys } fails { PyErr } {
+    let v = newref(w, t, val)
+    defer decref(w, mut t, v)
+    let native = v.bits == NONE.bits || is_int(w, v) || is_float(w, v)
+        || is_str(w, v) || buffer_check(w, v)
+    if !native {
+        let adapted = sql_adapt_value(w, mut t, v, ptr(T_SQLITE_PREPARE_PROTO),
+            false, NULL)?
+        decref(w, mut t, v)
+        v = adapted
+    }
+    let rc: i32 = if v.bits == NONE.bits {
+        SqlHost.bind_null(stmt_h, idx)
+    } else if is_int(w, v) {
+        let (iv, ok) = int_as_i64(w, v)
+        if !ok {
+            fail overflow_error(w, mut t, "Python int too large to convert to SQLite INTEGER")
+        }
+        SqlHost.bind_i64(stmt_h, idx, iv)
+    } else if is_float(w, v) {
+        SqlHost.bind_f64(stmt_h, idx, float_val(w, v))
+    } else if is_str(w, v) {
+        let bs = std.bytes.of_str(str_text(w, v.bits))
+        SqlHost.bind_text(stmt_h, idx, bs.view_of())
+    } else if buffer_check(w, v) {
+        let bs = buf_to_bytes_simple(w, mut t, v)?
+        SqlHost.bind_blob(stmt_h, idx, bs.view_of())
+    } else {
+        fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
+            "Error binding parameter $idx: type '${tname(w, v)}' is not supported")
+    }
+    if rc != SQL_OK {
+        fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
+            "Error binding parameter $idx")
+    }
+}
+
+fn sql_bind_params(w: World, mut t: Thread, stmt_h: u64, params: Val)
+    needs { Sys } fails { PyErr } {
+    let nparam = SqlHost.bind_count(stmt_h)
+    if params.bits == 0 || params.bits == NONE.bits {
+        if nparam > 0 {
+            fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                "Incorrect number of bindings supplied. The current statement uses $nparam, and there are 0 supplied.")
+        }
+        return
+    }
+    if has_flag(w, params, TPF_DICT) {
+        for idx in 1..=nparam {
+            let nb: Vec<u8> = Vec.with_capacity(256)
+            for _ in 0..256 { nb.push(0) }
+            let nbb = std.bytes.Bytes.from_vec(move nb)
+            let nlen = SqlHost.bind_name(stmt_h, idx, mut nbb.slice_mut(0, 256))
+            if nlen <= 1 {
+                fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                    "Binding $idx has no name, but you supplied a dictionary")
+            }
+            let nv: [u8] = nbb.view_of()
+            if nv[0] != 58u8 {
+                fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                    "Binding $idx has no name, but you supplied a dictionary")
+            }
+            let kname = std.text.from_utf8_lossy(nv[1..nlen.to_u64()])
+            let kv = str_new(w, mut t, kname)
+            defer decref(w, mut t, kv)
+            let pv = dict_get(w, mut t, params.bits, kv)?
+            if pv.bits == 0 {
+                fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                    "You did not supply a value for binding parameter :$kname.")
+            }
+            let ok = try { sql_bind_one(w, mut t, stmt_h, idx, pv)?; true }
+                catch { PyErr { .. } => { decref(w, mut t, pv); fail PyErr {} } }
+            let _ = ok
+            decref(w, mut t, pv)
+        }
+        return
+    }
+    // Sequence binding
+    let seq = seq_to_list(w, mut t, params)?
+    defer decref(w, mut t, seq)
+    let got = list_len(w, seq.bits).to_i64()
+    if got != nparam.to_i64() {
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+            "Incorrect number of bindings supplied. The current statement uses $nparam, and there are $got supplied.")
+    }
+    for i in 0..got {
+        let pv = list_get(w, seq.bits, i.to_u64())
+        sql_bind_one(w, mut t, stmt_h, (i + 1).to_i32(), pv)?
+    }
+}
+
+fn sql_col_name_str(stmt_h: u64, i: i32) -> str needs { Sys } {
+    let nb: Vec<u8> = Vec.with_capacity(256)
+    for _ in 0..256 { nb.push(0) }
+    let nbb = std.bytes.Bytes.from_vec(move nb)
+    let n = SqlHost.col_name(stmt_h, i, mut nbb.slice_mut(0, 256))
+    if n <= 0 { return "" }
+    let v: [u8] = nbb.view_of()
+    std.text.from_utf8_lossy(v[0..n.to_u64()])
+}
+
+fn sql_col_decltype_str(stmt_h: u64, i: i32) -> str needs { Sys } {
+    let nb: Vec<u8> = Vec.with_capacity(256)
+    for _ in 0..256 { nb.push(0) }
+    let nbb = std.bytes.Bytes.from_vec(move nb)
+    let n = SqlHost.col_decltype(stmt_h, i, mut nbb.slice_mut(0, 256))
+    if n <= 0 { return "" }
+    let v: [u8] = nbb.view_of()
+    std.text.from_utf8_lossy(v[0..n.to_u64()])
+}
+
+/// Extracts `(display_name, converter_type_upper_or_empty)` from column name
+/// when `PARSE_COLNAMES` is enabled (`foo [bar]` -> `("foo", "BAR")`).
+fn sql_split_colname(raw: str) -> (str, str) {
+    let bs = std.bytes.of_str(raw)
+    let lb: i64 = -1
+    let rb: i64 = -1
+    for i in 0..bs.len() {
+        if bs[i] == '[' && lb < 0 { lb = i.to_i64() }
+        else if bs[i] == ']' && lb >= 0 { rb = i.to_i64(); break }
+    }
+    if lb < 0 || rb <= lb + 1 { return (raw.clone(), "") }
+    let end_name = lb.to_u64()
+    while end_name > 0 && bs[end_name - 1] == ' ' { end_name -= 1 }
+    let dname = std.text.from_utf8_lossy(bs[0..end_name])
+    let ctype = sql_ascii_upper(
+        std.text.from_utf8_lossy(bs[lb.to_u64() + 1..rb.to_u64()]))
+    (dname, ctype)
+}
+
+fn sql_decltype_word(dt: str) -> str {
+    let bs = std.bytes.of_str(dt)
+    let end: u64 = 0
+    while end < bs.len() && bs[end] != ' ' && bs[end] != '(' { end += 1 }
+    sql_ascii_upper(std.text.from_utf8_lossy(bs[0..end]))
+}
+
+fn sql_build_description(w: World, mut t: Thread, ca: u64, stmt_h: u64) -> Val
+    needs { Sys } {
+    let ncols = SqlHost.col_count(stmt_h)
+    if ncols <= 0 { return NONE }
+    let detect = ld(w, ca + SQLC_DETECT_TYPES).to_i64()
+    let desc = tuple_alloc(w, mut t, ncols.to_u64())
+    for i in 0..ncols {
+        let raw_name = sql_col_name_str(stmt_h, i)
+        let dname = if (detect & SQL_PARSE_COLNAMES) != 0 {
+            let (dn, _) = sql_split_colname(raw_name)
+            dn
+        } else { raw_name }
+        let entry = tuple_alloc(w, mut t, 7)
+        tuple_put(w, entry, 0, str_new(w, mut t, dname))
+        for j in 1..7u64 { tuple_put(w, entry, j, NONE) }
+        tuple_put(w, desc, i.to_u64(), ptr(entry))
+    }
+    ptr(desc)
+}
+
+fn sql_lookup_converter(w: World, mut t: Thread, ca: u64, stmt_h: u64,
+    i: i32) -> Val needs { Sys } {
+    let detect = ld(w, ca + SQLC_DETECT_TYPES).to_i64()
+    if detect == 0 { return NULL }
+    let cd = ld_acq(w, G_SQL_CONVERTERS)
+    if cd == 0 { return NULL }
+    if (detect & SQL_PARSE_COLNAMES) != 0 {
+        let (_, ct) = sql_split_colname(sql_col_name_str(stmt_h, i))
+        if ct.len() > 0 {
+            let kv = str_new(w, mut t, ct)
+            let conv = try { dict_get(w, mut t, cd, kv)? }
+                catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+            decref(w, mut t, kv)
+            if conv.bits != 0 { return conv }
+        }
+    }
+    if (detect & SQL_PARSE_DECLTYPES) != 0 {
+        let dt = sql_col_decltype_str(stmt_h, i)
+        if dt.len() > 0 {
+            let ct = sql_decltype_word(dt)
+            if ct.len() > 0 {
+                let kv = str_new(w, mut t, ct)
+                let conv = try { dict_get(w, mut t, cd, kv)? }
+                    catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+                decref(w, mut t, kv)
+                if conv.bits != 0 { return conv }
+            }
+        }
+    }
+    NULL
+}
+
+fn sql_read_row_tuple(w: World, mut t: Thread, ca: u64, stmt_h: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let ncols = SqlHost.col_count(stmt_h)
+    let row = tuple_alloc(w, mut t, ncols.to_u64())
+    let row_v = ptr(row)
+    errdefer decref(w, mut t, row_v)
+    let tf = newref(w, t, ldv(w, ca + SQLC_TEXT_FACTORY))
+    defer decref(w, mut t, tf)
+    for i in 0..ncols {
+        let ctype = SqlHost.col_type(stmt_h, i)
+        if ctype == SQL_TYPE_NULL {
+            tuple_put(w, row, i.to_u64(), NONE)
+            continue
+        }
+        let conv = sql_lookup_converter(w, mut t, ca, stmt_h, i)
+        if conv.bits != 0 {
+            defer decref(w, mut t, conv)
+            let blen = SqlHost.col_bytes_len(stmt_h, i)
+            let bv = if blen > 0 {
+                let v: Vec<u8> = Vec.with_capacity(blen.to_u64())
+                for _ in 0..blen.to_u64() { v.push(0) }
+                let bb = std.bytes.Bytes.from_vec(move v)
+                SqlHost.col_copy_bytes(stmt_h, i, mut bb.slice_mut(0, blen.to_u64()))
+                bytes_new(w, mut t, bb.view_of())
+            } else { bytes_empty(w) }
+            defer decref(w, mut t, bv)
+            let val = call1(w, mut t, conv, bv)?
+            tuple_put(w, row, i.to_u64(), val)
+            continue
+        }
+        if ctype == SQL_TYPE_INTEGER {
+            tuple_put(w, row, i.to_u64(),
+                int_from_i64(w, mut t, SqlHost.col_i64(stmt_h, i)))
+        } else if ctype == SQL_TYPE_FLOAT {
+            tuple_put(w, row, i.to_u64(),
+                float_new(w, mut t, SqlHost.col_f64(stmt_h, i)))
+        } else if ctype == SQL_TYPE_BLOB {
+            let blen = SqlHost.col_bytes_len(stmt_h, i)
+            let bv = if blen > 0 {
+                let v: Vec<u8> = Vec.with_capacity(blen.to_u64())
+                for _ in 0..blen.to_u64() { v.push(0) }
+                let bb = std.bytes.Bytes.from_vec(move v)
+                SqlHost.col_copy_bytes(stmt_h, i, mut bb.slice_mut(0, blen.to_u64()))
+                bytes_new(w, mut t, bb.view_of())
+            } else { bytes_empty(w) }
+            tuple_put(w, row, i.to_u64(), bv)
+        } else {
+            // SQL_TYPE_TEXT
+            let blen = SqlHost.col_bytes_len(stmt_h, i)
+            let raw_bb = if blen > 0 {
+                let v: Vec<u8> = Vec.with_capacity(blen.to_u64())
+                for _ in 0..blen.to_u64() { v.push(0) }
+                let bb = std.bytes.Bytes.from_vec(move v)
+                SqlHost.col_copy_bytes(stmt_h, i, mut bb.slice_mut(0, blen.to_u64()))
+                move bb
+            } else { std.bytes.Bytes.new() }
+            let raw_vec = std.bytes.Bytes.into_vec(move raw_bb)
+            if tf.bits == 0 || tf.bits == ptr(T_STR).bits {
+                let decoded = try { std.text.from_utf8(raw_vec.clone())? } catch {
+                    std.Malformed { .. } => {
+                        let cname = sql_col_name_str(stmt_h, i)
+                        let lossy = std.text.from_utf8_lossy(raw_vec.view_of())
+                        fail raise_msg(w, mut t, T_SQLITE_OPERATIONAL_ERROR,
+                            "Could not decode to UTF-8 column '$cname' with text '$lossy'")
+                    }
+                }
+                tuple_put(w, row, i.to_u64(), str_new(w, mut t, decoded))
+            } else if tf.bits == ptr(T_BYTES).bits {
+                tuple_put(w, row, i.to_u64(),
+                    bytes_new(w, mut t, raw_vec.view_of()))
+            } else {
+                let bv = bytes_new(w, mut t, raw_vec.view_of())
+                defer decref(w, mut t, bv)
+                let val = call1(w, mut t, tf, bv)?
+                tuple_put(w, row, i.to_u64(), val)
+            }
+        }
+    }
+    row_v
+}
+
+// ---- Connection methods & properties -----------------------------------
+
+// @slot T_SQLITE_CONN.tp_new
+pub fn sql_conn_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, tp.bits, 0)
+    st(w, a + SQLC_HANDLE, 0)
+    st(w, a + SQLC_CREATOR_TID, t.tid)
+    st(w, a + SQLC_CHECK_THREAD, 1)
+    st(w, a + SQLC_DETECT_TYPES, 0)
+    sti(w, a + SQLC_AUTOCOMMIT, SQL_LEGACY_TX)
+    stv(w, a + SQLC_ISO_LEVEL, str_new(w, mut t, ""))
+    stv(w, a + SQLC_ROW_FACTORY, NONE)
+    stv(w, a + SQLC_TEXT_FACTORY, ptr(T_STR))
+    stv(w, a + SQLC_CBS, dict_new(w, mut t))
+    stv(w, a + SQLC_AGG_INSTS, dict_new(w, mut t))
+    stv(w, a + SQLC_TRACE_CB, NONE)
+    stv(w, a + SQLC_AUTH_CB, NONE)
+    stv(w, a + SQLC_PROG_CB, NONE)
+    st(w, a + SQLC_NEXT_CB_ID, 1)
+    ptr(a)
+}
+
+// @slot T_SQLITE_CONN.tp_init
+pub fn sql_conn_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [
+        S_DATABASE, S_TIMEOUT, S_DETECT_TYPES, S_ISOLATION_LEVEL,
+        S_CHECK_SAME_THREAD, S_FACTORY, S_CACHED_STATEMENTS, S_URI,
+        S_AUTOCOMMIT,
+    ]
+    let out: Vec<Val> = [NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "Connection", names, 1, 9, 0, mut out)?
+
+    let db_v = io_fspath(w, mut t, out[0])?
+    defer decref(w, mut t, db_v)
+    let db_bytes = if is_str(w, db_v) {
+        let bs = std.bytes.of_str(str_text(w, db_v.bits))
+        let v: Vec<u8> = Vec.with_capacity(bs.len())
+        for b in bs { v.push(b) }
+        move v
+    } else {
+        buf_to_bytes_simple(w, mut t, db_v)?
+    }
+
+    let timeout_s: f64 = if out[1].bits == 0 { 5.0 } else { as_f64(w, mut t, out[1])? }
+    let timeout_ms: i32 = if !(timeout_s > 0.0) { 0i32 }
+        else if timeout_s > 2_000_000.0 { 2_000_000_000i32 }
+        else { (timeout_s * 1000.0).to_i32() }
+    let detect = if out[2].bits == 0 { 0 } else { as_ssize(w, mut t, out[2], T_OVERFLOW_ERROR)? }
+    let check_th = if out[4].bits == 0 { true } else { obj_truth(w, mut t, out[4])? }
+    let uri = if out[7].bits == 0 { false } else { obj_truth(w, mut t, out[7])? }
+    let iso_v = if out[3].bits == 0 {
+        str_new(w, mut t, "")
+    } else if out[3].bits == NONE.bits {
+        NONE
+    } else if is_str(w, out[3]) {
+        let _ = sql_validate_iso(w, mut t, str_text(w, out[3].bits))?
+        newref(w, t, out[3])
+    } else {
+        fail type_error(w, mut t, "isolation_level must be str or None")
+    }
+    errdefer decref(w, mut t, iso_v)
+    let ac: i64 = if out[8].bits == 0 {
+        SQL_LEGACY_TX
+    } else if out[8].bits == TRUE.bits {
+        1
+    } else if out[8].bits == FALSE.bits {
+        0
+    } else if is_int(w, out[8]) {
+        let v = as_ssize(w, mut t, out[8], T_OVERFLOW_ERROR)?
+        if v == SQL_LEGACY_TX { SQL_LEGACY_TX }
+        else if v == 1 { 1 }
+        else if v == 0 { 0 }
+        else { fail value_error(w, mut t, "autocommit must be True, False, or sqlite3.LEGACY_TRANSACTION_CONTROL") }
+    } else {
+        fail value_error(w, mut t, "autocommit must be True, False, or sqlite3.LEGACY_TRANSACTION_CONTROL")
+    }
+
+    let rc_buf: [i32; 1] = [0i32]
+    let h = SqlHost.open(db_bytes.view_of(), if uri { 1i32 } else { 0i32 },
+        timeout_ms, mut rc_buf)
+    if h == 0 {
+        decref(w, mut t, iso_v)
+        fail sql_raise_conn_err(w, mut t, 0, rc_buf[0])
+    }
+    let a = slf.bits
+    let old = ld(w, a + SQLC_HANDLE)
+    if old != 0 { SqlHost.free_conn(old) }
+    st(w, a + SQLC_HANDLE, h)
+    st(w, a + SQLC_CREATOR_TID, t.tid)
+    st(w, a + SQLC_CHECK_THREAD, if check_th { 1 } else { 0 })
+    st(w, a + SQLC_DETECT_TYPES, detect.to_u64())
+    sti(w, a + SQLC_AUTOCOMMIT, ac)
+    set_slot(w, mut t, a + SQLC_ISO_LEVEL, iso_v)
+
+    // When autocommit=False, begin an initial transaction immediately.
+    if ac == 0 {
+        let b = std.bytes.of_str("BEGIN")
+        let rc = SqlHost.exec_simple(h, b.view_of())
+        if rc != SQL_OK {
+            fail sql_raise_conn_err(w, mut t, h, rc)
+        }
+    }
+}
+
+// @func _sqlite3.connect
+pub fn sql_connect_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    // Check if `factory` keyword or positional arg 5 is supplied
+    let factory = ptr(T_SQLITE_CONN)
+    if args.n >= 6 {
+        let fv = arg(w, args, 5)
+        if fv.bits != 0 && fv.bits != NONE.bits { factory = fv }
+    }
+    let nkw = args_nkw(w, args)
+    for j in 0..nkw {
+        let kn = tuple_get(w, args.kw.bits, j)
+        if str_text(w, kn.bits) == "factory" {
+            let fv = ldv(w, args.base + args.n + j)
+            if fv.bits != 0 && fv.bits != NONE.bits { factory = fv }
+        }
+    }
+    obj_call(w, mut t, factory, args)?
+}
+
+// @slot T_SQLITE_CONN.tp_traverse
+pub fn sql_conn_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let slots: [u64; 8] = [
+        SQLC_ISO_LEVEL, SQLC_ROW_FACTORY, SQLC_TEXT_FACTORY,
+        SQLC_CBS, SQLC_AGG_INSTS, SQLC_TRACE_CB, SQLC_AUTH_CB, SQLC_PROG_CB,
+    ]
+    for s in slots {
+        let v = ld(w, a + s)
+        if v != 0 { out.push(v) }
+    }
+    let d = ld(w, a - PRE_DICT)
+    if d != 0 { out.push(d) }
+}
+
+// @slot T_SQLITE_CONN.tp_clear
+pub fn sql_conn_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let h = ld(w, a + SQLC_HANDLE)
+    if h != 0 {
+        st(w, a + SQLC_HANDLE, 0)
+        SqlHost.free_conn(h)
+    }
+    let slots: [u64; 8] = [
+        SQLC_ISO_LEVEL, SQLC_ROW_FACTORY, SQLC_TEXT_FACTORY,
+        SQLC_CBS, SQLC_AGG_INSTS, SQLC_TRACE_CB, SQLC_AUTH_CB, SQLC_PROG_CB,
+    ]
+    for s in slots { clear_slot(w, mut t, a + s) }
+    clear_slot(w, mut t, a - PRE_DICT)
+}
+
+// @slot T_SQLITE_CONN.tp_dealloc
+pub fn sql_conn_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    sql_conn_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @meth0 T_SQLITE_CONN.close
+pub fn sql_conn_close(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let h = ld(w, a + SQLC_HANDLE)
+    if h != 0 {
+        if ld(w, a + SQLC_CHECK_THREAD) != 0
+            && ld(w, a + SQLC_CREATOR_TID) != t.tid {
+            fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                "SQLite objects created in a thread can only be used in that same thread.")
+        }
+        st(w, a + SQLC_HANDLE, 0)
+        SqlHost.free_conn(h)
+    }
+    NONE
+}
+
+// @meth0 T_SQLITE_CONN.commit
+pub fn sql_conn_commit(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let h = sql_conn_check(w, mut t, a)?
+    if SqlHost.get_autocommit(h) == 0 {
+        sql_exec_tx_sql(w, mut t, a, h, "COMMIT")?
+    }
+    if ldi(w, a + SQLC_AUTOCOMMIT) == 0 {
+        sql_exec_tx_sql(w, mut t, a, h, "BEGIN")?
+    }
+    NONE
+}
+
+// @meth0 T_SQLITE_CONN.rollback
+pub fn sql_conn_rollback(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let h = sql_conn_check(w, mut t, a)?
+    if SqlHost.get_autocommit(h) == 0 {
+        sql_exec_tx_sql(w, mut t, a, h, "ROLLBACK")?
+    }
+    if ldi(w, a + SQLC_AUTOCOMMIT) == 0 {
+        sql_exec_tx_sql(w, mut t, a, h, "BEGIN")?
+    }
+    NONE
+}
+
+// @meth0 T_SQLITE_CONN.__enter__
+pub fn sql_conn_enter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = sql_conn_check(w, mut t, slf.bits)?
+    newref(w, t, slf)
+}
+
+// @meth T_SQLITE_CONN.__exit__
+pub fn sql_conn_exit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let has_exc = args.n >= 1 && arg(w, args, 0).bits != NONE.bits
+    if has_exc {
+        let _ = sql_conn_rollback(w, mut t, slf)?
+    } else {
+        let _ = sql_conn_commit(w, mut t, slf)?
+    }
+    FALSE
+}
+
+// @meth T_SQLITE_CONN.cursor
+pub fn sql_conn_cursor(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_FACTORY]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "cursor", names, 0, 1, 0, mut out)?
+    let _ = sql_conn_check(w, mut t, slf.bits)?
+    let factory = if out[0].bits != 0 { out[0] } else { ptr(T_SQLITE_CURSOR) }
+    call1(w, mut t, factory, slf)?
+}
+
+// @meth T_SQLITE_CONN.execute
+pub fn sql_conn_execute(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "execute")?
+    check_args(w, mut t, args, "execute", 1, 2)?
+    let cur = call1(w, mut t, ptr(T_SQLITE_CURSOR), slf)?
+    errdefer decref(w, mut t, cur)
+    let r = if args.n == 2 {
+        call_method2(w, mut t, cur, S_EXECUTE, arg(w, args, 0), arg(w, args, 1))?
+    } else {
+        call_method1(w, mut t, cur, S_EXECUTE, arg(w, args, 0))?
+    }
+    decref(w, mut t, r)
+    cur
+}
+
+// @meth T_SQLITE_CONN.executemany
+pub fn sql_conn_executemany(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "executemany")?
+    check_args(w, mut t, args, "executemany", 2, 2)?
+    let cur = call1(w, mut t, ptr(T_SQLITE_CURSOR), slf)?
+    errdefer decref(w, mut t, cur)
+    let r = call_method2(w, mut t, cur, S_EXECUTEMANY, arg(w, args, 0),
+        arg(w, args, 1))?
+    decref(w, mut t, r)
+    cur
+}
+
+// @meth1 T_SQLITE_CONN.executescript
+pub fn sql_conn_executescript(w: World, mut t: Thread, slf: Val, sql_v: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let cur = call1(w, mut t, ptr(T_SQLITE_CURSOR), slf)?
+    errdefer decref(w, mut t, cur)
+    let r = call_method1(w, mut t, cur, S_EXECUTESCRIPT, sql_v)?
+    decref(w, mut t, r)
+    cur
+}
+
+// @meth0 T_SQLITE_CONN.interrupt
+pub fn sql_conn_interrupt(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let h = ld(w, slf.bits + SQLC_HANDLE)
+    if h == 0 {
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+            "Cannot operate on a closed database.")
+    }
+    SqlHost.interrupt(h)
+    NONE
+}
+
+// @meth0 T_SQLITE_CONN.iterdump
+pub fn sql_conn_iterdump(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = sql_conn_check(w, mut t, slf.bits)?
+    let dump_mod = import_name_simple(w, mut t, "sqlite3.dump")?
+    defer decref(w, mut t, dump_mod)
+    let fn_direct = try { getattr_text(w, mut t, dump_mod, "_iterdump")? } catch {
+        PyErr { .. } => { err_clear(w, mut t); NULL }
+    }
+    if fn_direct.bits != 0 {
+        defer decref(w, mut t, fn_direct)
+        return call1(w, mut t, fn_direct, slf)?
+    }
+    let sub = getattr_text(w, mut t, dump_mod, "dump")?
+    defer decref(w, mut t, sub)
+    let fn_v = getattr_text(w, mut t, sub, "_iterdump")?
+    defer decref(w, mut t, fn_v)
+    call1(w, mut t, fn_v, slf)?
+}
+
+// @getter T_SQLITE_CONN.in_transaction
+pub fn sql_conn_in_tx_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let h = ld(w, slf.bits + SQLC_HANDLE)
+    if h == 0 { return FALSE }
+    bool_val(SqlHost.get_autocommit(h) == 0)
+}
+
+// @getter T_SQLITE_CONN.total_changes
+pub fn sql_conn_total_changes_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let h = sql_conn_check(w, mut t, slf.bits)?
+    int_from_i64(w, mut t, SqlHost.total_changes(h))
+}
+
+// @getter T_SQLITE_CONN.isolation_level
+pub fn sql_conn_iso_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = sql_conn_check(w, mut t, slf.bits)?
+    newref(w, t, ldv(w, slf.bits + SQLC_ISO_LEVEL))
+}
+
+// @setter T_SQLITE_CONN.isolation_level
+pub fn sql_conn_iso_s(w: World, mut t: Thread, slf: Val, val: Val)
+    needs { Sys } fails { PyErr } {
+    let _ = sql_conn_check(w, mut t, slf.bits)?
+    if val.bits == NONE.bits {
+        let _ = sql_conn_commit(w, mut t, slf)?
+        set_slot(w, mut t, slf.bits + SQLC_ISO_LEVEL, NONE)
+        return
+    }
+    if !is_str(w, val) {
+        fail type_error(w, mut t, "isolation_level must be str or None")
+    }
+    let _ = sql_validate_iso(w, mut t, str_text(w, val.bits))?
+    set_slot(w, mut t, slf.bits + SQLC_ISO_LEVEL, newref(w, t, val))
+}
+
+// @getter T_SQLITE_CONN.autocommit
+pub fn sql_conn_ac_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = sql_conn_check(w, mut t, slf.bits)?
+    let ac = ldi(w, slf.bits + SQLC_AUTOCOMMIT)
+    if ac == SQL_LEGACY_TX { return imm(SQL_LEGACY_TX) }
+    bool_val(ac != 0)
+}
+
+// @setter T_SQLITE_CONN.autocommit
+pub fn sql_conn_ac_s(w: World, mut t: Thread, slf: Val, val: Val)
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let h = sql_conn_check(w, mut t, a)?
+    let ac: i64 = if val.bits == TRUE.bits { 1 }
+        else if val.bits == FALSE.bits { 0 }
+        else if is_int(w, val) {
+            let v = as_ssize(w, mut t, val, T_OVERFLOW_ERROR)?
+            if v == SQL_LEGACY_TX || v == 0 || v == 1 { v }
+            else { fail value_error(w, mut t, "autocommit must be True, False, or sqlite3.LEGACY_TRANSACTION_CONTROL") }
+        } else {
+            fail value_error(w, mut t, "autocommit must be True, False, or sqlite3.LEGACY_TRANSACTION_CONTROL")
+        }
+    let old = ldi(w, a + SQLC_AUTOCOMMIT)
+    if ac == 1 && old != 1 && SqlHost.get_autocommit(h) == 0 {
+        sql_exec_tx_sql(w, mut t, a, h, "COMMIT")?
+    }
+    sti(w, a + SQLC_AUTOCOMMIT, ac)
+    if ac == 0 && SqlHost.get_autocommit(h) != 0 {
+        let rc = SqlHost.exec_simple(h, std.bytes.of_str("BEGIN").view_of())
+        if rc != SQL_OK { fail sql_raise_conn_err(w, mut t, h, rc) }
+    }
+}
+
+// @getter T_SQLITE_CONN.row_factory
+pub fn sql_conn_rf_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + SQLC_ROW_FACTORY))
+}
+
+// @setter T_SQLITE_CONN.row_factory
+pub fn sql_conn_rf_s(w: World, mut t: Thread, slf: Val, val: Val)
+    needs { Sys } fails { PyErr } {
+    set_slot(w, mut t, slf.bits + SQLC_ROW_FACTORY, newref(w, t, val))
+}
+
+// @getter T_SQLITE_CONN.text_factory
+pub fn sql_conn_tf_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + SQLC_TEXT_FACTORY))
+}
+
+// @setter T_SQLITE_CONN.text_factory
+pub fn sql_conn_tf_s(w: World, mut t: Thread, slf: Val, val: Val)
+    needs { Sys } fails { PyErr } {
+    set_slot(w, mut t, slf.bits + SQLC_TEXT_FACTORY, newref(w, t, val))
+}
+
+// ---- Connection callbacks, blobopen, backup, serialize, limits, config -
+
+fn sql_reg_func_common(w: World, mut t: Thread, slf: Val, args: Args,
+    kind: i32, mname: str) -> Val needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let h = sql_conn_check(w, mut t, a)?
+    let names: Vec<u64> = if kind == 1 {
+        [S_NAME, S_NARG, S_FUNC, S_DETERMINISTIC]
+    } else if kind == 2 {
+        [S_NAME, S_NARG, S_AGGREGATE_CLASS]
+    } else {
+        [S_NAME, S_NUM_PARAMS, S_AGGREGATE_CLASS]
+    }
+    let max_a = names.len()
+    let out: Vec<Val> = [NULL, NULL, NULL, NULL]
+    unpack_args(w, mut t, args, mname, names, 3, max_a, 3, mut out)?
+    if !is_str(w, out[0]) {
+        fail type_error(w, mut t, "function name must be str")
+    }
+    let nargs = as_ssize(w, mut t, out[1], T_OVERFLOW_ERROR)?
+    let det = if kind == 1 && out[3].bits != 0 {
+        obj_truth(w, mut t, out[3])?
+    } else { false }
+    let nm_bs = std.bytes.of_str(str_text(w, out[0].bits))
+    if out[2].bits == NONE.bits {
+        let rc = SqlHost.create_func(h, nm_bs.view_of(), nargs.to_i32(),
+            if det { 1i32 } else { 0i32 }, 0i32, 0i32)
+        if rc != SQL_OK { fail sql_raise_conn_err(w, mut t, h, rc) }
+        return NONE
+    }
+    let cb_id = ld(w, a + SQLC_NEXT_CB_ID)
+    st(w, a + SQLC_NEXT_CB_ID, cb_id + 1)
+    let cbs = ldv(w, a + SQLC_CBS)
+    dict_set(w, mut t, cbs.bits, imm(cb_id.to_i64()), out[2])?
+    let rc = SqlHost.create_func(h, nm_bs.view_of(), nargs.to_i32(),
+        if det { 1i32 } else { 0i32 }, cb_id.to_i32(), kind)
+    if rc != SQL_OK { fail sql_raise_conn_err(w, mut t, h, rc) }
+    NONE
+}
+
+// @meth T_SQLITE_CONN.create_function
+pub fn sql_conn_create_function(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    sql_reg_func_common(w, mut t, slf, args, 1i32, "create_function")?
+}
+
+// @meth T_SQLITE_CONN.create_aggregate
+pub fn sql_conn_create_aggregate(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    sql_reg_func_common(w, mut t, slf, args, 2i32, "create_aggregate")?
+}
+
+// @meth T_SQLITE_CONN.create_window_function
+pub fn sql_conn_create_window_function(w: World, mut t: Thread, slf: Val,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    sql_reg_func_common(w, mut t, slf, args, 3i32, "create_window_function")?
+}
+
+// @meth T_SQLITE_CONN.create_collation
+pub fn sql_conn_create_collation(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "create_collation")?
+    check_args(w, mut t, args, "create_collation", 2, 2)?
+    let a = slf.bits
+    let h = sql_conn_check(w, mut t, a)?
+    let nm_v = arg(w, args, 0)
+    let cb_v = arg(w, args, 1)
+    if !is_str(w, nm_v) {
+        fail type_error(w, mut t, "collation name must be str")
+    }
+    let nm_bs = std.bytes.of_str(str_text(w, nm_v.bits))
+    if cb_v.bits == NONE.bits {
+        let rc = SqlHost.create_collation(h, nm_bs.view_of(), 0i32, 0i32)
+        if rc != SQL_OK { fail sql_raise_conn_err(w, mut t, h, rc) }
+        return NONE
+    }
+    if !is_callable(w, cb_v) {
+        fail type_error(w, mut t, "parameter must be callable")
+    }
+    let cb_id = ld(w, a + SQLC_NEXT_CB_ID)
+    st(w, a + SQLC_NEXT_CB_ID, cb_id + 1)
+    let cbs = ldv(w, a + SQLC_CBS)
+    dict_set(w, mut t, cbs.bits, imm(cb_id.to_i64()), cb_v)?
+    let rc = SqlHost.create_collation(h, nm_bs.view_of(), cb_id.to_i32(), 1i32)
+    if rc != SQL_OK { fail sql_raise_conn_err(w, mut t, h, rc) }
+    NONE
+}
+
+// @meth1 T_SQLITE_CONN.set_trace_callback
+pub fn sql_conn_set_trace(w: World, mut t: Thread, slf: Val, cb_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let h = sql_conn_check(w, mut t, a)?
+    set_slot(w, mut t, a + SQLC_TRACE_CB, newref(w, t, cb_v))
+    SqlHost.set_trace(h, if cb_v.bits == NONE.bits { 0i32 } else { 1i32 })
+    NONE
+}
+
+// @meth1 T_SQLITE_CONN.set_authorizer
+pub fn sql_conn_set_authorizer(w: World, mut t: Thread, slf: Val, cb_v: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let h = sql_conn_check(w, mut t, a)?
+    set_slot(w, mut t, a + SQLC_AUTH_CB, newref(w, t, cb_v))
+    let rc = SqlHost.set_authorizer(h,
+        if cb_v.bits == NONE.bits { 0i32 } else { 1i32 })
+    if rc != SQL_OK { fail sql_raise_conn_err(w, mut t, h, rc) }
+    NONE
+}
+
+// @meth T_SQLITE_CONN.set_progress_handler
+pub fn sql_conn_set_progress(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "set_progress_handler")?
+    check_args(w, mut t, args, "set_progress_handler", 2, 2)?
+    let a = slf.bits
+    let h = sql_conn_check(w, mut t, a)?
+    let cb_v = arg(w, args, 0)
+    let n = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    if n < -2_147_483_648 || n > 2_147_483_647 {
+        fail overflow_error(w, mut t, "Python int too large to convert to C int")
+    }
+    set_slot(w, mut t, a + SQLC_PROG_CB, newref(w, t, cb_v))
+    let eff = if cb_v.bits == NONE.bits || n <= 0 { 0i32 } else { n.to_i32() }
+    SqlHost.set_progress(h, eff)
+    NONE
+}
+
+// @meth T_SQLITE_CONN.blobopen
+pub fn sql_conn_blobopen(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_TABLE, S_COLUMN, S_ROW, S_READONLY, S_NAME]
+    let out: Vec<Val> = [NULL, NULL, NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "blobopen", names, 3, 5, 3, mut out)?
+    let h = sql_conn_check(w, mut t, slf.bits)?
+    if !is_str(w, out[0]) || !is_str(w, out[1]) {
+        fail type_error(w, mut t, "table and column must be str")
+    }
+    let rowid = as_ssize(w, mut t, out[2], T_OVERFLOW_ERROR)?
+    let ro = if out[3].bits != 0 { obj_truth(w, mut t, out[3])? } else { false }
+    let dbname = if out[4].bits != 0 {
+        if !is_str(w, out[4]) { fail type_error(w, mut t, "name must be str") }
+        str_text(w, out[4].bits)
+    } else { "main" }
+    let rc_buf: [i32; 1] = [0i32]
+    let bh = SqlHost.blob_open(h, std.bytes.of_str(dbname).view_of(),
+        std.bytes.of_str(str_text(w, out[0].bits)).view_of(),
+        std.bytes.of_str(str_text(w, out[1].bits)).view_of(),
+        rowid, if ro { 1i32 } else { 0i32 }, mut rc_buf)
+    if bh == 0 {
+        fail sql_raise_conn_err(w, mut t, h, rc_buf[0])
+    }
+    let ba = type_alloc(w, mut t, T_SQLITE_BLOB, 0)
+    st(w, ba + SQLBLOB_HANDLE, bh)
+    stv(w, ba + SQLBLOB_CONN, newref(w, t, slf))
+    sti(w, ba + SQLBLOB_OFFSET, 0)
+    ptr(ba)
+}
+
+// @meth T_SQLITE_CONN.backup
+pub fn sql_conn_backup(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_TARGET, S_PAGES, S_PROGRESS, S_NAME, S_SLEEP]
+    let out: Vec<Val> = [NULL, NULL, NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "backup", names, 1, 5, 0, mut out)?
+    let sh = sql_conn_check(w, mut t, slf.bits)?
+    let dst = out[0]
+    if !type_is_subtype(w, type_of(w, dst), T_SQLITE_CONN) {
+        fail type_error(w, mut t, "target must be a sqlite3.Connection")
+    }
+    let dh = sql_conn_check(w, mut t, dst.bits)?
+    let pages_raw: i64 = if out[1].bits != 0 {
+        let pn = as_ssize(w, mut t, out[1], T_OVERFLOW_ERROR)?
+        if pn < -2_147_483_648 || pn > 2_147_483_647 {
+            fail overflow_error(w, mut t, "Python int too large to convert to C int")
+        }
+        pn
+    } else { -1 }
+    let pages: i32 = if pages_raw == 0 { -1i32 } else { pages_raw.to_i32() }
+    let prog = out[2]
+    let dnm = if out[3].bits != 0 {
+        if !is_str(w, out[3]) { fail type_error(w, mut t, "name must be str") }
+        str_text(w, out[3].bits)
+    } else { "main" }
+    let sleep_s: f64 = if out[4].bits != 0 {
+        as_f64(w, mut t, out[4])?
+    } else { 0.25 }
+
+    let nm_bs = std.bytes.of_str(dnm)
+    let bkh = SqlHost.backup_init(dh, nm_bs.view_of(), sh, nm_bs.view_of())
+    if bkh == 0 {
+        fail sql_raise_conn_err(w, mut t, dh, SQL_ERROR)
+    }
+    let out2: [i32; 2] = [0i32; 2]
+    let rc: i32 = SQL_OK
+    loop {
+        if ld(w, slf.bits + SQLC_HANDLE) == 0 || ld(w, dst.bits + SQLC_HANDLE) == 0 {
+            let _ = SqlHost.backup_finish(bkh)
+            fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                "Cannot operate on a closed database.")
+        }
+        rc = SqlHost.backup_step(bkh, pages, mut out2)
+        if prog.bits != 0 && prog.bits != NONE.bits {
+            let pr = try {
+                call3(w, mut t, prog, imm(rc.to_i64()),
+                    imm(out2[0].to_i64()), imm(out2[1].to_i64()))?
+            } catch {
+                PyErr { .. } => {
+                    let _ = SqlHost.backup_finish(bkh)
+                    fail PyErr {}
+                }
+            }
+            decref(w, mut t, pr)
+        }
+        if rc == SQL_DONE { break }
+        if rc == SQL_BUSY || rc == SQL_LOCKED {
+            if sleep_s > 0.0 {
+                let capped = if sleep_s > 86400.0 { 86400.0 } else { sleep_s }
+                let ns = (capped * 1_000_000_000.0).to_i64()
+                thread_detach(w, mut t)
+                let _ = try { FcntlHost.nanosleep(ns)? }
+                    catch { std.os.Errno { .. } => 0i32 }
+                thread_attach(w, mut t)
+            }
+            continue
+        }
+        if rc != SQL_OK { break }
+    }
+    let frc = SqlHost.backup_finish(bkh)
+    if frc != SQL_OK {
+        let cur_dh = ld(w, dst.bits + SQLC_HANDLE)
+        if cur_dh != 0 {
+            fail sql_raise_conn_err(w, mut t, cur_dh, frc)
+        }
+        fail raise_msg(w, mut t, T_SQLITE_OPERATIONAL_ERROR, "backup failed")
+    }
+    NONE
+}
+
+// @meth T_SQLITE_CONN.serialize
+pub fn sql_conn_serialize(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_NAME]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "serialize", names, 0, 1, 0, mut out)?
+    let h = sql_conn_check(w, mut t, slf.bits)?
+    let nm = if out[0].bits != 0 {
+        if !is_str(w, out[0]) { fail type_error(w, mut t, "name must be str") }
+        str_text(w, out[0].bits)
+    } else { "main" }
+    let sz = SqlHost.serialize(h, std.bytes.of_str(nm).view_of())
+    if sz < 0 {
+        fail raise_msg(w, mut t, T_SQLITE_OPERATIONAL_ERROR,
+            "unable to serialize database")
+    }
+    if sz == 0 { return bytes_empty(w) }
+    bytes_check_room(w, mut t, sz.to_u64())?
+    let v: Vec<u8> = Vec.with_capacity(sz.to_u64())
+    for _ in 0..sz.to_u64() { v.push(0) }
+    let bb = std.bytes.Bytes.from_vec(move v)
+    SqlHost.copy_serialized(h, mut bb.slice_mut(0, sz.to_u64()))
+    bytes_new(w, mut t, bb.view_of())
+}
+
+// @meth T_SQLITE_CONN.deserialize
+pub fn sql_conn_deserialize(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_DATA, S_NAME]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "deserialize", names, 1, 2, 0, mut out)?
+    let h = sql_conn_check(w, mut t, slf.bits)?
+    let data = buf_to_bytes_simple(w, mut t, out[0])?
+    let nm = if out[1].bits != 0 {
+        if !is_str(w, out[1]) { fail type_error(w, mut t, "name must be str") }
+        str_text(w, out[1].bits)
+    } else { "main" }
+    let rc = SqlHost.deserialize(h, std.bytes.of_str(nm).view_of(),
+        data.view_of())
+    if rc != SQL_OK {
+        fail sql_raise_conn_err(w, mut t, h, rc)
+    }
+    NONE
+}
+
+// @meth1 T_SQLITE_CONN.getlimit
+pub fn sql_conn_getlimit(w: World, mut t: Thread, slf: Val, cat_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let h = sql_conn_check(w, mut t, slf.bits)?
+    let cat = as_ssize(w, mut t, cat_v, T_OVERFLOW_ERROR)?
+    if cat < -2_147_483_648 || cat > 2_147_483_647 {
+        fail overflow_error(w, mut t, "Python int too large to convert to C int")
+    }
+    let r = SqlHost.limit(h, cat.to_i32(), -1i32)
+    if r < 0 {
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+            "'category' is out of bounds")
+    }
+    int_from_i64(w, mut t, r.to_i64())
+}
+
+// @meth T_SQLITE_CONN.setlimit
+pub fn sql_conn_setlimit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "setlimit")?
+    check_args(w, mut t, args, "setlimit", 2, 2)?
+    let h = sql_conn_check(w, mut t, slf.bits)?
+    let cat = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
+    let lim = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    if cat < -2_147_483_648 || cat > 2_147_483_647
+        || lim < -2_147_483_648 || lim > 2_147_483_647 {
+        fail overflow_error(w, mut t, "Python int too large to convert to C int")
+    }
+    let r = SqlHost.limit(h, cat.to_i32(), lim.to_i32())
+    if r < 0 {
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+            "'category' is out of bounds")
+    }
+    int_from_i64(w, mut t, r.to_i64())
+}
+
+// @meth1 T_SQLITE_CONN.getconfig
+pub fn sql_conn_getconfig(w: World, mut t: Thread, slf: Val, op_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let h = sql_conn_check(w, mut t, slf.bits)?
+    let op = as_ssize(w, mut t, op_v, T_OVERFLOW_ERROR)?
+    if op < -2_147_483_648 || op > 2_147_483_647 {
+        fail overflow_error(w, mut t, "Python int too large to convert to C int")
+    }
+    let cur: [i32; 1] = [0i32]
+    let rc = SqlHost.dbconfig(h, op.to_i32(), -1i32, mut cur)
+    if rc != SQL_OK {
+        fail value_error(w, mut t, "unknown config op")
+    }
+    bool_val(cur[0] != 0)
+}
+
+// @meth T_SQLITE_CONN.setconfig
+pub fn sql_conn_setconfig(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "setconfig")?
+    check_args(w, mut t, args, "setconfig", 1, 2)?
+    let h = sql_conn_check(w, mut t, slf.bits)?
+    let op = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
+    if op < -2_147_483_648 || op > 2_147_483_647 {
+        fail overflow_error(w, mut t, "Python int too large to convert to C int")
+    }
+    let enable = if args.n >= 2 { obj_truth(w, mut t, arg(w, args, 1))? } else { true }
+    let cur: [i32; 1] = [0i32]
+    let rc = SqlHost.dbconfig(h, op.to_i32(), if enable { 1i32 } else { 0i32 },
+        mut cur)
+    if rc != SQL_OK {
+        fail value_error(w, mut t, "unknown config op")
+    }
+    bool_val(cur[0] != 0)
+}
+
+// ---- Cursor lifecycle, execution, and fetching -------------------------
+
+fn sql_cur_finalize_stmt(w: World, a: u64) needs { Sys } {
+    let sh = ld(w, a + SQLCUR_STMT)
+    if sh != 0 {
+        st(w, a + SQLCUR_STMT, 0)
+        st(w, a + SQLCUR_HAS_ROW, 0)
+        SqlHost.stmt_finalize(sh)
+    }
+}
+
+fn sql_cur_check(w: World, mut t: Thread, a: u64) -> (u64, u64)
+    needs { Sys } fails { PyErr } {
+    if ld(w, a + SQLCUR_CLOSED) != 0 {
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+            "Cannot operate on a closed cursor.")
+    }
+    let conn_v = ldv(w, a + SQLCUR_CONN)
+    if conn_v.bits == 0 {
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+            "Base Cursor.__init__ not called.")
+    }
+    let h = sql_conn_check(w, mut t, conn_v.bits)?
+    (conn_v.bits, h)
+}
+
+// @slot T_SQLITE_CURSOR.tp_new
+pub fn sql_cur_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, tp.bits, 0)
+    stv(w, a + SQLCUR_CONN, NULL)
+    st(w, a + SQLCUR_STMT, 0)
+    st(w, a + SQLCUR_CLOSED, 0)
+    st(w, a + SQLCUR_HAS_ROW, 0)
+    stv(w, a + SQLCUR_DESC, NONE)
+    sti(w, a + SQLCUR_ROWCOUNT, -1)
+    stv(w, a + SQLCUR_LASTROWID, NONE)
+    sti(w, a + SQLCUR_ARRAYSIZE, 1)
+    stv(w, a + SQLCUR_ROW_FACTORY, NONE)
+    ptr(a)
+}
+
+// @slot T_SQLITE_CURSOR.tp_init
+pub fn sql_cur_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "Cursor")?
+    check_args(w, mut t, args, "Cursor", 1, 1)?
+    let conn = arg(w, args, 0)
+    if !type_is_subtype(w, type_of(w, conn), T_SQLITE_CONN) {
+        fail type_error(w, mut t, "argument 1 must be sqlite3.Connection")
+    }
+    let _ = sql_conn_check(w, mut t, conn.bits)?
+    let a = slf.bits
+    sql_cur_finalize_stmt(w, a)
+    set_slot(w, mut t, a + SQLCUR_CONN, newref(w, t, conn))
+    st(w, a + SQLCUR_CLOSED, 0)
+    set_slot(w, mut t, a + SQLCUR_ROW_FACTORY,
+        newref(w, t, ldv(w, conn.bits + SQLC_ROW_FACTORY)))
+}
+
+// @slot T_SQLITE_CURSOR.tp_traverse
+pub fn sql_cur_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let slots: [u64; 4] = [
+        SQLCUR_CONN, SQLCUR_DESC, SQLCUR_LASTROWID, SQLCUR_ROW_FACTORY,
+    ]
+    for s in slots {
+        let v = ld(w, a + s)
+        if v != 0 { out.push(v) }
+    }
+    let d = ld(w, a - PRE_DICT)
+    if d != 0 { out.push(d) }
+}
+
+// @slot T_SQLITE_CURSOR.tp_clear
+pub fn sql_cur_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    sql_cur_finalize_stmt(w, a)
+    clear_slot(w, mut t, a + SQLCUR_CONN)
+    clear_slot(w, mut t, a + SQLCUR_DESC)
+    clear_slot(w, mut t, a + SQLCUR_LASTROWID)
+    clear_slot(w, mut t, a + SQLCUR_ROW_FACTORY)
+    clear_slot(w, mut t, a - PRE_DICT)
+}
+
+// @slot T_SQLITE_CURSOR.tp_dealloc
+pub fn sql_cur_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    sql_cur_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @meth0 T_SQLITE_CURSOR.close
+pub fn sql_cur_close(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let conn_v = ldv(w, a + SQLCUR_CONN)
+    if conn_v.bits != 0 {
+        let _ = sql_conn_check(w, mut t, conn_v.bits)?
+    }
+    sql_cur_finalize_stmt(w, a)
+    st(w, a + SQLCUR_CLOSED, 1)
+    NONE
+}
+
+fn sql_has_non_ws(bs: [u8], from: u64) -> bool {
+    let i = from
+    while i < bs.len() {
+        let b = bs[i]
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' { return true }
+        i += 1
+    }
+    false
+}
+
+// @meth T_SQLITE_CURSOR.execute
+pub fn sql_cur_execute(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "execute")?
+    check_args(w, mut t, args, "execute", 1, 2)?
+    let a = slf.bits
+    let (ca, h) = sql_cur_check(w, mut t, a)?
+    let sql_v = arg(w, args, 0)
+    if !is_str(w, sql_v) {
+        fail type_error(w, mut t,
+            "execute() argument 1 must be str, not ${tname(w, sql_v)}")
+    }
+    let sql_s = str_text(w, sql_v.bits)
+    let params = if args.n >= 2 { arg(w, args, 1) } else { NULL }
+
+    sql_cur_finalize_stmt(w, a)
+    set_slot(w, mut t, a + SQLCUR_DESC, NONE)
+    sti(w, a + SQLCUR_ROWCOUNT, -1)
+
+    let sql_bs = std.bytes.of_str(sql_s)
+    let (st_h, prc, tail) = sql_prepare_with_cbs(w, mut t, ca, h,
+        sql_bs.view_of())
+    if prc != SQL_OK {
+        if st_h != 0 { SqlHost.stmt_finalize(st_h) }
+        fail sql_raise_conn_err(w, mut t, h, prc)
+    }
+    if st_h == 0 { return newref(w, t, slf) }
+    if tail >= 0 && sql_has_non_ws(sql_bs.view_of(), tail.to_u64()) {
+        SqlHost.stmt_finalize(st_h)
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+            "You can only execute one statement at a time.")
+    }
+
+    let ok_bind = try { sql_bind_params(w, mut t, st_h, params)?; true } catch {
+        PyErr { .. } => {
+            SqlHost.stmt_finalize(st_h)
+            fail PyErr {}
+        }
+    }
+    let _ = ok_bind
+
+    let ok_tx = try { sql_begin_tx_if_needed(w, mut t, ca, h, sql_s)?; true } catch {
+        PyErr { .. } => {
+            SqlHost.stmt_finalize(st_h)
+            fail PyErr {}
+        }
+    }
+    let _ = ok_tx
+
+    let desc = sql_build_description(w, mut t, ca, st_h)
+    set_slot(w, mut t, a + SQLCUR_DESC, desc)
+
+    let rc = sql_step_with_cbs(w, mut t, ca, h, st_h)
+    if rc == SQL_ROW {
+        st(w, a + SQLCUR_STMT, st_h)
+        st(w, a + SQLCUR_HAS_ROW, 1)
+        sti(w, a + SQLCUR_ROWCOUNT, -1)
+    } else if rc == SQL_DONE {
+        let ro = SqlHost.stmt_readonly(st_h) != 0
+        if !ro && SqlHost.col_count(st_h) == 0 {
+            sti(w, a + SQLCUR_ROWCOUNT, SqlHost.changes(h))
+            let lid = int_from_i64(w, mut t, SqlHost.last_insert_rowid(h))
+            set_slot(w, mut t, a + SQLCUR_LASTROWID, lid)
+        }
+        SqlHost.stmt_finalize(st_h)
+    } else {
+        SqlHost.stmt_finalize(st_h)
+        fail sql_raise_conn_err(w, mut t, h, rc)
+    }
+    newref(w, t, slf)
+}
+
+// @meth T_SQLITE_CURSOR.executemany
+pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "executemany")?
+    check_args(w, mut t, args, "executemany", 2, 2)?
+    let a = slf.bits
+    let (ca, h) = sql_cur_check(w, mut t, a)?
+    let sql_v = arg(w, args, 0)
+    if !is_str(w, sql_v) {
+        fail type_error(w, mut t, "executemany() argument 1 must be str")
+    }
+    let sql_s = str_text(w, sql_v.bits)
+    let seq_v = arg(w, args, 1)
+    let it = obj_iter(w, mut t, seq_v)?
+    defer decref(w, mut t, it)
+
+    sql_cur_finalize_stmt(w, a)
+    set_slot(w, mut t, a + SQLCUR_DESC, NONE)
+
+    let sql_bs = std.bytes.of_str(sql_s)
+    let (st_h, prc, tail) = sql_prepare_with_cbs(w, mut t, ca, h,
+        sql_bs.view_of())
+    if prc != SQL_OK {
+        if st_h != 0 { SqlHost.stmt_finalize(st_h) }
+        fail sql_raise_conn_err(w, mut t, h, prc)
+    }
+    if st_h == 0 {
+        sti(w, a + SQLCUR_ROWCOUNT, 0)
+        return newref(w, t, slf)
+    }
+    defer SqlHost.stmt_finalize(st_h)
+    if tail >= 0 && sql_has_non_ws(sql_bs.view_of(), tail.to_u64()) {
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+            "You can only execute one statement at a time.")
+    }
+
+    sql_begin_tx_if_needed(w, mut t, ca, h, sql_s)?
+    let total_rc: i64 = 0
+    let is_dml = SqlHost.stmt_readonly(st_h) == 0 && SqlHost.col_count(st_h) == 0
+    loop {
+        let p = iter_next(w, mut t, it)?
+        if p.bits == 0 { break }
+        defer decref(w, mut t, p)
+        let _ = SqlHost.stmt_reset(st_h)
+        sql_bind_params(w, mut t, st_h, p)?
+        let rc = sql_step_with_cbs(w, mut t, ca, h, st_h)
+        if rc == SQL_ROW {
+            fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                "executemany() can only execute DML statements.")
+        }
+        if rc != SQL_DONE {
+            fail sql_raise_conn_err(w, mut t, h, rc)
+        }
+        if is_dml {
+            total_rc += SqlHost.changes(h)
+        }
+    }
+    sti(w, a + SQLCUR_ROWCOUNT, if is_dml { total_rc } else { -1 })
+    newref(w, t, slf)
+}
+
+// @meth1 T_SQLITE_CURSOR.executescript
+pub fn sql_cur_executescript(w: World, mut t: Thread, slf: Val, sql_v: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let (ca, h) = sql_cur_check(w, mut t, a)?
+    if !is_str(w, sql_v) {
+        fail type_error(w, mut t, "executescript() argument must be str")
+    }
+    sql_cur_finalize_stmt(w, a)
+    set_slot(w, mut t, a + SQLCUR_DESC, NONE)
+    sti(w, a + SQLCUR_ROWCOUNT, -1)
+    if ldi(w, ca + SQLC_AUTOCOMMIT) == SQL_LEGACY_TX
+        && SqlHost.get_autocommit(h) == 0 {
+        let _ = SqlHost.exec_simple(h, std.bytes.of_str("COMMIT").view_of())
+    }
+    let full = std.bytes.of_str(str_text(w, sql_v.bits))
+    let view: [u8] = full.view_of()
+    let off: u64 = 0
+    while off < view.len() {
+        let (st_h, prc, tail) = sql_prepare_with_cbs(w, mut t, ca, h,
+            view[off..])
+        if prc != SQL_OK {
+            if st_h != 0 { SqlHost.stmt_finalize(st_h) }
+            fail sql_raise_conn_err(w, mut t, h, prc)
+        }
+        if st_h != 0 {
+            loop {
+                let rc = sql_step_with_cbs(w, mut t, ca, h, st_h)
+                if rc == SQL_ROW { continue }
+                if rc == SQL_DONE { break }
+                SqlHost.stmt_finalize(st_h)
+                fail sql_raise_conn_err(w, mut t, h, rc)
+            }
+            SqlHost.stmt_finalize(st_h)
+        }
+        if tail <= 0 { break }
+        off += tail.to_u64()
+    }
+    newref(w, t, slf)
+}
+
+/// Internal row fetch (does NOT go through overridden `__next__`).
+/// Returns `NULL` when no more rows are available.
+fn sql_cur_fetch_one_raw(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let (ca, h) = sql_cur_check(w, mut t, a)?
+    let st_h = ld(w, a + SQLCUR_STMT)
+    if st_h == 0 || ld(w, a + SQLCUR_HAS_ROW) == 0 {
+        return NULL
+    }
+    // Decode current row FIRST; if text decoding raises, leave HAS_ROW=1 so
+    // a retry reports the same decode error (matches CPython test_sqlite3_fetch).
+    let row_tup = sql_read_row_tuple(w, mut t, ca, st_h)?
+    // Advance to next row now (after decoding current row).
+    let rc = sql_step_with_cbs(w, mut t, ca, h, st_h)
+    if rc == SQL_ROW {
+        st(w, a + SQLCUR_HAS_ROW, 1)
+    } else if rc == SQL_DONE {
+        sql_cur_finalize_stmt(w, a)
+    } else {
+        sql_cur_finalize_stmt(w, a)
+        decref(w, mut t, row_tup)
+        fail sql_raise_conn_err(w, mut t, h, rc)
+    }
+    // Apply row_factory if set and callable.
+    let rf_raw = ldv(w, a + SQLCUR_ROW_FACTORY)
+    if rf_raw.bits != 0 && rf_raw.bits != NONE.bits {
+        let rf = newref(w, t, rf_raw)
+        defer decref(w, mut t, rf)
+        let out = try { call2(w, mut t, rf, slf, row_tup)? } catch {
+            PyErr { .. } => {
+                decref(w, mut t, row_tup)
+                fail PyErr {}
+            }
+        }
+        decref(w, mut t, row_tup)
+        return out
+    }
+    row_tup
+}
+
+// @meth0 T_SQLITE_CURSOR.fetchone
+pub fn sql_cur_fetchone(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let r = sql_cur_fetch_one_raw(w, mut t, slf)?
+    if r.bits == 0 { return NONE }
+    r
+}
+
+// @meth T_SQLITE_CURSOR.fetchmany
+pub fn sql_cur_fetchmany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_SIZE]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "fetchmany", names, 0, 1, 0, mut out)?
+    let maxrows: i64 = if out[0].bits == 0 {
+        ldi(w, slf.bits + SQLCUR_ARRAYSIZE)
+    } else {
+        let n = as_ssize(w, mut t, out[0], T_OVERFLOW_ERROR)?
+        if n < -2_147_483_648 || n > 2_147_483_647 {
+            fail overflow_error(w, mut t,
+                "Python int too large to convert to C int")
+        }
+        n
+    }
+    let _ = sql_cur_check(w, mut t, slf.bits)?
+    let lst = list_new(w, mut t)
+    errdefer decref(w, mut t, lst)
+    let count: i64 = 0
+    loop {
+        if maxrows > 0 && count >= maxrows { break }
+        let row = sql_cur_fetch_one_raw(w, mut t, slf)?
+        if row.bits == 0 { break }
+        list_push(w, mut t, lst.bits, row)
+        count += 1
+    }
+    lst
+}
+
+// @meth0 T_SQLITE_CURSOR.fetchall
+pub fn sql_cur_fetchall(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = sql_cur_check(w, mut t, slf.bits)?
+    let lst = list_new(w, mut t)
+    errdefer decref(w, mut t, lst)
+    loop {
+        let row = sql_cur_fetch_one_raw(w, mut t, slf)?
+        if row.bits == 0 { break }
+        list_push(w, mut t, lst.bits, row)
+    }
+    lst
+}
+
+// @slot T_SQLITE_CURSOR.tp_iter
+pub fn sql_cur_iter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, slf)
+}
+
+// @slot T_SQLITE_CURSOR.tp_iternext
+pub fn sql_cur_iternext(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    sql_cur_fetch_one_raw(w, mut t, slf)?
+}
+
+// @getter T_SQLITE_CURSOR.description
+pub fn sql_cur_desc_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + SQLCUR_DESC))
+}
+
+// @getter T_SQLITE_CURSOR.rowcount
+pub fn sql_cur_rowcount_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ldi(w, slf.bits + SQLCUR_ROWCOUNT))
+}
+
+// @getter T_SQLITE_CURSOR.lastrowid
+pub fn sql_cur_lastrowid_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + SQLCUR_LASTROWID))
+}
+
+// @getter T_SQLITE_CURSOR.connection
+pub fn sql_cur_conn_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let c = ldv(w, slf.bits + SQLCUR_CONN)
+    if c.bits == 0 { return NONE }
+    newref(w, t, c)
+}
+
+// @getter T_SQLITE_CURSOR.arraysize
+pub fn sql_cur_arraysize_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    int_from_i64(w, mut t, ldi(w, slf.bits + SQLCUR_ARRAYSIZE))
+}
+
+// @setter T_SQLITE_CURSOR.arraysize
+pub fn sql_cur_arraysize_s(w: World, mut t: Thread, slf: Val, val: Val)
+    needs { Sys } fails { PyErr } {
+    let n = as_ssize(w, mut t, val, T_OVERFLOW_ERROR)?
+    sti(w, slf.bits + SQLCUR_ARRAYSIZE, n)
+}
+
+// @getter T_SQLITE_CURSOR.row_factory
+pub fn sql_cur_rf_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    newref(w, t, ldv(w, slf.bits + SQLCUR_ROW_FACTORY))
+}
+
+// @setter T_SQLITE_CURSOR.row_factory
+pub fn sql_cur_rf_s(w: World, mut t: Thread, slf: Val, val: Val)
+    needs { Sys } fails { PyErr } {
+    set_slot(w, mut t, slf.bits + SQLCUR_ROW_FACTORY, newref(w, t, val))
+}
