@@ -17,6 +17,8 @@ const FB_EXC_HANDLER: u8 = 6
 const FB_HANDLER_CLEANUP: u8 = 7
 const FB_WITH: u8 = 8
 const FB_POP_VALUE: u8 = 9
+const FB_GEN_HANDLER: u8 = 10
+const FB_EXCEPT_CLEANUP: u8 = 11
 
 struct FBlock {
     kind: u8
@@ -50,6 +52,16 @@ struct CompCtx {
     st: SymTable
     optimize: i64
     units: Vec<CompUnit>
+    const_pool: Vec<Val>
+}
+
+fn free_const_pool(w: World, mut t: Thread, mut c: CompCtx) needs { Sys } {
+    for v in c.const_pool { decref(w, mut t, v) }
+    c.const_pool.truncate(0)
+}
+
+fn span_line_zero() -> Span {
+    Span { lineno: 0, col: 0, end_lineno: 0, end_col: 1 }
 }
 
 fn c_err(w: World, mut t: Thread, arena: AstArena, msg: str,
@@ -105,7 +117,8 @@ fn enter_unit(mut c: CompCtx, block_id: u32, qualname: str, firstlineno: u64,
 fn finish_unit(w: World, mut t: Thread, mut c: CompCtx) -> Val
     needs { Sys } {
     let ui = c.units.len() - 1
-    let co = emitter_assemble(w, mut t, mut c.units[ui].em)
+    let co = emitter_assemble_pooled(w, mut t, mut c.units[ui].em,
+        mut c.const_pool, true)
     c.units.truncate(ui)
     co
 }
@@ -142,7 +155,8 @@ fn emit_prologue(mut c: CompCtx) {
 fn emit_load_const_val(w: World, mut t: Thread, mut c: CompCtx, val: Val,
     sp: Span) needs { Sys } {
     let ui = cur_unit_idx(c)
-    let idx = emit_add_const(w, mut t, mut c.units[ui].em, val, true)
+    let mv = merge_const(w, mut t, mut c.const_pool, val, 0)
+    let idx = emit_add_const(w, mut t, mut c.units[ui].em, mv, true)
     emit_op(mut c.units[ui].em, OP_LOAD_CONST, idx, sp)
 }
 
@@ -878,6 +892,10 @@ fn compile_stmt(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         },
         StmtKind.Return { value } => {
             let ui = cur_unit_idx(c)
+            let bid = cur_block_id(c).to_u64()
+            if c.st.blocks[bid].kind != SC_FUNCTION {
+                fail c_err(w, mut t, arena, "'return' outside function", sp)
+            }
             let has_val = value != AST_NONE
             let nfb = c.units[ui].fblocks.len()
             if has_val {
@@ -1043,6 +1061,9 @@ fn compile_break_continue(w: World, mut t: Thread, arena: AstArena,
         }
     }
     if !found {
+        // Unwind enclosing finally blocks before failing so errors inside
+        // finally are reported first, matching CPython.
+        unwind_fblocks(w, mut t, arena, mut c, 0, false, sp)?
         let msg = if is_break {
             "'break' outside loop"
         } else {
@@ -1467,7 +1488,18 @@ fn compile_try_except(w: World, mut t: Thread, arena: AstArena,
             emit_op(mut c.units[ui].em, OP_RERAISE, 1, span_none())
         } else {
             emit_op(mut c.units[ui].em, OP_POP_TOP, 0, h.span)
+            push_fblock(w, mut t, arena, mut c, FBlock {
+                kind: FB_EXCEPT_CLEANUP,
+                start_lbl: NO_LABEL,
+                end_lbl: NO_LABEL,
+                exc_id: -1,
+                is_async: false,
+                has_name: false,
+                name: "",
+                finalbody: [],
+            }, h.span)?
             compile_stmts(w, mut t, arena, mut c, h.body)?
+            pop_fblock(mut c)
             let outer = emit_exc_pop(mut c.units[ui].em)
             emit_op(mut c.units[ui].em, OP_POP_EXCEPT, 0, span_none())
             emit_jump(mut c.units[ui].em, OP_JUMP_FORWARD, end_lbl,
@@ -1516,6 +1548,16 @@ fn compile_try_star_except(w: World, mut t: Thread, arena: AstArena,
     emit_label(mut c.units[ui].em, except_lbl)
     let _ = emit_exc_push(mut c.units[ui].em, cleanup_lbl, 0, true)
     emit_op(mut c.units[ui].em, OP_PUSH_EXC_INFO, 0, span_none())
+    push_fblock(w, mut t, arena, mut c, FBlock {
+        kind: FB_EXCEPT_CLEANUP,
+        start_lbl: NO_LABEL,
+        end_lbl: NO_LABEL,
+        exc_id: -1,
+        is_async: false,
+        has_name: false,
+        name: "",
+        finalbody: [],
+    }, sp)?
 
     let nh = handlers.len()
     for i in 0..nh {
@@ -1541,7 +1583,18 @@ fn compile_try_star_except(w: World, mut t: Thread, arena: AstArena,
 
         let c_end = emit_new_label(mut c.units[ui].em)
         let _ = emit_exc_push(mut c.units[ui].em, c_end, 0, true)
+        push_fblock(w, mut t, arena, mut c, FBlock {
+            kind: FB_EXCEPT_CLEANUP,
+            start_lbl: NO_LABEL,
+            end_lbl: NO_LABEL,
+            exc_id: -1,
+            is_async: false,
+            has_name: false,
+            name: "",
+            finalbody: [],
+        }, h.span)?
         compile_stmts(w, mut t, arena, mut c, h.body)?
+        pop_fblock(mut c)
         let _ = emit_exc_pop(mut c.units[ui].em)
         if h.has_name {
             emit_load_const_val(w, mut t, mut c, NONE, span_none())
@@ -1577,6 +1630,7 @@ fn compile_try_star_except(w: World, mut t: Thread, arena: AstArena,
         }
     }
 
+    pop_fblock(mut c)
     let reraise_lbl = emit_new_label(mut c.units[ui].em)
     emit_label(mut c.units[ui].em, reraise_star_lbl)
     emit_op(mut c.units[ui].em, OP_CALL_INTRINSIC_2,
@@ -1629,6 +1683,7 @@ fn compile_try_finally(w: World, mut t: Thread, arena: AstArena,
         name: "",
         finalbody: move fcopy,
     }, sp)?
+    let body_start = c.units[ui].em.insns.len()
     if handlers.len() > 0 {
         if is_star {
             compile_try_star_except(w, mut t, arena, mut c, body, handlers,
@@ -1642,6 +1697,24 @@ fn compile_try_finally(w: World, mut t: Thread, arena: AstArena,
     }
     pop_fblock(mut c)
     let _ = emit_exc_pop(mut c.units[ui].em)
+
+    if handlers.len() == 0 && c.units[ui].em.insns.len() == body_start {
+        // An empty `try:` body emits no instructions and cannot raise; emit
+        // `finalbody` once while still enforcing CPython's CO_MAXBLOCKS depth.
+        push_fblock(w, mut t, arena, mut c, FBlock {
+            kind: FB_EXCEPT_CLEANUP,
+            start_lbl: NO_LABEL,
+            end_lbl: NO_LABEL,
+            exc_id: -1,
+            is_async: false,
+            has_name: false,
+            name: "",
+            finalbody: [],
+        }, sp)?
+        compile_stmts(w, mut t, arena, mut c, finalbody)?
+        pop_fblock(mut c)
+        return
+    }
 
     compile_stmts(w, mut t, arena, mut c, finalbody)?
     emit_jump(mut c.units[ui].em, OP_JUMP_FORWARD, exit_lbl, span_none())
@@ -2109,6 +2182,16 @@ fn compile_funcdef(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     if is_any_gen {
         stop_lbl = emit_new_label(mut c.units[fui].em)
         let _ = emit_exc_push(mut c.units[fui].em, stop_lbl, 0, true)
+        push_fblock(w, mut t, arena, mut c, FBlock {
+            kind: FB_GEN_HANDLER,
+            start_lbl: NO_LABEL,
+            end_lbl: NO_LABEL,
+            exc_id: -1,
+            is_async: false,
+            has_name: false,
+            name: "",
+            finalbody: [],
+        }, sp)?
     }
     let start_i: u64 = if has_doc { 1 } else { 0 }
     let ok = true
@@ -2127,6 +2210,7 @@ fn compile_funcdef(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         if is_gen { abort_unit(w, mut t, mut c) }
         fail PyErr {}
     }
+    if is_any_gen { pop_fblock(mut c) }
     let need_ret = true
     let cur_len = c.units[fui].em.insns.len()
     if cur_len > 0 {
@@ -2911,6 +2995,10 @@ fn compile_target(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                 }
             }
         },
+        ExprKind.Starred { .. } => {
+            fail c_err(w, mut t, arena,
+                "starred assignment target must be in a list or tuple", sp)
+        },
         _ => {
             fail c_err(w, mut t, arena, "cannot assign to expression", sp)
         },
@@ -3026,27 +3114,40 @@ fn compile_call_tail(w: World, mut t: Thread, arena: AstArena,
         return
     }
 
-    // CALL_FUNCTION_EX path: pack extra_pos + args into a tuple.
-    emit_op(mut c.units[ui].em, OP_BUILD_LIST, extra_pos, sp)
-    for a in args {
-        let ae = arena.exprs[(a - 1).to_u64()]
+    // CALL_FUNCTION_EX path: single *arg passes iterable directly to match
+    // CPython's "<fn>() argument after * must be an iterable" error.
+    let single_star: u32 = AST_NONE
+    if extra_pos == 0 && !add_generic_base && args.len() == 1 {
+        let ae = arena.exprs[(args[0] - 1).to_u64()]
         match ae.kind {
-            ExprKind.Starred { value: inner, .. } => {
-                compile_expr(w, mut t, arena, mut c, inner)?
-                emit_op(mut c.units[ui].em, OP_LIST_EXTEND, 1, ae.span)
-            },
-            _ => {
-                compile_expr(w, mut t, arena, mut c, a)?
-                emit_op(mut c.units[ui].em, OP_LIST_APPEND, 1, ae.span)
-            },
+            ExprKind.Starred { value: inner, .. } => { single_star = inner },
+            _ => {},
         }
     }
-    if add_generic_base {
-        emit_name_op(w, mut t, mut c, ".generic_base", ExprCtx.Load, sp)
-        emit_op(mut c.units[ui].em, OP_LIST_APPEND, 1, sp)
+    if single_star != AST_NONE {
+        compile_expr(w, mut t, arena, mut c, single_star)?
+    } else {
+        emit_op(mut c.units[ui].em, OP_BUILD_LIST, extra_pos, sp)
+        for a in args {
+            let ae = arena.exprs[(a - 1).to_u64()]
+            match ae.kind {
+                ExprKind.Starred { value: inner, .. } => {
+                    compile_expr(w, mut t, arena, mut c, inner)?
+                    emit_op(mut c.units[ui].em, OP_LIST_EXTEND, 1, ae.span)
+                },
+                _ => {
+                    compile_expr(w, mut t, arena, mut c, a)?
+                    emit_op(mut c.units[ui].em, OP_LIST_APPEND, 1, ae.span)
+                },
+            }
+        }
+        if add_generic_base {
+            emit_name_op(w, mut t, mut c, ".generic_base", ExprCtx.Load, sp)
+            emit_op(mut c.units[ui].em, OP_LIST_APPEND, 1, sp)
+        }
+        emit_op(mut c.units[ui].em, OP_CALL_INTRINSIC_1,
+            INTRINSIC_LIST_TO_TUPLE, sp)
     }
-    emit_op(mut c.units[ui].em, OP_CALL_INTRINSIC_1,
-        INTRINSIC_LIST_TO_TUPLE, sp)
 
     if keywords.len() == 0 {
         emit_op(mut c.units[ui].em, OP_CALL_FUNCTION_EX, 0, sp)
@@ -3201,6 +3302,16 @@ fn compile_comp_gen(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             }
         }
         let d = depth + 1
+        push_fblock(w, mut t, arena, mut c, FBlock {
+            kind: FB_GEN_HANDLER,
+            start_lbl: NO_LABEL,
+            end_lbl: NO_LABEL,
+            exc_id: -1,
+            is_async: true,
+            has_name: false,
+            name: "",
+            finalbody: [],
+        }, sp)?
         emit_label(mut c.units[ui].em, start_lbl)
         let _ = emit_exc_push(mut c.units[ui].em, except_lbl, 0, false)
         emit_op(mut c.units[ui].em, OP_GET_ANEXT, 0, isp)
@@ -3220,6 +3331,7 @@ fn compile_comp_gen(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             compile_comp_body(w, mut t, arena, mut c, elt, val, comp_kind,
                 d, sp)?
         }
+        pop_fblock(mut c)
         emit_label(mut c.units[ui].em, if_clean_lbl)
         emit_jump(mut c.units[ui].em, OP_JUMP_BACKWARD, start_lbl,
             span_none())
@@ -3317,6 +3429,18 @@ fn compile_comp(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         let _ = emit_exc_push(mut c.units[cui].em, stop_lbl, 0, true)
     }
     let ok = try {
+        if is_any_gen {
+            push_fblock(w, mut t, arena, mut c, FBlock {
+                kind: FB_GEN_HANDLER,
+                start_lbl: NO_LABEL,
+                end_lbl: NO_LABEL,
+                exc_id: -1,
+                is_async: false,
+                has_name: false,
+                name: "",
+                finalbody: [],
+            }, sp)?
+        }
         if comp_kind == COMP_LIST {
             emit_op(mut c.units[cui].em, OP_BUILD_LIST, 0, sp)
         } else if comp_kind == COMP_SET {
@@ -3326,6 +3450,7 @@ fn compile_comp(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         }
         compile_comp_gen(w, mut t, arena, mut c, gens, 0, 0, elt, val,
             comp_kind, false, sp)?
+        if is_any_gen { pop_fblock(mut c) }
         if comp_kind != COMP_GENEXP {
             emit_op(mut c.units[cui].em, OP_RETURN_VALUE, 0, sp)
         } else {
@@ -3852,6 +3977,41 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                         },
                     }
                 }
+            } else if elts.len() >= 3 {
+                let folded_vals: Vec<Val> = Vec.with_capacity(elts.len())
+                let all_const = true
+                for elt in elts {
+                    let cv = try_fold_const(w, mut t, arena, elt, 0)
+                    if cv.bits == 0 {
+                        all_const = false
+                        break
+                    }
+                    folded_vals.push(cv)
+                }
+                if all_const {
+                    let tup = tuple_alloc(w, mut t, elts.len())
+                    for i in 0..elts.len() {
+                        tuple_put(w, tup, i, folded_vals[i])
+                    }
+                    emit_op(mut c.units[ui].em, OP_BUILD_LIST, 0, sp)
+                    emit_load_const_val(w, mut t, mut c, ptr(tup), sp)
+                    emit_op(mut c.units[ui].em, OP_LIST_EXTEND, 1, sp)
+                } else {
+                    for x in folded_vals { decref(w, mut t, x) }
+                    if elts.len() > 30 {
+                        emit_op(mut c.units[ui].em, OP_BUILD_LIST, 0, sp)
+                        for elt in elts {
+                            compile_expr(w, mut t, arena, mut c, elt)?
+                            emit_op(mut c.units[ui].em, OP_LIST_APPEND, 1, sp)
+                        }
+                    } else {
+                        for elt in elts {
+                            compile_expr(w, mut t, arena, mut c, elt)?
+                        }
+                        emit_op(mut c.units[ui].em, OP_BUILD_LIST,
+                            elts.len(), sp)
+                    }
+                }
             } else {
                 for elt in elts {
                     compile_expr(w, mut t, arena, mut c, elt)?
@@ -3975,11 +4135,20 @@ pub fn compile_ast(w: World, mut t: Thread, arena: AstArena, optimize: i64,
         st: move st,
         optimize,
         units: [],
+        const_pool: [],
     }
 
     match arena.root {
         AstMod.Module { body, .. } => {
             enter_unit(mut c, 0, "<module>", 1, 0, 0, 0, false)
+            if body.len() == 0 {
+                let ui = cur_unit_idx(c)
+                emit_op(mut c.units[ui].em, OP_RESUME, 0, span_line_zero())
+                emit_return_none(w, mut t, mut c, span_line_zero())
+                let co = finish_unit(w, mut t, mut c)
+                free_const_pool(w, mut t, mut c)
+                return co
+            }
             emit_prologue(mut c)
             let ui = cur_unit_idx(c)
             let is_coro = (c.units[ui].em.flags & CO_COROUTINE) != 0
@@ -4022,6 +4191,7 @@ pub fn compile_ast(w: World, mut t: Thread, arena: AstArena, optimize: i64,
             }
             if !ok {
                 while c.units.len() > 0 { abort_unit(w, mut t, mut c) }
+                free_const_pool(w, mut t, mut c)
                 fail PyErr {}
             }
             emit_return_none(w, mut t, mut c, span_none())
@@ -4032,7 +4202,9 @@ pub fn compile_ast(w: World, mut t: Thread, arena: AstArena, optimize: i64,
                     INTRINSIC_STOPITERATION_ERROR, span_none())
                 emit_op(mut c.units[ui].em, OP_RERAISE, 1, span_none())
             }
-            finish_unit(w, mut t, mut c)
+            let co = finish_unit(w, mut t, mut c)
+            free_const_pool(w, mut t, mut c)
+            co
         },
         AstMod.Interactive { body } => {
             enter_unit(mut c, 0, "<module>", 1, 0, 0, 0, true)
@@ -4061,6 +4233,7 @@ pub fn compile_ast(w: World, mut t: Thread, arena: AstArena, optimize: i64,
             } catch { PyErr { .. } => false }
             if !ok {
                 while c.units.len() > 0 { abort_unit(w, mut t, mut c) }
+                free_const_pool(w, mut t, mut c)
                 fail PyErr {}
             }
             emit_return_none(w, mut t, mut c, span_none())
@@ -4071,7 +4244,9 @@ pub fn compile_ast(w: World, mut t: Thread, arena: AstArena, optimize: i64,
                     INTRINSIC_STOPITERATION_ERROR, span_none())
                 emit_op(mut c.units[ui].em, OP_RERAISE, 1, span_none())
             }
-            finish_unit(w, mut t, mut c)
+            let co = finish_unit(w, mut t, mut c)
+            free_const_pool(w, mut t, mut c)
+            co
         },
         AstMod.Expression { body } => {
             let bsp = arena.exprs[(body - 1).to_u64()].span
@@ -4086,9 +4261,12 @@ pub fn compile_ast(w: World, mut t: Thread, arena: AstArena, optimize: i64,
             } catch { PyErr { .. } => false }
             if !ok {
                 while c.units.len() > 0 { abort_unit(w, mut t, mut c) }
+                free_const_pool(w, mut t, mut c)
                 fail PyErr {}
             }
-            finish_unit(w, mut t, mut c)
+            let co = finish_unit(w, mut t, mut c)
+            free_const_pool(w, mut t, mut c)
+            co
         },
         AstMod.FunctionType { .. } => {
             fail system_error(w, mut t, "cannot compile FunctionType AST")

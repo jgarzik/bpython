@@ -200,7 +200,105 @@ pub fn const_key_eq(w: World, a: Val, b: Val) -> bool {
         }
         return true
     }
+    if ta == T_FROZENSET {
+        let la = set_len(w, a.bits)
+        if la != set_len(w, b.bits) { return false }
+        let pos: u64 = 0
+        loop {
+            let (ka, next) = set_next(w, a.bits, pos)
+            if ka.bits == 0 { break }
+            pos = next
+            let found = false
+            let bpos: u64 = 0
+            loop {
+                let (kb, bnext) = set_next(w, b.bits, bpos)
+                if kb.bits == 0 { break }
+                bpos = bnext
+                if const_key_eq(w, ka, kb) {
+                    found = true
+                    break
+                }
+            }
+            if !found { return false }
+        }
+        return true
+    }
     a.bits == b.bits
+}
+
+/// Canonicalizes `val` (consuming an owned reference) through `pool` so equal
+/// constants share object identity across a compilation, recursively merging
+/// tuple and frozenset elements up to depth 32.
+pub fn merge_const(w: World, mut t: Thread, mut pool: Vec<Val>, val: Val,
+    depth: u64) -> Val needs { Sys } {
+    if !val.is_ptr() { return val }
+    let tp = obj_type(w, val.bits)
+    if tp == T_NONE || tp == T_ELLIPSIS || tp == T_BOOL { return val }
+    let v = val
+    if depth < 32 {
+        if tp == T_TUPLE {
+            let n = tuple_len(w, v.bits)
+            let changed = false
+            let items: Vec<Val> = Vec.with_capacity(n)
+            for i in 0..n {
+                let orig = tuple_get(w, v.bits, i)
+                let m = merge_const(w, mut t, mut pool, newref(w, t, orig),
+                    depth + 1)
+                if m.bits != orig.bits { changed = true }
+                items.push(m)
+            }
+            if changed {
+                let nt = tuple_alloc(w, mut t, n)
+                for i in 0..n { tuple_put(w, nt, i, items[i]) }
+                decref(w, mut t, v)
+                v = ptr(nt)
+            } else {
+                for x in items { decref(w, mut t, x) }
+            }
+        } else if tp == T_FROZENSET {
+            let n = set_len(w, v.bits)
+            let changed = false
+            let items: Vec<Val> = Vec.with_capacity(n)
+            let pos: u64 = 0
+            loop {
+                let (orig, next) = set_next(w, v.bits, pos)
+                if orig.bits == 0 { break }
+                pos = next
+                let m = merge_const(w, mut t, mut pool, newref(w, t, orig),
+                    depth + 1)
+                if m.bits != orig.bits { changed = true }
+                items.push(m)
+            }
+            if changed {
+                let nfs = frozenset_new(w, mut t)
+                let ok = true
+                for x in items {
+                    let step = try {
+                        set_add(w, mut t, nfs.bits, x)?
+                        true
+                    } catch { PyErr { .. } => { err_clear(w, mut t); false } }
+                    decref(w, mut t, x)
+                    if !step { ok = false }
+                }
+                if ok {
+                    decref(w, mut t, v)
+                    v = nfs
+                } else {
+                    decref(w, mut t, nfs)
+                }
+            } else {
+                for x in items { decref(w, mut t, x) }
+            }
+        }
+    }
+    for i in 0..pool.len() {
+        if const_key_eq(w, pool[i], v) {
+            decref(w, mut t, v)
+            return newref(w, t, pool[i])
+        }
+    }
+    pool.push(newref(w, t, v))
+    v
 }
 
 fn is_name_str(w: World, s: u64) -> bool {
@@ -412,8 +510,7 @@ fn compute_stack_and_exc(em: Emitter) -> (u64, Vec<i64>) {
         }
     }
 
-    // Small safety margin for transient pushes in VM helpers.
-    ((max_depth + 4).to_u64(), exc_depths)
+    (max_depth.to_u64(), exc_depths)
 }
 
 // ---- multi-pass EXTENDED_ARG and jump resolution -----------------------
@@ -542,6 +639,13 @@ fn write_loc_chunk(mut out: Vec<u8>, sp: Span, units: u64,
     mut cur_line: i64) {
     let u = units - 1
     if sp.lineno == 0 {
+        if sp.end_col == 1 {
+            // Explicit line 0 (used by empty modules, matching CPython).
+            out.push((0x80 | (13 << 3) | u).to_u8())
+            write_loc_svarint(mut out, 0 - cur_line)
+            cur_line = 0
+            return
+        }
         out.push((0x80 | (15 << 3) | u).to_u8())
         return
     }
@@ -669,8 +773,8 @@ fn encode_exctable(em: Emitter, ins_cu: [u64], exc_depths: [i64],
 /// Resolves labels, extended args, stacksize, linetable, and exception table,
 /// and builds the final `T_CODE` object. Releases all temporary owned refs
 /// held by `em`.
-pub fn emitter_assemble(w: World, mut t: Thread, mut em: Emitter) -> Val
-    needs { Sys } {
+pub fn emitter_assemble_pooled(w: World, mut t: Thread, mut em: Emitter,
+    mut pool: Vec<Val>, use_pool: bool) -> Val needs { Sys } {
     let (stacksize, exc_depths) = compute_stack_and_exc(em)
     let (ins_cu, exts, total_cu) = resolve_layout(mut em)
     let bc_vec = encode_bytecode(em, exts, total_cu)
@@ -680,15 +784,19 @@ pub fn emitter_assemble(w: World, mut t: Thread, mut em: Emitter) -> Val
     let code_v = bytes_new(w, mut t, bc_vec)
     defer decref(w, mut t, code_v)
     let lt_v = bytes_new(w, mut t, lt_vec)
+    if use_pool { lt_v = merge_const(w, mut t, mut pool, lt_v, 0) }
     defer decref(w, mut t, lt_v)
     let et_v = bytes_new(w, mut t, et_vec)
     defer decref(w, mut t, et_v)
 
     let consts_a = tuple_alloc(w, mut t, em.consts.len())
     for i in 0..em.consts.len() {
-        tuple_put(w, consts_a, i, newref(w, t, em.consts[i]))
+        let cv = newref(w, t, em.consts[i])
+        if use_pool { cv = merge_const(w, mut t, mut pool, cv, 0) }
+        tuple_put(w, consts_a, i, cv)
     }
     let consts_v = ptr(consts_a)
+    if use_pool { consts_v = merge_const(w, mut t, mut pool, consts_v, 0) }
     defer decref(w, mut t, consts_v)
 
     let names_a = tuple_alloc(w, mut t, em.names.len())
@@ -696,6 +804,7 @@ pub fn emitter_assemble(w: World, mut t: Thread, mut em: Emitter) -> Val
         tuple_put(w, names_a, i, newref(w, t, em.names[i]))
     }
     let names_v = ptr(names_a)
+    if use_pool { names_v = merge_const(w, mut t, mut pool, names_v, 0) }
     defer decref(w, mut t, names_v)
 
     let lpn_a = tuple_alloc(w, mut t, em.lpnames.len())
@@ -736,4 +845,10 @@ pub fn emitter_assemble(w: World, mut t: Thread, mut em: Emitter) -> Val
         linetable: lt_v,
         exctable: et_v,
     })
+}
+
+pub fn emitter_assemble(w: World, mut t: Thread, mut em: Emitter) -> Val
+    needs { Sys } {
+    let empty: Vec<Val> = []
+    emitter_assemble_pooled(w, mut t, mut em, mut empty, false)
 }
