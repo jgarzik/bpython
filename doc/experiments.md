@@ -437,3 +437,41 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   improves `startup_py` (`2.28x`), `dict_list` (`1.56x`, aided by
   untracked empty/atomic dicts), `str_fmt` (`1.26x`), and `mt_4threads`
   (`1.12x`).
+
+## Toolchain pin, lint gate, defect fixes, and cleanup pass
+
+- **Hypothesis:** pinning Blood `0.0.20` in `package.blood` (skipping
+  `v0.0.21`/`v0.0.22` due to the upstream `TriOuterTrim` miscompile),
+  gating `blood lint` at 0 warnings by making `tools/gen.py` emit `?` only
+  for fallible natives, enabling trapping `incref`/`decref` (D8), wiring
+  bpython's compiler across all stdlib `.py` files in CI (D4), and
+  committing a reproducible benchmark runner (`tools/bench.py`) hardens
+  correctness and CI signal with no performance regression.
+- **Findings and verification:**
+  - **D1 (`test_threading_runs` hang):** already resolved on `main`
+    (`be68a5d`) by Milestone 6's `SimpleQueue.get()` detach/attach and
+    `TP_SUBCLASSES`/buffered-I/O locking fixes (`10 / 10` solo passes).
+  - **D2 (`sys.set_int_max_str_digits`):** already fixed in `f70c78b`.
+  - **D4 (stdlib compiler coverage):** `tools/check_stdlib_compile.py`
+    compiles **755 / 755** non-test stdlib `.py` files with 0 errors under
+    bpython's own source compiler; 6/6 representative no-pycache difftests
+    pass.
+  - **D5, D6, D8, D9:** removing `@overflow(wrap)` from `incref`/`decref`
+    immediately caught a real refcount underflow in `seqt_key_grow`
+    (`src/pyo/testsupport.blood`), which returned a borrowed `Val` without
+    `newref`. Full difftest suite passes (**1,007 / 1,405**, 0 traps).
+  - **Lint and dead-code cleanup:** `blood lint` warnings dropped from
+    **70 -> 0** (0 warning suppressions; gated in CI), total advice
+    dropped **970 -> 147** (`unused_fails` **861 -> 31** after stripping
+    redundant `fails { PyErr }` from 830 annotated natives), 41 phantom
+    startup names removed (`1,584 -> 1,543`), 34 dead `layout.blood`
+    constants removed, and 28 files simplified via `err_swallow`,
+    `defer obj_unlock`, and `errdefer` (net `-106` lines).
+  - **Reproducible baseline (`python3.12 tools/bench.py --rounds 5`,
+    Linux x86-64, 24 CPUs, Blood 0.0.20, Python 3.12.3, commit `5e41c15`):**
+    `startup_py` 3.70 ms (`2.66x`), `startup_pyc` 3.82 ms (`2.31x`),
+    `compile_100fn` 4.48 ms (`2.10x`), `mt_4threads` 29.22 ms (`1.13x`),
+    `dict_list` 11.18 ms (`1.33x`), `str_fmt` 12.84 ms (`1.03x`),
+    `gen_itertools` 16.29 ms (`0.84x`), `int_loop` 50.92 ms (`0.74x`),
+    `oop_dispatch` 31.86 ms (`0.42x`), `float_math` 27.72 ms (`0.67x`),
+    `fib_rec` 31.80 ms (`0.50x`), 7-workload compute geomean **`0.74x`**.

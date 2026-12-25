@@ -116,16 +116,19 @@ for call in (lambda: codecs.lookup("no-such-codec"),
 # --- and the reason this matters: open() in a non-native encoding ------
 import os
 path = "@test_codecs_module_tmp%d" % os.getpid()
-for enc in ("utf-16", "utf-16-be", "utf-32", "cp1252", "utf-8-sig", "latin-1"):
-    text = "line one\nline two\né"
-    with open(path, "w", encoding=enc) as f:
-        f.write(text)
-    with open(path, "r", encoding=enc) as f:
-        got = f.read()
-    # And a one-character read at a time, which is the buffering path.
-    with open(path, "r", encoding=enc) as f:
-        chunked = "".join(iter(lambda: f.read(1), ""))
-    print("%-10s %s %s" % (enc, "ok" if got == text else "WRONG",
-                           "chunked ok" if chunked == text else "CHUNKED WRONG"))
-os.unlink(path)
+try:
+    for enc in ("utf-16", "utf-16-be", "utf-32", "cp1252", "utf-8-sig", "latin-1"):
+        text = "line one\nline two\né"
+        with open(path, "w", encoding=enc) as f:
+            f.write(text)
+        with open(path, "r", encoding=enc) as f:
+            got = f.read()
+        # And a one-character read at a time, which is the buffering path.
+        with open(path, "r", encoding=enc) as f:
+            chunked = "".join(iter(lambda: f.read(1), ""))
+        print("%-10s %s %s" % (enc, "ok" if got == text else "WRONG",
+                               "chunked ok" if chunked == text else "CHUNKED WRONG"))
+finally:
+    if os.path.exists(path):
+        os.unlink(path)
 print("survived")

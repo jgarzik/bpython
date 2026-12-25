@@ -1,86 +1,98 @@
 # Blood notes
 
-Idioms and limits of Blood that shape this code base. The language
-reference is the `blood` skill in the Blood repository; this page lists
-only what bpython code trips over.
+Idioms, tooling, and limits of Blood that shape this code base. The full
+language guide ships with the Blood repository; this page captures what
+bpython developers run into most often.
 
 ## Syntax and types
 
-- `let` bindings are mutable. There is no `let mut`.
-- A bare literal with no type from its context is refused: write
+- `let` bindings are mutable; there is no `let mut`.
+- Prefer explicit `pub` or `priv` on top-level items (bare items currently
+  parse as public, and `priv` keeps test-only helpers from triggering
+  `unwired_export` in `blood lint`).
+- A bare literal with no type from context is refused: write
   `let n: u64 = 0`.
 - There is no `as`. Convert with `x.to_u64()`, `x.to_i64()`, `x.to_u8()`.
-  A `bool` has no integer conversion; write `if b { 1 } else { 0 }`.
-- A character literal takes the integer type of its slot: `c == 'a'`
-  works for `u8` and `u32`.
-- Integer arithmetic traps on overflow. Mark a function `@overflow(wrap)`
-  when wrapping is intended; division stays checked.
-- A float literal with no type from its context is refused, as an `if`
-  branch or a method receiver: write `let z: f64 = if neg { -0.0 } else
-  { 0.0 }`. `0.0 - r` loses the sign of zero; use `-r`.
-- `~x` is bitwise not. Shifts by the width or more trap.
-- Strings have no `+`. Interpolate: `"$name: ${expr}"`. `$$` is a dollar.
-  A string literal cannot continue across lines.
+  Integer conversions do not trap. A `bool` has no integer conversion;
+  write `if b { 1 } else { 0 }`.
+- Compound assignment (`x += 1`, `x |= mask`) and `.is_empty()` are
+  supported.
+- A character literal takes the integer type of its slot: `c == 'a'` works
+  for `u8` and `u32`.
+- Integer arithmetic traps on overflow. Use `.wrapping_add`/`.wrapping_mul`
+  or `@overflow(wrap)` when wrapping is intended; division stays checked.
+  `blood lint` flags `@overflow(wrap)` on functions with no wrapping
+  arithmetic.
+- Float literals need a contextual type in `if` branches or as receivers:
+  `let z: f64 = if neg { -0.0 } else { 0.0 }`. Use `-r` rather than
+  `0.0 - r` to preserve `-0.0`.
+- `~x` is bitwise not. Shifts by the bit-width or more trap; narrower
+  unsigned shift counts widen automatically.
+- Strings have no `+`; interpolate with `"$name: ${expr}"` (`$$` is a
+  literal `$`). Multi-line block strings use `""" ... """`. `r"..."` is
+  verbatim and does not interpolate.
 - A slice of a `str` kept in a local needs `let s: view str = x[a..b]`.
-  A view cannot outlive what it borrows; copy with `"${x[a..b]}"`.
-- String literals accept `\u{e9}`, `\x01` and `\0`. `r"..."` is verbatim
-  and does not interpolate.
-- A shift amount must have the type of the shifted value.
-- Every `fn`, private or not, shares the package namespace, so two files
-  cannot define the same name. Prefix helpers by module.
-- A `const` integer array is static data: indexing it copies nothing, and
-  tables of tens of thousands of entries type-check quickly.
-- A `for k in a..b` variable is `u64`; convert with `k.to_i64()` where
-  a signed value is needed.
-- `let (a, _) = f()` discards a tuple field.
-- `.to_u64()` on a negative `i64` traps unless the function is
-  `@overflow(wrap)`.
-- A `Vec` field of a read (non-`mut`) struct parameter cannot be bound
-  to a local; index `s.field[i]` directly.
-- `match` works on integer `const`s. An enum payload cannot be mutated in
+  Copy out of a borrowed view with `"${x[a..b]}"`.
+- Every `fn` shares the package namespace `bpython`, so prefix helpers by
+  module or type.
+- `const` integer arrays live in static data and type-check quickly even
+  at tens of thousands of entries.
+- `for k in a..b` binds `u64`; convert with `k.to_i64()` when signed.
+  Use `for ... else` for search loops (`let found = for ... { break true }
+  else { false }`), `if x is .Variant`, and `let ... else`.
+- `match` works on integer `const`s. Enum payloads cannot be mutated in
   place.
+- A `Vec` field of a read-borrowed struct parameter cannot be bound to a
+  local; index `s.field[i]` directly.
 
 ## Ownership
 
-- A parameter is a read borrow unless it says `mut` or `move`; the call
-  site repeats the keyword: `f(w, mut t)`.
-- A call that takes `mut t` cannot have an argument that is itself a call
-  taking `mut t`. Bind the inner result first:
+- Parameters are read borrows unless marked `mut` or `move`; call sites
+  repeat `mut` or `move` (`f(w, mut t)`).
+- A call taking `mut t` cannot nest another call taking `mut t` in its
+  arguments; bind the inner result first.
+- `Vec<T>` auto-borrows to a `[T]` slice parameter. `a.to_vec()` copies a
+  slice.
+- Prefer indexing plus `v.truncate(n)` over `v.pop()`/`v.remove(i)`, which
+  can fail with `NotFound`.
 
-  ```blood
-  let e = exc_new(w, mut t, tp, args)
-  raise_obj(w, mut t, e)
-  ```
+## Failures, defer, and services
 
-- `Vec<T>` auto-borrows to a `[T]` parameter. `a.to_vec()` copies a slice.
-- `v.truncate(n)` drops the tail; `v.pop()` and `v.remove(i)` can fail
-  with `NotFound`, so prefer indexing and `truncate`.
-
-## Failures and services
-
-- `fails { PyErr }` lists what a function may raise; `?` propagates.
-  `expr ?? default` substitutes a default for any failure.
-- `try { ... } catch { PyErr { .. } => value }` handles a failure. The
-  `try` block is an expression; bind it with `let` before using it.
-- `defer call(...)` runs at scope exit, including when a failure
-  propagates, and once per iteration inside a loop body.
-- `errdefer call(...)` runs only when a failure propagates. `defer` and
-  `errdefer` take one call whose arguments contain no nested call.
-- Inside a `catch` arm the Python exception is still pending. Call
-  `err_clear` before raising a replacement, or `fail PyErr {}` to
-  propagate it.
-- A function with no result cannot end with a call that returns a value,
-  even with `?`. Write `let _ = f(...)?`.
-- `expr ?? default` on a call that cannot fail is a type error.
-- Every runtime function needs `needs { Sys }`. A test wraps its body in
+- `fails { PyErr }` declares that a function may raise; `?` propagates.
+  `expr ?? default` substitutes a default on failure, and is a type error
+  on a call that cannot fail.
+- `expr ?? NULL` on a `PyErr`-failing call leaves `Thread.exc` pending;
+  either overwrite it immediately with `raise_obj` or clear it with
+  `err_clear`.
+- `try { ... } catch { PyErr { .. } => value }` is an expression. Inside a
+  `catch` arm `Thread.exc` is still set: call `err_clear`, `err_swallow`,
+  or `fail PyErr {}`.
+- `defer` runs at scope exit (including on `?` propagation and per loop
+  iteration); `errdefer` runs only when a failure propagates. Both accept
+  a single call or a `{ ... }` block.
+- A `()` function cannot end with a value-returning call, even with `?`;
+  write `let _ = f(...)?`.
+- Runtime functions declare `needs { Sys }`. Tests wrap bodies in
   `provide { Sys } { ... }`.
+
+## Tooling
+
+- Pin the compiler in `package.blood` (`toolchain: "0.0.20"`).
+- Gate changes with `blood check`, `blood lint` (configured via
+  `blood-lint.json`; warnings exit non-zero), and `blood test`.
+- Profile hot paths with `blood profile ENTRY --lines`, `--fn NAME --asm`,
+  `--static`, `--alloc`, and `--against CMD`.
+- Mark cold slow paths with `@cold` or `@inline(never)` alongside small
+  `@inline` fast paths.
 
 ## What safe Blood cannot do
 
-- A function pointer type cannot carry `needs` or `fails`, and closures
-  cannot be stored. Natives are dispatched by generated `match`.
-- There are no raw pointers; all shared mutable state is the atomic word
-  array in `World`.
-- A native stack overflow kills the process, so recursion that follows
-  user data must be bounded with `enter` and `leave`.
-- There is no tail-call guarantee.
+- A stored function value cannot carry `needs` or `fails` rows (capture-
+  free, effect-free `fn(T) -> R` values can be stored). Native runtime
+  dispatch therefore uses generated `match` tables (`tools/gen.py`).
+- There are no raw pointers in safe Blood; shared mutable heap state lives
+  in the atomic word array `World.mem`, and system C libraries are bridged
+  through isolated C11 shims in `src/ffi/`.
+- Native stack overflows abort the process; Python-driven recursion must
+  be bounded with `enter`/`leave`.
+- There is no guaranteed tail-call optimization.
