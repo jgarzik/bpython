@@ -646,3 +646,10 @@ int32_t bp_pthread_getcpuclockid(uint64_t tid, int64_t *out_cid, size_t len) {
     }
     return 0;
 }
+
+double bp_cos(double x) { return cos(x); }
+double bp_sin(double x) { return sin(x); }
+double bp_exp2(double x) { return exp2(x); }
+double bp_atanh(double x) { return atanh(x); }
+double bp_cbrt(double x) { return cbrt(x); }
+double bp_erf(double x) { return erf(x); }
