@@ -633,3 +633,16 @@ int32_t bp_pidfd_open(int32_t pid, uint32_t flags) {
 uint32_t bp_getuid(void) { return (uint32_t)getuid(); }
 uint32_t bp_getgid(void) { return (uint32_t)getgid(); }
 int32_t bp_getppid(void) { return (int32_t)getppid(); }
+
+int32_t bp_pthread_getcpuclockid(uint64_t tid, int64_t *out_cid, size_t len) {
+    clockid_t cid = 0;
+    int rc = pthread_getcpuclockid((pthread_t)(uintptr_t)tid, &cid);
+    if (rc != 0) {
+        errno = rc;
+        return -1;
+    }
+    if (out_cid != NULL && len >= 1) {
+        out_cid[0] = (int64_t)cid;
+    }
+    return 0;
+}
