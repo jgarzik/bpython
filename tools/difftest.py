@@ -29,6 +29,13 @@ TIMEOUT = 60
 PRLIMIT = shutil.which("prlimit")
 CPY_AS_LIMIT = 3 << 30      # 3 GiB soft cap prevents 8+ GiB fuzz spikes
 BPY_AS_LIMIT = 3 << 30      # 3 GiB soft cap (1 GiB World.mem + runtime)
+CRASH_SIGNALS = {
+    -signal.SIGSEGV,
+    -signal.SIGBUS,
+    -signal.SIGILL,
+    -signal.SIGABRT,
+    -signal.SIGFPE,
+}
 
 
 def run(argv, as_limit=None):
@@ -76,9 +83,10 @@ def run_case(name, bpython, no_pyc=False):
         cpy_argv = [sys.executable, src]
         bpy_argv = [bpython, src]
     want_out, want_rc, want_err = run(cpy_argv, CPY_AS_LIMIT)
-    if want_rc != 0 and b"Traceback (most recent call last)" in want_err:
-        # Not a usable reference: bpython failing too would look like
-        # agreement.
+    if (want_rc != 0 and b"Traceback (most recent call last)" in want_err) \
+            or want_rc in CRASH_SIGNALS:
+        # Not a usable reference: bpython failing or crashing too would look
+        # like agreement.
         return name, None, "fails under CPython"
     got_out, got_rc, got_err = run(bpy_argv, BPY_AS_LIMIT)
     if (want_out, want_rc) == (got_out, got_rc):
@@ -169,10 +177,10 @@ def main():
     passed = {n for n, ok, _ in results if ok}
     unusable = sorted(n for n, ok, _ in results if ok is None)
     floor = read_floor()
-    regressions = sorted(n for n, ok, _ in results if not ok and n in floor)
+    regressions = sorted(n for n, ok, _ in results if ok is False and n in floor)
     gained = sorted(passed - floor)
     for name, ok, report in results:
-        if not ok and (args.names or name in floor):
+        if ok is False and (args.names or name in floor):
             print(f"FAIL {name}\n{report}\n")
     if unusable:
         print("skipped, fail under CPython: " + " ".join(unusable))
