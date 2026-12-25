@@ -468,10 +468,10 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
     constants removed, and 28 files simplified via `err_swallow`,
     `defer obj_unlock`, and `errdefer` (net `-106` lines).
   - **Reproducible baseline (`python3.12 tools/bench.py --rounds 5`,
-    Linux x86-64, 24 CPUs, Blood 0.0.20, Python 3.12.3, commit `bd11137`):**
-    `startup_py` 4.63 ms (`2.06x`), `startup_pyc` 4.68 ms (`1.90x`),
-    `compile_100fn` 5.25 ms (`1.88x`), `mt_4threads` 43.58 ms (`0.87x`),
-    `dict_list` 10.80 ms (`1.39x`), `str_fmt` 13.40 ms (`0.92x`),
-    `gen_itertools` 16.07 ms (`0.95x`), `int_loop` 47.63 ms (`0.77x`),
-    `oop_dispatch` 30.27 ms (`0.44x`), `float_math` 26.48 ms (`0.68x`),
-    `fib_rec` 31.37 ms (`0.46x`), 7-workload compute geomean **`0.75x`**.
+    Linux x86-64, 24 CPUs, Blood 0.0.20, Python 3.12.3, commit `5e41c15`):**
+    `startup_py` 3.70 ms (`2.66x`), `startup_pyc` 3.82 ms (`2.31x`),
+    `compile_100fn` 4.48 ms (`2.10x`), `mt_4threads` 29.22 ms (`1.13x`),
+    `dict_list` 11.18 ms (`1.33x`), `str_fmt` 12.84 ms (`1.03x`),
+    `gen_itertools` 16.29 ms (`0.84x`), `int_loop` 50.92 ms (`0.74x`),
+    `oop_dispatch` 31.86 ms (`0.42x`), `float_math` 27.72 ms (`0.67x`),
+    `fib_rec` 31.80 ms (`0.50x`), 7-workload compute geomean **`0.74x`**.

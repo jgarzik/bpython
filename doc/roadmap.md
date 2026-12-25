@@ -1,7 +1,7 @@
 # Roadmap
 
 Remaining work, in priority order. Completed milestones live in git
-history and [doc/experiments.md](doc/experiments.md). Each milestone ends
+history and [doc/experiments.md](experiments.md). Each milestone ends
 with a fresh-eyes review of `main..updates` and a full dual-arch CI run.
 
 ## 1. Library and module upgrades
@@ -19,7 +19,7 @@ with a fresh-eyes review of `main..updates` and a full dual-arch CI run.
 
 Profile the release binary with `blood profile` (`--lines`, `--static`,
 `--alloc`, `--against`) on `tools/bench.py` workloads and record results
-in [doc/experiments.md](doc/experiments.md) before optimizing. Priority
+in [doc/experiments.md](experiments.md) before optimizing. Priority
 hypotheses to test:
 
 - Method and attribute inline caches (avoiding MRO dict probes and locks

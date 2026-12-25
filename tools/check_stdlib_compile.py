@@ -19,9 +19,8 @@ import os, sys
 root = sys.argv[1]
 total = 0
 errs = []
-for dp, _, fns in os.walk(root):
-    if '/test' in dp or dp.endswith('/test') or '__pycache__' in dp:
-        continue
+for dp, dirs, fns in os.walk(root):
+    dirs[:] = sorted(d for d in dirs if d not in ('test', '__pycache__'))
     for fn in sorted(fns):
         if not fn.endswith('.py'):
             continue
@@ -33,6 +32,10 @@ for dp, _, fns in os.walk(root):
             compile(src, path, 'exec')
         except BaseException as exc:
             errs.append((path, type(exc).__name__, str(exc)))
+
+if total == 0:
+    print("stdlib compile failed: 0 .py files found", file=sys.stderr)
+    sys.exit(1)
 
 if errs:
     for path, etype, msg in errs[:20]:

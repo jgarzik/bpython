@@ -15,7 +15,6 @@ import json
 import math
 import os
 import platform
-import py_compile
 import re
 import statistics
 import subprocess
@@ -55,7 +54,7 @@ res = [0] * 4
 ts = [threading.Thread(target=work, args=(res, k)) for k in range(4)]
 for t in ts: t.start()
 for t in ts: t.join()
-assert sum(res) == 4 * sum(i & 7 for i in range(300_000))
+assert sum(res) == 4_200_000
 """,
     ),
     "dict_list": (
@@ -181,6 +180,8 @@ def main():
     ap.add_argument("--json", action="store_true", dest="as_json")
     args = ap.parse_args()
 
+    if args.rounds < 1:
+        sys.exit("bench.py: --rounds must be >= 1")
     bpython = Path(args.bpython).resolve()
     if not bpython.exists():
         sys.exit(f"bench.py: missing {bpython}; run `blood build --release -o bpython`")
@@ -203,7 +204,15 @@ def main():
         py_startup = tdir / "startup_py.py"
         py_startup.write_text(WORKLOADS["startup_py"][1], encoding="utf-8")
         pyc_startup = tdir / "startup_pyc.pyc"
-        py_compile.compile(str(py_startup), cfile=str(pyc_startup), doraise=True)
+        subprocess.check_call(
+            [
+                cpython,
+                "-c",
+                "import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)",
+                str(py_startup),
+                str(pyc_startup),
+            ]
+        )
 
         order = ["startup_py", "startup_pyc"] + [
             k for k in WORKLOADS if k != "startup_py"

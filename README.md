@@ -42,18 +42,18 @@ and history.
 
 | Workload | bpython | CPython 3.12 | Speedup |
 |----------|---------|--------------|---------|
-| `startup_py` (direct `.py`, full `importlib` + `TextIOWrapper`) | 4.63 ms | 9.53 ms | **2.06x** |
-| `startup_pyc` (`.pyc`) | 4.68 ms | 8.89 ms | **1.90x** |
-| `compile_100fn` (compile + run 100 funcs) | 5.25 ms | 9.87 ms | **1.88x** |
-| `mt_4threads` (4 pure-Python OS threads, 300k iters/thread) | 43.58 ms | 38.09 ms | 0.87x |
-| `dict_list` (50k dict/list comprehension) | 10.80 ms | 14.96 ms | **1.39x** |
-| `str_fmt` (25k f-string formatting) | 13.40 ms | 12.33 ms | 0.92x |
-| `gen_itertools` (200k generator + `islice`) | 16.07 ms | 15.21 ms | 0.95x |
-| `int_loop` (1M integer loop) | 47.63 ms | 36.73 ms | 0.77x |
-| `oop_dispatch` (150k method calls) | 30.27 ms | 13.46 ms | 0.44x |
-| `float_math` (150k `sin` + `sqrt`) | 26.48 ms | 17.93 ms | 0.68x |
-| `fib_rec` (`fib(26)` recursive) | 31.37 ms | 14.56 ms | 0.46x |
-| **7-workload single-threaded compute geomean** | — | — | **0.75x** |
+| `startup_py` (direct `.py`, full `importlib` + `TextIOWrapper`) | 3.70 ms | 9.83 ms | **2.66x** |
+| `startup_pyc` (`.pyc`) | 3.82 ms | 8.82 ms | **2.31x** |
+| `compile_100fn` (compile + run 100 funcs) | 4.48 ms | 9.40 ms | **2.10x** |
+| `mt_4threads` (4 pure-Python OS threads, 300k iters/thread) | 29.22 ms | 33.00 ms | **1.13x** |
+| `dict_list` (50k dict/list comprehension) | 11.18 ms | 14.88 ms | **1.33x** |
+| `str_fmt` (25k f-string formatting) | 12.84 ms | 13.24 ms | **1.03x** |
+| `gen_itertools` (200k generator + `islice`) | 16.29 ms | 13.70 ms | 0.84x |
+| `int_loop` (1M integer loop) | 50.92 ms | 37.45 ms | 0.74x |
+| `oop_dispatch` (150k method calls) | 31.86 ms | 13.53 ms | 0.42x |
+| `float_math` (150k `sin` + `sqrt`) | 27.72 ms | 18.53 ms | 0.67x |
+| `fib_rec` (`fib(26)` recursive) | 31.80 ms | 16.01 ms | 0.50x |
+| **7-workload single-threaded compute geomean** | — | — | **0.74x** |
 
 ## Goals
 

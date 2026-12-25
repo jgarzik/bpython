@@ -56,20 +56,31 @@ def run(argv, as_limit=None):
             pass
 
 
-def run_case(name, bpython):
+def run_case(name, bpython, no_pyc=False):
     """Returns (name, passed, report); passed is None for a test that
     cannot be judged."""
     src = os.path.join(TESTS, name + ".py")
-    try:
-        py_compile.compile(src, doraise=True)
-    except py_compile.PyCompileError as e:
-        return name, False, f"does not compile: {e.msg.strip()}"
-    want_out, want_rc, want_err = run([sys.executable, src], CPY_AS_LIMIT)
+    if no_pyc:
+        try:
+            with open(src, "rb") as f:
+                compile(f.read(), src, "exec")
+        except SyntaxError as e:
+            return name, False, f"does not compile: {e.msg}"
+        cpy_argv = [sys.executable, "-B", src]
+        bpy_argv = [bpython, "-B", src]
+    else:
+        try:
+            py_compile.compile(src, doraise=True)
+        except py_compile.PyCompileError as e:
+            return name, False, f"does not compile: {e.msg.strip()}"
+        cpy_argv = [sys.executable, src]
+        bpy_argv = [bpython, src]
+    want_out, want_rc, want_err = run(cpy_argv, CPY_AS_LIMIT)
     if want_rc != 0 and b"Traceback (most recent call last)" in want_err:
         # Not a usable reference: bpython failing too would look like
         # agreement.
         return name, None, "fails under CPython"
-    got_out, got_rc, got_err = run([bpython, src], BPY_AS_LIMIT)
+    got_out, got_rc, got_err = run(bpy_argv, BPY_AS_LIMIT)
     if (want_out, want_rc) == (got_out, got_rc):
         return name, True, ""
     report = []
@@ -121,13 +132,17 @@ def main():
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--progress", action="store_true",
                     help="print periodic progress and slow test notices")
+    ap.add_argument("--no-pyc", action="store_true",
+                    help="do not precompile tests/helpers; pass -B to run from .py")
     args = ap.parse_args()
     if sys.version_info[:2] != (3, 12):
         sys.exit("difftest: run with python3.12; bpython reads 3.12 bytecode")
     if not os.path.exists(args.bpython):
         sys.exit(f"difftest: {args.bpython} not found; build it first")
 
-    compile_helpers()
+    no_pyc = args.no_pyc or sys.dont_write_bytecode
+    if not no_pyc:
+        compile_helpers()
     names = [n.removesuffix(".py") for n in args.names] or all_cases()
     results = []
     if args.progress:
@@ -137,7 +152,7 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
             futs = {}
             for n in names:
-                futs[pool.submit(run_case, n, args.bpython)] = (n, time.monotonic())
+                futs[pool.submit(run_case, n, args.bpython, no_pyc)] = (n, time.monotonic())
             for fut in concurrent.futures.as_completed(futs):
                 n, _ = futs[fut]
                 res = fut.result()
@@ -149,7 +164,7 @@ def main():
         results.sort(key=lambda r: r[0])
     else:
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-            results = list(pool.map(lambda n: run_case(n, args.bpython), names))
+            results = list(pool.map(lambda n: run_case(n, args.bpython, no_pyc), names))
 
     passed = {n for n, ok, _ in results if ok}
     unusable = sorted(n for n, ok, _ in results if ok is None)

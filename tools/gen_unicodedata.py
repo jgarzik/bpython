@@ -427,6 +427,11 @@ def generate():
 
 
 def main():
+    if sys.version_info[:2] != (3, 12) or ud.unidata_version != "15.0.0":
+        sys.exit(
+            f"gen_unicodedata.py requires Python 3.12 (Unicode 15.0.0); "
+            f"got {sys.version_info[:2]} / {ud.unidata_version}"
+        )
     check = "--check" in sys.argv
     text = generate()
     if check:

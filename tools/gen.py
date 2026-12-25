@@ -187,7 +187,7 @@ def sources():
 
 
 def strip_comments_and_strings(text):
-    """Remove Blood line comments, string literals, and char literals."""
+    """Remove Blood line comments, string/raw-string literals, and char literals."""
     out = []
     i = 0
     n = len(text)
@@ -196,18 +196,51 @@ def strip_comments_and_strings(text):
         if c == "/" and i + 1 < n and text[i + 1] == "/":
             while i < n and text[i] != "\n":
                 i += 1
+        elif c == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            # Raw string literal: r"...", r#"..."#, r##"..."##
+            j = i + 1
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                hashes = j - (i + 1)
+                closing = '"' + "#" * hashes
+                out.append(" ")
+                i = j + 1
+                end = text.find(closing, i)
+                if end < 0:
+                    out.append("\n" * text[i:].count("\n"))
+                    break
+                out.append("\n" * text[i:end].count("\n"))
+                i = end + len(closing)
+                continue
+            out.append(c)
+            i += 1
         elif c == '"':
+            out.append(" ")
             if text[i:i + 3] == '"""':
                 i += 3
                 while i < n and text[i:i + 3] != '"""':
-                    i += 2 if text[i] == "\\" else 1
+                    if text[i] == "\\":
+                        if i + 1 < n and text[i + 1] == "\n":
+                            out.append("\n")
+                        i += 2
+                    else:
+                        if text[i] == "\n":
+                            out.append("\n")
+                        i += 1
                 i += 3
             else:
                 i += 1
                 while i < n and text[i] != '"':
-                    i += 2 if text[i] == "\\" else 1
+                    if text[i] == "\\":
+                        i += 2
+                    else:
+                        if text[i] == "\n":
+                            out.append("\n")
+                        i += 1
                 i += 1
         elif c == "'":
+            out.append(" ")
             i += 1
             while i < n and text[i] != "'":
                 i += 2 if text[i] == "\\" else 1
@@ -243,9 +276,11 @@ def scan_annotations():
                 continue
             m = FN.match(line)
             if m:
-                raw = "\n".join(lines[idx:min(idx + 8, len(lines))])
-                body_idx = _find_fn_body_brace(raw)
-                sig = raw[:body_idx] if body_idx >= 0 else line
+                raw = "\n".join(lines[idx:min(idx + 16, len(lines))])
+                after_params, body_idx = _find_fn_body_brace(raw)
+                if body_idx < 0:
+                    die(f"{path}:{idx + 1}: cannot find body '{{' for {m.group(1)}")
+                sig = strip_comments_and_strings(raw[after_params:body_idx])
                 has_fails = bool(re.search(r"\bfails\b", sig))
                 found.append((pending, m.group(1), has_fails, path))
                 pending = []
@@ -256,10 +291,10 @@ def scan_annotations():
 
 
 def _find_fn_body_brace(raw):
-    """Return index of the function body's opening '{', skipping needs/fails."""
+    """Return (post_params_idx, body_brace_idx), skipping needs/fails rows."""
     p = raw.find("(")
     if p < 0:
-        return -1
+        return 0, -1
     depth = 0
     i = p
     n = len(raw)
@@ -273,6 +308,7 @@ def _find_fn_body_brace(raw):
                 i += 1
                 break
         i += 1
+    after_params = i
     while i < n:
         c = raw[i]
         if c == "/" and i + 1 < n and raw[i + 1] == "/":
@@ -292,9 +328,9 @@ def _find_fn_body_brace(raw):
                         bdepth -= 1
                     i += 1
                 continue
-            return i
+            return after_params, i
         i += 1
-    return -1
+    return after_params, -1
 
 
 class Natives:
@@ -306,7 +342,7 @@ class Natives:
         self.getters = {}        # (type, name) -> const
         self.setters = {}
         self.setups = []         # functions that declare static types
-        self.modinits = {}       # module -> function
+        self.modinits = {}       # module -> (fn, has_fails)
 
     def collect(self, names):
         for annots, fn, has_fails, path in scan_annotations():
