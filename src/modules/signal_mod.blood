@@ -193,9 +193,13 @@ fn sig_write_wakeup_t(w: World, mut t: Thread, sig: i64) needs { Sys } {
             if (c == 11 || c == 35) && ld_acq(w, G_WAKEUP_WARN) == 0 {
                 return
             }
+            let saved = err_take(mut t)
             let _ = posix_raise_errno(w, mut t, c, NULL, NULL)
             err_unraisable_obj(w, mut t,
                 "when trying to write to the signal wakeup fd", true, NONE)
+            if saved.bits != 0 {
+                let _ = err_restore(w, mut t, saved)
+            }
             0i64
         }
     }
@@ -600,8 +604,8 @@ pub fn signal_set_wakeup_fd(w: World, mut t: Thread, slf: Val, args: Args)
     }
     let old_raw = ld_acq(w, G_WAKEUP_FD)
     let old_fd: i64 = if old_raw == 0 { -1 } else { old_raw.to_i64() - 1 }
-    st_rel(w, G_WAKEUP_FD, if fd == -1 { 0 } else { (fd.to_i64() + 1).to_u64() })
     st_rel(w, G_WAKEUP_WARN, if warn { 1 } else { 0 })
+    st_rel(w, G_WAKEUP_FD, if fd == -1 { 0 } else { (fd.to_i64() + 1).to_u64() })
     int_from_i64(w, mut t, old_fd)
 }
 
@@ -735,19 +739,40 @@ pub fn signal_sigtimedwait(w: World, mut t: Thread, slf: Val, args: Args)
     check_args(w, mut t, args, "sigtimedwait", 2, 2)?
     let mask = sig_parse_sigset(w, mut t, arg(w, args, 0))?
     let timeout = sig_as_f64(w, mut t, arg(w, args, 1))?
-    if timeout < 0.0 || !timeout.is_finite() {
+    if timeout.is_nan() || timeout < 0.0 {
         fail value_error(w, mut t, "timeout must be non-negative")
     }
-    let sec: i64 = timeout.to_i64()
+    if timeout.is_infinite() || timeout >= 9223372036854775808.0 {
+        fail overflow_error(w, mut t, "timeout value is too large")
+    }
+    let sec: i64 = std.f64.floor(timeout).to_i64()
     let rem = timeout - sec.to_f64()
     let nsec: i64 = (rem * 1_000_000_000.0).to_i64()
     if nsec < 0 { nsec = 0 }
     if nsec >= 1_000_000_000 { sec += 1; nsec -= 1_000_000_000 }
+    let has_deadline = sec <= 9_000_000_000
+    let start_ns = if has_deadline { std.sys.Clock.now() } else { 0u64 }
+    let total_ns: u64 = if has_deadline {
+        sec.to_u64() * 1_000_000_000u64 + nsec.to_u64()
+    } else { 0u64 }
     let out7: [i64; 7] = [0, 0, 0, 0, 0, 0, 0]
     loop {
+        let cur_sec = sec
+        let cur_nsec = nsec
+        if has_deadline {
+            let elapsed = std.sys.Clock.now().wrapping_sub(start_ns)
+            if elapsed >= total_ns {
+                cur_sec = 0
+                cur_nsec = 0
+            } else {
+                let left = total_ns - elapsed
+                cur_sec = (left / 1_000_000_000u64).to_i64()
+                cur_nsec = (left % 1_000_000_000u64).to_i64()
+            }
+        }
         thread_detach(w, mut t)
         let r: Result<i32, std.os.Errno> = try {
-            Result.Ok(FcntlHost.sigtimedwait(mask, sec, nsec, mut out7)?)
+            Result.Ok(FcntlHost.sigtimedwait(mask, cur_sec, cur_nsec, mut out7)?)
         } catch { e => Result.Err(e) }
         thread_attach(w, mut t)
         match r {
@@ -758,6 +783,9 @@ pub fn signal_sigtimedwait(w: World, mut t: Thread, slf: Val, args: Args)
             Result.Err(std.os.Errno { code }) => {
                 if code == 4 {
                     signal_deliver_pending(w, mut t)?
+                    if has_deadline && std.sys.Clock.now().wrapping_sub(start_ns) >= total_ns {
+                        return NONE
+                    }
                     continue
                 }
                 fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)

@@ -29,6 +29,8 @@
 #include <unistd.h>
 
 static pthread_mutex_t g_pw_mu = PTHREAD_MUTEX_INITIALIZER;
+extern void bp_env_lock(void);
+extern void bp_env_unlock(void);
 static pthread_mutex_t g_gr_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_syslog_mu = PTHREAD_MUTEX_INITIALIZER;
 static char *g_syslog_ident = NULL;
@@ -219,7 +221,7 @@ int32_t bp_getgrgid(uint32_t gid, uint8_t *out, size_t out_cap) {
         size_t pos = 0;
         int pr = bp_pack_group(res, out, out_cap, &pos);
         free(tmp);
-        if (pr != 0) { return -2; }
+        if (pr != 0) { errno = ERANGE; return -1; }
         return (int32_t)pos;
     }
 }
@@ -257,7 +259,7 @@ int32_t bp_getgrnam(const uint8_t *name, size_t nlen, uint8_t *out,
         int pr = bp_pack_group(res, out, out_cap, &pos);
         free(tmp);
         free(nb);
-        if (pr != 0) { return -2; }
+        if (pr != 0) { errno = ERANGE; return -1; }
         return (int32_t)pos;
     }
 }
@@ -682,7 +684,7 @@ int32_t bp_getloadavg(double *out3, size_t cap) {
 
 int32_t bp_getgroups(uint32_t *out, size_t cap) {
     int n = getgroups(0, NULL);
-    if (n < 0) { return -1; }
+    if (n <= 0) { return (int32_t)n; }
     if (out == NULL || cap < (size_t)n) { return (int32_t)n; }
     gid_t *tmp = (gid_t *)malloc((size_t)n * sizeof(gid_t));
     if (!tmp) { errno = ENOMEM; return -1; }
@@ -885,6 +887,10 @@ int32_t bp_futimens(int32_t fd, int32_t has_times, int64_t a_sec,
 
 int32_t bp_chown(int32_t dirfd, const uint8_t *path, size_t plen,
     int64_t uid, int64_t gid, int32_t follow) {
+    if (uid < -1 || uid > 0xFFFFFFFFLL || gid < -1 || gid > 0xFFFFFFFFLL) {
+        errno = EINVAL;
+        return -1;
+    }
     char *pb = (char *)malloc(plen + 1);
     if (!pb) { errno = ENOMEM; return -1; }
     if (plen > 0 && path != NULL) { memcpy(pb, path, plen); }
@@ -997,6 +1003,7 @@ int32_t bp_unix_getsockname(int32_t fd, uint8_t *out, size_t cap) {
     memset(&su, 0, sizeof(su));
     socklen_t slen = sizeof(su);
     if (getsockname(fd, (struct sockaddr *)&su, &slen) != 0) { return -1; }
+    if (slen > (socklen_t)sizeof(su)) { slen = (socklen_t)sizeof(su); }
     size_t hdr = offsetof(struct sockaddr_un, sun_path);
     if (slen <= hdr) { return 0; }
     size_t plen = (size_t)slen - hdr;
@@ -1055,27 +1062,80 @@ int32_t bp_fstat(int32_t fd, int64_t *out13, size_t cap) {
 
 int32_t bp_tzset_info(int64_t *out3, size_t ocap, uint8_t *names_buf,
     size_t ncap) {
+    bp_env_lock();
     tzset();
-    if (out3 != NULL && ocap >= 3) {
-        out3[0] = (int64_t)timezone;
-        out3[1] = (int64_t)(daylight ? timezone - 3600 : timezone);
-        out3[2] = (int64_t)(daylight ? 1 : 0);
-    }
-    size_t pos = 0;
-    if (names_buf != NULL && ncap > 0) {
-        if (bp_pack_str(names_buf, ncap, &pos, tzname[0]) != 0
-            || bp_pack_str(names_buf, ncap, &pos, tzname[1]) != 0) {
-            return -1;
+    int64_t tz_off = (int64_t)timezone;
+    int64_t alt_off = tz_off;
+    int64_t dl = 0;
+    const char *n0 = (tzname[0] != NULL) ? tzname[0] : "";
+    const char *n1 = (tzname[1] != NULL) ? tzname[1] : n0;
+    /* Probe Jan 1 and Jul 1 of the current year (matching CPython timemodule.c)
+     * so 30-min DST, negative DST, and non-DST zones compute exact altzone. */
+    time_t now = time(NULL);
+    struct tm cur;
+    if (localtime_r(&now, &cur) != NULL) {
+        struct tm jan = {0};
+        jan.tm_year = cur.tm_year;
+        jan.tm_mon = 0;
+        jan.tm_mday = 1;
+        jan.tm_isdst = -1;
+        time_t t_jan = mktime(&jan);
+        struct tm jul = {0};
+        jul.tm_year = cur.tm_year;
+        jul.tm_mon = 6;
+        jul.tm_mday = 1;
+        jul.tm_isdst = -1;
+        time_t t_jul = mktime(&jul);
+        struct tm r_jan, r_jul;
+        if (t_jan != (time_t)-1 && t_jul != (time_t)-1
+            && localtime_r(&t_jan, &r_jan) != NULL
+            && localtime_r(&t_jul, &r_jul) != NULL) {
+            if (r_jan.tm_isdst <= 0 && r_jul.tm_isdst > 0) {
+                tz_off = -(int64_t)r_jan.tm_gmtoff;
+                alt_off = -(int64_t)r_jul.tm_gmtoff;
+                dl = 1;
+                if (r_jan.tm_zone) { n0 = r_jan.tm_zone; }
+                if (r_jul.tm_zone) { n1 = r_jul.tm_zone; }
+            } else if (r_jul.tm_isdst <= 0 && r_jan.tm_isdst > 0) {
+                tz_off = -(int64_t)r_jul.tm_gmtoff;
+                alt_off = -(int64_t)r_jan.tm_gmtoff;
+                dl = 1;
+                if (r_jul.tm_zone) { n0 = r_jul.tm_zone; }
+                if (r_jan.tm_zone) { n1 = r_jan.tm_zone; }
+            } else {
+                tz_off = -(int64_t)r_jan.tm_gmtoff;
+                alt_off = tz_off;
+                dl = 0;
+                if (r_jan.tm_zone) { n0 = r_jan.tm_zone; }
+                n1 = n0;
+            }
         }
     }
-    return (int32_t)pos;
+    if (out3 != NULL && ocap >= 3) {
+        out3[0] = tz_off;
+        out3[1] = alt_off;
+        out3[2] = dl;
+    }
+    size_t pos = 0;
+    int pack_err = 0;
+    if (names_buf != NULL && ncap > 0) {
+        if (bp_pack_str(names_buf, ncap, &pos, n0) != 0
+            || bp_pack_str(names_buf, ncap, &pos, n1) != 0) {
+            pack_err = 1;
+        }
+    }
+    bp_env_unlock();
+    return pack_err ? -1 : (int32_t)pos;
 }
 
 int32_t bp_localtime_off(int64_t secs, int64_t *out2, size_t ocap,
     uint8_t *zbuf, size_t zcap) {
     time_t t = (time_t)secs;
     struct tm tm;
-    if (localtime_r(&t, &tm) == NULL) {
+    bp_env_lock();
+    struct tm *res = localtime_r(&t, &tm);
+    if (res == NULL) {
+        bp_env_unlock();
         errno = EOVERFLOW;
         return -1;
     }
@@ -1087,6 +1147,7 @@ int32_t bp_localtime_off(int64_t secs, int64_t *out2, size_t ocap,
     size_t len = strlen(zn);
     if (len > zcap) { len = zcap; }
     if (zbuf != NULL && len > 0) { memcpy(zbuf, zn, len); }
+    bp_env_unlock();
     return (int32_t)len;
 }
 

@@ -27,6 +27,9 @@ static _Atomic int g_main_tid_set = 0;
 static _Atomic uint64_t g_shim_sig_pending = 0;
 static pthread_mutex_t g_env_mu = PTHREAD_MUTEX_INITIALIZER;
 
+void bp_env_lock(void) { pthread_mutex_lock(&g_env_mu); }
+void bp_env_unlock(void) { pthread_mutex_unlock(&g_env_mu); }
+
 static int bp_wake_sig(void) {
 #ifdef SIGRTMIN
     return SIGRTMIN + 2;
@@ -420,10 +423,15 @@ int32_t bp_dup_cloexec(int32_t fd) {
 }
 
 int32_t bp_dup2_inh(int32_t fd, int32_t fd2, int32_t inheritable) {
-    if (inheritable) {
-        return (int32_t)dup2((int)fd, (int)fd2);
-    }
-    return (int32_t)dup3((int)fd, (int)fd2, O_CLOEXEC);
+    int r;
+    do {
+        if (inheritable) {
+            r = dup2((int)fd, (int)fd2);
+        } else {
+            r = dup3((int)fd, (int)fd2, O_CLOEXEC);
+        }
+    } while (r < 0 && errno == EINTR);
+    return (int32_t)r;
 }
 
 int32_t bp_mkfifo(const uint8_t *path, size_t len, uint32_t mode) {
