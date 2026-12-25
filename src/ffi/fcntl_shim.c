@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -73,6 +74,26 @@ int32_t bp_nanosleep(int64_t ns) {
 
 int64_t bp_lseek(int32_t fd, int64_t offset, int32_t whence) {
     return (int64_t)lseek((int)fd, (off_t)offset, (int)whence);
+}
+
+uint64_t bp_rlimit_thread_cap(uint64_t carrier_limit) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        /* Measured baseline VmSize is ~1.36 GiB (1 GiB World.mem + runtime)
+         * and each Blood PoolTasks carrier reserves ~73.1 MiB VmSize
+         * (64 MiB per-thread arena + 8 MiB stack). */
+        const uint64_t base = 1500ULL * 1024ULL * 1024ULL;
+        const uint64_t per_thread = 76ULL * 1024ULL * 1024ULL;
+        uint64_t as_cap = (rl.rlim_cur > base)
+            ? ((rl.rlim_cur - base) / per_thread) : 4ULL;
+        if (as_cap < 1ULL) {
+            as_cap = 1ULL;
+        }
+        if (as_cap < carrier_limit) {
+            carrier_limit = as_cap;
+        }
+    }
+    return carrier_limit;
 }
 
 int32_t bp_fcntl_int(int32_t fd, int32_t cmd, int32_t arg) {
