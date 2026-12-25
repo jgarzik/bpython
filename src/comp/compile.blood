@@ -167,6 +167,195 @@ fn emit_return_none(w: World, mut t: Thread, mut c: CompCtx, sp: Span)
 
 // ---- constant evaluation & PEP 563 annotation stringification ----------
 
+fn comp_syntax_warning(w: World, mut t: Thread, arena: AstArena, msg: str,
+    sp: Span) needs { Sys } fails { PyErr } {
+    let ok = try {
+        warn_syntax_explicit(w, mut t, msg, arena.filename,
+            sp.lineno.to_u64())?
+        true
+    } catch {
+        PyErr { .. } => false
+    }
+    if !ok {
+        if err_is(w, t, T_SYNTAX_WARNING) {
+            err_clear(w, mut t)
+            fail c_err(w, mut t, arena, msg, sp)
+        }
+        fail PyErr {}
+    }
+}
+
+fn str_is_fold_ident(w: World, a: u64) -> bool {
+    if !str_is_ascii(w, a) { return false }
+    let n = str_len(w, a)
+    if n > 4096 { return false }
+    for i in 0..n {
+        let ch = str_char(w, a, i)
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9') || ch == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+fn intern_if_ident(w: World, mut t: Thread, v: Val) -> Val needs { Sys } {
+    if is_exact(w, v, T_STR) && str_is_fold_ident(w, v.bits) {
+        return intern(w, mut t, v)
+    }
+    v
+}
+
+fn try_fold_const(w: World, mut t: Thread, arena: AstArena, eid: u32,
+    depth: u64) -> Val needs { Sys } {
+    if eid == AST_NONE || depth > 32 { return NULL }
+    let e = arena.exprs[(eid - 1).to_u64()]
+    match e.kind {
+        ExprKind.Constant { val, .. } => {
+            let v = eval_ast_const(w, mut t, val)
+            return intern_if_ident(w, mut t, v)
+        },
+        ExprKind.Tuple { elts, .. } => {
+            if has_starred(arena, elts) { return NULL }
+            let n = elts.len()
+            if n == 0 { return tuple_empty(w) }
+            let vals: Vec<Val> = Vec.with_capacity(n)
+            for el in elts {
+                let cv = try_fold_const(w, mut t, arena, el, depth + 1)
+                if cv.bits == 0 {
+                    for x in vals { decref(w, mut t, x) }
+                    return NULL
+                }
+                vals.push(cv)
+            }
+            let tup = tuple_alloc(w, mut t, n)
+            for i in 0..n { tuple_put(w, tup, i, vals[i]) }
+            return ptr(tup)
+        },
+        ExprKind.BinOp { left, op, right } => {
+            let lv = try_fold_const(w, mut t, arena, left, depth + 1)
+            if lv.bits == 0 { return NULL }
+            let rv = try_fold_const(w, mut t, arena, right, depth + 1)
+            if rv.bits == 0 {
+                decref(w, mut t, lv)
+                return NULL
+            }
+            defer decref(w, mut t, lv)
+            defer decref(w, mut t, rv)
+            match op {
+                BinOpKind.Add => {
+                    if is_exact(w, lv, T_STR) && is_exact(w, rv, T_STR) {
+                        if str_len(w, lv.bits) + str_len(w, rv.bits) > 4096 {
+                            return NULL
+                        }
+                        let r = str_concat(w, mut t, lv.bits, rv.bits)
+                        return intern_if_ident(w, mut t, r)
+                    }
+                    if is_exact(w, lv, T_BYTES) && is_exact(w, rv, T_BYTES) {
+                        if bytes_len(w, lv.bits) + bytes_len(w, rv.bits) > 4096 {
+                            return NULL
+                        }
+                        let r = try { bytes_sq_concat(w, mut t, lv, rv)? } catch {
+                            PyErr { .. } => { err_clear(w, mut t); NULL }
+                        }
+                        return r
+                    }
+                    if is_exact(w, lv, T_TUPLE) && is_exact(w, rv, T_TUPLE) {
+                        let nl = tuple_len(w, lv.bits)
+                        let nr = tuple_len(w, rv.bits)
+                        if nl + nr > 256 { return NULL }
+                        let out = tuple_alloc(w, mut t, nl + nr)
+                        for i in 0..nl {
+                            tuple_put(w, out, i,
+                                newref(w, t, tuple_get(w, lv.bits, i)))
+                        }
+                        for i in 0..nr {
+                            tuple_put(w, out, nl + i,
+                                newref(w, t, tuple_get(w, rv.bits, i)))
+                        }
+                        return ptr(out)
+                    }
+                    return NULL
+                },
+                BinOpKind.Mult => {
+                    let sv = NULL
+                    let iv = NULL
+                    if (is_exact(w, lv, T_STR) || is_exact(w, lv, T_BYTES)
+                        || is_exact(w, lv, T_TUPLE)) && is_int(w, rv) {
+                        sv = lv
+                        iv = rv
+                    } else if (is_exact(w, rv, T_STR) || is_exact(w, rv, T_BYTES)
+                        || is_exact(w, rv, T_TUPLE)) && is_int(w, lv) {
+                        sv = rv
+                        iv = lv
+                    }
+                    if sv.bits == 0 || !iv.is_int() { return NULL }
+                    let cnt = iv.int()
+                    if cnt < 0 { cnt = 0 }
+                    let cu = cnt.to_u64()
+                    if is_exact(w, sv, T_STR) {
+                        let sl = str_len(w, sv.bits)
+                        if cu > 0 && sl > 4096 / cu { return NULL }
+                        let r = str_repeat(w, mut t, sv.bits, cu)
+                        return intern_if_ident(w, mut t, r)
+                    }
+                    if is_exact(w, sv, T_BYTES) {
+                        let bl = bytes_len(w, sv.bits)
+                        if cu > 0 && bl > 4096 / cu { return NULL }
+                        let r = try { bytes_sq_repeat(w, mut t, sv, cnt)? } catch {
+                            PyErr { .. } => { err_clear(w, mut t); NULL }
+                        }
+                        return r
+                    }
+                    if is_exact(w, sv, T_TUPLE) {
+                        let tl = tuple_len(w, sv.bits)
+                        if cu > 0 && tl > 256 / cu { return NULL }
+                        let total = tl * cu
+                        if total == 0 { return tuple_empty(w) }
+                        let out = tuple_alloc(w, mut t, total)
+                        for k in 0..cu {
+                            for i in 0..tl {
+                                tuple_put(w, out, k * tl + i,
+                                    newref(w, t, tuple_get(w, sv.bits, i)))
+                            }
+                        }
+                        return ptr(out)
+                    }
+                    return NULL
+                },
+                _ => return NULL,
+            }
+        },
+        ExprKind.Subscript { value, slice, .. } => {
+            let vv = try_fold_const(w, mut t, arena, value, depth + 1)
+            if vv.bits == 0 { return NULL }
+            let iv = try_fold_const(w, mut t, arena, slice, depth + 1)
+            if iv.bits == 0 {
+                decref(w, mut t, vv)
+                return NULL
+            }
+            defer decref(w, mut t, vv)
+            defer decref(w, mut t, iv)
+            if !iv.is_int() { return NULL }
+            let idx = iv.int()
+            if is_exact(w, vv, T_STR) {
+                let n = str_len(w, vv.bits).to_i64()
+                let pos = if idx < 0 { idx + n } else { idx }
+                if pos < 0 || pos >= n { return NULL }
+                return str_from_char(w, mut t,
+                    str_char(w, vv.bits, pos.to_u64()))
+            }
+            if is_exact(w, vv, T_TUPLE) {
+                let n = tuple_len(w, vv.bits).to_i64()
+                let pos = if idx < 0 { idx + n } else { idx }
+                if pos < 0 || pos >= n { return NULL }
+                return newref(w, t, tuple_get(w, vv.bits, pos.to_u64()))
+            }
+            return NULL
+        },
+        _ => return NULL,
+    }
+}
+
 fn eval_ast_const(w: World, mut t: Thread, c: AstConst) -> Val
     needs { Sys } {
     match c {
@@ -278,6 +467,10 @@ fn expr_to_str(w: World, mut t: Thread, arena: AstArena, eid: u32) -> str
             let r = repr_text(w, mut t, v) ?? "..."
             if t.exc.bits != 0 { err_clear(w, mut t) }
             r
+        },
+        ExprKind.Starred { value, .. } => {
+            let v = expr_to_str(w, mut t, arena, value)
+            "*$v"
         },
         ExprKind.Call { func, args, .. } => {
             let f = expr_to_str(w, mut t, arena, func)
@@ -779,6 +972,16 @@ fn compile_stmt(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             }
         },
         StmtKind.Assert { cond, msg } => {
+            match arena.exprs[(cond - 1).to_u64()].kind {
+                ExprKind.Tuple { elts, .. } => {
+                    if elts.len() > 0 {
+                        comp_syntax_warning(w, mut t, arena,
+                            "assertion is always true, perhaps remove parentheses?",
+                            sp)?
+                    }
+                },
+                _ => {},
+            }
             if c.optimize >= 1 { return }
             let ui = cur_unit_idx(c)
             let end_lbl = emit_new_label(mut c.units[ui].em)
@@ -1748,7 +1951,21 @@ fn compile_func_annots(w: World, mut t: Thread, arena: AstArena,
         if a.annotation != AST_NONE {
             let m = mangle_name(cname, a.name)
             emit_load_const_intern(w, mut t, mut c, m, a.span)
-            emit_annotation(w, mut t, arena, mut c, a.annotation, a.span)?
+            let handled_star = false
+            if (c.st.future_flags & CO_FUTURE_ANNOTATIONS) == 0 {
+                match arena.exprs[(a.annotation - 1).to_u64()].kind {
+                    ExprKind.Starred { value, .. } => {
+                        compile_expr(w, mut t, arena, mut c, value)?
+                        emit_op(mut c.units[ui].em, OP_UNPACK_SEQUENCE, 1,
+                            a.span)
+                        handled_star = true
+                    },
+                    _ => {},
+                }
+            }
+            if !handled_star {
+                emit_annotation(w, mut t, arena, mut c, a.annotation, a.span)?
+            }
             count += 1
         }
     }
@@ -2472,11 +2689,9 @@ fn compile_pat_class(w: World, mut t: Thread, arena: AstArena,
         }
     }
     compile_expr(w, mut t, arena, mut c, cls)?
-    let cname = cur_class_name(c)
     let attr_tup = tuple_alloc(w, mut t, nattrs)
     for i in 0..nattrs {
-        let m = mangle_name(cname, kwd_attrs[i])
-        tuple_put(w, attr_tup, i, intern_new(w, mut t, m))
+        tuple_put(w, attr_tup, i, intern_new(w, mut t, kwd_attrs[i]))
     }
     emit_load_const_val(w, mut t, mut c, ptr(attr_tup), sp)
     emit_op(mut c.units[ui].em, OP_MATCH_CLASS, nargs, sp)
@@ -3274,6 +3489,11 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             compile_target(w, mut t, arena, mut c, target, ExprCtx.Store)?
         },
         ExprKind.BinOp { left, op, right } => {
+            let folded = try_fold_const(w, mut t, arena, eid, 0)
+            if folded.bits != 0 {
+                emit_load_const_val(w, mut t, mut c, folded, sp)
+                return
+            }
             compile_expr(w, mut t, arena, mut c, left)?
             compile_expr(w, mut t, arena, mut c, right)?
             emit_op(mut c.units[ui].em, OP_BINARY_OP, normal_bnb(op), sp)
@@ -3444,6 +3664,32 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             emit_label(mut c.units[ui].em, end_lbl)
         },
         ExprKind.Call { func, args, keywords } => {
+            let fkind = arena.exprs[(func - 1).to_u64()].kind
+            let bad_type = match fkind {
+                ExprKind.Tuple { .. } => "tuple",
+                ExprKind.List { .. } => "list",
+                ExprKind.Set { .. } => "set",
+                ExprKind.Dict { .. } => "dict",
+                ExprKind.JoinedStr { .. } => "str",
+                ExprKind.Constant { val, .. } => match val {
+                    AstConst.NoneVal => "NoneType",
+                    AstConst.EllipsisVal => "ellipsis",
+                    AstConst.BoolVal { .. } => "bool",
+                    AstConst.IntVal { .. } => "int",
+                    AstConst.FloatVal { .. } => "float",
+                    AstConst.ImagVal { .. } | AstConst.ComplexVal { .. } =>
+                        "complex",
+                    AstConst.StrVal { .. } => "str",
+                    AstConst.BytesVal { .. } => "bytes",
+                    AstConst.PyVal { .. } => "",
+                },
+                _ => "",
+            }
+            if bad_type.len() > 0 {
+                comp_syntax_warning(w, mut t, arena,
+                    "'$bad_type' object is not callable; perhaps you missed a comma?",
+                    sp)?
+            }
             compile_call(w, mut t, arena, mut c, func, args, keywords, sp)?
         },
         ExprKind.FormattedValue { value, conversion, format_spec } => {
@@ -3469,12 +3715,17 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                 emit_load_const_str(w, mut t, mut c, "", sp)
                 return
             }
+            if n == 1 {
+                compile_expr(w, mut t, arena, mut c, values[0])?
+                return
+            }
             for v in values { compile_expr(w, mut t, arena, mut c, v)? }
             emit_op(mut c.units[ui].em, OP_BUILD_STRING, n, sp)
         },
         ExprKind.Constant { val, .. } => {
             let v = eval_ast_const(w, mut t, val)
-            emit_load_const_val(w, mut t, mut c, v, sp)
+            let iv = intern_if_ident(w, mut t, v)
+            emit_load_const_val(w, mut t, mut c, iv, sp)
         },
         ExprKind.Attribute { value, attr, .. } => {
             if try_compile_super_attr(w, mut t, arena, mut c, value, attr,
@@ -3487,6 +3738,62 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             emit_op(mut c.units[ui].em, OP_LOAD_ATTR, nidx << 1, sp)
         },
         ExprKind.Subscript { value, slice, .. } => {
+            let vkind = arena.exprs[(value - 1).to_u64()].kind
+            let bad_sub = match vkind {
+                ExprKind.Set { .. } => "set",
+                ExprKind.Lambda { .. } => "function",
+                ExprKind.Constant { val, .. } => match val {
+                    AstConst.NoneVal => "NoneType",
+                    AstConst.EllipsisVal => "ellipsis",
+                    AstConst.BoolVal { .. } => "bool",
+                    AstConst.IntVal { .. } => "int",
+                    AstConst.FloatVal { .. } => "float",
+                    AstConst.ImagVal { .. } | AstConst.ComplexVal { .. } =>
+                        "complex",
+                    _ => "",
+                },
+                _ => "",
+            }
+            if bad_sub.len() > 0 {
+                comp_syntax_warning(w, mut t, arena,
+                    "'$bad_sub' object is not subscriptable; perhaps you missed a comma?",
+                    sp)?
+            } else {
+                let se_chk = arena.exprs[(slice - 1).to_u64()]
+                let is_tup_idx = match se_chk.kind {
+                    ExprKind.Tuple { .. } => true,
+                    _ => false,
+                }
+                if is_tup_idx {
+                    let seq_kind = match vkind {
+                        ExprKind.Tuple { .. } => "tuple",
+                        ExprKind.List { .. } => "list",
+                        ExprKind.JoinedStr { .. } => "string",
+                        ExprKind.Constant { val, .. } => match val {
+                            AstConst.StrVal { .. } => "string",
+                            AstConst.BytesVal { .. } => "byte",
+                            _ => "",
+                        },
+                        _ => "",
+                    }
+                    if seq_kind.len() > 0 {
+                        let what = if seq_kind == "string" {
+                            "str indices must be integers or slices, not tuple"
+                        } else if seq_kind == "byte" {
+                            "byte indices must be integers or slices, not tuple"
+                        } else {
+                            "$seq_kind indices must be integers or slices, not tuple"
+                        }
+                        comp_syntax_warning(w, mut t, arena,
+                            "$what; perhaps you missed a comma?", sp)?
+                    }
+                }
+            }
+            let folded = try_fold_const(w, mut t, arena, eid, 0)
+            if folded.bits != 0 {
+                emit_load_const_val(w, mut t, mut c, folded, sp)
+                return
+            }
             let se = arena.exprs[(slice - 1).to_u64()]
             match se.kind {
                 ExprKind.Slice { lower, upper, step } => {
@@ -3537,6 +3844,13 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             }
         },
         ExprKind.Tuple { elts, .. } => {
+            if !has_starred(arena, elts) {
+                let folded = try_fold_const(w, mut t, arena, eid, 0)
+                if folded.bits != 0 {
+                    emit_load_const_val(w, mut t, mut c, folded, sp)
+                    return
+                }
+            }
             if has_starred(arena, elts) {
                 emit_op(mut c.units[ui].em, OP_BUILD_LIST, 0, sp)
                 for elt in elts {
