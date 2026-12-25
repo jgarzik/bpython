@@ -186,10 +186,42 @@ def sources():
     return [p for p in sorted(SRC.rglob("*.blood")) if GEN not in p.parents]
 
 
+def strip_comments_and_strings(text):
+    """Remove Blood line comments, string literals, and char literals."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif c == '"':
+            if text[i:i + 3] == '"""':
+                i += 3
+                while i < n and text[i:i + 3] != '"""':
+                    i += 2 if text[i] == "\\" else 1
+                i += 3
+            else:
+                i += 1
+                while i < n and text[i] != '"':
+                    i += 2 if text[i] == "\\" else 1
+                i += 1
+        elif c == "'":
+            i += 1
+            while i < n and text[i] != "'":
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def scan_name_tokens(names):
     """Add every S_/SD_ token the sources use and do not define."""
     for path in sources():
-        text = path.read_text()
+        text = strip_comments_and_strings(path.read_text())
         local = set(CONST_DEF.findall(text))
         for const in set(NAME_TOKEN.findall(text)) - local:
             if const not in names:
@@ -197,11 +229,12 @@ def scan_name_tokens(names):
 
 
 def scan_annotations():
-    """Yield (annotations, function name, file) for each native."""
+    """Yield (annotations, function name, has_fails, file) for each native."""
     found = []
     for path in sources():
+        lines = path.read_text().splitlines()
         pending = []
-        for line in path.read_text().splitlines():
+        for idx, line in enumerate(lines):
             m = ANNOT.match(line)
             if m:
                 pending.append((m.group(1), m.group(2).strip()))
@@ -210,7 +243,11 @@ def scan_annotations():
                 continue
             m = FN.match(line)
             if m:
-                found.append((pending, m.group(1), path))
+                raw = "\n".join(lines[idx:min(idx + 8, len(lines))])
+                body_idx = _find_fn_body_brace(raw)
+                sig = raw[:body_idx] if body_idx >= 0 else line
+                has_fails = bool(re.search(r"\bfails\b", sig))
+                found.append((pending, m.group(1), has_fails, path))
                 pending = []
             elif not (line.startswith("@") or line.startswith("//")):
                 die(f"{path}: @{pending[0][0]} {pending[0][1]} "
@@ -218,9 +255,51 @@ def scan_annotations():
     return found
 
 
+def _find_fn_body_brace(raw):
+    """Return index of the function body's opening '{', skipping needs/fails."""
+    p = raw.find("(")
+    if p < 0:
+        return -1
+    depth = 0
+    i = p
+    n = len(raw)
+    while i < n:
+        c = raw[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                i += 1
+                break
+        i += 1
+    while i < n:
+        c = raw[i]
+        if c == "/" and i + 1 < n and raw[i + 1] == "/":
+            while i < n and raw[i] != "\n":
+                i += 1
+            continue
+        if c == "{":
+            # Check whether this brace belongs to `needs { ... }` or `fails { ... }`
+            prev = raw[:i].rstrip()
+            if prev.endswith("needs") or prev.endswith("fails"):
+                bdepth = 1
+                i += 1
+                while i < n and bdepth > 0:
+                    if raw[i] == "{":
+                        bdepth += 1
+                    elif raw[i] == "}":
+                        bdepth -= 1
+                    i += 1
+                continue
+            return i
+        i += 1
+    return -1
+
+
 class Natives:
     def __init__(self):
-        self.ids = []            # (const, class, fn)
+        self.ids = []            # (const, class, fn, has_fails)
         self.slots = []          # (type, field, const)
         self.methods = []        # (type, name, const, kind, flag)
         self.funcs = {}          # module -> [(name, const, kind)]
@@ -230,7 +309,7 @@ class Natives:
         self.modinits = {}       # module -> function
 
     def collect(self, names):
-        for annots, fn, path in scan_annotations():
+        for annots, fn, has_fails, path in scan_annotations():
             if path.name.endswith("_tests.blood"):
                 # A normal build leaves test files out, so a native in
                 # one would be dispatched to but never defined.
@@ -242,14 +321,14 @@ class Natives:
             if len(annots) == 1 and annots[0][0] == "modinit":
                 if annots[0][1] in self.modinits:
                     die(f"{path}: second @modinit for {annots[0][1]}")
-                self.modinits[annots[0][1]] = fn
+                self.modinits[annots[0][1]] = (fn, has_fails)
                 continue
             const = "N_" + fn.upper()
             classes = {self.bind(kind, arg, const, names, path)
                        for kind, arg in annots}
             if len(classes) != 1:
                 die(f"{path}: {fn} is annotated with classes {classes}")
-            self.ids.append((const, classes.pop(), fn))
+            self.ids.append((const, classes.pop(), fn, has_fails))
         for key in self.setters:
             if key not in self.getters:
                 die(f"setter without getter: {key}")
@@ -327,16 +406,16 @@ def gen_dispatch(nat, cls):
     params, ret, args, missing, mode = CLASSES[cls]
     arrow = "" if ret == "()" else f" -> {ret}"
     if mode == "pure":
-        head, lead, effects, q = "w: World", "w", "", ""
+        head, lead, effects, fallible = "w: World", "w", "", False
     else:
         head, lead = "w: World, mut t: Thread", "w, mut t"
         fallible = mode == "py"
         effects = "\n    needs { Sys }" + (" fails { PyErr }" * fallible)
-        q = "?" if fallible else ""
     out = [f"pub fn call_{cls}({head}, id: u64,\n    {params}){arrow}"
            f"{effects} {{", "    match id {"]
-    for const, c, fn in nat.ids:
+    for const, c, fn, has_fails in nat.ids:
         if c == cls:
+            q = "?" if (fallible and has_fails) else ""
             out.append(f"        {const} => {fn}({lead}, {args}){q},")
     if mode == "py":
         out.append("        _ => {\n            native_missing(w, mut t, id)?"
@@ -397,8 +476,10 @@ def gen_install(nat, names):
                "name: str, d: u64)\n"
                "    needs { Sys } fails { PyErr } {")
     for module in sorted(nat.modinits):
+        mfn, mfails = nat.modinits[module]
+        q = "?" if mfails else ""
         out.append(f"    if name == {blood_str(module)} {{ "
-                   f"{nat.modinits[module]}(w, mut t, d)? }}")
+                   f"{mfn}(w, mut t, d){q} }}")
     out.append("}\n")
     out.append("/// The names of the modules the interpreter implements, "
                "sorted.")
@@ -411,10 +492,10 @@ def gen_install(nat, names):
 def gen_natives(nat, names):
     out = [HEADER]
     out.append(f"pub const N_NATIVES: u64 = {len(nat.ids) + 1}\n")
-    for i, (const, _, _) in enumerate(nat.ids):
+    for i, (const, _, _, _) in enumerate(nat.ids):
         out.append(f"pub const {const}: u64 = {i + 1}")
     out.append("\npub fn native_name(id: u64) -> str {\n    match id {")
-    for const, _, fn in nat.ids:
+    for const, _, fn, _ in nat.ids:
         out.append(f"        {const} => {blood_str(fn)},")
     out.append('        _ => "?",\n    }\n}\n')
     for cls in CLASSES:
