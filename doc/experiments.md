@@ -475,3 +475,79 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
     `gen_itertools` 16.29 ms (`0.84x`), `int_loop` 50.92 ms (`0.74x`),
     `oop_dispatch` 31.86 ms (`0.42x`), `float_math` 27.72 ms (`0.67x`),
     `fib_rec` 31.80 ms (`0.50x`), 7-workload compute geomean **`0.74x`**.
+
+## Milestone 7: streaming `zlib`, OpenSSL `_hashlib`, VM perf, and conformance
+
+- **Hypothesis:** replacing non-streaming `zlib` and pure-Blood standard
+  digests with isolated C11 shims (`libz` and OpenSSL 3 `libcrypto`),
+  profiling release hot paths with `blood profile`, landing data-backed VM
+  optimizations (dense native IDs, `FOR_ITER` fast paths, per-thread
+  `frame_pool` + zero-copy move-args calls, and versioned inline caches),
+  and burning down high-leverage differential failures will clear
+  `test_zlib` and `test_hashlib` at 100% OK, push single-threaded compute
+  past CPython 3.12 (`>1.0x`), and surpass 1,060 / 1,404 differential tests
+  with zero regressions.
+- **Library upgrades:**
+  - `src/ffi/zlib_shim.c` (`ZlibHost`): streaming `compressobj`,
+    `decompressobj`, `_ZlibDecompressor`, `Z_SYNC_FLUSH`/`Z_FULL_FLUSH`/
+    `Z_BLOCK`, `zdict`, `wbits`, `copy()`, and `max_length`. Unmodified
+    `test.test_zlib` passes **72 / 72** (4 skipped, 0 fail, 0 err).
+  - `src/ffi/hashlib_shim.c` (`HashlibHost`): OpenSSL 3 `EVP_MD_CTX`,
+    `EVP_MAC` HMAC, `PKCS5_PBKDF2_HMAC`, `EVP_PBE_scrypt`, and
+    `CRYPTO_memcmp` for standard digests while keeping pure-Blood RFC 7693
+    BLAKE2b/BLAKE2s (including tree hashing parameters). Unmodified
+    `test.test_hashlib` passes **67 / 67** (11 skipped, 0 fail, 0 err,
+    including 4 GiB streaming tests).
+- **Release profiling (`blood profile bpython.main --release --sample
+  --lines` at `e50153e`):**
+  - `oop_dispatch` (1.5M calls, 227.38 ms, 9.135B insns, IPC 7.31):
+    `dict_find_str` 15.1% self (24.5% incl), `ld` 12.2%, `run` 6.9%
+    (93.1% incl), `decref` 4.5% (11.0% incl), `op_store_attr` 4.1%
+    (16.7% incl), `mem_fill` 3.7%.
+  - `fib_rec` (`fib(31)`, 297.42 ms, 11.825B insns, IPC 7.15): `run` 29.2%
+    (96.2% incl), `ld` 8.2%, `mem_fill` 6.6% (7.9% incl via `alloc_words`),
+    `st` 5.3%, `dict_find_str` 3.8% (6.9% incl), `take_block` 1.9%.
+  - `int_loop` (10M iters, 398.54 ms, 18.974B insns, IPC 8.59):
+    `dict_find_str` 21.4% (37.2% incl), `run` 14.7% (95.7% incl), `ld`
+    13.9%, `op_store_name` 5.6% (44.2% incl), `dk_entry` 5.6%.
+  - `float_math` (1.5M calls, 210.31 ms, 8.372B insns, IPC 7.23):
+    `dict_find_str` 11.0% (20.3% incl), `ld` 11.0%, `run` 6.6%
+    (95.6% incl), `op_load_name` 4.4% (25.6% incl), `math_sqrt` 4.4%.
+- **Staged A/B performance progression (`python3.12 tools/bench.py
+  --rounds 5`, median of 5 runs, no `nice`):**
+  - Baseline (`e50153e`): `int_loop` 50.15 ms (`0.73x`), `oop_dispatch`
+    28.65 ms (`0.50x`), `float_math` 27.48 ms (`0.68x`), `fib_rec`
+    33.50 ms (`0.44x`), geomean **`0.75x`**.
+  - `+ dense native IDs, dict_find_str hoist, FOR_ITER/STORE_NAME fast
+    paths` (`16c4e0e`): `int_loop` 38.06 ms (`1.04x`), `dict_list`
+    9.64 ms (`1.53x`), geomean **`0.82x`**.
+  - `+ per-thread frame_pool and move-args frame_alloc_fast` (`34c59b1`):
+    `fib_rec` 23.45 ms (`0.63x`), `oop_dispatch` 22.87 ms (`0.59x`),
+    geomean **`0.88x`**.
+  - `+ versioned LOAD_GLOBAL/LOAD_ATTR/STORE_ATTR ICs` (`ec1a716`):
+    `oop_dispatch` 14.95 ms (`0.97x`), `fib_rec` 20.69 ms (`0.71x`),
+    geomean **`0.97x`**.
+  - `+ lazy per-Code CODE_NAME_CACHE` (`fec6995`): `int_loop` 24.02 ms
+    (`1.54x`), `float_math` 19.78 ms (`0.97x`), geomean **`1.06x`**.
+  - Final commit after conformance + 34 fresh-eyes review fixes
+    (`09c44e2`): `startup_py` 3.82 ms (`2.55x`), `startup_pyc` 3.97 ms
+    (`2.48x`), `compile_100fn` 3.99 ms (`2.54x`), `mt_4threads` 27.52 ms
+    (`1.17x`), `dict_list` 9.72 ms (`1.56x`), `str_fmt` 11.19 ms
+    (`1.11x`), `gen_itertools` 14.90 ms (`0.92x`), `int_loop` 23.70 ms
+    (`1.57x`), `oop_dispatch` 14.16 ms (`1.11x`), `float_math` 22.22 ms
+    (`0.86x`), `fib_rec` 20.19 ms (`0.73x`), **7-workload compute geomean
+    `1.08x`** (+46% over `main`).
+- **Conformance progression (0 regressions throughout):**
+  - Baseline (`49cdd00`): **1,007 / 1,405** difftest, **1,089** CPython
+    `Lib/test/` cases (18 suites).
+  - Final (`09c44e2`): **1,066 / 1,404** difftest (**75.9%**, +59 net),
+    **1,331** passing cases across **19** unmodified CPython `Lib/test/`
+    suites (9 suites 100% OK, including `test_zlib`, `test_hashlib`, and
+    `test_queue`; `test_json` recursion SIGSEGV eliminated via
+    `EVAL_NATIVE_MAX = 400`).
+- **Conclusion:** profiling pinpointed dict probing (`dict_find_str`),
+  frame allocation/zeroing (`mem_fill`), and attribute lookup as the
+  dominant bottlenecks; addressing those four targets directly lifted the
+  single-threaded compute geomean from `0.74x` to **`1.08x` vs CPython
+  3.12** while raising differential conformance to **1,066 / 1,404** with
+  zero regressions and zero lint warnings.
