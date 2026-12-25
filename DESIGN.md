@@ -1,59 +1,64 @@
 # Design
 
-Architecture, contracts, and trade-offs of bpython, a Python 3.12
-interpreter in safe Blood. [doc/roadmap.md](doc/roadmap.md) lists what is
-not built yet; this document describes only what exists and the decisions
-that constrain the rest.
+Architecture, invariants, and trade-offs of bpython, a free-threaded Python
+3.12 interpreter written in Blood. [doc/roadmap.md](doc/roadmap.md) tracks
+remaining work; this document describes what exists today.
 
 ## Constraints that shape everything
 
-- **Safe Blood only.** No FFI and no `std.Unsafe`, so there are no raw
-  pointers and the only OS access is the `std.sys` services.
-- **Free-threaded.** Several OS threads run Python at once. In safe Blood,
-  threads may share only atomics and locks.
-- **Reference counting plus a cycle collector.** Objects die when their
-  last reference drops, as CPython's tests expect. Blood has no
-  destructors, so every reference is counted by hand.
-- **CPython is the specification.** Bytecode, `.pyc` format, and behavior
-  are CPython 3.12's.
+- **Safe Blood core, isolated C11 FFI shims.** The VM, compiler, allocator,
+  garbage collector, and pure-compute modules use safe Blood with no
+  `std.Unsafe`. Thin C11 shims in `src/ffi/` wrap system C libraries
+  (`libssl`/`libcrypto`, `libsqlite3`, `libexpat`, `libbz2`, `liblzma`) and
+  POSIX syscalls not yet exposed by `std.sys` (`fcntl`, `mmap`, `resource`,
+  `signal` timers).
+- **Free-threaded.** Several OS threads execute Python bytecode in parallel
+  without a GIL. Shared heap storage lives in an atomic word array, and
+  mutable objects synchronize with per-object locks.
+- **Reference counting plus a cycle collector.** Objects are freed as soon
+  as their last reference drops, matching CPython's deterministic finalizer
+  semantics. Blood has no destructors, so references are managed explicitly
+  with `defer`/`errdefer`.
+- **CPython 3.12 is the specification.** Bytecode, `.pyc` format, stdlib
+  (`stdlib/`), and observable behavior follow CPython 3.12.
 
 ## Word memory
 
 Every Python-visible object lives in `World.mem`, one fixed array of atomic
-64-bit words. An address is a word index; address 0 is NULL.
+64-bit words. An address is a word index; address `0` is `NULL`.
 
 ```text
   word 0        never used (NULL)
-  1 .. 255      global variables (G_* in core/layout.blood)
+  1 .. 255      global variables (G_* in src/core/layout.blood)
   256 ..        static region: singletons, then built-in types
   HEAP_BASE ..  allocator-managed heap
 ```
 
-A function receives `w: World` as a shared borrow and reads or writes
-through relaxed atomic loads and stores, which compile to plain moves. This
-is the only storage safe Blood lets several threads mutate without a lock,
-which is why objects are not Blood structs.
+Functions receive `w: World` as a shared borrow and read or write words
+through relaxed atomic loads and stores (`ld`/`st`), which compile to plain
+moves. Safe Blood allows concurrent mutation across threads only through
+atomics and locks, which is why Python objects live in `World.mem` rather
+than Blood structs.
 
 Consequences:
 
-- Object layouts are tables of word offsets, as in assembly. Typed
-  accessor functions (`str_len`, `str_char`) keep offsets out of callers.
-- Bytes pack eight to a word. Code that needs a `[u8]` copies out with
-  `bytes_out`.
-- The heap size is fixed when the process starts.
-- Built-in types and singletons sit at constant addresses, so a type check
-  is a compare with an immediate.
+- Object layouts are tables of word offsets. Typed accessors (`str_len`,
+  `list_len`, `dict_len`) isolate offsets from callers.
+- Bytes pack eight to a word. Code needing a `[u8]` copies via `bytes_out`
+  or `bv_vec`.
+- Built-in types and singletons sit at constant addresses, so exact type
+  checks compile to immediate comparisons.
 
-Per-thread state (`Thread`) is an ordinary Blood struct that its thread
-owns exclusively: the pending exception, allocator caches, recursion
-counters. It needs no atomics.
+Per-thread state (`Thread`) is an ordinary Blood struct owned exclusively
+by its OS thread: pending exception, recursion counters, thread-local
+allocator freelists, held lock stack, and deallocation trash queue.
 
 ## Values
 
-A Python value is one NaN-boxed word (`Val`, `core/val.blood`), with
-apython's encoding: a pointer is stored raw, a non-NaN float is its bits
-plus `2^48`, and integers in `[-2^50, 2^50)` are immediates. A NaN has an
-identity, so it is a heap object.
+A Python value is one NaN-boxed 64-bit word (`Val`, `src/core/val.blood`):
+a heap pointer is stored raw, a non-NaN IEEE 754 `f64` is offset by `2^48`,
+and signed integers in `[-2^50, 2^50)` are immediates. A `NaN` carries
+object identity and is heap-allocated.
 
 ## Objects
 
@@ -61,178 +66,154 @@ Every heap object starts with a three-word header:
 
 | Word | Holds |
 |------|-------|
-| `OB_REF` | Owner thread id (high half) and the owner's reference count |
-| `OB_SHARED` | Other threads' reference count (high half) and the object lock |
+| `OB_REF` | Reference count (`>= IMMORTAL_REF` marks an immortal object) |
+| `OB_SHARED` | Per-object lock bit (`OBF_LOCKED`) and object flags (`OBF_*`) |
 | `OB_TYPE` | Address of the type object |
 
-Words in front of the object address hold the allocation header and, for
-types that ask for them, the cycle collector's links and the instance
-`__dict__`. The allocation header is always the word just before the
-object, so a block is freed without knowing its type.
+Prefix words before the object address hold the allocation header and, when
+requested by `TP_PRE`, cyclic-GC doubly linked list pointers (`PRE_GC`) and
+the managed `__dict__` slot (`PRE_GC_DICT`). The allocation header sits at
+`a - 1`, so `free_words` works without consulting the object's type.
 
-## Reference counting
+## Reference counting and unlatching
 
-Counting is biased, as in apython. The owning thread updates its half of
-`OB_REF` with a plain load and store. Any other thread updates the shared
-half atomically. Owner id 0 marks an immortal object, which nothing counts.
-One compare of the owner id against the current thread selects the path.
+Reference counting uses a single count word in `OB_REF`, switched on the
+global `G_THREADED` flag:
 
-Deallocation runs through the type's `tp_dealloc`. Past a fixed depth, an
-object is queued on the thread's work list instead, so freeing a long
-chain does not overflow the native stack.
+- **Single-threaded (`G_THREADED == 0`):** `incref` and `decref` use plain
+  relaxed loads and stores, and `obj_lock`/`obj_lock_leaf` return
+  immediately without atomics.
+- **Multi-threaded (`G_THREADED != 0`):** `incref` and `decref` use atomic
+  `fetch_add` (`AcqRel`), and mutable containers synchronize via
+  per-object spin-and-park locks in `OB_SHARED`.
 
-## Allocator
+`G_THREADED` latches to `1` before `_thread.start_new_thread` enqueues a
+worker (`G_LIVE_WORKERS += 1` under `G_STW_LOCK`) and unlatches back to `0`
+at a main-thread eval-breaker safepoint (`EB_UNLATCH`) once all worker
+threads have finished their final decrefs, allocator flushes, and detach.
+Refcount underflow traps loudly in both modes.
 
-`core/alloc.blood` is a size-class allocator. Free blocks sit on
-per-thread stacks, so the common path touches no shared state. Fresh
-memory comes from a per-thread bump region refilled from the shared heap
-top. The header's state byte turns a double free into a fatal error.
+Deallocation dispatches through `tp_dealloc`. Past `DEALLOC_DEPTH_MAX`,
+freed addresses queue onto `Thread.trash` so deep object graphs unwind
+iteratively without overflowing the native stack.
 
-## Native functions
+## Allocator and cycle collector
 
-Blood function pointers cannot carry `needs` or `fails`, so a table of
-native functions is not expressible. Each native gets a number, and
-`tools/gen.py` generates one `match` dispatcher per signature class
-(`call_unary`, `call_binary`, `call_meth`, ...) from `// @...` annotations
-in the sources. A type slot or a built-in function object stores the
-number.
+`src/core/alloc.blood` is a size-class allocator with per-thread free
+stacks and per-thread bump regions carved from `G_HEAP_TOP`. When
+multi-threaded, oversized per-thread free stacks spill back to
+`G_GLOBAL_FREE`, and exiting workers flush all cached blocks and unused
+bump extents via `alloc_flush_thread`. Block headers carry a live/free
+state tag so double frees abort immediately.
 
-The same script generates the static type addresses and the static name
-strings, so each fact is stated once.
+`src/core/gc.blood` and `src/vm/gcmod.blood` implement a three-generation
+mark-and-sweep cycle collector modeled on CPython's `gc` module:
 
-## Types
+- Under multi-threading, `stw_enter` arms `EB_STOP_WORLD` in
+  `G_EVAL_BREAKER` and waits for all attached threads to park at
+  safepoints (`stw_poll`); blocking operations (`time.sleep`, lock waits,
+  I/O waits, `SimpleQueue.get`) detach with `thread_detach` beforehand.
+- Unreachable cycles run PEP 442 finalizers (`__del__`), clear weakrefs,
+  and break cycles via `tp_clear`.
 
-A type object is a fixed block of words: identity fields, then one word
-per slot (`tp_repr`, `nb_add`, `sq_item`, ...). Built-in types live at
-constant addresses in the static region and are immortal. `tools/types.txt`
-lists them; a module declares the instance layout of its types in a
-`// @setup` function and fills slots with `// @slot T_X.tp_repr`
-annotations.
+## Native functions and code generation
 
-`pyo/typeslots.blood` holds the one table that ties a special method name
-to a slot. It is used in both directions:
+Blood function values cannot carry `needs` or `fails` rows, so native
+dispatch tables cannot be arrays of function pointers. Instead, every
+native function receives a numeric id and `tools/gen.py` generates one
+`match` dispatcher per signature class (`call_unary`, `call_binary`,
+`call_meth`, ...) from `// @...` annotations in `src/`. Type slots and
+built-in function objects store numeric ids.
 
-- A static type gets a wrapper descriptor for each slot it defines, so
-  `int.__add__` exists and calls the native.
-- A class defined in Python gets, for each special method found along its
-  method resolution order, either the base's native (when the method is
-  still the base's wrapper) or a generic native that calls the method.
+`tools/gen.py` inspects each native signature and emits `?` only when the
+target declares `fails`. The same generator emits `src/gen/types.blood`
+from `tools/types.txt` and `src/gen/names.blood` from `tools/names.txt`
+plus scanned `S_`/`SD_` name tokens.
 
-Assigning a special method on a class recomputes the affected slots of
-that class and its subclasses.
+## Source compiler (`src/comp/`)
 
-A type lists its direct subclasses by address, without holding references;
-a class removes itself when freed.
+bpython includes a complete Python 3.12 compiler in safe Blood:
 
-Every exception instance has the same layout, so any two exception classes
-can be combined by multiple inheritance.
+- **Lexer (`lex.blood`, `tokenize_mod.blood`):** UTF-8 / PEP 263 encoding
+  cookies, indentation stacks, PEP 701 arbitrary f-strings, and native
+  `_tokenize`.
+- **Parser and AST (`parse.blood`, `ast.blood`, `pyast.blood`):** arena-
+  allocated AST nodes (`u32` ids), bidirectional conversion to Python
+  `_ast` objects, and full Python 3.12 grammar (pattern matching,
+  `except*`, PEP 695 type parameters).
+- **Symtable (`symtable.blood`):** lexical scope analysis, cell/free
+  closure classification, PEP 709 comprehension inlining, and PEP 695
+  annotation/type-param scopes.
+- **Emitter (`compile.blood`, `emit.blood`):** CPython 3.12 bytecode,
+  PEP 626 location tables, exception tables, and `CodeType` objects.
 
-## Calls
+`compile()`, `eval()`, `exec()`, direct `.py` execution, and the native
+interactive REPL (`src/vm/repl.blood`) all drive this pipeline.
 
-A call passes `Args`: the address of the first positional argument word,
-the positional count, and a tuple of keyword names whose values follow the
-positionals. Arguments are borrowed; the caller keeps them alive. Native
-code that calls back into Python builds its arguments on a per-thread
-argument stack.
+## FFI layer (`src/ffi/`)
 
-Native recursion is counted in `Thread.native_depth` and raises
-`RecursionError` at a fixed bound, because a native stack overflow is not
-recoverable.
+System C libraries and POSIX syscalls unavailable in `std.sys` sit behind
+isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
+`Link`) and exposed to Blood through `extern service` hosts bundled in
+`bundle Sys`:
 
-## Integers
+| Shim | Service host | Purpose |
+|------|--------------|---------|
+| `fcntl_shim.c` | `FcntlHost` | `fcntl`, `ioctl`, `flock`, `mmap`, `resource`, POSIX `chdir`/`putenv`, `signal` timers |
+| `bz2_shim.c` | `Bz2Host` | `libbz2` streaming compression |
+| `lzma_shim.c` | `LzmaHost` | `liblzma` streaming compression |
+| `expat_shim.c` | `ExpatHost` | `libexpat` XML parser with pthread callback bridge |
+| `sqlite3_shim.c` | `SqlHost` | `libsqlite3` DB-API 2.0 and callback bridge |
+| `ssl_shim.c` | `SslHost` | OpenSSL 3 `libssl`/`libcrypto` TLS sockets and certs |
 
-An integer in `[-2^50, 2^50)` is an immediate. Anything larger is a heap
-object holding a sign and 64-bit limbs. `core/bigint.blood` implements the
-arithmetic on Blood vectors with no knowledge of the heap, which keeps it
-testable on its own; `std.bigint` is not used because its limbs cannot be
-read or written from outside it.
+Every C11 shim compiles cleanly under `-std=c11 -Wall -Wextra -Wpedantic
+-Werror`.
 
-## Errors
+## Types, calls, and errors
 
-A runtime function that can raise declares `fails { PyErr }`. `PyErr`
-carries nothing; the exception object is in `Thread.exc`. Callers
-propagate with `?`.
+A type object is a fixed block of words holding identity metadata and
+numeric slot ids (`tp_repr`, `nb_add`, `sq_item`, ...). Static types live
+at constant addresses in the static region; heap types inherit slots along
+their C3 MRO (`src/pyo/typeslots.blood`). Direct subclasses are tracked in
+`TP_SUBCLASSES` under `G_SUBCLASS_LOCK`, and live snapshots take references
+with `try_incref` so dying classes cannot be resurrected.
 
-## Code and frames
+Every exception instance shares one fixed layout (`EXC_WORDS`), allowing
+arbitrary multiple inheritance among exception classes. Runtime functions
+that can raise declare `fails { PyErr }`; `Thread.exc` holds the active
+exception object and callers propagate with `?`.
 
-A code object keeps the bytecode CPython's compiler produced and a
-predecoded copy: one word per 16-bit code unit, with the opcode in the low
-byte and the argument above it. An `EXTENDED_ARG` prefix is folded into
-the instruction it extends and left behind as a `NOP`. Instruction indexes
-are therefore CPython's, so jump offsets, the exception table, the
-location table and `f_lasti` need no translation. The inline cache units
-that follow some instructions are skipped; they are reserved for inline
-caching.
+Calls pass `Args` (positional base word address, positional count, and
+keyword tuple). Native callbacks into Python build arguments on a
+per-thread argument stack. Native recursion is bounded in
+`Thread.native_depth` to raise `RecursionError` before exhausting the OS
+stack.
 
-A frame is a heap object: fixed fields, then the fast locals (arguments,
-locals, cells, free variables), then the value stack. A running frame is
-owned by its thread. A frame that something still refers to when it
-finishes, such as a traceback, keeps its locals.
+## Code, frames, and the eval loop
 
-## The interpreter loop
+Code objects store CPython 3.12 bytecode alongside a predecoded word array
+with `EXTENDED_ARG` folded in, preserving CPython instruction offsets for
+jumps, exception tables, location tables, and `f_lasti`.
 
-`eval_frame` runs a frame until it returns or yields. A call from Python
-code to a Python function does not recurse natively: the loop switches to
-the callee's frame and back, so Python recursion is bounded by the
-recursion limit, not the native stack. A native function that calls Python
-(a slot such as `__init__`, or `map`) starts a nested `eval_frame`; the
-frame it starts at is marked as an entry frame, and returning from an
-entry frame returns to the native caller.
+`eval_frame` (`src/vm/eval.blood`) executes Python-to-Python calls without
+native recursion by switching frames inside the loop. Native-to-Python
+callbacks start an entry frame; returning or unwinding past an entry frame
+returns to native code. On failure, `eval_frame` consults the frame's
+exception table, records traceback entries, and checks `G_EVAL_BREAKER`
+for signals (`EB_SIGNAL`), GC (`EB_GC`), STW pauses (`EB_STOP_WORLD`), and
+single-thread unlatching (`EB_UNLATCH`).
 
-The interpreter's registers live in one `Eval` value. Every instruction
-keeps the value stack holding owned references only, so a failure at any
-point can be unwound by releasing stack words.
+Generators, coroutines, and async generators own a suspended heap frame
+and swap `Thread.handled` across resume/suspend boundaries.
 
-An instruction that fails returns `PyErr` out of the dispatch function.
-The loop around it then consults the exception table of the current
-frame, as CPython does: with a handler, it trims the stack, pushes the
-exception, and resumes at the handler; without one, it drops the frame and
-repeats in the caller, until an entry frame is dropped and the failure
-propagates to native code. Each frame the exception passes through adds a
-traceback entry, except when an instruction re-raises.
+## Imports and strings
 
-## Exceptions being handled
+At startup (`src/vm/import.blood`), bpython executes CPython's unmodified
+`importlib._bootstrap` and `importlib._bootstrap_external` to populate
+`sys.meta_path`, `sys.path_hooks`, and standard `ModuleSpec` machinery.
+Both `.py` source files (compiled by `src/comp/`) and up-to-date
+`__pycache__/*.cpython-312.pyc` files are supported.
 
-`Thread.handled` is the exception the innermost running `except` block is
-handling; it becomes the `__context__` of a new exception. A generator has
-its own: resuming a generator pushes the caller's on a per-thread stack
-and installs the generator's, and suspending swaps them back. A bare
-`raise` and `sys.exc_info` look through that stack.
-
-## Generators
-
-A generator, coroutine or async generator owns a suspended frame.
-`RETURN_GENERATOR` hands the running frame to a new generator object,
-which is the result of the call. Sending pushes a value on the frame's
-stack and runs it as an entry frame; a yield suspends the frame and
-returns to the sender. A generator dropped while suspended is closed
-first, so its `finally` blocks run.
-
-## Imports
-
-`__import__` is native. It resolves a relative name against
-`__package__`, `__spec__.parent`, or `__name__`, then walks the dotted
-name, loading each part that is not in `sys.modules`: a top-level name is
-looked for among the modules the interpreter implements and then along
-`sys.path`; a submodule along its parent's `__path__`. In each directory
-a package wins over a module file, and directories without an `__init__`
-add up to a namespace package. The order, the attributes a module
-receives, and the messages are those of CPython's importlib.
-
-A module's body runs from its compiled file, which CPython names
-`__pycache__/NAME.cpython-312.pyc`, or from a `.pyc` standing in for the
-source. A compiled file that
-records its source's modification time and size must match both; a stale
-or missing one is an ImportError, since there is no source compiler to
-rebuild it. `__spec__` is a native `ModuleSpec`; its `_initializing` flag
-is what lets a failed attribute or `from` import report a circular
-import.
-
-`sys.meta_path` and `sys.path_hooks` exist but are not consulted.
-
-## Strings
-
-A `str` stores code points in 1, 2, or 4 bytes each, the narrowest that
-fits, so indexing is constant time and a lone surrogate needs no special
-encoding. Every `str` is canonical, which lets equality and hashing work
-on whole words. Interned strings are immortal and compare by address.
+Strings (`src/pyo/str*.blood`) use canonical 1-, 2-, or 4-byte code-point
+arrays so indexing is `O(1)` and lone surrogates require no special
+encoding. Interned strings are immortal and compare by address.

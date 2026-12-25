@@ -86,9 +86,9 @@ def run_case(name, bpython):
 
 
 def compile_helpers():
-    """Compiles the modules and packages the tests import. bpython
-    loads compiled files only, until it has a source compiler. A helper
-    that does not compile is left alone: some are broken on purpose."""
+    """Precompiles helper modules and packages imported by the tests to
+    speed up parallel runs. A helper that does not compile is left alone:
+    some are broken on purpose."""
     for folder, dirs, files in os.walk(TESTS):
         dirs[:] = [d for d in dirs if d != "__pycache__"]
         for f in files:

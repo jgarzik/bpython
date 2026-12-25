@@ -11,9 +11,10 @@ directories do not matter.
     python3.12 tools/vendor_stdlib.py --compile
 
 Compiles stdlib/ with the running CPython 3.12 into `__pycache__`
-directories, which git ignores. bpython loads those until it has its
-own compiler. Files that do not compile (the test suite keeps some on
-purpose) are skipped.
+directories, which git ignores, to speed up repeated imports in the
+differential test suite (bpython also compiles `.py` directly when no
+`.pyc` is present). Files that do not compile (the test suite keeps some
+on purpose) are skipped.
 """
 
 import argparse
