@@ -9,14 +9,14 @@ system C libraries: OpenSSL, SQLite, Expat, libbz2, and liblzma), ported from
 [apython](https://github.com/jgarzik/apython).
 
 bpython compiles and executes `.py` source files and CPython 3.12 `.pyc`
-bytecode directly, runs CPython's unmodified `stdlib/` modules across
-multiple OS threads with no GIL, bootstraps CPython's own
-`importlib._bootstrap`, and passes **902 / 1403** differential tests
-against CPython 3.12 (0 regressions; **111 / 111** probed stdlib modules
-cold-import cleanly; **1,035** passing cases across unmodified CPython
-`Lib/test/` suites via `tools/run_cpython_tests.py`). See
-[doc/roadmap.md](doc/roadmap.md) for remaining milestones and documented
-limits.
+bytecode directly, provides a native interactive REPL, runs CPython's
+unmodified `stdlib/` modules across multiple OS threads with no GIL,
+bootstraps CPython's own `importlib._bootstrap`, and passes
+**1,005 / 1,404** differential tests against CPython 3.12 (71.6%, 0
+regressions; **132 / 132** probed stdlib modules cold-import cleanly;
+**1,089** passing cases across 18 unmodified CPython `Lib/test/` suites
+via `tools/run_cpython_tests.py`). See [doc/roadmap.md](doc/roadmap.md)
+for remaining milestones and documented limits.
 
 ## Conformance & Benchmarks
 
@@ -29,11 +29,12 @@ against `/usr/bin/python3.12`; `>1.0x` means bpython is faster). See
 | Suite | Result |
 |-------|--------|
 | Blood unit tests (`blood test`) | **452 / 452** passed |
-| Differential suite (`tools/difftest.py`) | **902 / 1403** passed (64.3%, 0 regressions) |
-| Extended stdlib cold-import probe | **111 / 111** modules (100%) |
+| Differential suite (`tools/difftest.py`) | **1,005 / 1,404** passed (71.6%, 0 regressions) |
+| Extended stdlib cold-import probe | **132 / 132** modules (100%) |
 | CPython `Lib/test/test_lzma` (`-m unittest`) | **120 / 120** passed (1 skipped) |
 | CPython `Lib/test/test_bz2` (`-m unittest`) | **100 / 100** passed (1 skipped) |
 | CPython `Lib/test/test_random` (`-m unittest`) | **98 / 98** passed (3 skipped) |
+| CPython `Lib/test/test_queue` (`-m unittest`) | **54 / 54** passed (0 skipped) |
 | CPython `Lib/test/test_bisect` (`-m unittest`) | **46 / 46** passed (0 skipped) |
 | CPython `Lib/test/test_unicodedata` (`-m unittest`) | **28 / 28** passed (1 skipped) |
 | CPython `Lib/test/test_select` (`-m unittest`) | **5 / 5** passed (1 skipped) |
@@ -41,6 +42,7 @@ against `/usr/bin/python3.12`; `>1.0x` means bpython is faster). See
 | CPython `Lib/test/test_csv` (`-m unittest`) | **118 / 120** non-skipped passed (6 skipped) |
 | CPython `Lib/test/test_binascii` (`-m unittest`) | **68 / 72** non-skipped passed (1 skipped) |
 | CPython `Lib/test/test_zlib` (`-m unittest`) | **60 / 72** non-skipped passed (4 skipped) |
+| CPython `Lib/test/test_heapq` (`-m unittest`) | **47 / 51** non-skipped passed (0 skipped) |
 | CPython `Lib/test/test_pyexpat` (`-m unittest`) | **39 / 44** non-skipped passed (1 skipped) |
 | CPython `Lib/test/test_sqlite3` (`-m unittest`) | **76** passed (2 skipped, 9 fail, 20 err) |
 | CPython `Lib/test/test_mmap` (`-m unittest`) | **32 / 38** non-skipped passed (8 skipped) |
@@ -49,18 +51,18 @@ against `/usr/bin/python3.12`; `>1.0x` means bpython is faster). See
 
 | Workload | bpython | CPython 3.12 | Speedup |
 |----------|---------|--------------|---------|
-| `startup_py` (direct `.py`, full `importlib` + `TextIOWrapper`) | 4.19 ms | 8.76 ms | **2.09x** |
-| `startup_pyc` (`.pyc`) | 4.08 ms | 8.92 ms | **2.19x** |
-| `compile_100fn` (compile + run 100 funcs) | 4.55 ms | 9.32 ms | **2.05x** |
-| `mt_4threads` (4 pure-Python OS threads, 300k iters/thread) | 36.09 ms | 38.71 ms | **1.07x** |
-| `dict_list` (50k dict/list comprehension) | 10.25 ms | 14.32 ms | **1.40x** |
-| `str_fmt` (25k f-string formatting) | 11.38 ms | 13.51 ms | **1.19x** |
-| `gen_itertools` (200k generator + `islice`) | 11.65 ms | 12.46 ms | **1.07x** |
-| `int_loop` (1M integer loop) | 51.41 ms | 38.53 ms | 0.75x |
-| `oop_dispatch` (150k method calls) | 26.50 ms | 16.97 ms | 0.64x |
-| `float_math` (150k `sin` + `sqrt`) | 32.82 ms | 19.22 ms | 0.59x |
-| `fib_rec` (`fib(26)` recursive) | 31.93 ms | 14.87 ms | 0.47x |
-| **7-workload single-threaded compute geomean** | — | — | **0.81x** |
+| `startup_py` (direct `.py`, full `importlib` + `TextIOWrapper`) | 3.81 ms | 8.69 ms | **2.28x** |
+| `startup_pyc` (`.pyc`) | 4.43 ms | 9.43 ms | **2.13x** |
+| `compile_100fn` (compile + run 100 funcs) | 4.17 ms | 9.59 ms | **2.30x** |
+| `mt_4threads` (4 pure-Python OS threads, 300k iters/thread) | 24.54 ms | 27.47 ms | **1.12x** |
+| `dict_list` (50k dict/list comprehension) | 9.31 ms | 14.54 ms | **1.56x** |
+| `str_fmt` (25k f-string formatting) | 10.03 ms | 12.65 ms | **1.26x** |
+| `gen_itertools` (200k generator + `islice`) | 15.53 ms | 13.25 ms | 0.85x |
+| `int_loop` (1M integer loop) | 54.76 ms | 36.73 ms | 0.67x |
+| `oop_dispatch` (150k method calls) | 27.39 ms | 13.11 ms | 0.48x |
+| `float_math` (150k `sin` + `sqrt`) | 30.62 ms | 18.22 ms | 0.60x |
+| `fib_rec` (`fib(26)` recursive) | 30.90 ms | 14.28 ms | 0.46x |
+| **7-workload single-threaded compute geomean** | — | — | **0.76x** |
 
 ## Goals
 

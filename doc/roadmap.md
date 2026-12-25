@@ -71,11 +71,48 @@ Completed in Milestone 5:
 - CPython `Lib/test/` conformance harness (`tools/run_cpython_tests.py`)
   running 17 unmodified CPython 3.12 test suites directly against `stdlib/test/`.
 
-Remaining (Milestone 6+):
-- `_decimal` native module (pure-Python `_pydecimal` currently backs `decimal`).
+Completed in Milestone 6:
+- Repository organization: consolidated 51 native stdlib modules from
+  `src/pyo/` into `src/modules/`, extracted shared helpers into
+  `src/modules/mod_util.blood`, and removed the empty `src/builtins/`
+  directory.
+- Native pure safe-Blood `_decimal` module (`decimal_core.blood`,
+  `decimal_ctx.blood`, `decimal_mod.blood`): full GDA/IEEE 754 decimal
+  arithmetic (`Decimal`, `Context`, `SignalDict`, `ContextManager`,
+  per-thread `ContextVar` isolation, all 8 rounding modes, transcendental
+  ops, format specifiers, and `__doc__`/`__text_signature__`).
+- Native interactive REPL (`src/vm/repl.blood`): TTY stdin loop, `-i` and
+  `PYTHONINSPECT`, multi-line compound-statement continuation via
+  `codeop`-style probing, `sys.ps1`/`sys.ps2`, `sys.displayhook`, `_`
+  binding, `KeyboardInterrupt` recovery, and EOF exit.
+- Free-threaded crash & race fixes (eliminating all 4 `Fatal Python error`
+  failures): fixed duplicate heap-metaclass `decref`/traverse in
+  `typenew.blood`, locked `type_lookup` in `typeobj.blood`, guarded
+  concurrent `list.sort()` (`OBF_SORT_DIRTY`), locked `array.array`,
+  `bytearray`, `__slots__` member descriptors, and closure `OP_*_DEREF`
+  accesses, and removed duplicate heap-type `decref` in `module_dealloc`.
+- Native `_queue` (`SimpleQueue`, `Empty`; 54/54 CPython `test_queue`),
+  `resource` (`getrlimit`, `setrlimit`, `getrusage`, `getpagesize`,
+  `struct_rusage`), POSIX `chdir`/`fchdir`/`putenv`/`unsetenv`, and
+  `_signal` `setitimer`/`getitimer`/`alarm`/`siginterrupt`/
+  `set_wakeup_fd` with async-signal-safe `SIGALRM` delivery and
+  `SA_RESTART`/EINTR handling.
+- Conformance burn-down past 1,000 differential tests (**1,005 / 1,404**,
+  +103 over Milestone 5, 0 regressions): `aiter`/`anext`,
+  `FunctionType.__new__`, `TracebackType.__new__`, `code.co_lnotab`/
+  `_varname_from_oparg`, `sys.{get,set}_int_max_str_digits`/
+  `_getframemodulename`, `gc.get_stats()`, CPython `Py_TPFLAGS_*`,
+  `object.__reduce_ex__` protocol >= 2, `member_descriptor`s for
+  `complex.{real,imag}` and `function.__globals__`, auto `__hash__=None`
+  on `__eq__` override, untracked empty/atomic dicts, `sys.settrace()`
+  line/resume parity, `sys.unraisablehook` object/msg parity, PEP 695
+  `type.__type_params__`/reserved `__classdict__`/`nonlocal` checks, and
+  CLI `--help-*`/`--check-hash-based-pycs`/directory/zipapp execution.
+
+Remaining (Milestone 7+):
 - Conformance burn-down across CPython's `Lib/test/` suite (including
   remaining failures in `test_sqlite3`, `test_pyexpat`, `test_zlib`,
-  `test_mmap`, `test_json`, and `test_ssl`).
+  `test_mmap`, `test_json`, `test_decimal`, and `test_ssl`).
 
 ## 2. Final work
 
@@ -83,7 +120,6 @@ Remaining (Milestone 6+):
 - Performance on x86-64: inline caches, superinstructions, measured
   against CPython.
 - AArch64 gate under QEMU.
-- Interactive session (REPL).
 
 ## Known limits to resolve
 
@@ -97,8 +133,8 @@ Remaining (Milestone 6+):
   - Identity & credentials: `getppid`, `get/setuid`, `get/setgid`,
     `seteuid`/`setegid` setters, `get/setgroups`, `get/setpgrp`,
     `get/setpgid`, `get/setsid`, `getlogin`, `ctermid`.
-  - Working directory & env mutation: `chdir`, `fchdir`, `chroot`,
-    `umask`, `putenv`, `unsetenv`.
+  - Working directory & env mutation: `chroot`, `umask` (`chdir`,
+    `fchdir`, `putenv`, and `unsetenv` are implemented via `fcntl_shim.c`).
   - FD duplication, seeking & flags: `lseek`, `dup`, `dup2`, `closerange`,
     `get/set_blocking`, `device_encoding`, `ttyname`, `tc*`, `openpty`,
     `sendfile`, `copy_file_range`, `splice`, `readv`/`writev`,
@@ -125,10 +161,10 @@ Remaining (Milestone 6+):
   by public `std.sys.Clock`); `tzset()` does not dynamically reload
   mutated `TZ`.
 - `_signal` safe-Blood limits: external OS signal delivery uses
-  `std.sys.SignalWatcher` (`signalfd` on Linux), which watches Blood's 6
-  supported signals (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`, `SIGUSR1`,
-  `SIGUSR2`); process timers and low-level mask/wakeup syscalls (`alarm`,
-  `setitimer`, `getitimer`, `pthread_sigmask`, `sigpending`, `sigwait`,
-  `sigwaitinfo`, `sigtimedwait`, `siginterrupt`, `pause`,
-  `set_wakeup_fd`) are omitted because `std.sys.Signals` does not expose
-  them.
+  `std.sys.SignalWatcher` (`signalfd` on Linux) for Blood's 6 watched
+  signals (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`, `SIGUSR1`,
+  `SIGUSR2`), plus async-signal-safe shim delivery for timers and
+  interrupts (`alarm`, `setitimer`, `getitimer`, `siginterrupt`,
+  `set_wakeup_fd`); low-level mask/wait syscalls (`pthread_sigmask`,
+  `sigpending`, `sigwait`, `sigwaitinfo`, `sigtimedwait`, `pause`) remain
+  omitted.

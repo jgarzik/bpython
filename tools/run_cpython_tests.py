@@ -38,6 +38,7 @@ DEFAULT_SUITES = [
     "test.test_mmap",
     "test.test_ssl",
     "test.test_select",
+    "test.test_queue",
 ]
 
 RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s", re.MULTILINE)
