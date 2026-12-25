@@ -39,6 +39,7 @@ DEFAULT_SUITES = [
     "test.test_ssl",
     "test.test_select",
     "test.test_queue",
+    "test.test_hashlib",
 ]
 
 RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s", re.MULTILINE)
@@ -56,10 +57,15 @@ def normalize_name(name: str) -> str:
 def run_one(bpython: Path, mod: str, timeout: int) -> dict:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT / "stdlib")
+    runner = (
+        "import sys, test.support as _s, unittest; "
+        "_s.use_resources = ['cpu']; "
+        "unittest.main(module=None, argv=['unittest', sys.argv[1]])"
+    )
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
-            [str(bpython), "-m", "unittest", mod],
+            [str(bpython), "-c", runner, mod],
             cwd=str(ROOT),
             env=env,
             stdout=subprocess.PIPE,

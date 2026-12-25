@@ -60,6 +60,59 @@ pub fn frame_setup(w: World) {
 @inline(always)
 pub fn frame_code(w: World, f: u64) -> u64 { ld(w, f + F_CODE) }
 
+const FRAME_POOL_MAX: u64 = 16
+const FRAME_POOL_MAX_WORDS: u64 = 128
+
+/// Pops a recycled frame block of at least `size` words from this thread's
+/// pool, or allocates a fresh raw block with zeroed GC prefix.
+fn frame_take_block(w: World, mut t: Thread, size: u64) -> u64 needs { Sys } {
+    let n = t.frame_pool.len()
+    if n > 0 {
+        let top = t.frame_pool[n - 1]
+        if block_capacity(w, top) >= size {
+            t.frame_pool.truncate(n - 1)
+            t.alloc_blocks += 1
+            return top
+        }
+        let i = n - 1
+        while i > 0 {
+            i -= 1
+            let cand = t.frame_pool[i]
+            if block_capacity(w, cand) >= size {
+                t.frame_pool[i] = top
+                t.frame_pool.truncate(n - 1)
+                t.alloc_blocks += 1
+                return cand
+            }
+        }
+    }
+    alloc_words_raw(w, mut t, PRE_GC, size)
+}
+
+/// Initializes a frame's fixed header words without zeroing the operand stack.
+@inline
+fn frame_init_header(w: World, t: Thread, f: u64, func: Val, code: u64,
+    locals: Val, nlp: u64) {
+    obj_init(w, t, f, T_FRAME)
+    st(w, f + F_BACK, 0)
+    stv(w, f + F_FUNC, func)
+    stv(w, f + F_CODE, newref(w, t, ptr(code)))
+    st(w, f + F_GLOBALS, ld(w, func.bits + FN_GLOBALS))
+    st(w, f + F_BUILTINS, ld(w, func.bits + FN_BUILTINS))
+    stv(w, f + F_LOCALS, locals)
+    st(w, f + F_PC, 0)
+    let stack = f + F_LOCALSPLUS + nlp
+    st(w, f + F_SP, stack)
+    st(w, f + F_STATE, FS_CREATED)
+    st(w, f + F_FLAGS, 0)
+    st(w, f + F_GEN, 0)
+    st(w, f + F_STACK, stack)
+    st(w, f + F_LASTI, 0)
+    st(w, f + F_TRACE, 0)
+    st(w, f + F_TRACE_FLAGS, FTF_LINES)
+    sti(w, f + F_TRACE_LINE, -1)
+}
+
 /// A frame for one call of `func`. `locals` is the namespace for a class
 /// body or module, NULL otherwise; the frame takes its own reference.
 pub fn frame_new(w: World, mut t: Thread, func: Val, locals: Val) -> u64
@@ -67,17 +120,29 @@ pub fn frame_new(w: World, mut t: Thread, func: Val, locals: Val) -> u64
     let code = ld(w, func.bits + FN_CODE)
     let nlp = ld(w, code + CODE_NLOCALSPLUS)
     let size = F_LOCALSPLUS + nlp + ld(w, code + CODE_STACKSIZE)
-    let f = alloc_words(w, mut t, PRE_GC, size)
-    obj_init(w, t, f, T_FRAME)
-    stv(w, f + F_FUNC, newref(w, t, func))
-    stv(w, f + F_CODE, newref(w, t, ptr(code)))
-    st(w, f + F_GLOBALS, ld(w, func.bits + FN_GLOBALS))
-    st(w, f + F_BUILTINS, ld(w, func.bits + FN_BUILTINS))
-    stv(w, f + F_LOCALS, newref(w, t, locals))
-    st(w, f + F_STACK, f + F_LOCALSPLUS + nlp)
-    st(w, f + F_SP, f + F_LOCALSPLUS + nlp)
-    st(w, f + F_TRACE_FLAGS, FTF_LINES)
-    sti(w, f + F_TRACE_LINE, -1)
+    let f = frame_take_block(w, mut t, size)
+    frame_init_header(w, t, f, newref(w, t, func), code,
+        newref(w, t, locals), nlp)
+    if nlp > 0 { mem_fill(w, f + F_LOCALSPLUS, nlp, 0) }
+    f
+}
+
+/// Fast path for a Python-to-Python call with exact positional arguments and
+/// no keywords/varargs/defaults. Takes ownership of `func` and the `argcount`
+/// values at `args_base..args_base+argcount` directly without incref/decref.
+pub fn frame_alloc_fast(w: World, mut t: Thread, func: Val, code: u64,
+    args_base: u64, argcount: u64) -> u64 needs { Sys } {
+    let nlp = ld(w, code + CODE_NLOCALSPLUS)
+    let size = F_LOCALSPLUS + nlp + ld(w, code + CODE_STACKSIZE)
+    let f = frame_take_block(w, mut t, size)
+    frame_init_header(w, t, f, func, code, NULL, nlp)
+    let lp = f + F_LOCALSPLUS
+    for i in 0..argcount {
+        st(w, lp + i, ld(w, args_base + i))
+    }
+    if nlp > argcount {
+        mem_fill(w, lp + argcount, nlp - argcount, 0)
+    }
     f
 }
 
@@ -140,20 +205,49 @@ pub fn frame_tp_clear(w: World, mut t: Thread, f: u64) needs { Sys } {
 /// Ends a frame that has returned or been unwound, dropping the running
 /// thread's reference. When something else still refers to the frame, it
 /// keeps its locals and gains a reference to its caller, so `f_back`
-/// stays valid.
+/// stays valid. Otherwise the frame block is recycled onto the thread pool.
 pub fn frame_finish(w: World, mut t: Thread, f: u64) needs { Sys } {
     st(w, f + F_STATE, FS_DONE)
-    if refcount(w, f) > 1 {
-        let back = ldv(w, f + F_BACK)
-        if back.bits != 0 {
-            incref(w, t, back)
-            st(w, f + F_FLAGS, ld(w, f + F_FLAGS) | FF_BACK_OWNED)
+    if ld(w, G_THREADED) != 0 || refcount(w, f) > 1 {
+        if refcount(w, f) > 1 {
+            let back = ldv(w, f + F_BACK)
+            if back.bits != 0 {
+                incref(w, t, back)
+                st(w, f + F_FLAGS, ld(w, f + F_FLAGS) | FF_BACK_OWNED)
+            }
+            gc_track(w, f)
+        } else {
+            st(w, f + F_BACK, 0)
         }
-        gc_track(w, f)
-    } else {
-        st(w, f + F_BACK, 0)
+        decref(w, mut t, ptr(f))
+        return
     }
-    decref(w, mut t, ptr(f))
+    st(w, f + F_BACK, 0)
+    // Release locals/stack and owned metadata directly, then recycle the
+    // block onto `t.frame_pool` if no finalizer tracked it.
+    let sp = ld(w, f + F_SP)
+    let i = f + F_LOCALSPLUS
+    while i < sp {
+        let v = ldv(w, i)
+        if v.bits != 0 {
+            st(w, i, 0)
+            decref(w, mut t, v)
+        }
+        i += 1
+    }
+    clear_slot(w, mut t, f + F_TRACE)
+    clear_slot(w, mut t, f + F_LOCALS)
+    clear_slot(w, mut t, f + F_CODE)
+    clear_slot(w, mut t, f + F_FUNC)
+    if !gc_is_tracked(w, f)
+        && t.frame_pool.len() < FRAME_POOL_MAX
+        && block_capacity(w, f) <= FRAME_POOL_MAX_WORDS {
+        t.alloc_blocks -= 1
+        t.frame_pool.push(f)
+        return
+    }
+    gc_untrack(w, f)
+    obj_free(w, mut t, f)
 }
 
 // ---- argument binding ----------------------------------------------------

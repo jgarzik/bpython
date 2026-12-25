@@ -61,9 +61,30 @@ fn dict_val_needs_gc(w: World, v: Val) -> bool {
         && tp != T_COMPLEX && tp != T_BOOL && tp != T_NONE
 }
 
+/// Assigns a globally unique nonzero version tag whenever a dict's keys
+/// layout or key set changes, so inline caches can validate both identity
+/// and layout with a single version compare.
+@inline
+fn dict_bump_version(w: World, d: u64) {
+    let next = if ld(w, G_THREADED) == 0 {
+        let v = ld(w, G_DICT_VERSION) + 1
+        st(w, G_DICT_VERSION, v)
+        v
+    } else {
+        mem_add(w, G_DICT_VERSION, 1) + 1
+    }
+    st(w, d + DICT_VERSION, next)
+}
+
 fn dict_maybe_track(w: World, d: u64, key: Val, value: Val) {
     if !gc_is_tracked(w, d)
         && (dict_val_needs_gc(w, key) || dict_val_needs_gc(w, value)) {
+        gc_track(w, d)
+    }
+}
+
+pub fn dict_maybe_track_val(w: World, d: u64, value: Val) {
+    if !gc_is_tracked(w, d) && dict_val_needs_gc(w, value) {
         gc_track(w, d)
     }
 }
@@ -88,18 +109,21 @@ fn probe_next(i: u64, perturb: u64, mask: u64) -> u64 {
 pub fn dict_find_str(w: World, d: u64, key: u64, hash: i64) -> u64 {
     let keys = ld(w, d + DICT_KEYS)
     if keys == 0 { return 0 }
-    let mask = ld(w, keys + DK_SIZE) - 1
+    let size = ld(w, keys + DK_SIZE)
+    let mask = size - 1
+    let entries = keys + DK_INDEX + (size >> 1)
     let perturb = hash.to_u64()
     let i = perturb & mask
     loop {
         let ix = ld32(w, keys + DK_INDEX, i)
         if ix == IX_EMPTY { return 0 }
         if ix != IX_DUMMY {
-            let e = dk_entry(w, keys, ix)
+            let e = entries + (ix.to_u64() - 2) * E_WORDS
             let k = ld(w, e + E_KEY)
             if k == key { return e }
-            if ldi(w, e + E_HASH) == hash && obj_type(w, k) == T_STR
-                && str_eq(w, k, key) {
+            let kv = Val { bits: k }
+            if ldi(w, e + E_HASH) == hash && kv.is_ptr()
+                && obj_type(w, k) == T_STR && str_eq(w, k, key) {
                 return e
             }
         }
@@ -222,6 +246,7 @@ fn dict_resize(w: World, mut t: Thread, d: u64, want: u64) needs { Sys } {
     st(w, keys + DK_NENTRIES, n)
     st(w, keys + DK_USABLE, ld(w, keys + DK_USABLE) - n)
     st(w, d + DICT_KEYS, keys)
+    dict_bump_version(w, d)
 }
 
 /// Appends an entry for a key known to be absent. Takes its own
@@ -246,7 +271,7 @@ fn dict_append(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
     st(w, keys + DK_NENTRIES, n + 1)
     st(w, keys + DK_USABLE, ld(w, keys + DK_USABLE) - 1)
     st(w, d + DICT_USED, ld(w, d + DICT_USED) + 1)
-    st(w, d + DICT_VERSION, ld(w, d + DICT_VERSION) + 1)
+    dict_bump_version(w, d)
 }
 
 /// Replaces an entry's value and returns the old owned value.
@@ -268,7 +293,7 @@ fn dict_unlink(w: World, d: u64, e: u64) -> (Val, Val) {
     st(w, e + E_KEY, 0)
     st(w, e + E_VALUE, 0)
     st(w, d + DICT_USED, ld(w, d + DICT_USED) - 1)
-    st(w, d + DICT_VERSION, ld(w, d + DICT_VERSION) + 1)
+    dict_bump_version(w, d)
     (key, value)
 }
 
@@ -423,6 +448,31 @@ pub fn dict_set_str(w: World, mut t: Thread, d: u64, key: Val, value: Val)
     decref(w, mut t, old)
 }
 
+/// Fast path for storing an exact `str` key into a user dict. Succeeds and
+/// returns true when the dict has only `str` keys (`DK_GENERAL == 0`);
+/// otherwise leaves the dict untouched and returns false for `dict_set`.
+pub fn dict_set_str_exact(w: World, mut t: Thread, d: u64, key: Val,
+    value: Val) -> bool needs { Sys } {
+    let hash = str_hash(w, key.bits)
+    let lk = obj_lock(w, mut t, d)
+    let keys = ld(w, d + DICT_KEYS)
+    if keys != 0 && ld(w, keys + DK_GENERAL) != 0 {
+        obj_unlock(w, mut t, d, lk)
+        return false
+    }
+    let e = if keys == 0 { 0 } else { dict_find_str(w, d, key.bits, hash) }
+    let old = if e != 0 {
+        entry_swap(w, t, e, value)
+    } else {
+        dict_append(w, mut t, d, key, hash, value)
+        NULL
+    }
+    dict_maybe_track(w, d, key, value)
+    obj_unlock(w, mut t, d, lk)
+    decref(w, mut t, old)
+    true
+}
+
 pub fn dict_del_str(w: World, mut t: Thread, d: u64, key: Val) -> bool
     needs { Sys } {
     let hash = str_hash(w, key.bits)
@@ -528,7 +578,7 @@ pub fn dict_pop_last(w: World, mut t: Thread, d: u64) -> (Val, Val)
     // The index slots stay dummies, so the usable count cannot grow.
     st(w, keys + DK_NENTRIES, n)
     st(w, d + DICT_USED, ld(w, d + DICT_USED) - 1)
-    st(w, d + DICT_VERSION, ld(w, d + DICT_VERSION) + 1)
+    dict_bump_version(w, d)
     (key, value)
 }
 
@@ -554,7 +604,7 @@ pub fn dict_clear(w: World, mut t: Thread, d: u64) needs { Sys } {
     }
     st(w, d + DICT_KEYS, 0)
     st(w, d + DICT_USED, 0)
-    st(w, d + DICT_VERSION, ld(w, d + DICT_VERSION) + 1)
+    dict_bump_version(w, d)
     obj_unlock(w, mut t, d, lk)
     let base = dk_entries(w, keys)
     for j in 0..ld(w, keys + DK_NENTRIES) {

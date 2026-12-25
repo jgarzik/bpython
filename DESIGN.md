@@ -9,9 +9,9 @@ remaining work; this document describes what exists today.
 - **Safe Blood core, isolated C11 FFI shims.** The VM, compiler, allocator,
   garbage collector, and pure-compute modules use safe Blood with no
   `std.Unsafe`. Thin C11 shims in `src/ffi/` wrap system C libraries
-  (`libssl`/`libcrypto`, `libsqlite3`, `libexpat`, `libbz2`, `liblzma`) and
-  POSIX syscalls not yet exposed by `std.sys` (`fcntl`, `mmap`, `resource`,
-  `signal` timers).
+  (`libssl`/`libcrypto`, `libsqlite3`, `libexpat`, `libz`, `libbz2`,
+  `liblzma`) and POSIX syscalls not yet exposed by `std.sys` (`fcntl`,
+  `mmap`, `resource`, fd/process/affinity ops, `signal` timers and masks).
 - **Free-threaded.** Several OS threads execute Python bytecode in parallel
   without a GIL. Shared heap storage lives in an atomic word array, and
   mutable objects synchronize with per-object locks.
@@ -159,9 +159,11 @@ isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 
 | Shim | Service host | Purpose |
 |------|--------------|---------|
-| `fcntl_shim.c` | `FcntlHost` | `fcntl`, `ioctl`, `flock`, `mmap`, `resource`, POSIX `chdir`/`putenv`, `signal` timers |
+| `fcntl_shim.c` | `FcntlHost` | `fcntl`, `ioctl`, `flock`, `mmap`, `resource`, POSIX fd/process/affinity ops, `signal` timers and masks |
+| `zlib_shim.c` | `ZlibHost` | `libz` streaming compression, decompression, and CRC32/Adler-32 |
 | `bz2_shim.c` | `Bz2Host` | `libbz2` streaming compression |
 | `lzma_shim.c` | `LzmaHost` | `liblzma` streaming compression |
+| `hashlib_shim.c` | `HashlibHost` | OpenSSL 3 `libcrypto` digests, XOF, HMAC, PBKDF2, scrypt, and constant-time compare |
 | `expat_shim.c` | `ExpatHost` | `libexpat` XML parser with pthread callback bridge |
 | `sqlite3_shim.c` | `SqlHost` | `libsqlite3` DB-API 2.0 and callback bridge |
 | `ssl_shim.c` | `SslHost` | OpenSSL 3 `libssl`/`libcrypto` TLS sockets and certs |
@@ -192,16 +194,34 @@ stack.
 ## Code, frames, and the eval loop
 
 Code objects store CPython 3.12 bytecode alongside a predecoded word array
-with `EXTENDED_ARG` folded in, preserving CPython instruction offsets for
-jumps, exception tables, location tables, and `f_lasti`.
+(`CODE_INSTR`) with `EXTENDED_ARG` folded in and trailing `OP_CACHE`
+padding, preserving CPython instruction offsets for jumps, exception
+tables, location tables, and `f_lasti`.
+
+When single-threaded (`G_THREADED == 0`), the VM populates versioned inline
+caches directly inside `CODE_INSTR`'s CPython `CACHE` slots for
+`LOAD_GLOBAL`, `LOAD_ATTR` (instance dict slots and bound methods), and
+`STORE_ATTR`, plus a lazy per-`Code` `CODE_NAME_CACHE` for module-level
+`LOAD_NAME` and `STORE_NAME`. Cache entries validate globally unique
+monotonic `DICT_VERSION` and `TP_VERSION` tags; structural dict mutations
+bump `DICT_VERSION`, type/MRO changes invalidate `TP_VERSION` across
+subclasses (`type_modified`), and types with custom metaclass `mro()`
+overrides carry `TPF_NO_VERSION` so they never cache. Under multi-threading
+(`G_THREADED != 0`), inline caches are bypassed and all lookups take
+per-object locks.
 
 `eval_frame` (`src/vm/eval.blood`) executes Python-to-Python calls without
-native recursion by switching frames inside the loop. Native-to-Python
-callbacks start an entry frame; returning or unwinding past an entry frame
-returns to native code. On failure, `eval_frame` consults the frame's
-exception table, records traceback entries, and checks `G_EVAL_BREAKER`
-for signals (`EB_SIGNAL`), GC (`EB_GC`), STW pauses (`EB_STOP_WORLD`), and
-single-thread unlatching (`EB_UNLATCH`).
+native recursion by switching frames inside the loop. Simple positional
+calls move ownership of arguments directly into a recycled frame block from
+the thread's `frame_pool` (`frame_alloc_fast` / `frame_finish`), avoiding
+heap churn and redundant `incref`/`decref` traffic. Native-to-Python
+callbacks start an entry frame (capped at `EVAL_NATIVE_MAX` nested native
+entries to raise `RecursionError` before exhausting the OS stack);
+returning or unwinding past an entry frame returns to native code. On
+failure, `eval_frame` consults the frame's exception table, records
+traceback entries, and checks `G_EVAL_BREAKER` for signals (`EB_SIGNAL`),
+GC (`EB_GC`), STW pauses (`EB_STOP_WORLD`), and single-thread unlatching
+(`EB_UNLATCH`).
 
 Generators, coroutines, and async generators own a suspended heap frame
 and swap `Thread.handled` across resume/suspend boundaries.

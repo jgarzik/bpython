@@ -15,7 +15,7 @@ and limits relevant to this code base.
 
 ```sh
 sudo apt-get install -y \
-  libssl-dev libsqlite3-dev libbz2-dev liblzma-dev \
+  zlib1g-dev libssl-dev libsqlite3-dev libbz2-dev liblzma-dev \
   libexpat1-dev libpython3.12-testsuite
 ```
 
