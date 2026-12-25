@@ -493,6 +493,21 @@ int32_t bp_sched_setaffinity(int32_t pid, const int32_t *cpus, size_t n) {
     return (int32_t)sched_setaffinity((pid_t)pid, sizeof(set), &set);
 }
 
+int32_t bp_sched_setparam(int32_t pid, int32_t prio) {
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = (int)prio;
+    return (int32_t)sched_setparam((pid_t)pid, &sp);
+}
+
+int32_t bp_sched_getparam(int32_t pid, int32_t *out, size_t cap) {
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    if (sched_getparam((pid_t)pid, &sp) != 0) { return -1; }
+    if (out != NULL && cap >= 1) { out[0] = (int32_t)sp.sched_priority; }
+    return 0;
+}
+
 int32_t bp_pthread_sigmask(int32_t how, uint64_t in_mask, uint64_t *out,
     size_t out_len) {
     sigset_t set, old;
