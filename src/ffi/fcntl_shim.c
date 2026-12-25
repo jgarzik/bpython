@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -15,9 +16,13 @@
 #include <time.h>
 #include <unistd.h>
 
-static pthread_t g_main_tid;
+_Static_assert(sizeof(pthread_t) <= sizeof(uintptr_t),
+    "pthread_t must fit in uintptr_t");
+
+static _Atomic uintptr_t g_main_tid = 0;
 static _Atomic int g_main_tid_set = 0;
 static _Atomic uint64_t g_shim_sig_pending = 0;
+static pthread_mutex_t g_env_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void bp_wake_handler(int sig) {
     (void)sig;
@@ -27,10 +32,13 @@ static void bp_alrm_handler(int sig) {
     if (sig < 1 || sig >= 65) {
         return;
     }
-    if (atomic_load_explicit(&g_main_tid_set, memory_order_acquire)
-        && !pthread_equal(pthread_self(), g_main_tid)) {
-        pthread_kill(g_main_tid, sig);
-        return;
+    if (atomic_load_explicit(&g_main_tid_set, memory_order_acquire)) {
+        pthread_t main_t = (pthread_t)atomic_load_explicit(&g_main_tid,
+            memory_order_acquire);
+        if (!pthread_equal(pthread_self(), main_t)) {
+            pthread_kill(main_t, sig);
+            return;
+        }
     }
     atomic_fetch_or_explicit(&g_shim_sig_pending,
         1ULL << (unsigned)(sig - 1), memory_order_release);
@@ -87,18 +95,22 @@ void bp_signal_init_main(void) {
     sigemptyset(&set);
     sigaddset(&set, wsig);
     pthread_sigmask(SIG_UNBLOCK, &set, NULL);
-    g_main_tid = pthread_self();
+    atomic_store_explicit(&g_main_tid, (uintptr_t)pthread_self(),
+        memory_order_release);
     atomic_store_explicit(&g_main_tid_set, 1, memory_order_release);
 }
 
 void bp_signal_update_main_tid(void) {
-    g_main_tid = pthread_self();
+    atomic_store_explicit(&g_main_tid, (uintptr_t)pthread_self(),
+        memory_order_release);
     atomic_store_explicit(&g_main_tid_set, 1, memory_order_release);
 }
 
 void bp_signal_wake_main(void) {
     if (atomic_load_explicit(&g_main_tid_set, memory_order_acquire)) {
-        pthread_kill(g_main_tid, bp_wake_sig());
+        pthread_t main_t = (pthread_t)atomic_load_explicit(&g_main_tid,
+            memory_order_acquire);
+        pthread_kill(main_t, bp_wake_sig());
     }
 }
 
@@ -230,7 +242,9 @@ int32_t bp_lockf(int32_t fd, int32_t fcmd, int32_t ltype, int32_t whence,
 int32_t bp_chdir(const uint8_t *path, size_t len) {
     char buf[4096];
     if (len >= sizeof(buf)) { errno = ENAMETOOLONG; return -1; }
-    memcpy(buf, path, len);
+    if (len > 0 && path != NULL) {
+        memcpy(buf, path, len);
+    }
     buf[len] = '\0';
     return (int32_t)chdir(buf);
 }
@@ -243,10 +257,14 @@ int32_t bp_setenv(const uint8_t *k, size_t klen, const uint8_t *v, size_t vlen) 
     char *kb = (char *)malloc(klen + 1);
     char *vb = (char *)malloc(vlen + 1);
     if (!kb || !vb) { free(kb); free(vb); errno = ENOMEM; return -1; }
-    memcpy(kb, k, klen); kb[klen] = '\0';
-    memcpy(vb, v, vlen); vb[vlen] = '\0';
+    if (klen > 0 && k != NULL) { memcpy(kb, k, klen); }
+    kb[klen] = '\0';
+    if (vlen > 0 && v != NULL) { memcpy(vb, v, vlen); }
+    vb[vlen] = '\0';
+    pthread_mutex_lock(&g_env_mu);
     int r = setenv(kb, vb, 1);
     int saved = errno;
+    pthread_mutex_unlock(&g_env_mu);
     free(kb); free(vb);
     errno = saved;
     return (int32_t)r;
@@ -255,26 +273,34 @@ int32_t bp_setenv(const uint8_t *k, size_t klen, const uint8_t *v, size_t vlen) 
 int32_t bp_unsetenv(const uint8_t *k, size_t klen) {
     char *kb = (char *)malloc(klen + 1);
     if (!kb) { errno = ENOMEM; return -1; }
-    memcpy(kb, k, klen); kb[klen] = '\0';
+    if (klen > 0 && k != NULL) { memcpy(kb, k, klen); }
+    kb[klen] = '\0';
+    pthread_mutex_lock(&g_env_mu);
     int r = unsetenv(kb);
     int saved = errno;
+    pthread_mutex_unlock(&g_env_mu);
     free(kb);
     errno = saved;
     return (int32_t)r;
 }
 
-static void bp_double_to_tv(double d, struct timeval *tv) {
-    if (d <= 0.0) {
+static int bp_double_to_tv(double d, struct timeval *tv) {
+    if (!isfinite(d) || d < 0.0 || d > 1e15) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (d == 0.0) {
         tv->tv_sec = 0;
         tv->tv_usec = 0;
-        return;
+        return 0;
     }
     time_t sec = (time_t)d;
     long usec = (long)((d - (double)sec) * 1000000.0 + 0.5);
     if (usec >= 1000000L) { sec += 1; usec -= 1000000L; }
-    if (sec == 0 && usec == 0 && d > 0.0) { usec = 1; }
+    if (sec == 0 && usec == 0) { usec = 1; }
     tv->tv_sec = sec;
     tv->tv_usec = usec;
+    return 0;
 }
 
 int32_t bp_setitimer(int32_t which, double val, double interval,
@@ -282,8 +308,10 @@ int32_t bp_setitimer(int32_t which, double val, double interval,
     struct itimerval nv, ov;
     memset(&nv, 0, sizeof(nv));
     memset(&ov, 0, sizeof(ov));
-    bp_double_to_tv(val, &nv.it_value);
-    bp_double_to_tv(interval, &nv.it_interval);
+    if (bp_double_to_tv(val, &nv.it_value) != 0
+        || bp_double_to_tv(interval, &nv.it_interval) != 0) {
+        return -1;
+    }
     int r = setitimer((int)which, &nv, &ov);
     if (r == 0 && out_old != NULL && out_len >= 2) {
         out_old[0] = (double)ov.it_value.tv_sec + (double)ov.it_value.tv_usec * 1e-6;
@@ -303,8 +331,8 @@ int32_t bp_getitimer(int32_t which, double *out_cur, size_t out_len) {
     return (int32_t)r;
 }
 
-int32_t bp_alarm(uint32_t secs) {
-    return (int32_t)alarm((unsigned int)secs);
+uint32_t bp_alarm(uint32_t secs) {
+    return (uint32_t)alarm((unsigned int)secs);
 }
 
 int32_t bp_siginterrupt(int32_t sig, int32_t flag) {
@@ -331,9 +359,13 @@ int32_t bp_getrlimit(int32_t res, int64_t *out, size_t out_len) {
 }
 
 int32_t bp_setrlimit(int32_t res, int64_t soft, int64_t hard) {
+    if (soft < -1 || hard < -1) {
+        errno = EINVAL;
+        return -1;
+    }
     struct rlimit rl;
-    rl.rlim_cur = (soft < 0) ? RLIM_INFINITY : (rlim_t)soft;
-    rl.rlim_max = (hard < 0) ? RLIM_INFINITY : (rlim_t)hard;
+    rl.rlim_cur = (soft == -1) ? RLIM_INFINITY : (rlim_t)soft;
+    rl.rlim_max = (hard == -1) ? RLIM_INFINITY : (rlim_t)hard;
     return (int32_t)setrlimit((int)res, &rl);
 }
 
