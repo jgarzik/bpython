@@ -377,11 +377,18 @@ pub fn dict_slot(w: World, v: Val) -> u64 {
 }
 
 /// Returns a new owned reference to an instance's `__dict__`, or NULL if
-/// not yet created. Safe under free-threading via `obj_lock_leaf(obj)`.
+/// not yet created. Lock-free on the fast path while no `__dict__` slot has
+/// been reassigned (`G_DICT_REASSIGNED == 0`), falling back to
+/// `obj_lock_leaf(obj)` once any `obj.__dict__ = ...` or `del obj.__dict__`
+/// runs under multi-threading.
 pub fn dict_slot_get_owned(w: World, t: Thread, obj: u64, slot: u64) -> Val {
     if ld(w, G_THREADED) == 0 {
         let d = ldv(w, slot)
         return if d.bits == 0 { NULL } else { newref(w, t, d) }
+    }
+    if ld_acq(w, G_DICT_REASSIGNED) == 0 {
+        let d = ld_acq(w, slot)
+        return if d == 0 { NULL } else { newref(w, t, ptr(d)) }
     }
     let lk = obj_lock_leaf(w, obj)
     let d = ldv(w, slot)
@@ -391,7 +398,8 @@ pub fn dict_slot_get_owned(w: World, t: Thread, obj: u64, slot: u64) -> Val {
 }
 
 /// Returns a new owned reference to an instance's `__dict__`, creating it
-/// on first use. Safe under free-threading via `obj_lock_leaf(obj)`.
+/// on first use. Uses atomic CAS while `G_DICT_REASSIGNED == 0` so concurrent
+/// lazy creation never overwrites or double-frees a sibling dict.
 pub fn dict_slot_ensure_owned(w: World, mut t: Thread, obj: u64, slot: u64)
     -> Val needs { Sys } {
     let cur = dict_slot_get_owned(w, t, obj, slot)
@@ -401,10 +409,20 @@ pub fn dict_slot_ensure_owned(w: World, mut t: Thread, obj: u64, slot: u64)
         st(w, slot, fresh.bits)
         return newref(w, t, fresh)
     }
+    if ld_acq(w, G_DICT_REASSIGNED) == 0 {
+        if mem_cas(w, slot, 0, fresh.bits) {
+            return newref(w, t, fresh)
+        }
+        decref(w, mut t, fresh)
+        let again = dict_slot_get_owned(w, t, obj, slot)
+        if again.bits != 0 { return again }
+        // Rare race: slot was just deleted by dict_slot_set; fall through.
+        fresh = dict_new(w, mut t)
+    }
     let lk = obj_lock_leaf(w, obj)
     let again = ldv(w, slot)
     if again.bits == 0 {
-        st(w, slot, fresh.bits)
+        st_rel(w, slot, fresh.bits)
         let out = newref(w, t, fresh)
         obj_unlock_leaf(w, obj, lk)
         return out
@@ -423,9 +441,16 @@ pub fn dict_slot_set(w: World, mut t: Thread, obj: u64, slot: u64, v: Val)
         set_slot(w, mut t, slot, v)
         return
     }
+    if ld_acq(w, G_DICT_REASSIGNED) == 0 {
+        st_rel(w, G_DICT_REASSIGNED, 1)
+        // Barrier: ensure all concurrent threads observe G_DICT_REASSIGNED == 1
+        // before any old __dict__ pointer can be decrefed.
+        let stw = stw_enter(w, mut t)
+        stw_leave(w, stw)
+    }
     let lk = obj_lock_leaf(w, obj)
     let old = ldv(w, slot)
-    stv(w, slot, v)
+    st_rel(w, slot, v.bits)
     obj_unlock_leaf(w, obj, lk)
     decref(w, mut t, old)
 }

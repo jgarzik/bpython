@@ -21,25 +21,52 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BPYTHON = ROOT / "bpython"
 
 DEFAULT_SUITES = [
-    "test.test_random",
-    "test.test_bisect",
-    "test.test_heapq",
-    "test.test_csv",
+    "test.test_abc",
+    "test.test_base64",
     "test.test_binascii",
-    "test.test_zlib",
+    "test.test_bisect",
     "test.test_bz2",
-    "test.test_lzma",
-    "test.test_pyexpat",
-    "test.test_xml_etree",
-    "test.test_json",
-    "test.test_sqlite3",
-    "test.test_unicodedata",
+    "test.test_calendar",
+    "test.test_cmath",
+    "test.test_collections",
+    "test.test_csv",
+    "test.test_dataclasses",
+    "test.test_difflib",
+    "test.test_enum",
     "test.test_fcntl",
-    "test.test_mmap",
-    "test.test_ssl",
-    "test.test_select",
-    "test.test_queue",
+    "test.test_fnmatch",
+    "test.test_fractions",
+    "test.test_functools",
+    "test.test_glob",
+    "test.test_grp",
     "test.test_hashlib",
+    "test.test_heapq",
+    "test.test_html",
+    "test.test_ipaddress",
+    "test.test_itertools",
+    "test.test_json",
+    "test.test_lzma",
+    "test.test_mmap",
+    "test.test_operator",
+    "test.test_pprint",
+    "test.test_pwd",
+    "test.test_pyexpat",
+    "test.test_queue",
+    "test.test_random",
+    "test.test_re",
+    "test.test_select",
+    "test.test_shlex",
+    "test.test_sqlite3",
+    "test.test_ssl",
+    "test.test_statistics",
+    "test.test_string",
+    "test.test_struct",
+    "test.test_symtable",
+    "test.test_textwrap",
+    "test.test_unicodedata",
+    "test.test_uuid",
+    "test.test_xml_etree",
+    "test.test_zlib",
 ]
 
 RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s", re.MULTILINE)
@@ -126,7 +153,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("modules", nargs="*", help="CPython test modules (default: curated Milestone 5 suite)")
     ap.add_argument("--bpython", type=Path, default=DEFAULT_BPYTHON)
-    ap.add_argument("--timeout", type=int, default=60)
+    ap.add_argument("--timeout", type=int, default=90)
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--markdown", action="store_true", help="Print a Markdown summary table")
     args = ap.parse_args()
