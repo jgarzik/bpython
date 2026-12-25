@@ -89,7 +89,16 @@ def load_aliases_and_seqs():
     unicore_dirs = sorted(glob.glob("/usr/share/perl/*/unicore"))
     if not unicore_dirs:
         sys.exit("gen_unicodedata.py: /usr/share/perl/*/unicore not found")
-    unicore = unicore_dirs[-1]
+    unicore = None
+    for d in reversed(unicore_dirs):
+        vp = Path(d) / "version"
+        if vp.exists() and vp.read_text(encoding="utf-8").strip() == ud.unidata_version:
+            unicore = d
+            break
+    if unicore is None:
+        sys.exit(
+            f"gen_unicodedata.py: no Perl unicore matching Unicode {ud.unidata_version}"
+        )
 
     seqs = {}
     with open(f"{unicore}/NamedSequences.txt", encoding="utf-8") as f:
