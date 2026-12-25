@@ -668,3 +668,14 @@ double bp_exp2(double x) { return exp2(x); }
 double bp_atanh(double x) { return atanh(x); }
 double bp_cbrt(double x) { return cbrt(x); }
 double bp_erf(double x) { return erf(x); }
+double bp_pow(double x, double y) { return pow(x, y); }
+double bp_log(double x) { return log(x); }
+double bp_log1p(double x) { return log1p(x); }
+double bp_atan2(double y, double x) { return atan2(y, x); }
+double bp_asinh(double x) { return asinh(x); }
+double bp_exp(double x) { return exp(x); }
+double bp_cosh(double x) { return cosh(x); }
+double bp_sinh(double x) { return sinh(x); }
+double bp_tan(double x) { return tan(x); }
+double bp_tanh(double x) { return tanh(x); }
+double bp_hypot(double x, double y) { return hypot(x, y); }
