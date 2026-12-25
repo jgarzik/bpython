@@ -2,7 +2,10 @@
 """Generate test vectors for the built-in codecs, with CPython as oracle.
 
     python3.12 tools/gen_codec_vectors.py
-        rewrite src/pyo/codecs_vectors_tests.blood
+        rewrite src/gen/codecs_vectors_tests.blood
+
+    python3.12 tools/gen_codec_vectors.py --check
+        fail if src/gen/codecs_vectors_tests.blood is stale
 
     python3.12 tools/gen_codec_vectors.py --bin FILE [--scale N]
         write a larger table to FILE; run it with
@@ -58,7 +61,7 @@ import warnings
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT / "src" / "pyo" / "codecs_vectors_tests.blood"
+OUT = ROOT / "src" / "gen" / "codecs_vectors_tests.blood"
 
 HANDLERS = [None, "strict", "ignore", "replace", "backslashreplace",
             "surrogateescape", "surrogatepass", "xmlcharrefreplace",
@@ -596,6 +599,8 @@ def main():
     ap.add_argument("--scale", type=int, default=1,
                     help="multiplies the number of random inputs")
     ap.add_argument("--seed", type=int, default=312)
+    ap.add_argument("--check", action="store_true",
+                    help="verify generated file is up to date")
     args = ap.parse_args()
     if sys.version_info[:2] != (3, 12):
         sys.exit("gen_codec_vectors: run with python3.12, the oracle")
@@ -606,7 +611,14 @@ def main():
         Path(args.bin).write_bytes(b"".join(cases) + b"\xff")
     else:
         cases = table(args.seed, args.scale, False)
-        OUT.write_text(blood_source(cases, 2500))
+        text = blood_source(cases, 2500)
+        if args.check:
+            if not OUT.exists() or OUT.read_text() != text:
+                sys.exit(f"gen_codec_vectors: {OUT} is stale; "
+                         "run python3.12 tools/gen_codec_vectors.py")
+            print(f"gen_codec_vectors.py: up to date ({len(cases)} vectors)")
+            return
+        OUT.write_text(text)
     size = sum(len(c) for c in cases)
     print(f"{len(cases)} vectors, {size} bytes")
 
