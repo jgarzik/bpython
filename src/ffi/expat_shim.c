@@ -1,4 +1,5 @@
 #include <expat.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -31,6 +32,7 @@
 #define EV_UNKNOWN_ENCODING       23
 
 #define HBIT(k) (1u << ((k) - 1))
+#define HBIT_DEFAULT_PREFER_EXPAND (1u << 31)
 
 typedef struct {
     XML_Parser parser;
@@ -51,10 +53,11 @@ typedef struct {
     /* Handshake state */
     int state; /* 0=idle, 1=c_running, 2=ev_ready, 3=reply_ready, 4=done */
     int32_t ev_kind;
-    int32_t parse_status;
+    int32_t parse_status; /* 1=ok, 0=expat error, -2=OOM, -3=pthread error */
     int32_t reply_int;
     int32_t reply_abort;
     int aborted;
+    int ev_oom;
     int reparse_deferral;
 
     int32_t enc_map[256];
@@ -68,7 +71,8 @@ typedef struct {
 /* ---- Event buffer serialization helpers -------------------------------- */
 
 static int ev_reserve(bp_expat_ctx_t *ctx, size_t more) {
-    if (more > SIZE_MAX - ctx->ev_len) return 0;
+    if (ctx->ev_oom) return 0;
+    if (more > SIZE_MAX - ctx->ev_len) { ctx->ev_oom = 1; return 0; }
     size_t need = ctx->ev_len + more;
     if (need <= ctx->ev_cap) return 1;
     size_t ncap = ctx->ev_cap ? ctx->ev_cap : 1024;
@@ -77,7 +81,7 @@ static int ev_reserve(bp_expat_ctx_t *ctx, size_t more) {
         ncap *= 2;
     }
     uint8_t *p = (uint8_t *)realloc(ctx->ev_buf, ncap);
-    if (!p) return 0;
+    if (!p) { ctx->ev_oom = 1; return 0; }
     ctx->ev_buf = p;
     ctx->ev_cap = ncap;
     return 1;
@@ -96,16 +100,21 @@ static void ev_put_i32(bp_expat_ctx_t *ctx, int32_t v) {
     ctx->ev_buf[ctx->ev_len++] = (uint8_t)((u >> 24) & 0xFF);
 }
 
-static void ev_put_strn(bp_expat_ctx_t *ctx, const char *s, int len) {
+static void ev_put_strn(bp_expat_ctx_t *ctx, const char *s, size_t len) {
     if (s == NULL) {
         ev_put_i32(ctx, -1);
         return;
     }
-    if (len < 0) len = 0;
-    ev_put_i32(ctx, (int32_t)len);
-    if (len > 0 && ev_reserve(ctx, (size_t)len)) {
-        memcpy(ctx->ev_buf + ctx->ev_len, s, (size_t)len);
-        ctx->ev_len += (size_t)len;
+    if (len > (size_t)INT32_MAX) { ctx->ev_oom = 1; return; }
+    if (!ev_reserve(ctx, 4 + len)) return;
+    uint32_t u = (uint32_t)len;
+    ctx->ev_buf[ctx->ev_len++] = (uint8_t)(u & 0xFF);
+    ctx->ev_buf[ctx->ev_len++] = (uint8_t)((u >> 8) & 0xFF);
+    ctx->ev_buf[ctx->ev_len++] = (uint8_t)((u >> 16) & 0xFF);
+    ctx->ev_buf[ctx->ev_len++] = (uint8_t)((u >> 24) & 0xFF);
+    if (len > 0) {
+        memcpy(ctx->ev_buf + ctx->ev_len, s, len);
+        ctx->ev_len += len;
     }
 }
 
@@ -114,12 +123,12 @@ static void ev_put_cstr(bp_expat_ctx_t *ctx, const char *s) {
         ev_put_i32(ctx, -1);
         return;
     }
-    size_t n = strlen(s);
-    ev_put_strn(ctx, s, (int)n);
+    ev_put_strn(ctx, s, strlen(s));
 }
 
-static void ev_put_model(bp_expat_ctx_t *ctx, const XML_Content *m) {
-    if (!m) {
+static void ev_put_model_depth(bp_expat_ctx_t *ctx, const XML_Content *m,
+                               int depth) {
+    if (!m || depth > 200) {
         ev_put_i32(ctx, 0);
         ev_put_i32(ctx, 0);
         ev_put_cstr(ctx, NULL);
@@ -131,8 +140,12 @@ static void ev_put_model(bp_expat_ctx_t *ctx, const XML_Content *m) {
     ev_put_cstr(ctx, m->name);
     ev_put_i32(ctx, (int32_t)m->numchildren);
     for (unsigned int i = 0; i < m->numchildren; i++) {
-        ev_put_model(ctx, &m->children[i]);
+        ev_put_model_depth(ctx, &m->children[i], depth + 1);
     }
+}
+
+static void ev_put_model(bp_expat_ctx_t *ctx, const XML_Content *m) {
+    ev_put_model_depth(ctx, m, 0);
 }
 
 /* Forward declaration */
@@ -141,7 +154,18 @@ static void bp_expat_sync_handlers(bp_expat_ctx_t *ctx, uint32_t mask);
 /* Pauses the C worker thread, delivers `ev_kind` to Blood, and waits for
  * Blood's reply. Returns reply_int (or sets ctx->aborted if Blood aborted). */
 static int32_t bp_expat_yield(bp_expat_ctx_t *ctx, int32_t ev_kind) {
+    if (ctx->ev_oom) {
+        ctx->aborted = 1;
+        XML_StopParser(ctx->parser, XML_FALSE);
+        return 0;
+    }
     pthread_mutex_lock(&ctx->mu);
+    if (ctx->reply_abort) {
+        pthread_mutex_unlock(&ctx->mu);
+        ctx->aborted = 1;
+        XML_StopParser(ctx->parser, XML_FALSE);
+        return 0;
+    }
     ctx->ev_kind = ev_kind;
     ctx->state = 2; /* ev_ready */
     pthread_cond_signal(&ctx->cv_to_blood);
@@ -455,9 +479,12 @@ static void bp_expat_sync_handlers(bp_expat_ctx_t *ctx, uint32_t m) {
     XML_SetCdataSectionHandler(p,
         (m & HBIT(EV_START_CDATA)) ? cb_start_cdata : NULL,
         (m & HBIT(EV_END_CDATA)) ? cb_end_cdata : NULL);
-    if (m & HBIT(EV_DEFAULT_EXPAND)) {
+    int has_exp = (m & HBIT(EV_DEFAULT_EXPAND)) != 0;
+    int has_def = (m & HBIT(EV_DEFAULT)) != 0;
+    int prefer_exp = (m & HBIT_DEFAULT_PREFER_EXPAND) != 0;
+    if (has_exp && (!has_def || prefer_exp)) {
         XML_SetDefaultHandlerExpand(p, cb_default_expand);
-    } else if (m & HBIT(EV_DEFAULT)) {
+    } else if (has_def) {
         XML_SetDefaultHandler(p, cb_default);
     } else {
         XML_SetDefaultHandlerExpand(p, NULL);
@@ -487,11 +514,29 @@ static void *bp_expat_worker(void *arg) {
     bp_expat_ctx_t *ctx = (bp_expat_ctx_t *)arg;
     bp_expat_sync_handlers(ctx, ctx->handler_mask);
 
-    enum XML_Status st = XML_Parse(ctx->parser,
-        (const char *)ctx->feed_buf, (int)ctx->feed_len, ctx->feed_final);
+    enum XML_Status st = XML_STATUS_OK;
+    if (ctx->feed_len == 0) {
+        st = XML_Parse(ctx->parser, "", 0, ctx->feed_final);
+    } else {
+        size_t pos = 0;
+        while (pos < ctx->feed_len) {
+            size_t rem = ctx->feed_len - pos;
+            int chunk = (rem > (size_t)INT_MAX) ? INT_MAX : (int)rem;
+            int is_last = (pos + (size_t)chunk == ctx->feed_len);
+            st = XML_Parse(ctx->parser,
+                (const char *)(ctx->feed_buf + pos), chunk,
+                is_last ? ctx->feed_final : 0);
+            if (st != XML_STATUS_OK) break;
+            pos += (size_t)chunk;
+        }
+    }
 
     pthread_mutex_lock(&ctx->mu);
-    ctx->parse_status = (st == XML_STATUS_OK) ? 1 : 0;
+    if (ctx->ev_oom) {
+        ctx->parse_status = -2;
+    } else {
+        ctx->parse_status = (st == XML_STATUS_OK) ? 1 : 0;
+    }
     ctx->ev_kind = EV_DONE;
     ctx->state = 4; /* done */
     pthread_cond_signal(&ctx->cv_to_blood);
@@ -663,8 +708,9 @@ int32_t bp_expat_get_base(uint64_t handle, uint8_t *buf, size_t cap) {
     const XML_Char *b = XML_GetBase(ctx->parser);
     if (!b) return -1;
     size_t n = strlen(b);
-    if (n > cap) n = cap;
-    if (n > 0 && buf) memcpy(buf, b, n);
+    if (n > (size_t)INT32_MAX) n = (size_t)INT32_MAX;
+    size_t cpy = (n < cap) ? n : cap;
+    if (cpy > 0 && buf) memcpy(buf, b, cpy);
     return (int32_t)n;
 }
 
@@ -716,8 +762,9 @@ int32_t bp_expat_get_input_context(uint64_t handle, uint8_t *buf, size_t cap) {
     const char *p = XML_GetInputContext(ctx->parser, &offset, &size);
     if (!p || offset < 0 || size < offset) return -1;
     size_t n = (size_t)(size - offset);
-    if (n > cap) n = cap;
-    if (n > 0 && buf) memcpy(buf, p + offset, n);
+    if (n > (size_t)INT32_MAX) n = (size_t)INT32_MAX;
+    size_t cpy = (n < cap) ? n : cap;
+    if (cpy > 0 && buf) memcpy(buf, p + offset, cpy);
     return (int32_t)n;
 }
 
@@ -762,13 +809,17 @@ int32_t bp_expat_parse_start(uint64_t handle, const uint8_t *data,
                              uint32_t handler_mask) {
     if (!handle) return EV_DONE;
     bp_expat_ctx_t *ctx = (bp_expat_ctx_t *)(uintptr_t)handle;
+    if (ctx->worker_active) {
+        ctx->parse_status = -3;
+        return EV_DONE;
+    }
     free(ctx->feed_buf);
     ctx->feed_buf = NULL;
     ctx->feed_len = data_len;
     if (data_len > 0) {
         ctx->feed_buf = (uint8_t *)malloc(data_len);
         if (!ctx->feed_buf) {
-            ctx->parse_status = 0;
+            ctx->parse_status = -2;
             return EV_DONE;
         }
         memcpy(ctx->feed_buf, data, data_len);
@@ -776,6 +827,7 @@ int32_t bp_expat_parse_start(uint64_t handle, const uint8_t *data,
     ctx->feed_final = isfinal ? 1 : 0;
     ctx->handler_mask = handler_mask;
     ctx->aborted = 0;
+    ctx->ev_oom = 0;
     ctx->reply_int = 0;
     ctx->reply_abort = 0;
     ctx->parse_status = 1;
@@ -783,13 +835,13 @@ int32_t bp_expat_parse_start(uint64_t handle, const uint8_t *data,
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 512 * 1024);
+    pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
     int r = pthread_create(&ctx->worker, &attr, bp_expat_worker, ctx);
     pthread_attr_destroy(&attr);
     if (r != 0) {
         free(ctx->feed_buf);
         ctx->feed_buf = NULL;
-        ctx->parse_status = 0;
+        ctx->parse_status = -3;
         ctx->state = 0;
         return EV_DONE;
     }

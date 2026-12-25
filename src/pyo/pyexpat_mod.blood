@@ -177,6 +177,7 @@ const XMLPF_ORDERED_ATTRS: u64 = 1 << 1
 const XMLPF_SPEC_ATTRS: u64 = 1 << 2
 const XMLPF_NS_PREFIXES: u64 = 1 << 3
 const XMLPF_FLUSHING: u64 = 1 << 4
+const XMLPF_PREFER_DEF_EXP: u64 = 1 << 5
 
 // @setup
 pub fn pyexpat_mod_setup(w: World) {
@@ -428,6 +429,9 @@ fn expat_handler_mask(w: World, a: u64) -> u32 {
             m |= 1u32 << i.to_u32()
         }
     }
+    if (ld(w, a + XMLP_FLAGS) & XMLPF_PREFER_DEF_EXP) != 0 {
+        m |= 1u32 << 31u32
+    }
     m
 }
 
@@ -437,9 +441,20 @@ fn expat_get_handler(w: World, t: Thread, a: u64, idx: u64) -> Val {
     newref(w, t, h)
 }
 
+fn expat_check_thread_idle(w: World, mut t: Thread, a: u64)
+    needs { Sys } fails { PyErr } {
+    let cur = ld_acq(w, a + XMLP_PARSING)
+    let my_tag = t.tid + 1
+    if cur != 0 && cur != my_tag {
+        fail raise_msg(w, mut t, T_RUNTIME_ERROR,
+            "parser is currently parsing on another thread")
+    }
+}
+
 fn expat_intern_str(w: World, mut t: Thread, a: u64, text: str) -> Val
     needs { Sys } fails { PyErr } {
     let s = str_new(w, mut t, text)
+    errdefer decref(w, mut t, s)
     let idict = ldv(w, a + XMLP_INTERN)
     if idict.bits == 0 || !has_flag(w, idict, TPF_DICT) {
         return s
@@ -519,6 +534,7 @@ fn expat_handle_char_data(w: World, mut t: Thread, a: u64, raw: [u8])
             }
         }
         let cbuf = ldv(w, a + XMLP_CBUF)
+        if cbuf.bits == 0 { return }
         let old = bytearray_len(w, cbuf.bits)
         bytearray_resize(w, mut t, cbuf.bits, old + n)?
         bytes_in(w, ld(w, cbuf.bits + BA_BUF), old, raw)
@@ -964,16 +980,16 @@ fn call_vec_vals(w: World, mut t: Thread, f: Val, vs: [Val]) -> Val
 
 fn expat_parse_bytes(w: World, mut t: Thread, a: u64, data: [u8],
     isfinal: bool) -> Val needs { Sys } fails { PyErr } {
-    if ld(w, a + XMLP_PARSING) != 0 {
+    let my_tag = t.tid + 1
+    if !mem_cas(w, a + XMLP_PARSING, 0, my_tag) {
         fail raise_msg(w, mut t, T_RUNTIME_ERROR,
             "cannot parse the same parser from a callback")
     }
+    defer st_rel(w, a + XMLP_PARSING, 0)
     let h = ld(w, a + XMLP_HANDLE)
     if h == 0 {
         fail value_error(w, mut t, "parser is closed")
     }
-    st(w, a + XMLP_PARSING, 1)
-    defer st(w, a + XMLP_PARSING, 0)
 
     let mask = expat_handler_mask(w, a)
     thread_detach(w, mut t)
@@ -1008,10 +1024,16 @@ fn expat_parse_bytes(w: World, mut t: Thread, a: u64, data: [u8],
     }
 
     if saved_exc.bits != 0 {
-        fail raise_obj(w, mut t, saved_exc)
+        fail err_restore(w, mut t, saved_exc)
     }
 
     let ok = ExpatHost.parse_status(h)
+    if ok == -2 {
+        fail raise_bare(w, mut t, T_MEMORY_ERROR)
+    }
+    if ok == -3 {
+        fail raise_msg(w, mut t, T_OS_ERROR, "failed to start XML parse worker")
+    }
     if ok == 0 {
         fail expat_raise_error(w, mut t, h, 0i32)
     }
@@ -1093,6 +1115,9 @@ pub fn pyexpat_parser_create(w: World, mut t: Thread, slf: Val, args: Args)
                 fail value_error(w, mut t,
                     "namespace_separator must be ASCII")
             }
+            if sbs[0] == 0 {
+                fail value_error(w, mut t, "embedded null character")
+            }
             sep_byte = sbs[0]
         } else {
             sep_byte = 0
@@ -1145,17 +1170,17 @@ pub fn xmlp_traverse(w: World, a: u64, mut out: Vec<u64>) {
 
 // @slot T_XML_PARSER.tp_clear
 pub fn xmlp_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
-    for i in 0..XMLP_NHANDLERS {
-        clear_slot(w, mut t, a + XMLP_H0 + i)
-    }
-    clear_slot(w, mut t, a + XMLP_INTERN)
-    clear_slot(w, mut t, a + XMLP_CBUF)
-    // Free C parser BEFORE releasing parent so libexpat child is destroyed first.
+    // Free C parser FIRST before any Python __del__ can run (and before parent).
     let h = ld(w, a + XMLP_HANDLE)
     if h != 0 {
         st(w, a + XMLP_HANDLE, 0)
         ExpatHost.parser_free(h)
     }
+    for i in 0..XMLP_NHANDLERS {
+        clear_slot(w, mut t, a + XMLP_H0 + i)
+    }
+    clear_slot(w, mut t, a + XMLP_INTERN)
+    clear_slot(w, mut t, a + XMLP_CBUF)
     clear_slot(w, mut t, a + XMLP_PARENT)
 }
 
@@ -1183,7 +1208,9 @@ pub fn xmlp_getattro(w: World, mut t: Thread, obj: Val, name: Val) -> Val
         return newref(w, t, hv)
     }
     if s == "intern" {
-        return newref(w, t, ldv(w, a + XMLP_INTERN))
+        let iv = ldv(w, a + XMLP_INTERN)
+        if iv.bits == 0 { return NONE }
+        return newref(w, t, iv)
     }
     if s == "buffer_text" {
         return bool_val((ld(w, a + XMLP_FLAGS) & XMLPF_BUF_TEXT) != 0)
@@ -1206,6 +1233,7 @@ pub fn xmlp_getattro(w: World, mut t: Thread, obj: Val, name: Val) -> Val
     if s == "ErrorCode" || s == "ErrorLineNumber" || s == "ErrorColumnNumber"
         || s == "ErrorByteIndex" || s == "CurrentLineNumber"
         || s == "CurrentColumnNumber" || s == "CurrentByteIndex" {
+        expat_check_thread_idle(w, mut t, a)?
         let h = ld(w, a + XMLP_HANDLE)
         let pos: [i64; 7] = [0i64; 7]
         if h != 0 { ExpatHost.get_positions(h, mut pos) }
@@ -1229,12 +1257,18 @@ pub fn xmlp_setattro(w: World, mut t: Thread, obj: Val, name: Val, val: Val)
 
     let hi = expat_handler_index(s)
     if hi >= 0 {
+        expat_check_thread_idle(w, mut t, a)?
         if val.bits == 0 {
             fail type_error(w, mut t, "cannot delete attribute '$s'")
         }
         // Changing CharacterDataHandler flushes buffered text with old handler.
         if hi == 3 {
             expat_flush_cbuf(w, mut t, a)?
+        }
+        if hi == 11 {
+            st(w, a + XMLP_FLAGS, ld(w, a + XMLP_FLAGS) & ~XMLPF_PREFER_DEF_EXP)
+        } else if hi == 12 {
+            st(w, a + XMLP_FLAGS, ld(w, a + XMLP_FLAGS) | XMLPF_PREFER_DEF_EXP)
         }
         set_slot(w, mut t, a + XMLP_H0 + hi.to_u64(), newref(w, t, val))
         return
@@ -1282,6 +1316,7 @@ pub fn xmlp_setattro(w: World, mut t: Thread, obj: Val, name: Val, val: Val)
         return
     }
     if s == "namespace_prefixes" {
+        expat_check_thread_idle(w, mut t, a)?
         if val.bits == 0 { fail type_error(w, mut t, "cannot delete attribute") }
         let b = obj_truth(w, mut t, val)?
         let fl = ld(w, a + XMLP_FLAGS)
@@ -1351,6 +1386,7 @@ pub fn xmlp_parse_file(w: World, mut t: Thread, slf: Val, file_v: Val) -> Val
 // @meth1 T_XML_PARSER.SetBase
 pub fn xmlp_set_base(w: World, mut t: Thread, slf: Val, base_v: Val) -> Val
     needs { Sys } fails { PyErr } {
+    expat_check_thread_idle(w, mut t, slf.bits)?
     if !is_str(w, base_v) {
         fail type_error(w, mut t,
             "SetBase() argument must be str, not ${tname(w, base_v)}")
@@ -1367,20 +1403,31 @@ pub fn xmlp_set_base(w: World, mut t: Thread, slf: Val, base_v: Val) -> Val
 // @meth0 T_XML_PARSER.GetBase
 pub fn xmlp_get_base(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
+    expat_check_thread_idle(w, mut t, slf.bits)?
     let h = ld(w, slf.bits + XMLP_HANDLE)
     if h == 0 { return NONE }
-    let v: Vec<u8> = Vec.with_capacity(4096)
-    for _ in 0..4096 { v.push(0) }
-    let bb = std.bytes.Bytes.from_vec(move v)
-    let n = ExpatHost.get_base(h, mut bb.slice_mut(0, 4096))
+    let cap: u64 = 4096
+    let bb = std.bytes.Bytes.new()
+    bb.resize(cap, 0u8)
+    let n = ExpatHost.get_base(h, mut bb.slice_mut(0, cap))
     if n < 0 { return NONE }
+    let nu = n.to_u64()
+    if nu > cap {
+        bytes_check_room(w, mut t, nu)?
+        bb.resize(nu, 0u8)
+        let n2 = ExpatHost.get_base(h, mut bb.slice_mut(0, nu))
+        if n2 < 0 { return NONE }
+        let view2: [u8] = bb.view_of()
+        return str_new(w, mut t, std.text.from_utf8_lossy(view2[0..n2.to_u64()]))
+    }
     let view: [u8] = bb.view_of()
-    str_new(w, mut t, std.text.from_utf8_lossy(view[0..n.to_u64()]))
+    str_new(w, mut t, std.text.from_utf8_lossy(view[0..nu]))
 }
 
 // @meth1 T_XML_PARSER.SetParamEntityParsing
 pub fn xmlp_set_param_entity(w: World, mut t: Thread, slf: Val, flag_v: Val)
     -> Val needs { Sys } fails { PyErr } {
+    expat_check_thread_idle(w, mut t, slf.bits)?
     let f = as_ssize(w, mut t, flag_v, T_OVERFLOW_ERROR)?
     let h = ld(w, slf.bits + XMLP_HANDLE)
     if h == 0 { return imm(0) }
@@ -1390,6 +1437,7 @@ pub fn xmlp_set_param_entity(w: World, mut t: Thread, slf: Val, flag_v: Val)
 // @meth T_XML_PARSER.UseForeignDTD
 pub fn xmlp_use_foreign_dtd(w: World, mut t: Thread, slf: Val, args: Args)
     -> Val needs { Sys } fails { PyErr } {
+    expat_check_thread_idle(w, mut t, slf.bits)?
     no_kwargs(w, mut t, args, "UseForeignDTD")?
     check_args(w, mut t, args, "UseForeignDTD", 0, 1)?
     let flag = if args.n >= 1 {
@@ -1407,6 +1455,7 @@ pub fn xmlp_use_foreign_dtd(w: World, mut t: Thread, slf: Val, args: Args)
 // @meth T_XML_PARSER.ExternalEntityParserCreate
 pub fn xmlp_external_entity_parser_create(w: World, mut t: Thread, slf: Val,
     args: Args) -> Val needs { Sys } fails { PyErr } {
+    expat_check_thread_idle(w, mut t, slf.bits)?
     no_kwargs(w, mut t, args, "ExternalEntityParserCreate")?
     check_args(w, mut t, args, "ExternalEntityParserCreate", 1, 2)?
     let ctx_v = arg(w, args, 0)
@@ -1458,20 +1507,31 @@ pub fn xmlp_external_entity_parser_create(w: World, mut t: Thread, slf: Val,
 // @meth0 T_XML_PARSER.GetInputContext
 pub fn xmlp_get_input_context(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
+    expat_check_thread_idle(w, mut t, slf.bits)?
     let h = ld(w, slf.bits + XMLP_HANDLE)
     if h == 0 { return NONE }
-    let v: Vec<u8> = Vec.with_capacity(4096)
-    for _ in 0..4096 { v.push(0) }
-    let bb = std.bytes.Bytes.from_vec(move v)
-    let n = ExpatHost.get_input_context(h, mut bb.slice_mut(0, 4096))
+    let cap: u64 = 4096
+    let bb = std.bytes.Bytes.new()
+    bb.resize(cap, 0u8)
+    let n = ExpatHost.get_input_context(h, mut bb.slice_mut(0, cap))
     if n < 0 { return NONE }
+    let nu = n.to_u64()
+    if nu > cap {
+        bytes_check_room(w, mut t, nu)?
+        bb.resize(nu, 0u8)
+        let n2 = ExpatHost.get_input_context(h, mut bb.slice_mut(0, nu))
+        if n2 < 0 { return NONE }
+        let view2: [u8] = bb.view_of()
+        return bytes_new(w, mut t, view2[0..n2.to_u64()])
+    }
     let view: [u8] = bb.view_of()
-    bytes_new(w, mut t, view[0..n.to_u64()])
+    bytes_new(w, mut t, view[0..nu])
 }
 
 // @meth1 T_XML_PARSER.SetReparseDeferralEnabled
 pub fn xmlp_set_reparse_deferral(w: World, mut t: Thread, slf: Val,
     enabled_v: Val) -> Val needs { Sys } fails { PyErr } {
+    expat_check_thread_idle(w, mut t, slf.bits)?
     let b = obj_truth(w, mut t, enabled_v)?
     let h = ld(w, slf.bits + XMLP_HANDLE)
     if h != 0 {
@@ -1483,6 +1543,7 @@ pub fn xmlp_set_reparse_deferral(w: World, mut t: Thread, slf: Val,
 // @meth0 T_XML_PARSER.GetReparseDeferralEnabled
 pub fn xmlp_get_reparse_deferral(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
+    expat_check_thread_idle(w, mut t, slf.bits)?
     let h = ld(w, slf.bits + XMLP_HANDLE)
     if h == 0 { return FALSE }
     bool_val(ExpatHost.get_reparse_deferral(h) != 0)

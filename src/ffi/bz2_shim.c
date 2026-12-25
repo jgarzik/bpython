@@ -170,10 +170,14 @@ void bp_bz2_free(uint64_t handle) {
 static int32_t bp_bz2_comp_run(bp_bz2_ctx_t *ctx, const uint8_t *data,
                                size_t len, int action) {
     ctx->out_len = 0;
+    ctx->strm.next_in = NULL;
+    ctx->strm.avail_in = 0;
     size_t pos = 0;
     for (;;) {
         size_t chunk_out = (ctx->out_len == 0) ? 16384 : 65536;
         if (bp_bz2_out_grow(ctx, chunk_out) != BP_BZ2_OK) {
+            ctx->strm.next_in = NULL;
+            ctx->strm.avail_in = 0;
             return BP_BZ2_ERR_MEM;
         }
         size_t avail_out = ctx->out_cap - ctx->out_len;
@@ -198,16 +202,23 @@ static int32_t bp_bz2_comp_run(bp_bz2_ctx_t *ctx, const uint8_t *data,
 
         if (action == BZ_RUN) {
             if (ret != BZ_RUN_OK) {
+                ctx->strm.next_in = NULL;
+                ctx->strm.avail_in = 0;
                 return bp_bz2_map_err(ret);
             }
             if (ctx->strm.avail_in == 0 && pos == len) {
+                ctx->strm.next_in = NULL;
                 return BP_BZ2_OK;
             }
         } else {
             if (ret == BZ_STREAM_END) {
+                ctx->strm.next_in = NULL;
+                ctx->strm.avail_in = 0;
                 return BP_BZ2_OK;
             }
             if (ret != BZ_FINISH_OK) {
+                ctx->strm.next_in = NULL;
+                ctx->strm.avail_in = 0;
                 return bp_bz2_map_err(ret);
             }
         }
@@ -258,7 +269,6 @@ int32_t bp_bz2_decompress(uint64_t handle, const uint8_t *data, size_t len,
     size_t parked_rem = ctx->in_len - ctx->in_off;
     const uint8_t *src = NULL;
     size_t src_len = 0;
-    int using_in_buf = 0;
 
     if (parked_rem > 0) {
         if (len > 0) {
@@ -269,21 +279,9 @@ int32_t bp_bz2_decompress(uint64_t handle, const uint8_t *data, size_t len,
         }
         src = ctx->in_buf + ctx->in_off;
         src_len = ctx->in_len - ctx->in_off;
-        using_in_buf = 1;
     } else {
         src = data;
         src_len = len;
-        using_in_buf = 0;
-    }
-
-    if (max_length == 0) {
-        if (!using_in_buf && src_len > 0) {
-            if (bp_bz2_park_set(ctx, src, src_len, NULL, 0) != BP_BZ2_OK) {
-                return BP_BZ2_ERR_MEM;
-            }
-        }
-        ctx->needs_input = 0;
-        return BP_BZ2_OK;
     }
 
     size_t pos = 0;
@@ -291,34 +289,40 @@ int32_t bp_bz2_decompress(uint64_t handle, const uint8_t *data, size_t len,
     ctx->strm.avail_in = 0;
 
     for (;;) {
-        size_t want_out;
-        if (max_length > 0) {
-            size_t cap = (size_t)max_length;
-            if (ctx->out_len >= cap) {
-                break;
-            }
-            want_out = cap - ctx->out_len;
-            if (want_out > 65536) {
-                want_out = 65536;
-            }
+        size_t avail_out = 0;
+        if (max_length == 0) {
+            ctx->strm.next_out = (char *)ctx->out_buf;
+            ctx->strm.avail_out = 0;
         } else {
-            want_out = (ctx->out_len == 0) ? 16384 : 65536;
-        }
-        if (bp_bz2_out_grow(ctx, want_out) != BP_BZ2_OK) {
-            return BP_BZ2_ERR_MEM;
-        }
-        size_t avail_out = ctx->out_cap - ctx->out_len;
-        if (max_length > 0) {
-            size_t rem_cap = (size_t)max_length - ctx->out_len;
-            if (avail_out > rem_cap) {
-                avail_out = rem_cap;
+            size_t want_out;
+            if (max_length > 0) {
+                size_t cap = (size_t)max_length;
+                if (ctx->out_len >= cap) {
+                    break;
+                }
+                want_out = cap - ctx->out_len;
+                if (want_out > 65536) {
+                    want_out = 65536;
+                }
+            } else {
+                want_out = (ctx->out_len == 0) ? 16384 : 65536;
             }
+            if (bp_bz2_out_grow(ctx, want_out) != BP_BZ2_OK) {
+                return BP_BZ2_ERR_MEM;
+            }
+            avail_out = ctx->out_cap - ctx->out_len;
+            if (max_length > 0) {
+                size_t rem_cap = (size_t)max_length - ctx->out_len;
+                if (avail_out > rem_cap) {
+                    avail_out = rem_cap;
+                }
+            }
+            if (avail_out > (size_t)UINT_MAX) {
+                avail_out = (size_t)UINT_MAX;
+            }
+            ctx->strm.next_out = (char *)(ctx->out_buf + ctx->out_len);
+            ctx->strm.avail_out = (unsigned int)avail_out;
         }
-        if (avail_out > (size_t)UINT_MAX) {
-            avail_out = (size_t)UINT_MAX;
-        }
-        ctx->strm.next_out = (char *)(ctx->out_buf + ctx->out_len);
-        ctx->strm.avail_out = (unsigned int)avail_out;
 
         if (ctx->strm.avail_in == 0 && pos < src_len) {
             size_t rem = src_len - pos;
@@ -329,6 +333,7 @@ int32_t bp_bz2_decompress(uint64_t handle, const uint8_t *data, size_t len,
             pos += feed;
         }
 
+        unsigned int before_in = ctx->strm.avail_in;
         unsigned int before_out = ctx->strm.avail_out;
         int ret = BZ2_bzDecompress(&ctx->strm);
         ctx->out_len += (size_t)(before_out - ctx->strm.avail_out);
@@ -354,6 +359,15 @@ int32_t bp_bz2_decompress(uint64_t handle, const uint8_t *data, size_t len,
             return bp_bz2_map_err(ret);
         }
 
+        if (max_length == 0) {
+            if (ctx->strm.avail_in == 0 && pos < src_len) {
+                continue;
+            }
+            if (ctx->strm.avail_in < before_in && ctx->strm.avail_in > 0) {
+                continue;
+            }
+            break;
+        }
         if (max_length > 0 && ctx->out_len >= (size_t)max_length) {
             break;
         }

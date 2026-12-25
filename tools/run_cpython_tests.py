@@ -68,8 +68,8 @@ def run_one(bpython: Path, mod: str, timeout: int) -> dict:
         )
         elapsed = time.monotonic() - t0
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        m = RAN_RE.search(out)
-        if not m:
+        matches = list(RAN_RE.finditer(out))
+        if not matches:
             tail = [ln for ln in out.strip().splitlines() if ln.strip()][-3:]
             return {
                 "mod": mod,
@@ -82,6 +82,7 @@ def run_one(bpython: Path, mod: str, timeout: int) -> dict:
                 "elapsed": elapsed,
                 "note": " | ".join(tail)[:140],
             }
+        m = matches[-1]
         ran = int(m.group(1))
         tail_block = out[m.end():]
         fails = int(FAIL_RE.search(tail_block).group(1)) if FAIL_RE.search(tail_block) else 0

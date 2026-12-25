@@ -229,7 +229,11 @@ uint64_t bp_lzma_comp_new(int32_t format, int32_t check, uint32_t preset,
             }
         }
     } else if (format == BP_FMT_RAW) {
-        r = lzma_raw_encoder(&ctx->strm, filters);
+        if (!has_filters) {
+            r = LZMA_OPTIONS_ERROR;
+        } else {
+            r = lzma_raw_encoder(&ctx->strm, filters);
+        }
     }
 
     if (r != LZMA_OK) {
@@ -245,6 +249,7 @@ uint64_t bp_lzma_comp_new(int32_t format, int32_t check, uint32_t preset,
 uint64_t bp_lzma_decomp_new(int32_t format, uint64_t memlimit,
                             int32_t has_filters, const uint64_t *fwords,
                             size_t fnwords, int32_t *out_rc, size_t out_rc_n) {
+    (void)has_filters;
     (void)out_rc_n;
     bp_lzma_ctx_t *ctx = (bp_lzma_ctx_t *)calloc(1, sizeof(bp_lzma_ctx_t));
     if (!ctx) {
@@ -557,12 +562,20 @@ int32_t bp_lzma_decode_props(uint64_t filter_id, const uint8_t *props,
             mask |= BPF_DIST;
             out_words[11] = (uint64_t)o->dist;
         }
-    } else {
+    } else if (filter_id == LZMA_FILTER_X86 ||
+               filter_id == LZMA_FILTER_POWERPC ||
+               filter_id == LZMA_FILTER_IA64 ||
+               filter_id == LZMA_FILTER_ARM ||
+               filter_id == LZMA_FILTER_ARMTHUMB ||
+               filter_id == LZMA_FILTER_SPARC) {
         lzma_options_bcj *o = (lzma_options_bcj *)flt.options;
         if (o && o->start_offset != 0) {
             mask |= BPF_START_OFFSET;
             out_words[11] = (uint64_t)o->start_offset;
         }
+    } else {
+        free(flt.options);
+        return (int32_t)LZMA_OPTIONS_ERROR;
     }
     out_words[1] = mask;
     free(flt.options);

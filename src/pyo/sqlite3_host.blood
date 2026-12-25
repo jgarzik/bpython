@@ -428,11 +428,31 @@ pub fn sqlite3_mod_init(w: World, mut t: Thread, d: u64)
     let sv = str_new(w, mut t, std.text.from_utf8_lossy(vv[0..vn.to_u64()]))
     dict_put_text(w, mut t, d, "sqlite_version", sv)
 
-    // Module-level adapters and converters registries
-    let adapters_v = dict_new(w, mut t)
-    let converters_v = dict_new(w, mut t)
-    st_rel(w, G_SQL_ADAPTERS, adapters_v.bits)
-    st_rel(w, G_SQL_CONVERTERS, converters_v.bits)
+    // Module-level adapters and converters registries (pin owning refs in globals)
+    let cur_ad = ld_acq(w, G_SQL_ADAPTERS)
+    let adapters_v = if cur_ad != 0 {
+        newref(w, t, Val { bits: cur_ad })
+    } else {
+        let av = dict_new(w, mut t)
+        let pin = newref(w, t, av)
+        if !mem_cas(w, G_SQL_ADAPTERS, 0, pin.bits) {
+            decref(w, mut t, pin)
+            decref(w, mut t, av)
+            newref(w, t, Val { bits: ld_acq(w, G_SQL_ADAPTERS) })
+        } else { av }
+    }
+    let cur_cd = ld_acq(w, G_SQL_CONVERTERS)
+    let converters_v = if cur_cd != 0 {
+        newref(w, t, Val { bits: cur_cd })
+    } else {
+        let cv = dict_new(w, mut t)
+        let pin = newref(w, t, cv)
+        if !mem_cas(w, G_SQL_CONVERTERS, 0, pin.bits) {
+            decref(w, mut t, pin)
+            decref(w, mut t, cv)
+            newref(w, t, Val { bits: ld_acq(w, G_SQL_CONVERTERS) })
+        } else { cv }
+    }
     dict_put_text(w, mut t, d, "adapters", adapters_v)
     dict_put_text(w, mut t, d, "converters", converters_v)
 
@@ -605,7 +625,7 @@ pub fn sql_adapt_value(w: World, mut t: Thread, obj: Val, proto: Val,
     let ad = ld_acq(w, G_SQL_ADAPTERS)
     if ad != 0 {
         let key = tuple_alloc(w, mut t, 2)
-        tuple_put(w, key, 0, ptr(type_of(w, obj)))
+        tuple_put(w, key, 0, newref(w, t, ptr(type_of(w, obj))))
         tuple_put(w, key, 1, newref(w, t, proto))
         let kv = ptr(key)
         let found = try { dict_get(w, mut t, ad, kv)? } catch {
@@ -655,7 +675,7 @@ pub fn sql_row_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
     check_args(w, mut t, args, "Row", 2, 2)?
     let cur = arg(w, args, 0)
     let data = arg(w, args, 1)
-    if !has_flag(w, cur, TPF_TYPE) && !type_is_subtype(w, type_of(w, cur), T_SQLITE_CURSOR) {
+    if !type_is_subtype(w, type_of(w, cur), T_SQLITE_CURSOR) {
         fail type_error(w, mut t, "argument 1 must be sqlite3.Cursor")
     }
     if !has_flag(w, data, TPF_TUPLE) {
@@ -724,9 +744,13 @@ pub fn sql_row_subscript(w: World, mut t: Thread, slf: Val, key: Val) -> Val
         let want = sql_ascii_upper(str_text(w, key.bits))
         let desc = ldv(w, slf.bits + SQLROW_DESC)
         let n = tuple_len(w, desc.bits)
+        let dlen = tuple_len(w, data.bits)
         for i in 0..n {
             let cn = tuple_get(w, desc.bits, i)
             if is_str(w, cn) && sql_ascii_upper(str_text(w, cn.bits)) == want {
+                if i >= dlen {
+                    fail raise_msg(w, mut t, T_INDEX_ERROR, "Index out of range")
+                }
                 return newref(w, t, tuple_get(w, data.bits, i))
             }
         }
@@ -790,10 +814,11 @@ fn sql_blob_check(w: World, mut t: Thread, a: u64) -> u64
             "Cannot operate on a closed blob.")
     }
     let conn_v = ldv(w, a + SQLBLOB_CONN)
-    if conn_v.bits == 0 || ld(w, conn_v.bits + SQLC_HANDLE) == 0 {
+    if conn_v.bits == 0 {
         fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
             "Cannot operate on a closed database.")
     }
+    let _ = sql_conn_check(w, mut t, conn_v.bits)?
     bh
 }
 
@@ -875,17 +900,23 @@ pub fn sql_blob_seek(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let sz = SqlHost.blob_bytes(bh).to_i64()
     let cur = ldi(w, slf.bits + SQLBLOB_OFFSET)
     let target = if origin == 0 {
+        if off < 0 || off > sz {
+            fail value_error(w, mut t, "offset out of blob range")
+        }
         off
     } else if origin == 1 {
+        if off < -cur || off > sz - cur {
+            fail value_error(w, mut t, "offset out of blob range")
+        }
         cur + off
     } else if origin == 2 {
+        if off < -sz || off > 0 {
+            fail value_error(w, mut t, "offset out of blob range")
+        }
         sz + off
     } else {
         fail value_error(w, mut t,
             "'origin' should be os.SEEK_SET, os.SEEK_CUR, or os.SEEK_END")
-    }
-    if target < 0 || target > sz {
-        fail value_error(w, mut t, "offset out of blob range")
     }
     sti(w, slf.bits + SQLBLOB_OFFSET, target)
     NONE
@@ -947,6 +978,18 @@ pub fn sql_blob_subscript(w: World, mut t: Thread, slf: Val, key: Val) -> Val
         let (rstart, rstop, step) = slice_unpack_raw(w, mut t, key)?
         let (start, _, slen) = slice_adjust(sz, rstart, rstop, step)
         if slen == 0 { return bytes_empty(w) }
+        if step == 1 {
+            let v: Vec<u8> = Vec.with_capacity(slen.to_u64())
+            for _ in 0..slen.to_u64() { v.push(0) }
+            let bb = std.bytes.Bytes.from_vec(move v)
+            let rc = SqlHost.blob_read(bh, start.to_i32(),
+                mut bb.slice_mut(0, slen.to_u64()))
+            if rc != SQL_OK {
+                let ch = ld(w, ldv(w, slf.bits + SQLBLOB_CONN).bits + SQLC_HANDLE)
+                fail sql_raise_conn_err(w, mut t, ch, rc)
+            }
+            return bytes_new(w, mut t, bb.view_of())
+        }
         let v: Vec<u8> = Vec.with_capacity(sz.to_u64())
         for _ in 0..sz.to_u64() { v.push(0) }
         let bb = std.bytes.Bytes.from_vec(move v)
