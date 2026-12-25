@@ -368,6 +368,8 @@ class Natives:
         for key in self.setters:
             if key not in self.getters:
                 die(f"setter without getter: {key}")
+        cls_order = {cls: i for i, cls in enumerate(CLASSES)}
+        self.ids.sort(key=lambda item: (cls_order[item[1]], item[0]))
 
     def bind(self, kind, arg, const, names, path):
         """Record one annotation and return its signature class."""
