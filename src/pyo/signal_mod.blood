@@ -27,15 +27,23 @@ fn sig_put_int(w: World, mut t: Thread, d: u64, name: str, v: i64)
 }
 
 fn sig_default_int_fn(w: World, mut t: Thread) -> Val needs { Sys } {
-    let cur = ldv(w, G_SIG_DEFAULT_INT)
-    if cur.bits != 0 { return cur }
+    let cur = ld_acq(w, G_SIG_DEFAULT_INT)
+    if cur != 0 { return Val { bits: cur } }
     let mname = intern_new(w, mut t, "_signal")
     let f = builtin_new(w, mut t, N_SIGNAL_DEFAULT_INT_HANDLER, MK_VAR,
         NULL, nm(w, S_DEFAULT_INT_HANDLER), mname)
     decref(w, mut t, mname)
+    spin_lock(w, G_SIG_LOCK)
+    let again = ld_acq(w, G_SIG_DEFAULT_INT)
+    if again != 0 {
+        spin_unlock(w, G_SIG_LOCK)
+        decref(w, mut t, f)
+        return Val { bits: again }
+    }
     // Immortal so it lives across the interpreter lifetime.
     obj_immortalize(w, f.bits)
-    stv(w, G_SIG_DEFAULT_INT, f)
+    st_rel(w, G_SIG_DEFAULT_INT, f.bits)
+    spin_unlock(w, G_SIG_LOCK)
     f
 }
 
@@ -118,11 +126,12 @@ fn sig_is_valid(sig: i64) -> bool {
     sig >= 1 && sig < SIG_NSIG
 }
 
-fn sig_mark_pending(w: World, sig: i64) {
+fn sig_mark_pending(w: World, sig: i64) needs { Sys } {
     if sig < 1 || sig >= SIG_NSIG { return }
     let bit: u64 = 1 << (sig - 1).to_u64()
     let _ = mem_or(w, G_SIG_PENDING, bit)
     let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
+    FcntlHost.signal_wake_main()
 }
 
 /// Checks how `sig` is currently handled without allocating: returns
@@ -155,12 +164,8 @@ pub fn signal_deliver_self(w: World, mut t: Thread, sig: i64)
         sig_mark_pending(w, sig)
         return
     }
-    // SIG_DFL: send real OS signal.
-    try { std.sys.Process.kill(std.sys.Process.pid().to_u64(), sig.to_i32())? }
-    catch {
-        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
-            code.to_i64(), NULL, NULL),
-    }
+    // SIG_DFL: unblock, restore default handler, and terminate with real signal.
+    FcntlHost.raise_default_signal(sig.to_i32())
 }
 
 /// Runs all pending Python signal handlers on the main thread (`t.tid == 1`).
@@ -189,8 +194,8 @@ pub fn signal_deliver_pending(w: World, mut t: Thread)
             PyErr { .. } => {
                 decref(w, mut t, fr)
                 decref(w, mut t, h)
-                // Re-queue remaining undelivered signals.
-                let rest = pending & ~((mask << 1) - 1)
+                // Re-queue remaining undelivered signals without shifting bit 63.
+                let rest = pending & ~(mask | (mask - 1))
                 if rest != 0 {
                     let _ = mem_or(w, G_SIG_PENDING, rest)
                     let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
@@ -229,16 +234,9 @@ pub fn signal_pump(w: World, ch: std.sync.Channel<std.sys.SignalWatcher>)
                 } else if kind == 2 {
                     sig_mark_pending(w, sig)
                 } else {
-                    // SIG_DFL: close watcher to restore OS disposition
-                    // and re-deliver default signal to self.
-                    let _ = try { std.sys.Signals.close(move watcher)? }
-                        catch { std.sys.IoError { .. } => () }
-                    let _ = try {
-                        std.sys.Process.kill(
-                            std.sys.Process.pid().to_u64(),
-                            sig.to_i32())?
-                    } catch { std.os.Errno { .. } => () }
-                    return
+                    // SIG_DFL: restore default disposition, unblock, and raise
+                    // on this thread so the process exits with real signal status.
+                    FcntlHost.raise_default_signal(sig.to_i32())
                 }
             }
         }

@@ -21,7 +21,7 @@ pub const BUMP_MAX_BLOCK: u64 = 4_096
 pub const EXACT_CLASSES: u64 = 32
 const THREAD_FREE_MAX: u64 = 256
 const GLOBAL_BATCH: u64 = 32
-const BUMP_MIN_REUSE: u64 = 64
+const BUMP_MIN_REUSE: u64 = 16
 
 /// Initializes the global free-list head array at startup.
 pub fn alloc_init(w: World) needs { Sys } {
@@ -59,42 +59,116 @@ pub fn heap_grow(w: World, n: u64) -> u64 needs { Sys } {
     at
 }
 
-/// Pushes `[at, at + len)` onto `G_BUMP_FREE` when large enough to reuse.
-/// Caller holds `G_GLOBAL_FREE_LOCK`.
+/// Inserts `[at, at + len)` into the address-ordered free extent list
+/// `G_BUMP_FREE`, coalescing with adjacent extents and shrinking `G_HEAP_TOP`
+/// when the tail extent touches the heap top. Caller holds `G_GLOBAL_FREE_LOCK`.
 fn bump_push_locked(w: World, at: u64, len: u64) {
     if len < BUMP_MIN_REUSE { return }
-    st(w, at, ld(w, G_BUMP_FREE))
-    st(w, at + 1, len)
-    st(w, G_BUMP_FREE, at)
+    let prev: u64 = 0
+    let prev_prev: u64 = 0
+    let cur = ld(w, G_BUMP_FREE)
+    while cur != 0 && cur < at {
+        prev_prev = prev
+        prev = cur
+        cur = ld(w, cur)
+    }
+
+    let ins_at = at
+    let ins_len = len
+    let ins_prev = prev
+    let ins_next = cur
+
+    if prev != 0 && prev + ld(w, prev + 1) == at {
+        ins_at = prev
+        ins_len = ld(w, prev + 1) + len
+        ins_prev = prev_prev
+    }
+    if cur != 0 && ins_at + ins_len == cur {
+        ins_len += ld(w, cur + 1)
+        ins_next = ld(w, cur)
+    }
+
+    // If this coalesced extent ends at G_HEAP_TOP, return it directly to the
+    // never-used heap top via CAS so peak usage shrinks back down.
+    if ins_next == 0 && mem_cas(w, G_HEAP_TOP, ins_at + ins_len, ins_at) {
+        if ins_prev == 0 {
+            st_rel(w, G_BUMP_FREE, 0)
+        } else {
+            st(w, ins_prev, 0)
+        }
+        return
+    }
+
+    st(w, ins_at, ins_next)
+    st(w, ins_at + 1, ins_len)
+    if ins_prev == 0 {
+        st_rel(w, G_BUMP_FREE, ins_at)
+    } else {
+        st(w, ins_prev, ins_at)
+    }
 }
 
-/// Pops a recycled bump chunk with at least `need` words, or returns `(0, 0)`.
-fn bump_pop_global(w: World, need: u64) -> (u64, u64) {
+/// Pops a best-fit extent with at least `need` words from `G_BUMP_FREE`,
+/// splitting off any tail beyond `cap` back into the list in place.
+/// When `exact_cap` is true, only extents that match `need` exactly or leave
+/// at least `BUMP_MIN_REUSE` words after `cap` are considered so no slack is
+/// discarded. Returns `(at, granted_len)` or `(0, 0)` when no extent fits.
+fn bump_pop_global_cap(w: World, need: u64, cap: u64, exact_cap: bool)
+    -> (u64, u64) {
     if ld_acq(w, G_BUMP_FREE) == 0 { return (0, 0) }
     spin_lock(w, G_GLOBAL_FREE_LOCK)
     let prev: u64 = 0
     let cur = ld(w, G_BUMP_FREE)
+    let best: u64 = 0
+    let best_prev: u64 = 0
+    let best_len: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
     while cur != 0 {
-        let next = ld(w, cur)
         let len = ld(w, cur + 1)
-        if len >= need {
-            if prev == 0 {
-                st(w, G_BUMP_FREE, next)
-            } else {
-                st(w, prev, next)
-            }
-            spin_unlock(w, G_GLOBAL_FREE_LOCK)
-            return (cur, len)
+        let fits = len >= need && (!exact_cap || len == cap
+            || (len > cap && len - cap >= BUMP_MIN_REUSE))
+        if fits && len < best_len {
+            best = cur
+            best_prev = prev
+            best_len = len
+            if len == need { break }
         }
         prev = cur
-        cur = next
+        cur = ld(w, cur)
+    }
+    if best == 0 {
+        spin_unlock(w, G_GLOBAL_FREE_LOCK)
+        return (0, 0)
+    }
+    let next = ld(w, best)
+    let take = if best_len > cap { cap } else { best_len }
+    let rem = best_len - take
+    if rem >= BUMP_MIN_REUSE {
+        let tail = best + take
+        st(w, tail, next)
+        st(w, tail + 1, rem)
+        if best_prev == 0 {
+            st_rel(w, G_BUMP_FREE, tail)
+        } else {
+            st(w, best_prev, tail)
+        }
+    } else {
+        take = best_len
+        if best_prev == 0 {
+            st_rel(w, G_BUMP_FREE, next)
+        } else {
+            st(w, best_prev, next)
+        }
     }
     spin_unlock(w, G_GLOBAL_FREE_LOCK)
-    (0, 0)
+    (best, take)
 }
 
 fn carve(w: World, mut t: Thread, n: u64) -> u64 needs { Sys } {
-    if n > BUMP_MAX_BLOCK { return heap_grow(w, n) }
+    if n > BUMP_MAX_BLOCK {
+        let (got, _) = bump_pop_global_cap(w, n, n, true)
+        if got != 0 { return got }
+        return heap_grow(w, n)
+    }
     if t.bump + n > t.bump_end {
         let rem = t.bump_end - t.bump
         if rem >= BUMP_MIN_REUSE && ld(w, G_GLOBAL_FREE) != 0 {
@@ -102,7 +176,8 @@ fn carve(w: World, mut t: Thread, n: u64) -> u64 needs { Sys } {
             bump_push_locked(w, t.bump, rem)
             spin_unlock(w, G_GLOBAL_FREE_LOCK)
         }
-        let (got, len) = bump_pop_global(w, n)
+        let want_cap = if n > BUMP_CHUNK { n } else { BUMP_CHUNK }
+        let (got, len) = bump_pop_global_cap(w, n, want_cap, false)
         if got != 0 {
             t.bump = got
             t.bump_end = got + len
@@ -243,8 +318,18 @@ pub fn free_words(w: World, mut t: Thread, a: u64) needs { Sys } {
     let pre = h >> HDR_PRE_SHIFT
     st(w, a - 1, (h & ~HDR_STATE) | HDR_FREE)
     t.alloc_blocks -= 1
+    let wlen = class_words(c)
+    if wlen > BUMP_MAX_BLOCK && ld(w, G_GLOBAL_FREE) != 0 {
+        spin_lock(w, G_GLOBAL_FREE_LOCK)
+        bump_push_locked(w, a - pre, wlen)
+        spin_unlock(w, G_GLOBAL_FREE_LOCK)
+        return
+    }
     t.free[c].push(a - pre)
-    if t.free[c].len() >= THREAD_FREE_MAX && ld(w, G_THREADED) != 0 {
+    let limit = if wlen >= 512 { 16 }
+        else if wlen >= 64 { 64 }
+        else { THREAD_FREE_MAX }
+    if t.free[c].len() >= limit && ld(w, G_THREADED) != 0 {
         spill_free_class(w, mut t, c)
     }
 }
@@ -259,10 +344,23 @@ pub fn block_is_live(w: World, a: u64) -> bool {
     (ld(w, a - 1) & HDR_STATE) == HDR_LIVE
 }
 
-/// Words the heap can still hand out, for checking a size that comes from
-/// the running program before it is requested.
+/// Largest contiguous allocation the heap can currently satisfy, counting
+/// both never-used heap top and coalesced free extents in `G_BUMP_FREE`.
 pub fn heap_room(w: World) -> u64 {
-    let top = ld(w, G_HEAP_TOP)
     let end = ld(w, G_HEAP_END)
+    if ld(w, G_GLOBAL_FREE) != 0 && ld_acq(w, G_BUMP_FREE) != 0 {
+        spin_lock(w, G_GLOBAL_FREE_LOCK)
+        let top = ld_acq(w, G_HEAP_TOP)
+        let best = if top >= end { 0 } else { end - top }
+        let cur = ld(w, G_BUMP_FREE)
+        while cur != 0 {
+            let len = ld(w, cur + 1)
+            if len > best { best = len }
+            cur = ld(w, cur)
+        }
+        spin_unlock(w, G_GLOBAL_FREE_LOCK)
+        return best
+    }
+    let top = ld_acq(w, G_HEAP_TOP)
     if top >= end { 0 } else { end - top }
 }

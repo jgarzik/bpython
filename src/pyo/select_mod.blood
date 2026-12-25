@@ -153,6 +153,32 @@ fn sel_is_eperm(kind: std.sys.IoKind) -> bool {
     e == 1 || e == 13
 }
 
+fn sel_sleep_pep475(w: World, mut t: Thread, ns: u64)
+    needs { Sys } fails { PyErr } {
+    if ns == 0 { return }
+    let start = std.sys.Clock.now()
+    loop {
+        let elapsed = std.sys.Clock.now().wrapping_sub(start)
+        if elapsed >= ns { break }
+        let rem = ns - elapsed
+        thread_detach(w, mut t)
+        let r: Result<i32, std.os.Errno> = try {
+            Result.Ok(FcntlHost.nanosleep(sel_clamp_sleep_ns(rem))?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        match r {
+            Result.Ok(_) => break,
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
+                }
+                break
+            }
+        }
+    }
+}
+
 /// Polls `(fd, mask)` pairs with `timeout_ns` (`.None` = infinite).
 /// Returns `(fd, revents)` pairs; regular files (epoll `EPERM`) are treated
 /// as immediately ready for requested read/write bits.
@@ -163,24 +189,46 @@ fn sel_run_poll(w: World, mut t: Thread, fds: [i32], masks: [i64],
     let ready: Vec<(i32, i64)> = []
     if n == 0 {
         match timeout_ns {
-            .Some(ns) => {
-                if ns > 0 {
-                    std.sys.Clock.sleep(std.time.Duration {
-                        ns: sel_clamp_sleep_ns(ns)
-                    })
-                }
-            },
+            .Some(ns) => sel_sleep_pep475(w, mut t, ns)?,
             .None => (),
         }
         return ready
+    }
+    // Validate all fds BEFORE Poll.open() so epoll_create1() cannot reuse a
+    // closed fd number and turn EBADF into EINVAL (self-registration).
+    let valid_fd: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let fd = fds[i]
+        let is_open = try {
+            let _ = FcntlHost.fcntl_int(fd, FCNTL_F_GETFD.to_i32(), 0i64)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if !is_open {
+            if raise_ebadf {
+                fail io_os_error_errno(w, mut t, 9,
+                    "Bad file descriptor", NULL)
+            }
+            ready.push((fd, SEL_POLLNVAL))
+            valid_fd.push(false)
+        } else {
+            valid_fd.push(true)
+        }
     }
     let poller = try { std.sys.Poll.open()? } catch {
         std.sys.IoError { kind, path } => {
             fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
         }
     }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)? } catch {
+            std.sys.IoError { .. } => ()
+        }
+    }
     let registered: u64 = 0
     for i in 0..n {
+        if !valid_fd[i] { continue }
         let fd = fds[i]
         let (interest, has_interest) = sel_mask_to_interest(masks[i])
         if !has_interest {
@@ -193,9 +241,6 @@ fn sel_run_poll(w: World, mut t: Thread, fds: [i32], masks: [i64],
             let _ = std.os.into_raw(move f)
             if err_no == 9 {
                 if raise_ebadf {
-                    let _ = try { std.sys.Poll.close(mut poller)? } catch {
-                        std.sys.IoError { .. } => ()
-                    }
                     fail io_os_error_errno(w, mut t, 9,
                         "Bad file descriptor", NULL)
                 }
@@ -214,20 +259,23 @@ fn sel_run_poll(w: World, mut t: Thread, fds: [i32], masks: [i64],
                     let m = masks[i] & (SEL_POLLIN | SEL_POLLOUT)
                     if m != 0 { ready.push((fd, m)) }
                     false
-                } else if sel_is_ebadf(kind) {
+                } else if sel_is_ebadf(kind) || {
+                    let is_bad = try {
+                        let _ = FcntlHost.fcntl_int(fd,
+                            FCNTL_F_GETFD.to_i32(), 0i64)?
+                        false
+                    } catch {
+                        std.os.Errno { code } => code == 9,
+                    }
+                    is_bad
+                } {
                     if raise_ebadf {
-                        let _ = try { std.sys.Poll.close(mut poller)? } catch {
-                            std.sys.IoError { .. } => ()
-                        }
-                        fail io_os_error(w, mut t,
-                            std.sys.IoError { kind, path }, NULL)
+                        fail io_os_error_errno(w, mut t, 9,
+                            "Bad file descriptor", NULL)
                     }
                     ready.push((fd, SEL_POLLNVAL))
                     false
                 } else {
-                    let _ = try { std.sys.Poll.close(mut poller)? } catch {
-                        std.sys.IoError { .. } => ()
-                    }
                     fail io_os_error(w, mut t,
                         std.sys.IoError { kind, path }, NULL)
                 }
@@ -236,21 +284,55 @@ fn sel_run_poll(w: World, mut t: Thread, fds: [i32], masks: [i64],
         if ok { registered += 1 }
     }
     if registered > 0 {
-        let eff_timeout: Option<u64> = if ready.len() > 0 { .Some(0u64) } else { timeout_ns }
         let evs: Vec<std.sys.PollEvent> = []
-        let _ = try {
-            std.sys.Poll.wait(mut poller, mut evs, eff_timeout)?
-        } catch {
-            std.sys.IoError { kind, path } => {
-                let _ = try { std.sys.Poll.close(mut poller)? } catch {
-                    std.sys.IoError { .. } => ()
+        let start = std.sys.Clock.now()
+        loop {
+            evs.clear()
+            let eff_timeout: Option<u64> = if ready.len() > 0 {
+                .Some(0u64)
+            } else {
+                match timeout_ns {
+                    .None => .None,
+                    .Some(total) => {
+                        let elapsed = std.sys.Clock.now().wrapping_sub(start)
+                        if elapsed >= total { .Some(0u64) }
+                        else { .Some(total - elapsed) }
+                    }
                 }
-                if io_kind_errno(kind) == 4 {
-                    // EINTR: return what we have
-                    return ready
-                }
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
             }
+            thread_detach(w, mut t)
+            let err_opt: Option<std.sys.IoError> = try {
+                let _ = std.sys.Poll.wait(mut poller, mut evs, eff_timeout)?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            thread_attach(w, mut t)
+            let interrupted = match err_opt {
+                .Some(std.sys.IoError { kind, path }) => {
+                    if io_kind_errno(kind) == 4 {
+                        true
+                    } else {
+                        fail io_os_error(w, mut t,
+                            std.sys.IoError { kind, path }, NULL)
+                    }
+                }
+                .None => std.sys.Poller.was_interrupted(poller),
+            }
+            if interrupted {
+                signal_deliver_pending(w, mut t)?
+                if ready.len() > 0 { break }
+                match timeout_ns {
+                    .None => continue,
+                    .Some(total) => {
+                        if std.sys.Clock.now().wrapping_sub(start) >= total {
+                            break
+                        }
+                        continue
+                    }
+                }
+            }
+            break
         }
         for ev in evs {
             let idx = ev.token.raw
@@ -261,18 +343,9 @@ fn sel_run_poll(w: World, mut t: Thread, fds: [i32], masks: [i64],
         }
     } else if ready.len() == 0 {
         match timeout_ns {
-            .Some(ns) => {
-                if ns > 0 {
-                    std.sys.Clock.sleep(std.time.Duration {
-                        ns: sel_clamp_sleep_ns(ns)
-                    })
-                }
-            },
+            .Some(ns) => sel_sleep_pep475(w, mut t, ns)?,
             .None => (),
         }
-    }
-    let _ = try { std.sys.Poll.close(mut poller)? } catch {
-        std.sys.IoError { .. } => ()
     }
     ready
 }

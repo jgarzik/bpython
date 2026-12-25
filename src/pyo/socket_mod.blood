@@ -643,10 +643,16 @@ fn sock_resolve_host_ips(w: World, mut t: Thread, host: str, family: i64,
         }
         return out
     }
-    let resolved = try { std.sys.Dns.resolve(host)? } catch {
-        _ => {
-            fail sock_gaierror(w, mut t, EAI_NONAME,
-                "Name or service not known")
+    let resolved = {
+        thread_detach(w, mut t)
+        let r: Result<Vec<str>, std.sys.DnsError> = try {
+            Result.Ok(std.sys.Dns.resolve(host)?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        match r {
+            Result.Ok(v) => v,
+            Result.Err(_) => fail sock_gaierror(w, mut t, EAI_NONAME,
+                "Name or service not known"),
         }
     }
     for s in resolved {
@@ -1007,51 +1013,58 @@ fn sock_wait_ready(w: World, mut t: Thread, fd: i32, want_write: bool,
             fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
         }
     }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)? } catch {
+            std.sys.IoError { .. } => ()
+        }
+    }
     let interest = if want_write {
         std.sys.Interest.of(.Writable)
     } else {
         std.sys.Interest.of(.Readable)
     }
     let tok = std.sys.Token { raw: 1 }
-    let ok = try {
+    try {
         std.sys.Poll.register(mut poller, fd, tok, interest)?
-        true
     } catch {
         std.sys.IoError { kind, path } => {
-            let _ = try { std.sys.Poll.close(mut poller)? } catch {
-                std.sys.IoError { .. } => ()
-            }
             fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
         }
     }
-    if !ok { return }
     let evs: Vec<std.sys.PollEvent> = []
     let total_ns: u64 = if timeout > 9_000_000_000.0 {
         9_000_000_000_000_000_000u64
     } else {
         (timeout * 1_000_000_000.0).to_u64()
     }
-    let deadline = std.sys.Clock.now() + total_ns
+    let start = std.sys.Clock.now()
     let got: u64 = 0
     loop {
-        let now = std.sys.Clock.now()
-        let rem = if now >= deadline { 0u64 } else { deadline - now }
+        let elapsed = std.sys.Clock.now().wrapping_sub(start)
+        let rem = if elapsed >= total_ns { 0u64 } else { total_ns - elapsed }
         evs.clear()
-        got = try {
-            std.sys.Poll.wait(mut poller, mut evs, .Some(rem))?
-        } catch {
-            std.sys.IoError { kind, path } => {
-                let _ = try { std.sys.Poll.close(mut poller)? } catch {
-                    std.sys.IoError { .. } => ()
+        thread_detach(w, mut t)
+        let pr: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Poll.wait(mut poller, mut evs, .Some(rem))?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        let interrupted = match pr {
+            Result.Ok(v) => {
+                got = v
+                got == 0 && std.sys.Poller.was_interrupted(poller)
+            }
+            Result.Err(std.sys.IoError { kind, path }) => {
+                if io_kind_errno(kind) == 4 {
+                    true
+                } else {
+                    fail io_os_error(w, mut t,
+                        std.sys.IoError { kind, path }, NULL)
                 }
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
             }
         }
-        if got > 0 || !std.sys.Poller.was_interrupted(poller) { break }
-        if std.sys.Clock.now() >= deadline { break }
-    }
-    let _ = try { std.sys.Poll.close(mut poller)? } catch {
-        std.sys.IoError { .. } => ()
+        if !interrupted { break }
+        signal_deliver_pending(w, mut t)?
+        if std.sys.Clock.now().wrapping_sub(start) >= total_ns { break }
     }
     if got == 0 { fail sock_timeout_err(w, mut t) }
 }
@@ -1578,37 +1591,45 @@ pub fn sock_accept_m(w: World, mut t: Thread, slf: Val) -> Val
     let raw = sock_require_fd(w, mut t, a)?
     let fam = ld(w, a + SOCK_FAMILY).to_i64()
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-    if to > 0.0 {
-        sock_wait_ready(w, mut t, raw, false, to)?
-    }
-    let lfd = std.os.from_raw(raw)
-    let cfd = if fam == AF_UNIX {
-        provide { std.sys.Unix.Live } {
-            try { std.sys.Unix.accept(lfd)? } catch {
-                std.sys.IoError { kind, path } => {
-                    let _ = std.os.into_raw(move lfd)
-                    fail io_os_error(w, mut t,
-                        std.sys.IoError { kind, path }, NULL)
+    let client_raw: i32 = -1
+    loop {
+        if to > 0.0 {
+            sock_wait_ready(w, mut t, raw, false, to)?
+        }
+        let lfd = std.os.from_raw(raw)
+        let ar: Result<std.os.Fd, std.sys.IoError> = if fam == AF_UNIX {
+            thread_detach(w, mut t)
+            let r: Result<std.os.Fd, std.sys.IoError> = provide { std.sys.Unix.Live } {
+                try { Result.Ok(std.sys.Unix.accept(lfd)?) } catch { e => Result.Err(e) }
+            }
+            thread_attach(w, mut t)
+            move r
+        } else if to == 0.0 {
+            try { Result.Ok(std.sys.Net.accept_nonblocking(lfd)?) }
+                catch { e => Result.Err(e) }
+        } else {
+            thread_detach(w, mut t)
+            let r: Result<std.os.Fd, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.accept(lfd)?)
+            } catch { e => Result.Err(e) }
+            thread_attach(w, mut t)
+            move r
+        }
+        let _ = std.os.into_raw(move lfd)
+        match ar {
+            Result.Ok(cfd) => {
+                client_raw = std.os.into_raw(move cfd)
+                break
+            }
+            Result.Err(std.sys.IoError { kind, path }) => {
+                if io_kind_errno(kind) == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
                 }
-            }
-        }
-    } else if to == 0.0 {
-        try { std.sys.Net.accept_nonblocking(lfd)? } catch {
-            std.sys.IoError { kind, path } => {
-                let _ = std.os.into_raw(move lfd)
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
-            }
-        }
-    } else {
-        try { std.sys.Net.accept(lfd)? } catch {
-            std.sys.IoError { kind, path } => {
-                let _ = std.os.into_raw(move lfd)
                 fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
             }
         }
     }
-    let _ = std.os.into_raw(move lfd)
-    let client_raw = std.os.into_raw(move cfd)
     let peer_addr = if fam == AF_UNIX {
         str_new(w, mut t, "")
     } else if fam == AF_INET {
@@ -1646,15 +1667,29 @@ fn sock_connect_core(w: World, mut t: Thread, a: u64, addr_v: Val)
                 let bs = buf_to_bytes_simple(w, mut t, path_v)?
                 std.text.from_utf8_lossy(bs.view_of())
             }
-        let cfd = provide { std.sys.Unix.Live } {
-            try { std.sys.Unix.connect(path)? } catch {
-                std.sys.IoError { kind, path: ep } => {
+        let new_raw: i32 = -1
+        loop {
+            thread_detach(w, mut t)
+            let cr: Result<std.os.Fd, std.sys.IoError> = provide { std.sys.Unix.Live } {
+                try { Result.Ok(std.sys.Unix.connect(path)?) }
+                    catch { e => Result.Err(e) }
+            }
+            thread_attach(w, mut t)
+            match cr {
+                Result.Ok(cfd) => {
+                    new_raw = std.os.into_raw(move cfd)
+                    break
+                }
+                Result.Err(std.sys.IoError { kind, path: ep }) => {
+                    if io_kind_errno(kind) == 4 {
+                        signal_deliver_pending(w, mut t)?
+                        continue
+                    }
                     fail io_os_error(w, mut t,
                         std.sys.IoError { kind, path: ep }, NULL)
                 }
             }
         }
-        let new_raw = std.os.into_raw(move cfd)
         sock_close_raw(w, a)
         st(w, a + SOCK_FD, new_raw.to_i64().to_u64())
         if to == 0.0 { sock_set_nb_raw(new_raw, true) }
@@ -1711,16 +1746,33 @@ fn sock_connect_core(w: World, mut t: Thread, a: u64, addr_v: Val)
         if nsec > 999_999_999 { nsec = 999_999_999 }
         .Some(std.os.Timespec { sec: sec, nsec: nsec })
     } else { .None }
-    let cfd = try { std.sys.Net.connect(sa, ts)? } catch {
-        std.sys.IoError { kind, path } => {
-            if io_kind_errno(kind) == 110 { fail sock_timeout_err(w, mut t) }
-            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+    let new_raw: i32 = -1
+    let lp: u16 = 0
+    loop {
+        thread_detach(w, mut t)
+        let cr: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.connect(sa, ts)?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        match cr {
+            Result.Ok(cfd) => {
+                lp = try { std.sys.Net.local_port(cfd)? } catch {
+                    std.sys.IoError { .. } => 0u16
+                }
+                new_raw = std.os.into_raw(move cfd)
+                break
+            }
+            Result.Err(std.sys.IoError { kind, path }) => {
+                let eno = io_kind_errno(kind)
+                if eno == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
+                }
+                if eno == 110 { fail sock_timeout_err(w, mut t) }
+                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+            }
         }
     }
-    let lp = try { std.sys.Net.local_port(cfd)? } catch {
-        std.sys.IoError { .. } => 0u16
-    }
-    let new_raw = std.os.into_raw(move cfd)
     sock_close_raw(w, a)
     st(w, a + SOCK_FD, new_raw.to_i64().to_u64())
     let lsa = if fam == AF_INET { std.sys.SocketAddr.localhost(lp) }
@@ -1792,26 +1844,46 @@ pub fn sock_send_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             fail io_os_error_errno(w, mut t, 89, "Destination address required", NULL)
         }
         let sa = sock_parse_ip_addr(w, mut t, ld(w, a + SOCK_FAMILY).to_i64(), paddr)?
+        loop {
+            let fd = std.os.from_raw(raw)
+            thread_detach(w, mut t)
+            let sr: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.send_to(fd, sa, data.view_of())?)
+            } catch { e => Result.Err(e) }
+            thread_attach(w, mut t)
+            let _ = std.os.into_raw(move fd)
+            match sr {
+                Result.Ok(n) => return int_from_u64(w, mut t, n),
+                Result.Err(std.sys.IoError { kind, path }) => {
+                    if io_kind_errno(kind) == 4 {
+                        signal_deliver_pending(w, mut t)?
+                        continue
+                    }
+                    fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+                }
+            }
+        }
+    }
+    let tx = std.bytes.Bytes.from_vec(move data)
+    loop {
         let fd = std.os.from_raw(raw)
-        let n = try { std.sys.Net.send_to(fd, sa, data.view_of())? } catch {
-            std.sys.IoError { kind, path } => {
-                let _ = std.os.into_raw(move fd)
+        thread_detach(w, mut t)
+        let sr: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.send_from(fd, tx, 0)?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        let _ = std.os.into_raw(move fd)
+        match sr {
+            Result.Ok(n) => return int_from_u64(w, mut t, n),
+            Result.Err(std.sys.IoError { kind, path }) => {
+                if io_kind_errno(kind) == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
+                }
                 fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
             }
         }
-        let _ = std.os.into_raw(move fd)
-        return int_from_u64(w, mut t, n)
     }
-    let tx = std.bytes.Bytes.from_vec(move data)
-    let fd = std.os.from_raw(raw)
-    let n = try { std.sys.Net.send_from(fd, tx, 0)? } catch {
-        std.sys.IoError { kind, path } => {
-            let _ = std.os.into_raw(move fd)
-            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
-        }
-    }
-    let _ = std.os.into_raw(move fd)
-    int_from_u64(w, mut t, n)
 }
 
 // @meth T_SOCKET.sendall
@@ -1836,28 +1908,47 @@ pub fn sock_sendall_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         let sa = sock_parse_ip_addr(w, mut t, ld(w, a + SOCK_FAMILY).to_i64(),
             paddr)?
         if to > 0.0 { sock_wait_ready(w, mut t, raw, true, to)? }
-        let fd = std.os.from_raw(raw)
-        let _ = try { std.sys.Net.send_to(fd, sa, data.view_of())? } catch {
-            std.sys.IoError { kind, path } => {
-                let _ = std.os.into_raw(move fd)
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+        loop {
+            let fd = std.os.from_raw(raw)
+            thread_detach(w, mut t)
+            let sr: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.send_to(fd, sa, data.view_of())?)
+            } catch { e => Result.Err(e) }
+            thread_attach(w, mut t)
+            let _ = std.os.into_raw(move fd)
+            match sr {
+                Result.Ok(_) => return NONE,
+                Result.Err(std.sys.IoError { kind, path }) => {
+                    if io_kind_errno(kind) == 4 {
+                        signal_deliver_pending(w, mut t)?
+                        continue
+                    }
+                    fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+                }
             }
         }
-        let _ = std.os.into_raw(move fd)
-        return NONE
     }
     let tx = std.bytes.Bytes.from_vec(move data)
     let sent: u64 = 0
     while sent < total {
         if to > 0.0 { sock_wait_ready(w, mut t, raw, true, to)? }
         let fd = std.os.from_raw(raw)
-        let n = try { std.sys.Net.send_from(fd, tx, sent)? } catch {
-            std.sys.IoError { kind, path } => {
-                let _ = std.os.into_raw(move fd)
+        thread_detach(w, mut t)
+        let sr: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.send_from(fd, tx, sent)?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        let _ = std.os.into_raw(move fd)
+        let n = match sr {
+            Result.Ok(v) => v,
+            Result.Err(std.sys.IoError { kind, path }) => {
+                if io_kind_errno(kind) == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
+                }
                 fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
             }
         }
-        let _ = std.os.into_raw(move fd)
         if n == 0 {
             fail io_os_error_errno(w, mut t, 32, "Broken pipe", NULL)
         }
@@ -1879,15 +1970,25 @@ pub fn sock_sendto_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         addr_v)?
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
     if to > 0.0 { sock_wait_ready(w, mut t, raw, true, to)? }
-    let fd = std.os.from_raw(raw)
-    let n = try { std.sys.Net.send_to(fd, sa, data.view_of())? } catch {
-        std.sys.IoError { kind, path } => {
-            let _ = std.os.into_raw(move fd)
-            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+    loop {
+        let fd = std.os.from_raw(raw)
+        thread_detach(w, mut t)
+        let sr: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.send_to(fd, sa, data.view_of())?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        let _ = std.os.into_raw(move fd)
+        match sr {
+            Result.Ok(n) => return int_from_u64(w, mut t, n),
+            Result.Err(std.sys.IoError { kind, path }) => {
+                if io_kind_errno(kind) == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
+                }
+                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+            }
         }
     }
-    let _ = std.os.into_raw(move fd)
-    int_from_u64(w, mut t, n)
 }
 
 // @meth T_SOCKET.recv
@@ -1906,18 +2007,29 @@ pub fn sock_recv_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     }
     if n_i == 0 { return bytes_empty(w) }
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-    if to > 0.0 { sock_wait_ready(w, mut t, raw, false, to)? }
     let buf = std.bytes.Bytes.new()
-    let fd = std.os.from_raw(raw)
-    let got = try {
-        std.sys.Net.recv_upto(fd, mut buf, n_i.to_u64())?
-    } catch {
-        std.sys.IoError { kind, path } => {
-            let _ = std.os.into_raw(move fd)
-            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+    let got: u64 = 0
+    loop {
+        if to > 0.0 { sock_wait_ready(w, mut t, raw, false, to)? }
+        buf.clear()
+        let fd = std.os.from_raw(raw)
+        thread_detach(w, mut t)
+        let rr: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(fd, mut buf, n_i.to_u64())?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        let _ = std.os.into_raw(move fd)
+        match rr {
+            Result.Ok(v) => { got = v; break }
+            Result.Err(std.sys.IoError { kind, path }) => {
+                if io_kind_errno(kind) == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
+                }
+                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+            }
         }
     }
-    let _ = std.os.into_raw(move fd)
     if got == 0 { return bytes_empty(w) }
     let view: [u8] = buf.view_of()
     bytes_new(w, mut t, view[0..got])
@@ -1947,16 +2059,29 @@ pub fn sock_recv_into_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     }
     if n == 0 { return imm(0) }
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-    if to > 0.0 { sock_wait_ready(w, mut t, raw, false, to)? }
     let tmp = std.bytes.Bytes.new()
-    let fd = std.os.from_raw(raw)
-    let got = try { std.sys.Net.recv_upto(fd, mut tmp, n)? } catch {
-        std.sys.IoError { kind, path } => {
-            let _ = std.os.into_raw(move fd)
-            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+    let got: u64 = 0
+    loop {
+        if to > 0.0 { sock_wait_ready(w, mut t, raw, false, to)? }
+        tmp.clear()
+        let fd = std.os.from_raw(raw)
+        thread_detach(w, mut t)
+        let rr: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(fd, mut tmp, n)?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        let _ = std.os.into_raw(move fd)
+        match rr {
+            Result.Ok(v) => { got = v; break }
+            Result.Err(std.sys.IoError { kind, path }) => {
+                if io_kind_errno(kind) == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
+                }
+                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+            }
         }
     }
-    let _ = std.os.into_raw(move fd)
     let view: [u8] = tmp.view_of()
     for i in 0..got {
         stb(w, pbuf.base, pbuf.off.to_u64() + i, view[i])
@@ -1977,18 +2102,28 @@ pub fn sock_recvfrom_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         fail raise_msg(w, mut t, T_MEMORY_ERROR, "out of memory")
     }
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-    if to > 0.0 { sock_wait_ready(w, mut t, raw, false, to)? }
     let tmp = std.bytes.Bytes.new()
-    let fd = std.os.from_raw(raw)
-    let info = try {
-        std.sys.Net.recv_from(fd, mut tmp, n_i.to_u64())?
-    } catch {
-        std.sys.IoError { kind, path } => {
-            let _ = std.os.into_raw(move fd)
-            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+    let info = loop {
+        if to > 0.0 { sock_wait_ready(w, mut t, raw, false, to)? }
+        tmp.clear()
+        let fd = std.os.from_raw(raw)
+        thread_detach(w, mut t)
+        let rr: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_from(fd, mut tmp, n_i.to_u64())?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        let _ = std.os.into_raw(move fd)
+        match rr {
+            Result.Ok(v) => break v,
+            Result.Err(std.sys.IoError { kind, path }) => {
+                if io_kind_errno(kind) == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
+                }
+                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+            }
         }
     }
-    let _ = std.os.into_raw(move fd)
     let view: [u8] = tmp.view_of()
     let bv = bytes_new(w, mut t, view[0..info.len])
     let addr = sock_addr_to_py(w, mut t, info.addr)
@@ -2020,16 +2155,28 @@ pub fn sock_recvfrom_into_m(w: World, mut t: Thread, slf: Val, args: Args)
         fail value_error(w, mut t, "buffer too small for requested bytes")
     }
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-    if to > 0.0 { sock_wait_ready(w, mut t, raw, false, to)? }
     let tmp = std.bytes.Bytes.new()
-    let fd = std.os.from_raw(raw)
-    let info = try { std.sys.Net.recv_from(fd, mut tmp, n)? } catch {
-        std.sys.IoError { kind, path } => {
-            let _ = std.os.into_raw(move fd)
-            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+    let info = loop {
+        if to > 0.0 { sock_wait_ready(w, mut t, raw, false, to)? }
+        tmp.clear()
+        let fd = std.os.from_raw(raw)
+        thread_detach(w, mut t)
+        let rr: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_from(fd, mut tmp, n)?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        let _ = std.os.into_raw(move fd)
+        match rr {
+            Result.Ok(v) => break v,
+            Result.Err(std.sys.IoError { kind, path }) => {
+                if io_kind_errno(kind) == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
+                }
+                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+            }
         }
     }
-    let _ = std.os.into_raw(move fd)
     let view: [u8] = tmp.view_of()
     for i in 0..info.len { stb(w, pbuf.base, pbuf.off.to_u64() + i, view[i]) }
     let tup = tuple_alloc(w, mut t, 2)

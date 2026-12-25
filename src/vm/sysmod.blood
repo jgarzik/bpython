@@ -32,7 +32,12 @@ fn sys_implementation(w: World, mut t: Thread, vinfo: Val) -> Val
     sys_put_text(w, mut t, d, "cache_tag", "cpython-312")
     dict_put_text(w, mut t, d, "version", newref(w, t, vinfo))
     dict_put_text(w, mut t, d, "hexversion", imm(SYS_HEXVERSION))
-    sys_put_text(w, mut t, d, "_multiarch", "x86_64-linux-gnu")
+    let multiarch = if FcntlHost.is_arm64() != 0 {
+        "aarch64-linux-gnu"
+    } else {
+        "x86_64-linux-gnu"
+    }
+    sys_put_text(w, mut t, d, "_multiarch", multiarch)
     ns
 }
 
@@ -45,30 +50,84 @@ fn sys_argv(w: World, mut t: Thread, argv: [str]) -> Val needs { Sys } {
     l
 }
 
+fn sys_is_ascii_home(k: str) -> bool {
+    if k.len() != 4 { return false }
+    let b0 = k.byte(0)
+    let b1 = k.byte(1)
+    let b2 = k.byte(2)
+    let b3 = k.byte(3)
+    (b0 == 'h' || b0 == 'H') && (b1 == 'o' || b1 == 'O')
+        && (b2 == 'm' || b2 == 'M') && (b3 == 'e' || b3 == 'E')
+}
+
+fn sys_pyvenv_home(exe: str) -> str needs { Sys } {
+    if exe.len() == 0 { return "" }
+    let bin_dir = path_dirname(exe)
+    let cands: Vec<str> = [
+        path_join(bin_dir, "pyvenv.cfg"),
+        path_join(path_dirname(bin_dir), "pyvenv.cfg"),
+    ]
+    for cfg in cands {
+        if !path_exists(cfg) { continue }
+        let text = try { std.sys.Fs.read_text(cfg)? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        for line in text.split("\n") {
+            let trimmed = line.trim()
+            if trimmed.len() < 5 { continue }
+            let eq: i64 = -1
+            for i in 0..trimmed.len() {
+                if trimmed.byte(i) == '=' { eq = i.to_i64(); break }
+            }
+            if eq > 0 {
+                let k = trimmed[0..eq.to_u64()].trim()
+                if sys_is_ascii_home(k) {
+                    return trimmed[eq.to_u64() + 1..trimmed.len()].trim()
+                }
+            }
+        }
+    }
+    ""
+}
+
 /// The directory of the standard library: `stdlib` beside the
-/// executable, or "" when there is none.
+/// executable (or its `pyvenv.cfg` `home`), or "" when there is none.
 fn stdlib_dir() -> str needs { Sys } {
     let exe = try { std.sys.Process.self_path()? } catch {
         std.sys.IoError { .. } => { return "" }
     }
     let dir = path_join(path_dirname(exe), "stdlib")
-    if path_exists(dir) { dir } else { "" }
+    if path_exists(dir) { return dir }
+    let home = sys_pyvenv_home(exe)
+    if home.len() > 0 {
+        let hdir = path_join(home, "stdlib")
+        if path_exists(hdir) { return hdir }
+    }
+    ""
 }
 
-/// `sys.path`: the script's directory, the entries of PYTHONPATH, then
-/// the standard library.
+/// `sys.path`: the script's directory (omitted under `-P`/`-I`), the entries
+/// of `PYTHONPATH` (omitted under `-E`/`-I`), then the standard library.
 fn sys_path(w: World, mut t: Thread, argv: [str]) -> Val needs { Sys } {
+    let cf = ld(w, G_CLI_FLAGS)
+    let safe_path = (cf & CLIF_SAFE_PATH) != 0
+    let ignore_env = (cf & CLIF_IGNORE_ENV) != 0
     let l = list_new(w, mut t)
-    let dir = if argv.len() == 0 { "" } else {
-        path_dirname(path_abs(argv[0]))
+    if !safe_path {
+        let dir = if argv.len() == 0 { "" } else {
+            path_dirname(path_abs(argv[0]))
+        }
+        let first = str_new(w, mut t, dir)
+        list_push(w, mut t, l.bits, first)
     }
-    let first = str_new(w, mut t, dir)
-    list_push(w, mut t, l.bits, first)
-    let extra = w.env.get("PYTHONPATH") ?? ""
-    for part in extra.split(":") {
-        if part.len() == 0 { continue }
-        let entry = str_new(w, mut t, part)
-        list_push(w, mut t, l.bits, entry)
+    if !ignore_env {
+        let extra = w.env.get("PYTHONPATH") ?? ""
+        for part in extra.split(":") {
+            if part.len() == 0 { continue }
+            let entry = str_new(w, mut t, part)
+            list_push(w, mut t, l.bits, entry)
+        }
     }
     let stdlib = stdlib_dir()
     if stdlib.len() > 0 {
@@ -193,7 +252,8 @@ pub fn sys_init_stdio(w: World, mut t: Thread, unbuffered: bool)
     needs { Sys } {
     let d = ld(w, G_SYS_DICT)
     if d == 0 { return }
-    let ioenc = w.env.get("PYTHONIOENCODING") ?? ""
+    let ignore_env = (ld(w, G_CLI_FLAGS) & CLIF_IGNORE_ENV) != 0
+    let ioenc = if ignore_env { "" } else { w.env.get("PYTHONIOENCODING") ?? "" }
     let (enc, errs) = sys_parse_ioencoding(ioenc)
 
     let sin = sys_make_stdio_stream(w, mut t, 0, "r", "<stdin>", enc, errs,
@@ -260,12 +320,24 @@ fn sys_flags(w: World, mut t: Thread) -> Val needs { Sys } {
     let tp = structseq_new_type(w, mut t, "sys.flags", fields, 18)
     let a = structseq_alloc(w, mut t, tp.bits)
     decref(w, mut t, tp)
+    let cf = ld(w, G_CLI_FLAGS)
     for i in 0..18u64 { tuple_put(w, a, i, imm(0)) }
+    tuple_put(w, a, 0, imm(((cf >> CLIF_DEBUG_SHIFT) & 0xF).to_i64()))
+    tuple_put(w, a, 1, imm(if (cf & CLIF_INSPECT) != 0 { 1 } else { 0 }))
     tuple_put(w, a, 3, imm(ld(w, G_OPTIMIZE).to_i64()))
     tuple_put(w, a, 4, imm(1))
-    tuple_put(w, a, 11, imm(1))
-    tuple_put(w, a, 13, FALSE)
-    tuple_put(w, a, 16, FALSE)
+    tuple_put(w, a, 5, imm(if (cf & CLIF_NO_USER_SITE) != 0 { 1 } else { 0 }))
+    tuple_put(w, a, 6, imm(if (cf & CLIF_NO_SITE) != 0 { 1 } else { 0 }))
+    tuple_put(w, a, 7, imm(if (cf & CLIF_IGNORE_ENV) != 0 { 1 } else { 0 }))
+    tuple_put(w, a, 8, imm(((cf >> CLIF_VERBOSE_SHIFT) & 0xF).to_i64()))
+    tuple_put(w, a, 9, imm(((cf >> CLIF_BYTES_WARN_SHIFT) & 0xF).to_i64()))
+    tuple_put(w, a, 10, imm(if (cf & CLIF_QUIET) != 0 { 1 } else { 0 }))
+    tuple_put(w, a, 11, imm(if (cf & CLIF_HASH_RAND) != 0 { 1 } else { 0 }))
+    tuple_put(w, a, 12, imm(if (cf & CLIF_ISOLATED) != 0 { 1 } else { 0 }))
+    tuple_put(w, a, 13, if (cf & CLIF_DEV_MODE) != 0 { TRUE } else { FALSE })
+    tuple_put(w, a, 14, imm(if (cf & CLIF_UTF8_MODE) != 0 { 1 } else { 0 }))
+    tuple_put(w, a, 15, imm(if (cf & CLIF_WARN_DEF_ENC) != 0 { 1 } else { 0 }))
+    tuple_put(w, a, 16, if (cf & CLIF_SAFE_PATH) != 0 { TRUE } else { FALSE })
     tuple_put(w, a, 17, imm(4300))
     ptr(a)
 }
@@ -293,6 +365,8 @@ fn sys_hash_info(w: World, mut t: Thread) -> Val needs { Sys } {
 
 fn sys_constants(w: World, mut t: Thread, d: u64) needs { Sys } {
     sys_put_text(w, mut t, d, "version", SYS_VERSION)
+    sys_put_text(w, mut t, d, "copyright",
+        "Copyright (c) 2001-2023 Python Software Foundation.\nAll Rights Reserved.")
     let info = sys_version_info(w, mut t)
     let impl_ns = sys_implementation(w, mut t, info)
     dict_put_text(w, mut t, d, "version_info", info)
@@ -316,12 +390,18 @@ fn sys_constants(w: World, mut t: Thread, d: u64) needs { Sys } {
     sys_put_text(w, mut t, d, "abiflags", "")
     sys_put_text(w, mut t, d, "float_repr_style", "short")
     let exe_path = std.sys.Process.self_path() ?? ""
+    let venv_home = sys_pyvenv_home(exe_path)
+    let base_pfx = if venv_home.len() > 0 {
+        venv_home
+    } else if exe_path.len() > 0 {
+        path_dirname(exe_path)
+    } else { "" }
     sys_put_text(w, mut t, d, "executable", exe_path)
     sys_put_text(w, mut t, d, "_base_executable", exe_path)
-    sys_put_text(w, mut t, d, "prefix", "")
-    sys_put_text(w, mut t, d, "exec_prefix", "")
-    sys_put_text(w, mut t, d, "base_prefix", "")
-    sys_put_text(w, mut t, d, "base_exec_prefix", "")
+    sys_put_text(w, mut t, d, "prefix", base_pfx)
+    sys_put_text(w, mut t, d, "exec_prefix", base_pfx)
+    sys_put_text(w, mut t, d, "base_prefix", base_pfx)
+    sys_put_text(w, mut t, d, "base_exec_prefix", base_pfx)
     dict_put_text(w, mut t, d, "dont_write_bytecode", TRUE)
     dict_put_text(w, mut t, d, "pycache_prefix", NONE)
 }
@@ -387,13 +467,43 @@ pub fn sys_init_opts(w: World, mut t: Thread, argv: [str], warnopts: [str],
     let builtin = sys_module_names(w, mut t)
     dict_put_text(w, mut t, d, "builtin_module_names", builtin)
     let path = sys_path(w, mut t, argv)
-    if first_path != "\x01" && list_len(w, path.bits) > 0 {
+    let safe_path = (ld(w, G_CLI_FLAGS) & CLIF_SAFE_PATH) != 0
+    if !safe_path && first_path != "\x01" && list_len(w, path.bits) > 0 {
         let fp = str_new(w, mut t, first_path)
         let _ = try { list_ass_item(w, mut t, path, 0, fp)?; true }
             catch { PyErr { .. } => { err_clear(w, mut t); false } }
         decref(w, mut t, fp)
     }
     dict_put_text(w, mut t, d, "path", path)
+}
+
+/// Populates `sys._xoptions` from parsed `-X` CLI options.
+pub fn sys_set_xoptions(w: World, mut t: Thread, xopts: [str]) needs { Sys } {
+    if xopts.len() == 0 { return }
+    let sys_d = ld(w, G_SYS_DICT)
+    if sys_d == 0 { return }
+    let xk = str_new(w, mut t, "_xoptions")
+    let xd = dict_get_str(w, t, sys_d, xk)
+    decref(w, mut t, xk)
+    if xd.bits == 0 { return }
+    for item in xopts {
+        let eq: i64 = -1
+        for i in 0..item.len() {
+            if item.byte(i) == '=' { eq = i.to_i64(); break }
+        }
+        if eq >= 0 {
+            let k = str_new(w, mut t, item[0..eq.to_u64()])
+            let v = str_new(w, mut t, item[eq.to_u64() + 1..item.len()])
+            dict_set_str(w, mut t, xd.bits, k, v)
+            decref(w, mut t, k)
+            decref(w, mut t, v)
+        } else {
+            let k = str_new(w, mut t, item)
+            dict_set_str(w, mut t, xd.bits, k, TRUE)
+            decref(w, mut t, k)
+        }
+    }
+    decref(w, mut t, xd)
 }
 
 /// Creates the `sys` module. `argv` is the script path followed by its
@@ -693,7 +803,7 @@ pub fn sys_addaudithook(w: World, mut t: Thread, slf: Val, hook: Val) -> Val
     NONE
 }
 
-fn sys_fire_audit(w: World, mut t: Thread, event: Val, args_tup: Val)
+pub fn sys_fire_audit(w: World, mut t: Thread, event: Val, args_tup: Val)
     needs { Sys } fails { PyErr } {
     spin_lock(w, G_AUDIT_LOCK)
     let list = ld(w, G_AUDIT_HOOKS)
@@ -712,6 +822,15 @@ fn sys_fire_audit(w: World, mut t: Thread, event: Val, args_tup: Val)
         let r = call2(w, mut t, hooks[i], event, args_tup)?
         decref(w, mut t, r)
     }
+}
+
+/// Fires a `sys.audit` event if any audit hooks are installed.
+pub fn sys_audit_emit(w: World, mut t: Thread, name: str, args_tup: Val)
+    needs { Sys } fails { PyErr } {
+    if ld_acq(w, G_AUDIT_HOOKS) == 0 { return }
+    let ev = str_new(w, mut t, name)
+    defer decref(w, mut t, ev)
+    sys_fire_audit(w, mut t, ev, args_tup)?
 }
 
 // @func sys.audit
