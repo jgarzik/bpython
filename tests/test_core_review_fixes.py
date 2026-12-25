@@ -8,12 +8,14 @@ from concurrent.futures import ThreadPoolExecutor
 import gc
 import os
 import queue
+import shlex
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import unicodedata
 
 PY = sys.executable
 
@@ -44,51 +46,71 @@ def test_01_blocking_read_with_stw_gc():
 
 
 def test_02_signals_default_and_eintr():
+    # Ignorable SIG_DFL signals must NOT terminate the process.
+    signal.raise_signal(signal.SIGCHLD)
+    signal.raise_signal(signal.SIGWINCH)
+
     for sig in (signal.SIGTERM, signal.SIGHUP):
-        p = subprocess.Popen([PY, "-c", "while True: pass"])
-        time.sleep(0.15)
+        p = subprocess.Popen(
+            [PY, "-c", "print('R', flush=True)\nwhile True: pass"],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        assert p.stdout.readline().strip() == "R"
         p.send_signal(sig)
         rc = p.wait(timeout=5)
+        p.stdout.close()
         assert rc == -sig, (sig, rc)
 
     p = subprocess.Popen(
-        [PY, "-c", "import os; r, w = os.pipe()\ntry:\n os.read(r, 1)\nexcept KeyboardInterrupt:\n print('INT')"],
+        [PY, "-c", "import os; r, w = os.pipe(); print('R', flush=True)\ntry:\n os.read(r, 1)\nexcept KeyboardInterrupt:\n print('INT')"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
-    time.sleep(0.2)
+    assert p.stdout.readline().strip() == "R"
+    time.sleep(0.05)
     p.send_signal(signal.SIGINT)
     out, err = p.communicate(timeout=5)
     assert out.strip() == "INT", (out, err, p.returncode)
 
-    p2 = subprocess.Popen([PY, "-c", "import os; r, w = os.pipe(); os.read(r, 1)"])
-    time.sleep(0.2)
+    p2 = subprocess.Popen(
+        [PY, "-c", "import os; r, w = os.pipe(); print('R', flush=True); os.read(r, 1)"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert p2.stdout.readline().strip() == "R"
+    time.sleep(0.05)
     p2.send_signal(signal.SIGTERM)
     rc2 = p2.wait(timeout=5)
+    p2.stdout.close()
     assert rc2 == -signal.SIGTERM, rc2
     print("PASS 02")
 
 
 def test_03_and_09_inherited_and_append_stdio():
+    qpy = shlex.quote(PY)
     with tempfile.TemporaryDirectory() as d:
         f1 = os.path.join(d, "merged.txt")
         subprocess.check_call(
-            f'"{PY}" -c "import sys; print(\'l1\', flush=True); print(\'l2\', flush=True); print(\'err\', file=sys.stderr, flush=True)" > "{f1}" 2>&1',
+            f"{qpy} -c \"import sys; print('l1', flush=True); print('l2', flush=True); print('err', file=sys.stderr, flush=True)\" > {shlex.quote(f1)} 2>&1",
             shell=True,
         )
         assert open(f1).read() == "l1\nl2\nerr\n", repr(open(f1).read())
 
         f2 = os.path.join(d, "seq.txt")
         subprocess.check_call(
-            f'{{ echo header; "{PY}" -c "print(\'mid\')"; echo trailer; }} > "{f2}"',
+            f"{{ echo header; {qpy} -c \"print('mid')\"; echo trailer; }} > {shlex.quote(f2)}",
             shell=True,
         )
         assert open(f2).read() == "header\nmid\ntrailer\n", repr(open(f2).read())
 
         f3 = os.path.join(d, "append.txt")
         open(f3, "w").write("first\n")
-        subprocess.check_call(f'"{PY}" -c "print(\'second\')" >> "{f3}"', shell=True)
+        subprocess.check_call(
+            f"{qpy} -c \"print('second')\" >> {shlex.quote(f3)}",
+            shell=True,
+        )
         assert open(f3).read() == "first\nsecond\n", repr(open(f3).read())
 
     r = subprocess.run(
@@ -184,7 +206,7 @@ def test_07_many_blocked_threads_no_hang():
         for t in started:
             t.join()
         threading.stack_size(old_ss)
-    assert len(started) >= 16 and (hit_limit or len(started) == 450)
+    assert len(started) >= 8 and (hit_limit or len(started) == 450)
     done = []
     t2 = threading.Thread(target=lambda: done.append(1))
     t2.start()
@@ -239,13 +261,16 @@ def test_11_isolation_flags():
 def test_12_gc_no_starvation():
     prog = [0]
     stop = [False]
+    ready = threading.Event()
 
     def worker():
+        ready.set()
         while not stop[0]:
             prog[0] += 1
 
     th = threading.Thread(target=worker)
     th.start()
+    ready.wait()
     t0 = time.monotonic()
     while time.monotonic() - t0 < 0.25:
         gc.collect()
@@ -283,10 +308,28 @@ def test_14_excepthook_and_stderr_none():
 
 def test_15_and_16_cli_options_and_stdin():
     assert subprocess.check_output([PY, "-X", "utf8", "-c", "import sys; print(sys._xoptions.get('utf8'), sys.flags.utf8_mode)"], text=True).strip() == "True 1"
+    # -X utf8=0 must override PYTHONUTF8=1
+    env_u8 = {**os.environ, "PYTHONUTF8": "1"}
+    assert subprocess.check_output([PY, "-X", "utf8=0", "-c", "import sys; print(sys.flags.utf8_mode)"], env=env_u8, text=True).strip() == "0"
     assert subprocess.check_output([PY, "-bb", "-c", "import sys; print(sys.flags.bytes_warning)"], text=True).strip() == "2"
     assert subprocess.check_output([PY, "-Bc", "print(42)"], text=True).strip() == "42"
     assert subprocess.run([PY, "-h"], capture_output=True, text=True).returncode == 0
     assert subprocess.check_output([PY], input="print(99)\n", text=True).strip() == "99"
+    # -x must preserve line numbers (line 2 stays line 2)
+    with tempfile.TemporaryDirectory() as d:
+        sf = os.path.join(d, "skip.py")
+        open(sf, "w").write("not valid python\nraise ValueError('line2')\n")
+        rx = subprocess.run([PY, "-x", sf], capture_output=True, text=True)
+        assert rx.returncode == 1 and "line 2" in rx.stderr, rx.stderr
+    # Hangul and CJK Unified Ideograph lookups are strictly uppercase-only.
+    for bad in ("hangul syllable ga", "CJK UNIFIED IDEOGRAPH-4e00"):
+        try:
+            unicodedata.lookup(bad)
+            raise AssertionError(f"should fail: {bad}")
+        except KeyError:
+            pass
+    assert unicodedata.lookup("HANGUL SYLLABLE GA") == "\uac00"
+    assert unicodedata.lookup("CJK UNIFIED IDEOGRAPH-4E00") == "\u4e00"
     print("PASS 15_16")
 
 

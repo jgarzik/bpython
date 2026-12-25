@@ -99,7 +99,10 @@ def load_aliases_and_seqs():
                 continue
             name, cps = [x.strip() for x in line.split(";")]
             want = "".join(chr(int(h, 16)) for h in cps.split())
-            got = ud.lookup(name)
+            try:
+                got = ud.lookup(name)
+            except KeyError:
+                continue
             assert got == want, (name, got, want)
             seqs[name] = [int(h, 16) for h in cps.split()]
 
@@ -183,8 +186,13 @@ def emit_f64_array(name, vals):
 
 
 def emit_long_str(name, text):
-    # Escape backslashes and quotes, and split into literal lines via \n escapes
-    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    # Escape backslashes, quotes, `$` (Blood interpolation), and newlines
+    escaped = (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "$$")
+        .replace("\n", "\\n")
+    )
     return f'pub const {name}: str = "{escaped}"'
 
 

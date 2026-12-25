@@ -182,34 +182,6 @@ fn fio_stat_raw(raw: i32) -> std.sys.Stat
     st
 }
 
-fn fio_read_some_raw(raw: i32, max_b: u64, mut buf: std.bytes.Bytes) -> u64
-    needs { Sys } fails { std.sys.IoError } {
-    if raw == 0 { return std.sys.Stdio.read_in_max(mut buf, max_b)? }
-    let fd = std.os.from_raw(raw)
-    let got = try { std.sys.Fs.read_some_max(fd, mut buf, max_b)? } catch {
-        std.sys.IoError { kind, path } => {
-            let _ = std.os.into_raw(move fd)
-            fail std.sys.IoError { kind, path }
-        }
-    }
-    let _ = std.os.into_raw(move fd)
-    got
-}
-
-fn fio_write_all_raw(raw: i32, data: [u8])
-    needs { Sys } fails { std.sys.IoError } {
-    if raw == 1 { return std.sys.Stdio.write_out(data)? }
-    if raw == 2 { return std.sys.Stdio.write_err_bytes(data)? }
-    let fd = std.os.from_raw(raw)
-    try { std.sys.Fs.write_all(fd, data)? } catch {
-        std.sys.IoError { kind, path } => {
-            let _ = std.os.into_raw(move fd)
-            fail std.sys.IoError { kind, path }
-        }
-    }
-    let _ = std.os.into_raw(move fd)
-}
-
 fn fio_truncate_raw(raw: i32, len: u64)
     needs { Sys } fails { std.sys.IoError } {
     let fd = std.os.from_raw(raw)
@@ -291,6 +263,19 @@ fn fileio_init_impl(w: World, mut t: Thread, a: u64, nameobj: Val,
             }
             raw = std.os.into_raw(move fd)
             fd_is_own = true
+            // Ensure `ab+` gets kernel O_APPEND (Blood's ReadWriteCreate omits it).
+            if (flags & FIO_F_APPENDING) != 0 && !kappend {
+                let fl_cur = try {
+                    FcntlHost.fcntl_int(raw, FCNTL_F_GETFL.to_i32(), 0i64)?
+                } catch { std.os.Errno { .. } => -1i32 }
+                if fl_cur >= 0 {
+                    let _ = try {
+                        FcntlHost.fcntl_int(raw, FCNTL_F_SETFL.to_i32(),
+                            (fl_cur | std.os.O_APPEND).to_i64())?
+                    } catch { std.os.Errno { .. } => 0i32 }
+                    flags |= FIO_F_KERNEL_APPEND
+                }
+            }
         }
     }
 
@@ -525,14 +510,19 @@ pub fn fileio_flush(w: World, mut t: Thread, slf: Val) -> Val
     NONE
 }
 
+const FIO_MAX_SINGLE_READ: u64 = 16_777_216
+
+/// Reads up to `n` bytes from FileIO `a`, appending into `buf`.
+/// Returns `.Some(got)` on success (including `0` at EOF), or `.None` on
+/// non-blocking `EAGAIN`/`EWOULDBLOCK`.
 fn fio_read_chunk(w: World, mut t: Thread, a: u64, n: u64,
-    mut buf: std.bytes.Bytes) -> u64 needs { Sys } fails { PyErr } {
+    mut buf: std.bytes.Bytes) -> Option<u64> needs { Sys } fails { PyErr } {
     let fd = fio_check_closed(w, mut t, a)?
     if (fio_flags(w, a) & FIO_F_READABLE) == 0 {
         fail io_unsupported(w, mut t, "File not open for reading")
     }
-    if n == 0 { return 0 }
-    let cap = if n < 65536 { n } else { 65536 }
+    if n == 0 { return .Some(0) }
+    let cap = if n < FIO_MAX_SINGLE_READ { n } else { FIO_MAX_SINGLE_READ }
     let v: Vec<u8> = Vec.with_capacity(cap)
     for _ in 0..cap { v.push(0) }
     let bb = std.bytes.Bytes.from_vec(move v)
@@ -549,13 +539,14 @@ fn fio_read_chunk(w: World, mut t: Thread, a: u64, n: u64,
                     let view: [u8] = bb.view_of()
                     for i in 0..g { buf.push_byte(view[i]) }
                 }
-                return g
+                return .Some(g)
             }
             Result.Err(std.os.Errno { code }) => {
                 if code == 4 {
                     signal_deliver_pending(w, mut t)?
                     continue
                 }
+                if code == 11 { return .None }
                 fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
             }
         }
@@ -572,8 +563,15 @@ pub fn fileio_readall(w: World, mut t: Thread, slf: Val) -> Val
     }
     let buf = std.bytes.Bytes.new()
     loop {
-        let got = fio_read_chunk(w, mut t, a, 65536, mut buf)?
-        if got == 0 { break }
+        match fio_read_chunk(w, mut t, a, 65536, mut buf)? {
+            .None => {
+                if buf.len() == 0 { return NONE }
+                break
+            }
+            .Some(got) => {
+                if got == 0 { break }
+            }
+        }
     }
     bytes_new(w, mut t, buf.view_of())
 }
@@ -590,9 +588,15 @@ pub fn fileio_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         fail io_unsupported(w, mut t, "File not open for reading")
     }
     if size == 0 { return bytes_empty(w) }
+    let cap = if size.to_u64() < FIO_MAX_SINGLE_READ {
+        size.to_u64()
+    } else { FIO_MAX_SINGLE_READ }
     let buf = std.bytes.Bytes.with_capacity(
-        if size.to_u64() < 65536 { size.to_u64() } else { 65536 })
-    let _ = fio_read_chunk(w, mut t, a, size.to_u64(), mut buf)?
+        if cap < 65536 { cap } else { 65536 })
+    match fio_read_chunk(w, mut t, a, size.to_u64(), mut buf)? {
+        .None => return NONE,
+        .Some(_) => (),
+    }
     bytes_new(w, mut t, buf.view_of())
 }
 
@@ -610,7 +614,10 @@ pub fn fileio_readinto(w: World, mut t: Thread, slf: Val, b: Val) -> Val
     if blen == 0 { return imm(0) }
     let buf = std.bytes.Bytes.with_capacity(
         if blen < 65536 { blen } else { 65536 })
-    let got = fio_read_chunk(w, mut t, a, blen, mut buf)?
+    let got = match fio_read_chunk(w, mut t, a, blen, mut buf)? {
+        .None => return NONE,
+        .Some(g) => g,
+    }
     if got > 0 { bytes_in(w, dst.base, dst.off.to_u64(), buf.view_of()) }
     imm(got.to_i64())
 }
@@ -625,14 +632,6 @@ pub fn fileio_write(w: World, mut t: Thread, slf: Val, b: Val) -> Val
     }
     let data = bytes_like_vec(w, mut t, b)?
     if data.len() == 0 { return imm(0) }
-    let flags = fio_flags(w, a)
-    if (flags & FIO_F_APPENDING) != 0 && (flags & FIO_F_KERNEL_APPEND) == 0
-        && (flags & FIO_F_SEEKABLE) != 0 {
-        let _ = try { FcntlHost.lseek(fd, 0, IO_SEEK_END.to_i32())? } catch {
-            std.os.Errno { code } => fail posix_raise_errno(w, mut t,
-                code.to_i64(), NULL, NULL),
-        }
-    }
     let slice: [u8] = data.view_of()
     loop {
         thread_detach(w, mut t)
@@ -646,6 +645,7 @@ pub fn fileio_write(w: World, mut t: Thread, slf: Val, b: Val) -> Val
                     signal_deliver_pending(w, mut t)?
                     continue
                 }
+                if code == 11 { return NONE }
                 fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
             }
         }

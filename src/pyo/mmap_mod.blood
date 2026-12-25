@@ -52,16 +52,18 @@ const MMAP_WORDS: u64 = 11
 
 // @setup
 pub fn mmap_mod_setup(w: World) {
-    type_spec(w, T_MMAP, MMAP_WORDS, PRE_GC, TPF_BASETYPE | TPF_DOTTED)
+    type_spec(w, T_MMAP, MMAP_WORDS, PRE_GC,
+        TPF_BASETYPE | TPF_WEAKREFABLE | TPF_DOTTED)
 }
 
 // @modinit mmap
 pub fn mmap_mod_init(w: World, mut t: Thread, d: u64)
     needs { Sys } fails { PyErr } {
+    let ps = FcntlHost.pagesize()
     dict_put_text(w, mut t, d, "error", ptr(T_OS_ERROR))
     dict_put_text(w, mut t, d, "mmap", ptr(T_MMAP))
-    dict_put_text(w, mut t, d, "PAGESIZE", imm(MMAP_PAGESIZE))
-    dict_put_text(w, mut t, d, "ALLOCATIONGRANULARITY", imm(MMAP_PAGESIZE))
+    dict_put_text(w, mut t, d, "PAGESIZE", imm(ps))
+    dict_put_text(w, mut t, d, "ALLOCATIONGRANULARITY", imm(ps))
     dict_put_text(w, mut t, d, "ACCESS_DEFAULT", imm(MMAP_ACCESS_DEFAULT))
     dict_put_text(w, mut t, d, "ACCESS_READ", imm(MMAP_ACCESS_READ))
     dict_put_text(w, mut t, d, "ACCESS_WRITE", imm(MMAP_ACCESS_WRITE))
@@ -113,6 +115,36 @@ fn mmap_check_writable(w: World, mut t: Thread, a: u64)
     }
 }
 
+fn mmap_pwrite_all(fd: i32, foff: u64, data: [u8])
+    -> Result<(), std.sys.IoError> needs { Sys } {
+    let done: u64 = 0
+    while done < data.len() {
+        let n = match posix_fd_pwrite(fd, foff + done, data[done..]) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(e),
+        }
+        if n == 0 {
+            return Result.Err(std.sys.io_of(std.os.EIO, ""))
+        }
+        done += n
+    }
+    Result.Ok(())
+}
+
+fn mmap_pread_all(fd: i32, foff: u64, want: u64, mut bb: std.bytes.Bytes)
+    -> Result<u64, std.sys.IoError> needs { Sys } {
+    let done: u64 = 0
+    while done < want {
+        let n = match posix_fd_pread(fd, foff + done, want - done, mut bb) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(e),
+        }
+        if n == 0 { break }
+        done += n
+    }
+    Result.Ok(done)
+}
+
 fn mmap_sync_range(w: World, mut t: Thread, a: u64, ba: u64, off: u64,
     len: u64) needs { Sys } fails { PyErr } {
     if len == 0 || ld(w, a + MMAP_SHARED) == 0 { return }
@@ -124,7 +156,7 @@ fn mmap_sync_range(w: World, mut t: Thread, a: u64, ba: u64, off: u64,
         tmp.push(ldb(w, view.base, view.off + off + i))
     }
     let foff = ld(w, a + MMAP_OFFSET) + off
-    match posix_fd_pwrite(fd.to_i32(), foff, tmp.view_of()) {
+    match mmap_pwrite_all(fd.to_i32(), foff, tmp.view_of()) {
         Result.Ok(_) => (),
         Result.Err(e) => fail posix_raise_io(w, mut t, e, NULL, NULL),
     }
@@ -143,7 +175,7 @@ fn mmap_close_raw(w: World, mut t: Thread, a: u64) needs { Sys } {
                 for i in 0..n {
                     tmp.push(ldb(w, view.base, view.off + i))
                 }
-                let _ = posix_fd_pwrite(fd.to_i32(), ld(w, a + MMAP_OFFSET),
+                let _ = mmap_pwrite_all(fd.to_i32(), ld(w, a + MMAP_OFFSET),
                     tmp.view_of())
             }
         }
@@ -278,7 +310,8 @@ pub fn mmap_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
         eff_prot = MMAP_PROT_READ | MMAP_PROT_WRITE
     }
 
-    if (offset % MMAP_PAGESIZE) != 0 {
+    let ps = FcntlHost.pagesize()
+    if (offset % ps) != 0 {
         fail posix_raise_errno(w, mut t, std.os.EINVAL.to_i64(), NULL, NULL)
     }
 
@@ -298,6 +331,16 @@ pub fn mmap_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
         if fileno < 0 || fileno > 0x7FFF_FFFF {
             fail posix_raise_errno(w, mut t, std.os.EBADF.to_i64(), NULL, NULL)
         }
+        let ffl = try {
+            FcntlHost.fcntl_int(fileno.to_i32(), FCNTL_F_GETFL.to_i32(), 0i64)?
+        } catch {
+            std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+                code.to_i64(), NULL, NULL),
+        }
+        let acc_mode = ffl & 3i32
+        if acc_mode == 1i32 || (is_shared == 1 && acc_mode == 0i32) {
+            fail posix_raise_errno(w, mut t, std.os.EACCES.to_i64(), NULL, NULL)
+        }
         let st_info = match posix_fd_stat(fileno.to_i32()) {
             Result.Ok(s) => s,
             Result.Err(e) => fail posix_raise_io(w, mut t, e, NULL, NULL),
@@ -311,33 +354,33 @@ pub fn mmap_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
                 fail value_error(w, mut t, "mmap offset is greater than file size")
             }
             map_len = fsize - offset.to_u64()
-        } else if offset.to_u64() > fsize || map_len > fsize - offset.to_u64() {
-            // Allow mapping beyond EOF if requested? CPython allows on Linux if
-            // fstat size >= offset, actually wait: check Linux mmap behavior.
-            // On Linux mmap(fd, len) works; zero-fill bytes past EOF.
-            ()
         }
         let dfd = try {
-            FcntlHost.fcntl_int(fileno.to_i32(), FCNTL_F_DUPFD_CLOEXEC.to_i32(), 0i32)?
+            FcntlHost.fcntl_int(fileno.to_i32(), FCNTL_F_DUPFD_CLOEXEC.to_i32(), 0i64)?
         } catch {
             std.os.Errno { code } => fail posix_raise_errno(w, mut t,
                 code.to_i64(), NULL, NULL),
         }
         dup_fd = dfd.to_i64()
     }
+    errdefer {
+        if dup_fd >= 0 {
+            let f = std.os.from_raw(dup_fd.to_i32())
+            let _ = try { std.sys.Fs.close(move f)? } catch {
+                std.sys.IoError { .. } => (),
+            }
+        }
+    }
 
+    bytes_check_room(w, mut t, map_len)?
     let ba = bytearray_alloc(w, mut t, map_len)
     if dup_fd >= 0 && map_len > 0 {
         let bb = std.bytes.Bytes.with_capacity(map_len)
-        let got = match posix_fd_pread(dup_fd.to_i32(), offset.to_u64(),
+        let got = match mmap_pread_all(dup_fd.to_i32(), offset.to_u64(),
             map_len, mut bb) {
             Result.Ok(n) => n,
             Result.Err(e) => {
                 decref(w, mut t, ptr(ba))
-                let f = std.os.from_raw(dup_fd.to_i32())
-                let _ = try { std.sys.Fs.close(move f)? } catch {
-                    std.sys.IoError { .. } => (),
-                }
                 fail posix_raise_io(w, mut t, e, NULL, NULL)
             }
         }
@@ -358,7 +401,6 @@ pub fn mmap_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
     st(w, a + MMAP_WRITABLE, is_writable)
     st(w, a + MMAP_SHARED, is_shared)
     st(w, a + MMAP_EXPORTS, 0)
-    gc_track(w, a)
     ptr(a)
 }
 
@@ -370,6 +412,7 @@ pub fn mmap_tp_traverse(w: World, a: u64, mut out: Vec<u64>) {
 
 // @slot T_MMAP.tp_clear
 pub fn mmap_tp_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    if ld_acq(w, a + MMAP_EXPORTS) > 0 { return }
     mmap_close_raw(w, mut t, a)
 }
 
@@ -411,10 +454,10 @@ pub fn mmap_bf_getbuffer(w: World, mut t: Thread, a: Val, mut buf: PyBuf,
     let ba = mmap_check_open(w, mut t, obj)?
     let readonly = ld(w, obj + MMAP_WRITABLE) == 0
     let view = bytearray_view(w, ba)
-    st(w, obj + MMAP_EXPORTS, ld(w, obj + MMAP_EXPORTS) + 1)
+    let _ = mem_add(w, obj + MMAP_EXPORTS, 1)
     bytearray_export(w, ba)
     errdefer {
-        st(w, obj + MMAP_EXPORTS, ld(w, obj + MMAP_EXPORTS) - 1)
+        let _ = mem_add(w, obj + MMAP_EXPORTS, 0xFFFF_FFFF_FFFF_FFFF)
         bytearray_release(w, ba)
     }
     buffer_fill_1d(w, mut t, mut buf, a, view.base, view.off.to_i64(),
@@ -425,8 +468,9 @@ pub fn mmap_bf_getbuffer(w: World, mut t: Thread, a: Val, mut buf: PyBuf,
 pub fn mmap_bf_releasebuffer(w: World, mut t: Thread, a: Val, buf: PyBuf)
     needs { Sys } {
     let obj = a.addr()
-    let ex = ld(w, obj + MMAP_EXPORTS)
-    if ex > 0 { st(w, obj + MMAP_EXPORTS, ex - 1) }
+    if ld_acq(w, obj + MMAP_EXPORTS) > 0 {
+        let _ = mem_add(w, obj + MMAP_EXPORTS, 0xFFFF_FFFF_FFFF_FFFF)
+    }
     let ba = ld(w, obj + MMAP_BUF)
     if ba != 0 {
         bytearray_release(w, ba)
@@ -437,7 +481,7 @@ pub fn mmap_bf_releasebuffer(w: World, mut t: Thread, a: Val, buf: PyBuf)
                 let view = bytearray_view(w, ba)
                 let tmp: Vec<u8> = Vec.with_capacity(n)
                 for i in 0..n { tmp.push(ldb(w, view.base, view.off + i)) }
-                let _ = posix_fd_pwrite(fd.to_i32(), ld(w, obj + MMAP_OFFSET),
+                let _ = mmap_pwrite_all(fd.to_i32(), ld(w, obj + MMAP_OFFSET),
                     tmp.view_of())
             }
         }
@@ -547,7 +591,7 @@ pub fn mmap_closed_g(w: World, mut t: Thread, slf: Val) -> Val
 pub fn mmap_close_m(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.addr()
-    if ld(w, a + MMAP_EXPORTS) > 0 {
+    if ld_acq(w, a + MMAP_EXPORTS) > 0 {
         fail raise_msg(w, mut t, T_BUFFER_ERROR,
             "cannot close exported pointers exist")
     }
@@ -605,17 +649,23 @@ pub fn mmap_seek_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     } else { 0 }
     let n = bytearray_len(w, ba).to_i64()
     let cur = ld(w, a + MMAP_POS).to_i64()
-    let target = if how == 0 {
+    let target: i64 = if how == 0 {
+        if dist < 0 || dist > n {
+            fail value_error(w, mut t, "seek out of range")
+        }
         dist
     } else if how == 1 {
+        if dist < -cur || dist > n - cur {
+            fail value_error(w, mut t, "seek out of range")
+        }
         cur + dist
     } else if how == 2 {
+        if dist < -n || dist > 0 {
+            fail value_error(w, mut t, "seek out of range")
+        }
         n + dist
     } else {
         fail value_error(w, mut t, "unknown seek type")
-    }
-    if target < 0 || target > n {
-        fail value_error(w, mut t, "seek out of range")
     }
     st(w, a + MMAP_POS, target.to_u64())
     NONE
@@ -699,9 +749,12 @@ pub fn mmap_write_m(w: World, mut t: Thread, slf: Val, data_v: Val) -> Val
         fail value_error(w, mut t, "data out of range")
     }
     let view = bytearray_view(w, ba)
+    let tmp: Vec<u8> = Vec.with_capacity(pbuf.len)
     for i in 0..pbuf.len {
-        let b = ldb(w, pbuf.base, pbuf.off.to_u64() + i)
-        stb(w, view.base, view.off + pos + i, b)
+        tmp.push(ldb(w, pbuf.base, pbuf.off.to_u64() + i))
+    }
+    for i in 0..pbuf.len {
+        stb(w, view.base, view.off + pos + i, tmp[i])
     }
     st(w, a + MMAP_POS, pos + pbuf.len)
     mmap_sync_range(w, mut t, a, ba, pos, pbuf.len)?
@@ -848,10 +901,13 @@ pub fn mmap_flush_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let off: i64 = if args.n >= 1 {
         as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
     } else { 0 }
+    if off < 0 || off > n {
+        fail value_error(w, mut t, "flush values out of range")
+    }
     let sz: i64 = if args.n >= 2 {
         as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
     } else { n - off }
-    if off < 0 || sz < 0 || off > n || sz > n - off {
+    if sz < 0 || sz > n - off {
         fail value_error(w, mut t, "flush values out of range")
     }
     mmap_sync_range(w, mut t, a, ba, off.to_u64(), sz.to_u64())?
@@ -873,7 +929,7 @@ pub fn mmap_resize_m(w: World, mut t: Thread, slf: Val, newsize_v: Val) -> Val
         fail type_error(w, mut t,
             "mmap can't resize a readonly or copy-on-write memory map.")
     }
-    if ld(w, a + MMAP_EXPORTS) > 0 {
+    if ld_acq(w, a + MMAP_EXPORTS) > 0 {
         fail raise_msg(w, mut t, T_BUFFER_ERROR,
             "mmap can't resize with extant buffers exported.")
     }
@@ -883,6 +939,10 @@ pub fn mmap_resize_m(w: World, mut t: Thread, slf: Val, newsize_v: Val) -> Val
     }
     let fd = ldi(w, a + MMAP_FD)
     let off = ld(w, a + MMAP_OFFSET)
+    if newsz.to_u64() > 0x7FFF_FFFF_FFFF_FFFFu64 - off {
+        fail raise_msg(w, mut t, T_OVERFLOW_ERROR, "new size out of range")
+    }
+    bytes_check_room(w, mut t, newsz.to_u64())?
     if fd >= 0 {
         let cur_n = bytearray_len(w, ba)
         mmap_sync_range(w, mut t, a, ba, 0, cur_n)?
