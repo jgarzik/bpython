@@ -371,3 +371,69 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   111/111 stdlib cold imports and 1,035 passing CPython `Lib/test/` cases
   with 0 difftest regressions, and improves the 7-workload single-threaded
   compute geomean to `0.81x`.
+
+## Milestone 6: Native `_decimal`, interactive REPL, crash fixes, and >1,000 difftest burn-down
+
+- **Hypothesis:** moving native stdlib modules under `src/modules/`,
+  implementing pure safe-Blood `_decimal`, a native interactive REPL,
+  `_queue`, and `resource`, fixing all four `Fatal Python error` runtime
+  crashes, and burning down high-leverage object-model, tracing, I/O,
+  compiler, and CLI parity gaps will push differential conformance past
+  1,000 / 1,404 with zero regressions while preserving >2x startup speedup
+  and 100% cold-import coverage.
+- **Method:** land sequential, bisectable commits on `updates` verified
+  with `blood test`, `tools/gen.py --check`, `tools/check_str_cases.py`,
+  strict C11 linting (`-std=c11 -Wall -Wextra -Wpedantic -Werror`),
+  `tools/difftest.py --progress`, `tools/run_cpython_tests.py`, a
+  132-module stdlib cold-import probe, and release A/B benchmarks (median
+  of 5 runs, no `nice`) against `/usr/bin/python3.12`.
+- **Conformance progression (0 regressions throughout):**
+  - Milestone 5 baseline (`a617fc6`): 452 unit, 902 / 1,403 difftest
+  - `+ src/modules/ layout & mod_util cleanup` (`dac1efa`): 452 unit,
+    902 / 1,403 difftest
+  - `+ native safe-Blood _decimal` (`5f38813`): 452 unit, 907 / 1,403
+    difftest (+5; `test_decimal_native` byte-for-byte parity)
+  - `+ native interactive REPL` (`95e564c`): 452 unit, 908 / 1,404
+    difftest (+`test_repl`, real PTY verified)
+  - `+ fix all 4 Fatal Python error crashes` (`a1d04a7`, `9c949a9`):
+    452 unit, 911 / 1,404 difftest (15/15 `test_thread_races`, 5/5
+    `test_metaclass_lifetime` & `test_thread_ic`)
+  - `+ Batch A builtins/descriptors/types/sys/gc` (`e80d69b`): 452 unit,
+    931 / 1,404 difftest (+20)
+  - `+ Batch B _queue, resource, POSIX/signal, pickle/module` (`b06c0db`):
+    452 unit, 943 / 1,404 difftest (+12; 10/10 `test_poll_eintr`/
+    `test_signal_siginterrupt`)
+  - `+ Batch C object-model/descriptor/I/O/container/builtin parity`
+    (`c08d6c3`): 452 unit, 978 / 1,404 difftest (+35)
+  - `+ Batch D tracing/compiler/CLI/unraisablehook parity` (`fee1900`):
+    452 unit, **1,005 / 1,404** difftest (**71.6%**, +103 over
+    Milestone 5, 0 regressions)
+- **Stdlib cold-import probe:** **132 / 132** (100%) modules cold-import
+  cleanly (expanded with `decimal`, `queue`, `resource`, `code`, `cmd`,
+  `codeop`, `fractions`, `numbers`, `calendar`, `colorsys`, `fileinput`,
+  `getopt`, `getpass`, `gettext`, `graphlib`, `mimetypes`, `pkgutil`,
+  `platform`, `quopri`, `reprlib`, `runpy`, `sched`, `timeit`).
+- **CPython 3.12 `Lib/test/` harness (`python3.12 tools/run_cpython_tests.py`):**
+  **1,089** passing cases across 18 unmodified suites, including **54 / 54**
+  (100%, 0 fail, 0 err, 0 skip) on `test.test_queue`.
+- **Release A/B performance vs CPython 3.12 (`>1.0x` = bpython faster):**
+  - `startup_py`: 3.81 ms vs 8.69 ms (`2.28x`)
+  - `startup_pyc`: 4.43 ms vs 9.43 ms (`2.13x`)
+  - `compile_100fn`: 4.17 ms vs 9.59 ms (`2.30x`)
+  - `mt_4threads` (300k iters/thread): 24.54 ms vs 27.47 ms (`1.12x`)
+  - `dict_list`: 9.31 ms vs 14.54 ms (`1.56x`)
+  - `str_fmt`: 10.03 ms vs 12.65 ms (`1.26x`)
+  - `gen_itertools`: 15.53 ms vs 13.25 ms (`0.85x`)
+  - `int_loop`: 54.76 ms vs 36.73 ms (`0.67x`)
+  - `oop_dispatch`: 27.39 ms vs 13.11 ms (`0.48x`)
+  - `float_math`: 30.62 ms vs 18.22 ms (`0.60x`)
+  - `fib_rec`: 30.90 ms vs 14.28 ms (`0.46x`)
+  - Geometric mean (7 single-threaded compute workloads): **0.76x**.
+- **Conclusion:** Milestone 6 surpasses the 1,000 differential test mark
+  (**1,005 / 1,404**, 71.6%, +103 net, 0 regressions), adds native
+  `_decimal`, `_queue`, `resource`, and interactive REPL support, fixes
+  all four `Fatal Python error` crashes, reaches 132/132 cold stdlib
+  imports and 1,089 passing unmodified CPython `Lib/test/` cases, and
+  improves `startup_py` (`2.28x`), `dict_list` (`1.56x`, aided by
+  untracked empty/atomic dicts), `str_fmt` (`1.26x`), and `mt_4threads`
+  (`1.12x`).
