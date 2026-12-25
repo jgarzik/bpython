@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -11,6 +12,7 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <stdlib.h>
 #include <time.h>
@@ -84,6 +86,17 @@ static int bp_wake_sig(void) {
 }
 
 void bp_signal_init_main(void) {
+    struct sigaction ign;
+    memset(&ign, 0, sizeof(ign));
+    ign.sa_handler = SIG_IGN;
+    sigemptyset(&ign.sa_mask);
+    ign.sa_flags = 0;
+#ifdef SIGPIPE
+    sigaction(SIGPIPE, &ign, NULL);
+#endif
+#ifdef SIGXFSZ
+    sigaction(SIGXFSZ, &ign, NULL);
+#endif
     int wsig = bp_wake_sig();
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -392,5 +405,119 @@ int32_t bp_getrusage(int32_t who, int64_t *out, size_t out_len) {
         out[16] = (int64_t)ru.ru_nvcsw;
         out[17] = (int64_t)ru.ru_nivcsw;
     }
+    return 0;
+}
+
+int32_t bp_dup_cloexec(int32_t fd) {
+    int r = fcntl((int)fd, F_DUPFD_CLOEXEC, 0);
+    return (int32_t)r;
+}
+
+int32_t bp_dup2_inh(int32_t fd, int32_t fd2, int32_t inheritable) {
+    if (inheritable) {
+        return (int32_t)dup2((int)fd, (int)fd2);
+    }
+    return (int32_t)dup3((int)fd, (int)fd2, O_CLOEXEC);
+}
+
+int32_t bp_mkfifo(const uint8_t *path, size_t len, uint32_t mode) {
+    if (len == 0 || len >= 4096) {
+        errno = (len == 0) ? ENOENT : ENAMETOOLONG;
+        return -1;
+    }
+    char buf[4096];
+    memcpy(buf, path, len);
+    buf[len] = '\0';
+    return (int32_t)mkfifo(buf, (mode_t)mode);
+}
+
+int32_t bp_fchown(int32_t fd, int64_t uid, int64_t gid) {
+    return (int32_t)fchown((int)fd, (uid_t)uid, (gid_t)gid);
+}
+
+int32_t bp_getpriority(int32_t which, int64_t who, int32_t *out, size_t out_len) {
+    errno = 0;
+    int r = getpriority((int)which, (id_t)who);
+    if (r == -1 && errno != 0) { return -1; }
+    if (out != NULL && out_len >= 1) { out[0] = (int32_t)r; }
+    return 0;
+}
+
+int32_t bp_setpriority(int32_t which, int64_t who, int32_t prio) {
+    return (int32_t)setpriority((int)which, (id_t)who, (int)prio);
+}
+
+int32_t bp_getpgid(int32_t pid) {
+    return (int32_t)getpgid((pid_t)pid);
+}
+
+int32_t bp_getpgrp(void) {
+    return (int32_t)getpgrp();
+}
+
+int32_t bp_sched_getaffinity(int32_t pid, int32_t *out, size_t cap) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity((pid_t)pid, sizeof(set), &set) != 0) { return -1; }
+    size_t n = 0;
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        if (CPU_ISSET(cpu, &set)) {
+            if (out != NULL && n < cap) { out[n] = (int32_t)cpu; }
+            n++;
+        }
+    }
+    return (int32_t)n;
+}
+
+int32_t bp_sched_setaffinity(int32_t pid, const int32_t *cpus, size_t n) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (size_t i = 0; i < n; i++) {
+        int c = (int)cpus[i];
+        if (c < 0 || c >= CPU_SETSIZE) {
+            errno = EINVAL;
+            return -1;
+        }
+        CPU_SET(c, &set);
+    }
+    return (int32_t)sched_setaffinity((pid_t)pid, sizeof(set), &set);
+}
+
+int32_t bp_pthread_sigmask(int32_t how, uint64_t in_mask, uint64_t *out,
+    size_t out_len) {
+    sigset_t set, old;
+    sigemptyset(&set);
+    sigemptyset(&old);
+    for (int s = 1; s < 65; s++) {
+        if ((in_mask & (1ULL << (unsigned)(s - 1))) != 0) {
+            sigaddset(&set, s);
+        }
+    }
+    int rc = pthread_sigmask((int)how, &set, &old);
+    if (rc != 0) {
+        errno = rc;
+        return -1;
+    }
+    uint64_t om = 0;
+    for (int s = 1; s < 65; s++) {
+        if (sigismember(&old, s) == 1) {
+            om |= (1ULL << (unsigned)(s - 1));
+        }
+    }
+    if (out != NULL && out_len >= 1) { out[0] = om; }
+    return 0;
+}
+
+int32_t bp_sigpending(uint64_t *out, size_t out_len) {
+    sigset_t set;
+    sigemptyset(&set);
+    if (sigpending(&set) != 0) { return -1; }
+    uint64_t m = 0;
+    for (int s = 1; s < 65; s++) {
+        if (sigismember(&set, s) == 1) {
+            m |= (1ULL << (unsigned)(s - 1));
+        }
+    }
+    if (out != NULL && out_len >= 1) { out[0] = m; }
     return 0;
 }
