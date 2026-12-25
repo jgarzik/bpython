@@ -34,7 +34,8 @@ pub const LRU_MAXSIZE: u64 = 10
 pub const LRU_FUNC: u64 = 11
 pub const LRU_KWD_MARK: u64 = 12
 pub const LRU_CACHE_INFO_TYPE: u64 = 13
-pub const LRU_WORDS: u64 = 14
+pub const LRU_LIST_LEN: u64 = 14
+pub const LRU_WORDS: u64 = 15
 
 const LRU_UNCACHED: u64 = 0
 const LRU_INFINITE: u64 = 1
@@ -511,6 +512,8 @@ fn lru_extract_link(w: World, link: u64) {
     let next = ld(w, link + LLE_NEXT)
     st(w, prev + LLE_NEXT, next)
     st(w, next + LLE_PREV, prev)
+    st(w, link + LLE_PREV, 0)
+    st(w, link + LLE_NEXT, 0)
 }
 
 @inline
@@ -522,34 +525,28 @@ fn lru_append_link(w: World, root: u64, link: u64) {
     st(w, link + LLE_NEXT, root)
 }
 
-@inline
-fn lru_prepend_link(w: World, root: u64, link: u64) {
-    let first = ld(w, root + LRU_NEXT)
-    st(w, first + LLE_PREV, link)
-    st(w, root + LRU_NEXT, link)
-    st(w, link + LLE_PREV, root)
-    st(w, link + LLE_NEXT, first)
-}
-
-/// Detaches the doubly-linked list from `root` and returns the first node,
-/// or 0 when empty.
-fn lru_unlink_list(w: World, root: u64) -> u64 {
-    let first = ld(w, root + LRU_NEXT)
-    if first == 0 || first == root { return 0 }
-    let last = ld(w, root + LRU_PREV)
-    st(w, last + LLE_NEXT, 0)
+/// Detaches the doubly-linked list from `root` while holding `obj_lock_leaf`,
+/// clearing every detached node's links and returning them to decref unlocked.
+fn lru_unlink_all(w: World, root: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let cur = ld(w, root + LRU_NEXT)
+    while cur != 0 && cur != root {
+        let next = ld(w, cur + LLE_NEXT)
+        st(w, cur + LLE_PREV, 0)
+        st(w, cur + LLE_NEXT, 0)
+        out.push(cur)
+        cur = next
+    }
     st(w, root + LRU_NEXT, root)
     st(w, root + LRU_PREV, root)
-    first
+    st(w, root + LRU_LIST_LEN, 0)
+    out
 }
 
-/// Releases the list's reference to every node in a detached chain.
-fn lru_clear_list(w: World, mut t: Thread, first: u64) needs { Sys } {
-    let cur = first
-    while cur != 0 {
-        let next = ld(w, cur + LLE_NEXT)
-        decref(w, mut t, ptr(cur))
-        cur = next
+/// Releases the list's reference to every detached node (called unlocked).
+fn lru_drop_nodes(w: World, mut t: Thread, nodes: Vec<u64>) needs { Sys } {
+    for i in 0..nodes.len() {
+        decref(w, mut t, ptr(nodes[i]))
     }
 }
 
@@ -599,19 +596,12 @@ fn lru_make_key(w: World, mut t: Thread, kwd_mark: Val, args: Args,
     ptr(key)
 }
 
-fn lru_dict_pop_hashed(w: World, mut t: Thread, d: u64, key: Val, hash: i64)
-    -> Val needs { Sys } fails { PyErr } {
-    let e = dict_find(w, mut t, d, key, hash)?
-    if e == 0 { return NULL }
-    let v = newref(w, t, ldv(w, e + E_VALUE))
-    dict_remove_entry(w, mut t, d, e)
-    v
-}
-
 fn lru_call_uncached(w: World, mut t: Thread, slf: u64, args: Args) -> Val
     needs { Sys } fails { PyErr } {
+    let lk = obj_lock_leaf(w, slf)
     sti(w, slf + LRU_MISSES, ldi(w, slf + LRU_MISSES) + 1)
     let f = newref(w, t, ldv(w, slf + LRU_FUNC))
+    obj_unlock_leaf(w, slf, lk)
     defer decref(w, mut t, f)
     obj_call(w, mut t, f, args)?
 }
@@ -623,13 +613,17 @@ fn lru_call_infinite(w: World, mut t: Thread, slf: u64, args: Args) -> Val
     defer decref(w, mut t, key)
     let hash = obj_hash(w, mut t, key)?
     let cache = ld(w, slf + LRU_CACHE)
-    let e = dict_find(w, mut t, cache, key, hash)?
-    if e != 0 {
+    let found = dict_get(w, mut t, cache, key)?
+    if found.bits != 0 {
+        let lk = obj_lock_leaf(w, slf)
         sti(w, slf + LRU_HITS, ldi(w, slf + LRU_HITS) + 1)
-        return newref(w, t, ldv(w, e + E_VALUE))
+        obj_unlock_leaf(w, slf, lk)
+        return found
     }
+    let lk = obj_lock_leaf(w, slf)
     sti(w, slf + LRU_MISSES, ldi(w, slf + LRU_MISSES) + 1)
     let f = newref(w, t, ldv(w, slf + LRU_FUNC))
+    obj_unlock_leaf(w, slf, lk)
     let result = {
         defer decref(w, mut t, f)
         obj_call(w, mut t, f, args)?
@@ -639,107 +633,78 @@ fn lru_call_infinite(w: World, mut t: Thread, slf: u64, args: Args) -> Val
     result
 }
 
-/// Inserts `(key, hash, result)` into a non-full bounded cache. Takes
-/// ownership of `key` and `result`; returns a new reference to `result`.
-fn lru_bounded_insert(w: World, mut t: Thread, slf: u64, cache: u64, key: Val,
-    hash: i64, result: Val) -> Val needs { Sys } fails { PyErr } {
-    let link = type_alloc(w, mut t, T_LRU_LIST_ELEM, 0)
-    sti(w, link + LLE_HASH, hash)
-    stv(w, link + LLE_KEY, key)
-    stv(w, link + LLE_RESULT, result)
-    errdefer decref(w, mut t, ptr(link))
-    dict_set_hashed(w, mut t, cache, key, hash, ptr(link))?
-    lru_append_link(w, slf, link)
-    newref(w, t, result)
-}
-
-/// Evicts the oldest link from a full bounded cache and reuses it for
-/// `(key, hash, result)`. Takes ownership of `key` and `result`; returns
-/// a new reference to `result`.
-fn lru_bounded_evict(w: World, mut t: Thread, slf: u64, cache: u64, key: Val,
-    hash: i64, result: Val) -> Val needs { Sys } fails { PyErr } {
-    let link = ld(w, slf + LRU_NEXT)
-    lru_extract_link(w, link)
-    let pop = try {
-        lru_dict_pop_hashed(w, mut t, cache, ldv(w, link + LLE_KEY),
-            ldi(w, link + LLE_HASH))?
-    } catch {
-        PyErr { .. } => {
-            lru_prepend_link(w, slf, link)
-            decref(w, mut t, key)
-            decref(w, mut t, result)
-            fail PyErr {}
-        }
-    }
-    if pop.bits == 0 {
-        decref(w, mut t, ptr(link))
-        decref(w, mut t, key)
-        return result
-    }
-    let oldkey = ldv(w, link + LLE_KEY)
-    let oldres = ldv(w, link + LLE_RESULT)
-    sti(w, link + LLE_HASH, hash)
-    stv(w, link + LLE_KEY, key)
-    stv(w, link + LLE_RESULT, result)
-    let ok = try {
-        dict_set_hashed(w, mut t, cache, key, hash, ptr(link))?
-        true
-    } catch {
-        PyErr { .. } => false
-    }
-    if !ok {
-        decref(w, mut t, pop)
-        decref(w, mut t, ptr(link))
-        decref(w, mut t, oldkey)
-        decref(w, mut t, oldres)
-        fail PyErr {}
-    }
-    lru_append_link(w, slf, link)
-    let ret = newref(w, t, result)
-    decref(w, mut t, pop)
-    decref(w, mut t, oldkey)
-    decref(w, mut t, oldres)
-    ret
-}
-
 fn lru_call_bounded(w: World, mut t: Thread, slf: u64, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     let typed = ld(w, slf + LRU_TYPED) != 0
     let key = lru_make_key(w, mut t, ldv(w, slf + LRU_KWD_MARK), args, typed)
-    errdefer decref(w, mut t, key)
+    defer decref(w, mut t, key)
     let hash = obj_hash(w, mut t, key)?
     let cache = ld(w, slf + LRU_CACHE)
-    let e = dict_find(w, mut t, cache, key, hash)?
-    if e != 0 {
-        let link = ld(w, e + E_VALUE)
-        lru_extract_link(w, link)
-        lru_append_link(w, slf, link)
+    let lv = dict_get(w, mut t, cache, key)?
+    if lv.bits != 0 {
+        defer decref(w, mut t, lv)
+        let link = lv.bits
+        let lk = obj_lock_leaf(w, slf)
+        if ld(w, link + LLE_NEXT) != 0 {
+            lru_extract_link(w, link)
+            lru_append_link(w, slf, link)
+        }
         sti(w, slf + LRU_HITS, ldi(w, slf + LRU_HITS) + 1)
         let res = newref(w, t, ldv(w, link + LLE_RESULT))
-        decref(w, mut t, key)
+        obj_unlock_leaf(w, slf, lk)
         return res
     }
+    let lk0 = obj_lock_leaf(w, slf)
     sti(w, slf + LRU_MISSES, ldi(w, slf + LRU_MISSES) + 1)
     let f = newref(w, t, ldv(w, slf + LRU_FUNC))
+    obj_unlock_leaf(w, slf, lk0)
     let result = {
         defer decref(w, mut t, f)
         obj_call(w, mut t, f, args)?
     }
     errdefer decref(w, mut t, result)
-    let e2 = dict_find(w, mut t, cache, key, hash)?
-    if e2 != 0 {
-        decref(w, mut t, key)
+    let again = dict_get(w, mut t, cache, key)?
+    if again.bits != 0 {
+        decref(w, mut t, again)
         return result
     }
-    let maxsize = ldi(w, slf + LRU_MAXSIZE)
-    let k = key
-    let r = result
-    key = NULL
-    result = NULL
-    if dict_len(w, cache).to_i64() < maxsize || ld(w, slf + LRU_NEXT) == slf {
-        return lru_bounded_insert(w, mut t, slf, cache, k, hash, r)?
+    // Allocate an immutable link node so concurrent readers never race on
+    // LLE_KEY / LLE_RESULT.
+    let link = type_alloc(w, mut t, T_LRU_LIST_ELEM, 0)
+    sti(w, link + LLE_HASH, hash)
+    stv(w, link + LLE_KEY, newref(w, t, key))
+    stv(w, link + LLE_RESULT, newref(w, t, result))
+    let set_ok = try {
+        dict_set_hashed(w, mut t, cache, key, hash, ptr(link))?
+        true
+    } catch {
+        PyErr { .. } => {
+            decref(w, mut t, ptr(link))
+            fail PyErr {}
+        }
     }
-    lru_bounded_evict(w, mut t, slf, cache, k, hash, r)?
+    let _ = set_ok
+    let maxsize = ldi(w, slf + LRU_MAXSIZE)
+    let evicted: Vec<u64> = []
+    let lk1 = obj_lock_leaf(w, slf)
+    lru_append_link(w, slf, link)
+    let cur_len = ld(w, slf + LRU_LIST_LEN) + 1
+    while cur_len.to_i64() > maxsize {
+        let oldest = ld(w, slf + LRU_NEXT)
+        if oldest == 0 || oldest == slf { break }
+        lru_extract_link(w, oldest)
+        cur_len -= 1
+        evicted.push(oldest)
+    }
+    st(w, slf + LRU_LIST_LEN, cur_len)
+    obj_unlock_leaf(w, slf, lk1)
+    for i in 0..evicted.len() {
+        let old = evicted[i]
+        let _ = try dict_del_if_val(w, mut t, cache,
+            ldv(w, old + LLE_KEY), ptr(old))
+        decref(w, mut t, ptr(old))
+    }
+    result
 }
 
 // @slot T_LRU_CACHE_WRAPPER.tp_new
@@ -811,13 +776,13 @@ pub fn lru_traverse(w: World, a: u64, mut out: Vec<u64>) {
 
 // @slot T_LRU_CACHE_WRAPPER.tp_clear
 pub fn lru_tp_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
-    let list = lru_unlink_list(w, a)
+    let nodes = lru_unlink_all(w, a)
     clear_slot(w, mut t, a + LRU_CACHE)
     clear_slot(w, mut t, a + LRU_FUNC)
     clear_slot(w, mut t, a + LRU_KWD_MARK)
     clear_slot(w, mut t, a + LRU_CACHE_INFO_TYPE)
     clear_slot(w, mut t, a - PRE_DICT)
-    lru_clear_list(w, mut t, list)
+    lru_drop_nodes(w, mut t, nodes)
 }
 
 // @slot T_LRU_CACHE_WRAPPER.tp_call
@@ -846,11 +811,17 @@ pub fn lru_descr_get(w: World, mut t: Thread, slf: Val, obj: Val, tp: Val)
 pub fn lru_cache_info(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
-    let hits = int_from_i64(w, mut t, ldi(w, a + LRU_HITS))
-    defer decref(w, mut t, hits)
-    let misses = int_from_i64(w, mut t, ldi(w, a + LRU_MISSES))
-    defer decref(w, mut t, misses)
+    let lk = obj_lock_leaf(w, a)
+    let hi = ldi(w, a + LRU_HITS)
+    let mi = ldi(w, a + LRU_MISSES)
     let ms = ldi(w, a + LRU_MAXSIZE)
+    let info_type = newref(w, t, ldv(w, a + LRU_CACHE_INFO_TYPE))
+    obj_unlock_leaf(w, a, lk)
+    defer decref(w, mut t, info_type)
+    let hits = int_from_i64(w, mut t, hi)
+    defer decref(w, mut t, hits)
+    let misses = int_from_i64(w, mut t, mi)
+    defer decref(w, mut t, misses)
     let maxsize = if ms == -1 { NONE } else { int_from_i64(w, mut t, ms) }
     defer decref(w, mut t, maxsize)
     let curr = int_from_i64(w, mut t,
@@ -863,8 +834,6 @@ pub fn lru_cache_info(w: World, mut t: Thread, slf: Val) -> Val
     stv(w, base + 1, misses)
     stv(w, base + 2, maxsize)
     stv(w, base + 3, curr)
-    let info_type = newref(w, t, ldv(w, a + LRU_CACHE_INFO_TYPE))
-    defer decref(w, mut t, info_type)
     obj_call(w, mut t, info_type, Args { base, n: 4, kw: NULL })?
 }
 
@@ -872,11 +841,13 @@ pub fn lru_cache_info(w: World, mut t: Thread, slf: Val) -> Val
 pub fn lru_cache_clear(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } {
     let a = slf.bits
-    let list = lru_unlink_list(w, a)
+    let lk = obj_lock_leaf(w, a)
+    let nodes = lru_unlink_all(w, a)
     sti(w, a + LRU_HITS, 0)
     sti(w, a + LRU_MISSES, 0)
+    obj_unlock_leaf(w, a, lk)
     dict_clear(w, mut t, ld(w, a + LRU_CACHE))
-    lru_clear_list(w, mut t, list)
+    lru_drop_nodes(w, mut t, nodes)
     NONE
 }
 
