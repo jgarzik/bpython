@@ -1,0 +1,391 @@
+/// Native interactive Read-Eval-Print Loop (REPL) for TTY stdin and `-i` /
+/// `PYTHONINSPECT`.
+namespace bpython
+
+/// Returns `__main__.__dict__`, creating `__main__` if it does not yet exist.
+pub fn repl_main_dict(w: World, mut t: Thread) -> Val
+    needs { Sys } fails { PyErr } {
+    let mods = ld(w, G_SYS_MODULES)
+    let mk = str_new(w, mut t, "__main__")
+    let existing = dict_get_str(w, t, mods, mk)
+    decref(w, mut t, mk)
+    if existing.bits != 0 && obj_type(w, existing.bits) == T_MODULE {
+        let d = module_dict(w, mut t, existing.bits)
+        decref(w, mut t, existing)
+        return newref(w, t, ptr(d))
+    }
+    decref(w, mut t, existing)
+    let m = module_new_text(w, mut t, "__main__")
+    let d = module_dict(w, mut t, m.bits)
+    dict_put_text(w, mut t, mods, "__main__", m)
+    dict_put_text(w, mut t, d, "__cached__", NONE)
+    let builtins = dict_get_str(w, t, mods, nm(w, S_BUILTINS))
+    dict_set_str(w, mut t, d, nm(w, SD_BUILTINS), builtins)
+    decref(w, mut t, builtins)
+    newref(w, t, ptr(d))
+}
+
+/// Reports a non-fatal exception through `sys.excepthook`.
+pub fn repl_report_exc(w: World, mut t: Thread, exc: Val) needs { Sys } {
+    if exc.bits == 0 { return }
+    defer decref(w, mut t, exc)
+    let sys_d = ld(w, G_SYS_DICT)
+    let hook = if sys_d != 0 {
+        dict_get_str(w, t, sys_d, nm(w, S_EXCEPTHOOK))
+    } else { NULL }
+    if hook.bits != 0 {
+        defer decref(w, mut t, hook)
+        let etype = ptr(obj_type(w, exc.bits))
+        let tb_raw = ldv(w, exc.bits + EXC_TB)
+        let etb = if tb_raw.bits != 0 { newref(w, t, tb_raw) } else { NONE }
+        defer decref(w, mut t, etb)
+        let _ = try {
+            let r = call3(w, mut t, hook, etype, exc, etb)?
+            decref(w, mut t, r)
+            true
+        } catch {
+            PyErr { .. } => {
+                let hexc = err_take(mut t)
+                write_to_stderr(w, mut t,
+                    std.bytes.of_str("Error in sys.excepthook:\n").view_of())
+                print_exception(w, mut t, hexc)
+                decref(w, mut t, hexc)
+                write_to_stderr(w, mut t,
+                    std.bytes.of_str("\nOriginal exception was:\n").view_of())
+                print_exception(w, mut t, exc)
+                true
+            }
+        }
+        return
+    }
+    write_to_stderr(w, mut t,
+        std.bytes.of_str("sys.excepthook is missing\n").view_of())
+    print_exception(w, mut t, exc)
+}
+
+fn repl_ensure_prompts(w: World, mut t: Thread) needs { Sys } {
+    let sys_d = ld(w, G_SYS_DICT)
+    if sys_d == 0 { return }
+    let k1 = str_new(w, mut t, "ps1")
+    if !dict_has_str(w, sys_d, k1) {
+        let p1 = str_new(w, mut t, ">>> ")
+        dict_set_str(w, mut t, sys_d, k1, p1)
+        decref(w, mut t, p1)
+    }
+    decref(w, mut t, k1)
+    let k2 = str_new(w, mut t, "ps2")
+    if !dict_has_str(w, sys_d, k2) {
+        let p2 = str_new(w, mut t, "... ")
+        dict_set_str(w, mut t, sys_d, k2, p2)
+        decref(w, mut t, p2)
+    }
+    decref(w, mut t, k2)
+}
+
+fn repl_write_stderr_str(w: World, mut t: Thread, text: str) needs { Sys } {
+    let sys_d = ld(w, G_SYS_DICT)
+    if sys_d != 0 {
+        let ek = str_new(w, mut t, "stderr")
+        let err_s = dict_get_str(w, t, sys_d, ek)
+        decref(w, mut t, ek)
+        if err_s.bits != 0 && err_s.bits != NONE.bits {
+            let sv = str_new(w, mut t, text)
+            let ok = try {
+                let r = call_method1(w, mut t, err_s, S_WRITE, sv)?
+                decref(w, mut t, r)
+                let f = call_method0(w, mut t, err_s, S_FLUSH)?
+                decref(w, mut t, f)
+                true
+            } catch {
+                PyErr { .. } => { err_clear(w, mut t); false }
+            }
+            decref(w, mut t, sv)
+            decref(w, mut t, err_s)
+            if ok { return }
+        } else {
+            decref(w, mut t, err_s)
+        }
+    }
+    write_to_stderr(w, mut t, std.bytes.of_str(text).view_of())
+}
+
+fn repl_write_prompt(w: World, mut t: Thread, is_ps2: bool) needs { Sys } {
+    let _ = flush_stream(w, mut t, "stdout")
+    let _ = flush_stream(w, mut t, "stderr")
+    let sys_d = ld(w, G_SYS_DICT)
+    let key = str_new(w, mut t, if is_ps2 { "ps2" } else { "ps1" })
+    let pv = if sys_d != 0 { dict_get_str(w, t, sys_d, key) } else { NULL }
+    decref(w, mut t, key)
+    let text = if pv.bits != 0 {
+        let s = try { obj_str(w, mut t, pv)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        decref(w, mut t, pv)
+        if s.bits != 0 {
+            let out = str_text(w, s.bits).clone()
+            decref(w, mut t, s)
+            out
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+    if text.len() > 0 { repl_write_stderr_str(w, mut t, text) }
+}
+
+const RL_LINE: u8 = 0
+const RL_EOF: u8 = 1
+const RL_INTR: u8 = 2
+
+fn repl_readline(w: World, mut t: Thread) -> (u8, str)
+    needs { Sys } fails { PyErr } {
+    let sys_d = ld(w, G_SYS_DICT)
+    let sk = str_new(w, mut t, "stdin")
+    let strm = if sys_d != 0 { dict_get_str(w, t, sys_d, sk) } else { NULL }
+    decref(w, mut t, sk)
+    if strm.bits == 0 || strm.bits == NONE.bits {
+        decref(w, mut t, strm)
+        return (RL_EOF, "")
+    }
+    defer decref(w, mut t, strm)
+    let status: u8 = RL_LINE
+    let line_v = try {
+        call_method0(w, mut t, strm, S_READLINE)?
+    } catch {
+        PyErr { .. } => {
+            if err_is(w, t, T_KEYBOARD_INTERRUPT) {
+                err_clear(w, mut t)
+                status = RL_INTR
+                NULL
+            } else {
+                fail PyErr {}
+            }
+        }
+    }
+    if status == RL_INTR { return (RL_INTR, "") }
+    defer decref(w, mut t, line_v)
+    if !is_str(w, line_v) {
+        return (RL_EOF, "")
+    }
+    let s = str_text(w, line_v.bits).clone()
+    if s.len() == 0 { return (RL_EOF, "") }
+    (RL_LINE, s)
+}
+
+fn repl_is_blank_or_comment(line: str) -> bool {
+    let bs: [u8] = line
+    for i in 0u64..bs.len() {
+        let c = bs[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { continue }
+        if c == '#' { return true }
+        return false
+    }
+    true
+}
+
+fn repl_is_blank_only(line: str) -> bool {
+    let bs: [u8] = line
+    for i in 0u64..bs.len() {
+        let c = bs[i]
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return false }
+    }
+    true
+}
+
+fn repl_ends_backslash(line: str) -> bool {
+    let bs: [u8] = line
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        let c = bs[i]
+        if c == '\r' || c == '\n' { continue }
+        return c == '\\'
+    }
+    false
+}
+
+fn repl_err_kind(w: World, mut t: Thread, exc: Val) -> u8 needs { Sys } {
+    // 0 = real syntax error, 1 = incomplete expression, 2 = incomplete block
+    let tp = obj_type(w, exc.bits)
+    if !type_is_subtype(w, tp, T_SYNTAX_ERROR) { return 0 }
+    let msg_v = ldv(w, exc.bits + EXC_X0)
+    if msg_v.bits == 0 || !is_str(w, msg_v) { return 0 }
+    let m = str_text(w, msg_v.bits)
+    if m.contains("expected an indented block") { return 2 }
+    if m.contains("was never closed")
+        || m.contains("unterminated")
+        || m.contains("unexpected EOF")
+        || m.contains("EOF while scanning")
+        || m.contains("incomplete input") {
+        return 1
+    }
+    0
+}
+
+/// Compiles and executes one complete interactive statement/block.
+/// Propagates `SystemExit`; reports all other exceptions via `sys.excepthook`.
+fn repl_exec_one(w: World, mut t: Thread, main_d: Val, src: str, opt: i64)
+    needs { Sys } fails { PyErr } {
+    let code = try {
+        compile_str(w, mut t, src, "<stdin>", PARSE_SINGLE, 0, opt)?
+    } catch {
+        PyErr { .. } => {
+            let exc = err_take(mut t)
+            repl_report_exc(w, mut t, exc)
+            return
+        }
+    }
+    defer decref(w, mut t, code)
+    let res = try {
+        eval_code(w, mut t, code, main_d, main_d)?
+    } catch {
+        PyErr { .. } => {
+            let exc = err_take(mut t)
+            if type_is_subtype(w, obj_type(w, exc.bits), T_SYSTEM_EXIT) {
+                fail err_restore(w, mut t, exc)
+            }
+            repl_report_exc(w, mut t, exc)
+            return
+        }
+    }
+    decref(w, mut t, res)
+}
+
+/// Runs the interactive REPL loop in `__main__` until EOF or `SystemExit`.
+pub fn run_repl(w: World, mut t: Thread, show_banner: bool, opt: i64)
+    needs { Sys } fails { PyErr } {
+    let main_d = repl_main_dict(w, mut t)?
+    defer decref(w, mut t, main_d)
+    repl_ensure_prompts(w, mut t)
+    if show_banner {
+        repl_write_stderr_str(w, mut t,
+            "Python 3.12.12 (bpython) on linux\nType \"help\", \"copyright\", \"credits\" or \"license\" for more information.\n")
+    }
+    let buf = std.bytes.Bytes.new()
+    let in_block = false
+    loop {
+        repl_write_prompt(w, mut t, buf.len() > 0)
+        let (st, line) = repl_readline(w, mut t)?
+        if st == RL_INTR {
+            buf.clear()
+            in_block = false
+            repl_write_stderr_str(w, mut t, "\nKeyboardInterrupt\n")
+            continue
+        }
+        if st == RL_EOF {
+            if buf.len() > 0 {
+                let src = buf.to_str() ?? ""
+                buf.clear()
+                in_block = false
+                repl_exec_one(w, mut t, main_d, src, opt)?
+            }
+            break
+        }
+        if buf.len() == 0 {
+            if repl_is_blank_or_comment(line) { continue }
+            buf.push_str(line)
+            if repl_ends_backslash(line) { continue }
+            let src = buf.to_str() ?? ""
+            let compiled = try {
+                let c = compile_str(w, mut t, src, "<stdin>", PARSE_SINGLE,
+                    0, opt)?
+                (c, 0u8)
+            } catch {
+                PyErr { .. } => {
+                    let exc = err_take(mut t)
+                    let ek = repl_err_kind(w, mut t, exc)
+                    if ek != 0 {
+                        decref(w, mut t, exc)
+                        (NULL, ek)
+                    } else {
+                        repl_report_exc(w, mut t, exc)
+                        (NULL, 0u8)
+                    }
+                }
+            }
+            let (code, need_more) = compiled
+            if need_more == 2 {
+                in_block = true
+                continue
+            }
+            if need_more == 1 { continue }
+            buf.clear()
+            if code.bits != 0 {
+                defer decref(w, mut t, code)
+                let res = try {
+                    eval_code(w, mut t, code, main_d, main_d)?
+                } catch {
+                    PyErr { .. } => {
+                        let exc = err_take(mut t)
+                        if type_is_subtype(w, obj_type(w, exc.bits),
+                            T_SYSTEM_EXIT) {
+                            fail err_restore(w, mut t, exc)
+                        }
+                        repl_report_exc(w, mut t, exc)
+                        NULL
+                    }
+                }
+                decref(w, mut t, res)
+            }
+            continue
+        }
+        // Multi-line continuation mode
+        if in_block {
+            if repl_is_blank_only(line) {
+                let src = buf.to_str() ?? ""
+                buf.clear()
+                in_block = false
+                repl_exec_one(w, mut t, main_d, src, opt)?
+                continue
+            }
+            buf.push_str(line)
+            continue
+        }
+        // Unclosed expression continuation (e.g. multi-line parens/triple-quotes)
+        buf.push_str(line)
+        if repl_ends_backslash(line) { continue }
+        let src = buf.to_str() ?? ""
+        let compiled = try {
+            let c = compile_str(w, mut t, src, "<stdin>", PARSE_SINGLE,
+                0, opt)?
+            (c, 0u8)
+        } catch {
+            PyErr { .. } => {
+                let exc = err_take(mut t)
+                let ek = repl_err_kind(w, mut t, exc)
+                if ek != 0 {
+                    decref(w, mut t, exc)
+                    (NULL, ek)
+                } else {
+                    repl_report_exc(w, mut t, exc)
+                    (NULL, 0u8)
+                }
+            }
+        }
+        let (code, need_more) = compiled
+        if need_more == 2 {
+            in_block = true
+            continue
+        }
+        if need_more == 1 { continue }
+        buf.clear()
+        if code.bits != 0 {
+            defer decref(w, mut t, code)
+            let res = try {
+                eval_code(w, mut t, code, main_d, main_d)?
+            } catch {
+                PyErr { .. } => {
+                    let exc = err_take(mut t)
+                    if type_is_subtype(w, obj_type(w, exc.bits),
+                        T_SYSTEM_EXIT) {
+                        fail err_restore(w, mut t, exc)
+                    }
+                    repl_report_exc(w, mut t, exc)
+                    NULL
+                }
+            }
+            decref(w, mut t, res)
+        }
+    }
+}
