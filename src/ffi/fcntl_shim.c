@@ -13,6 +13,7 @@
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <stdlib.h>
 #include <time.h>
@@ -26,6 +27,14 @@ static _Atomic int g_main_tid_set = 0;
 static _Atomic uint64_t g_shim_sig_pending = 0;
 static pthread_mutex_t g_env_mu = PTHREAD_MUTEX_INITIALIZER;
 
+static int bp_wake_sig(void) {
+#ifdef SIGRTMIN
+    return SIGRTMIN + 2;
+#else
+    return SIGURG;
+#endif
+}
+
 static void bp_wake_handler(int sig) {
     (void)sig;
 }
@@ -34,16 +43,15 @@ static void bp_alrm_handler(int sig) {
     if (sig < 1 || sig >= 65) {
         return;
     }
+    atomic_fetch_or_explicit(&g_shim_sig_pending,
+        1ULL << (unsigned)(sig - 1), memory_order_release);
     if (atomic_load_explicit(&g_main_tid_set, memory_order_acquire)) {
         pthread_t main_t = (pthread_t)atomic_load_explicit(&g_main_tid,
             memory_order_acquire);
         if (!pthread_equal(pthread_self(), main_t)) {
-            pthread_kill(main_t, sig);
-            return;
+            pthread_kill(main_t, bp_wake_sig());
         }
     }
-    atomic_fetch_or_explicit(&g_shim_sig_pending,
-        1ULL << (unsigned)(sig - 1), memory_order_release);
 }
 
 int32_t bp_signal_install(int32_t sig, int32_t mode) {
@@ -61,10 +69,6 @@ int32_t bp_signal_install(int32_t sig, int32_t mode) {
     if (sigaction((int)sig, &sa, NULL) != 0) {
         return -1;
     }
-    sigset_t set;
-    sigemptyset(&set);
-    sigaddset(&set, (int)sig);
-    pthread_sigmask(SIG_UNBLOCK, &set, NULL);
     return 0;
 }
 
@@ -75,14 +79,6 @@ uint64_t bp_take_shim_signals(void) {
 
 uint64_t bp_peek_shim_signals(void) {
     return atomic_load_explicit(&g_shim_sig_pending, memory_order_acquire);
-}
-
-static int bp_wake_sig(void) {
-#ifdef SIGRTMIN
-    return SIGRTMIN + 2;
-#else
-    return SIGURG;
-#endif
 }
 
 void bp_signal_init_main(void) {
@@ -97,6 +93,16 @@ void bp_signal_init_main(void) {
 #ifdef SIGXFSZ
     sigaction(SIGXFSZ, &ign, NULL);
 #endif
+    /* Install default Python SIGINT handler unless inherited as SIG_IGN. */
+    struct sigaction prev_int;
+    if (sigaction(SIGINT, NULL, &prev_int) == 0 && prev_int.sa_handler != SIG_IGN) {
+        struct sigaction si;
+        memset(&si, 0, sizeof(si));
+        si.sa_handler = bp_alrm_handler;
+        sigemptyset(&si.sa_mask);
+        si.sa_flags = 0;
+        sigaction(SIGINT, &si, NULL);
+    }
     int wsig = bp_wake_sig();
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -525,3 +531,105 @@ int32_t bp_sigpending(uint64_t *out, size_t out_len) {
     if (out != NULL && out_len >= 1) { out[0] = m; }
     return 0;
 }
+
+uint64_t bp_pthread_self(void) {
+    return (uint64_t)(uintptr_t)pthread_self();
+}
+
+int32_t bp_pthread_kill(uint64_t tid, int32_t sig) {
+    int rc = pthread_kill((pthread_t)(uintptr_t)tid, (int)sig);
+    if (rc != 0) {
+        errno = rc;
+        return -1;
+    }
+    return 0;
+}
+
+static void bp_mask_to_sigset(uint64_t mask, sigset_t *set) {
+    sigemptyset(set);
+    for (int s = 1; s < 65; s++) {
+        if ((mask & (1ULL << (unsigned)(s - 1))) != 0) {
+            sigaddset(set, s);
+        }
+    }
+}
+
+static void bp_fill_siginfo(const siginfo_t *si, int64_t *out7, size_t len) {
+    if (out7 == NULL || len < 7) { return; }
+    out7[0] = (int64_t)si->si_signo;
+    out7[1] = (int64_t)si->si_code;
+    out7[2] = (int64_t)si->si_errno;
+    out7[3] = (int64_t)si->si_pid;
+    out7[4] = (int64_t)si->si_uid;
+    out7[5] = (int64_t)si->si_status;
+    out7[6] = (int64_t)si->si_band;
+}
+
+int32_t bp_sigwait(uint64_t mask, int32_t *out_sig, size_t out_len) {
+    sigset_t set;
+    bp_mask_to_sigset(mask, &set);
+    int sig = 0;
+    int rc = sigwait(&set, &sig);
+    if (rc != 0) {
+        errno = rc;
+        return -1;
+    }
+    if (out_sig != NULL && out_len >= 1) { out_sig[0] = (int32_t)sig; }
+    return 0;
+}
+
+int32_t bp_sigwaitinfo(uint64_t mask, int64_t *out7, size_t out_len) {
+    sigset_t set;
+    bp_mask_to_sigset(mask, &set);
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    int rc = sigwaitinfo(&set, &si);
+    if (rc < 0) { return -1; }
+    bp_fill_siginfo(&si, out7, out_len);
+    return 0;
+}
+
+int32_t bp_sigtimedwait(uint64_t mask, int64_t sec, int64_t nsec,
+    int64_t *out7, size_t out_len) {
+    sigset_t set;
+    bp_mask_to_sigset(mask, &set);
+    struct timespec ts;
+    ts.tv_sec = (time_t)sec;
+    ts.tv_nsec = (long)nsec;
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    int rc = sigtimedwait(&set, &si, &ts);
+    if (rc < 0) {
+        if (errno == EAGAIN) { return 1; }
+        return -1;
+    }
+    bp_fill_siginfo(&si, out7, out_len);
+    return 0;
+}
+
+int32_t bp_pidfd_send_signal(int32_t pidfd, int32_t sig, uint32_t flags) {
+#ifdef SYS_pidfd_send_signal
+    long r = syscall(SYS_pidfd_send_signal, (int)pidfd, (int)sig, NULL,
+        (unsigned int)flags);
+    return (int32_t)r;
+#else
+    (void)pidfd; (void)sig; (void)flags;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+int32_t bp_pidfd_open(int32_t pid, uint32_t flags) {
+#ifdef SYS_pidfd_open
+    long r = syscall(SYS_pidfd_open, (pid_t)pid, (unsigned int)flags);
+    return (int32_t)r;
+#else
+    (void)pid; (void)flags;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+uint32_t bp_getuid(void) { return (uint32_t)getuid(); }
+uint32_t bp_getgid(void) { return (uint32_t)getgid(); }
+int32_t bp_getppid(void) { return (int32_t)getppid(); }

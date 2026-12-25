@@ -134,17 +134,44 @@ pub fn signal_mod_init(w: World, mut t: Thread, d: u64)
     sig_put_int(w, mut t, d, "SIGSYS", 31)
     sig_put_int(w, mut t, d, "SIGRTMIN", 34)
     sig_put_int(w, mut t, d, "SIGRTMAX", 64)
+    let sitp = siginfo_type(w, mut t)
+    dict_put_text(w, mut t, d, "struct_siginfo", newref(w, t, sitp))
+}
+
+fn siginfo_type(w: World, mut t: Thread) -> Val needs { Sys } {
+    let cur = ld_acq(w, G_SIGINFO_TYPE)
+    if cur != 0 { return Val { bits: cur } }
+    let fields: Vec<str> = [
+        "si_signo", "si_code", "si_errno", "si_pid",
+        "si_uid", "si_status", "si_band",
+    ]
+    let tp = structseq_new_type(w, mut t, "struct_siginfo", fields, 7)
+    spin_lock(w, G_SIG_LOCK)
+    let again = ld_acq(w, G_SIGINFO_TYPE)
+    if again != 0 {
+        spin_unlock(w, G_SIG_LOCK)
+        decref(w, mut t, tp)
+        return Val { bits: again }
+    }
+    obj_immortalize(w, tp.bits)
+    st_rel(w, G_SIGINFO_TYPE, tp.bits)
+    spin_unlock(w, G_SIG_LOCK)
+    tp
+}
+
+fn siginfo_make(w: World, mut t: Thread, raw: [i64]) -> Val needs { Sys } {
+    let tp = siginfo_type(w, mut t)
+    let a = structseq_alloc(w, mut t, tp.bits)
+    for i in 0..7u64 {
+        tuple_put(w, a, i, int_from_i64(w, mut t, raw[i]))
+    }
+    ptr(a)
 }
 
 // ---- signal delivery & SignalWatcher pump ------------------------------
 
 fn sig_is_valid(sig: i64) -> bool {
     sig >= 1 && sig < SIG_NSIG
-}
-
-fn sig_is_watcher_sig(sig: i64) -> bool {
-    sig == SIG_SIGHUP || sig == SIG_SIGINT || sig == SIG_SIGQUIT
-        || sig == SIG_SIGUSR1 || sig == SIG_SIGUSR2 || sig == SIG_SIGTERM
 }
 
 fn sig_write_wakeup(w: World, sig: i64) needs { Sys } {
@@ -155,12 +182,31 @@ fn sig_write_wakeup(w: World, sig: i64) needs { Sys } {
     let _ = try { FcntlHost.write(wfd, b)? } catch { std.os.Errno { .. } => 0 }
 }
 
-fn sig_mark_pending(w: World, sig: i64) needs { Sys } {
+fn sig_write_wakeup_t(w: World, mut t: Thread, sig: i64) needs { Sys } {
+    let raw = ld_acq(w, G_WAKEUP_FD)
+    if raw == 0 { return }
+    let wfd = (raw.to_i64() - 1).to_i32()
+    let b: Vec<u8> = [(sig & 0xFF).to_u8()]
+    let _ = try { FcntlHost.write(wfd, b)? } catch {
+        std.os.Errno { code } => {
+            let c = code.to_i64()
+            if (c == 11 || c == 35) && ld_acq(w, G_WAKEUP_WARN) == 0 {
+                return
+            }
+            let _ = posix_raise_errno(w, mut t, c, NULL, NULL)
+            err_unraisable_obj(w, mut t,
+                "when trying to write to the signal wakeup fd", true, NONE)
+            0i64
+        }
+    }
+}
+
+fn sig_mark_pending_t(w: World, mut t: Thread, sig: i64) needs { Sys } {
     if sig < 1 || sig >= SIG_NSIG { return }
     let bit: u64 = 1 << (sig - 1).to_u64()
     let _ = mem_or(w, G_SIG_PENDING, bit)
     let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
-    sig_write_wakeup(w, sig)
+    sig_write_wakeup_t(w, mut t, sig)
     FcntlHost.signal_wake_main()
 }
 
@@ -191,7 +237,7 @@ pub fn signal_deliver_self(w: World, mut t: Thread, sig: i64)
     if kind == 1 { return } // SIG_IGN
     if kind == 2 {
         let _ = sig_ensure_table(w, mut t)
-        sig_mark_pending(w, sig)
+        sig_mark_pending_t(w, mut t, sig)
         return
     }
     // SIG_DFL: unblock, restore default handler, and terminate with real signal.
@@ -208,7 +254,7 @@ pub fn signal_trip_main(w: World, mut t: Thread, sig: i64)
     let kind = sig_disposition_kind(w, sig)
     if kind == 2 {
         let _ = sig_ensure_table(w, mut t)
-        sig_mark_pending(w, sig)
+        sig_mark_pending_t(w, mut t, sig)
     }
 }
 
@@ -221,7 +267,7 @@ pub fn signal_deliver_pending(w: World, mut t: Thread)
     if shim != 0 {
         for bit in 0..64u64 {
             if (shim & (1 << bit)) != 0 {
-                sig_write_wakeup(w, (bit + 1).to_i64())
+                sig_write_wakeup_t(w, mut t, (bit + 1).to_i64())
             }
         }
         let _ = mem_or(w, G_SIG_PENDING, shim)
@@ -262,13 +308,9 @@ pub fn signal_deliver_pending(w: World, mut t: Thread)
     }
 }
 
-/// Background task bridging `std.sys.SignalWatcher` deliveries into
-/// `G_SIG_PENDING` + `EB_SIGNAL`.
-pub fn signal_pump(w: World, ch: std.sync.Channel<std.sys.SignalWatcher>)
-    needs { Sys, std.sys.Signals } {
-    let watcher = try { ch.recv()? } catch {
-        std.sync.ChannelClosed { .. } => return,
-    }
+/// Background task bridging OS signal deliveries recorded by `bp_alrm_handler`
+/// into `G_SIG_PENDING` + `EB_SIGNAL` and the optional wakeup fd.
+pub fn signal_pump(w: World) needs { Sys } {
     loop {
         if ld_acq(w, G_SPAWN_STOP) != 0 { break }
         let shim = FcntlHost.take_shim_signals()
@@ -281,30 +323,10 @@ pub fn signal_pump(w: World, ch: std.sync.Channel<std.sys.SignalWatcher>)
             let _ = mem_or(w, G_SIG_PENDING, shim)
             let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
         }
-        let got = try {
-            std.sys.Signals.wait(watcher,
-                std.Option.Some { value: 20_000_000u64 })?
-        } catch {
-            std.sys.IoError { .. } => break,
-        }
-        match got {
-            std.Option.None {} => continue,
-            std.Option.Some { value: sig_enum } => {
-                let sig = std.sys.Signal.number(sig_enum).to_i64()
-                let kind = sig_disposition_kind(w, sig)
-                if kind == 1 {
-                    continue
-                } else if kind == 2 {
-                    sig_mark_pending(w, sig)
-                } else {
-                    // SIG_DFL: restore default disposition, unblock, and raise
-                    // on this thread so the process exits with real signal status.
-                    FcntlHost.raise_default_signal(sig.to_i32())
-                }
-            }
+        let _ = try { FcntlHost.nanosleep(5_000_000)? } catch {
+            std.os.Errno { .. } => 0i32
         }
     }
-    let _ = try std.sys.Signals.close(move watcher)
 }
 
 // ---- Python-facing _signal functions -----------------------------------
@@ -353,16 +375,14 @@ pub fn signal_fn_signal(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     } else {
         newref(w, t, h)
     }
-    if !sig_is_watcher_sig(sig) {
-        FcntlHost.signal_update_main_tid()
-        let mode: i32 = if stored.bits == imm(SIG_DFL_VAL).bits { 0 }
-            else if stored.bits == imm(SIG_IGN_VAL).bits { 1 }
-            else { 2 }
-        let _ = try { FcntlHost.signal_install(sig.to_i32(), mode)? } catch {
-            std.os.Errno { code } => {
-                decref(w, mut t, stored)
-                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
-            }
+    FcntlHost.signal_update_main_tid()
+    let mode: i32 = if stored.bits == imm(SIG_DFL_VAL).bits { 0 }
+        else if stored.bits == imm(SIG_IGN_VAL).bits { 1 }
+        else { 2 }
+    let _ = try { FcntlHost.signal_install(sig.to_i32(), mode)? } catch {
+        std.os.Errno { code } => {
+            decref(w, mut t, stored)
+            fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
         }
     }
     let tbl = sig_ensure_table(w, mut t)
@@ -462,7 +482,19 @@ pub fn signal_strsignal(w: World, mut t: Thread, slf: Val, sig_v: Val) -> Val
 
 fn sig_as_f64(w: World, mut t: Thread, v: Val) -> f64
     needs { Sys } fails { PyErr } {
-    float_from_obj(w, mut t, v)?
+    if has_flag(w, v, TPF_FLOAT) { return float_val(w, v) }
+    let idx = number_index(w, mut t, v)?
+    defer decref(w, mut t, idx)
+    float_from_obj(w, mut t, idx)?
+}
+
+fn sig_raise_itimer_err(w: World, mut t: Thread, code: i64) -> PyErr
+    needs { Sys } {
+    let msg = str_new(w, mut t, posix_errno_text(code))
+    defer decref(w, mut t, msg)
+    let exc = call2(w, mut t, ptr(T_ITIMER_ERROR), imm(code), msg) ?? NULL
+    if exc.bits == 0 { return PyErr {} }
+    raise_obj(w, mut t, exc)
 }
 
 // @func _signal.setitimer
@@ -475,15 +507,18 @@ pub fn signal_setitimer(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let interval = if args.n == 3 {
         sig_as_f64(w, mut t, arg(w, args, 2))?
     } else { 0.0 }
+    if secs.is_nan() || interval.is_nan() {
+        fail value_error(w, mut t, "Invalid value NaN (not a number)")
+    }
     if !secs.is_finite() || !interval.is_finite()
         || secs < 0.0 || interval < 0.0 || secs > 1e15 || interval > 1e15 {
-        fail raise_msg(w, mut t, T_ITIMER_ERROR, "Invalid argument")
+        fail sig_raise_itimer_err(w, mut t, 22)
     }
     let old: Vec<f64> = [0.0, 0.0]
     let _ = try { FcntlHost.setitimer(which, secs, interval, mut old)? }
     catch {
-        std.os.Errno { code } => fail raise_msg(w, mut t, T_ITIMER_ERROR,
-            "setitimer failed (errno $code)"),
+        std.os.Errno { code } => fail sig_raise_itimer_err(w, mut t,
+            code.to_i64()),
     }
     let tup = tuple_alloc(w, mut t, 2)
     tuple_put(w, tup, 0, float_new(w, mut t, old[0]))
@@ -491,14 +526,19 @@ pub fn signal_setitimer(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     ptr(tup)
 }
 
-// @func1 _signal.getitimer
-pub fn signal_getitimer(w: World, mut t: Thread, slf: Val, which_v: Val) -> Val
+// @func _signal.getitimer
+pub fn signal_getitimer(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
-    let which = mod_as_i32(w, mut t, which_v)?
+    no_kwargs(w, mut t, args, "getitimer")?
+    if args.n != 1 {
+        fail type_error(w, mut t,
+            "_signal.getitimer() takes exactly one argument (${args.n} given)")
+    }
+    let which = mod_as_i32(w, mut t, arg(w, args, 0))?
     let cur: Vec<f64> = [0.0, 0.0]
     let _ = try { FcntlHost.getitimer(which, mut cur)? } catch {
-        std.os.Errno { code } => fail raise_msg(w, mut t, T_ITIMER_ERROR,
-            "getitimer failed (errno $code)"),
+        std.os.Errno { code } => fail sig_raise_itimer_err(w, mut t,
+            code.to_i64()),
     }
     let tup = tuple_alloc(w, mut t, 2)
     tuple_put(w, tup, 0, float_new(w, mut t, cur[0]))
@@ -577,27 +617,45 @@ fn sig_mask_to_set(w: World, mut t: Thread, mask: u64) -> Val
     s
 }
 
+fn sig_parse_sigset(w: World, mut t: Thread, iterable: Val) -> u64
+    needs { Sys } fails { PyErr } {
+    let it = obj_iter(w, mut t, iterable)?
+    defer decref(w, mut t, it)
+    let mask: u64 = 0
+    loop {
+        let item = iter_next(w, mut t, it)?
+        if item.bits == 0 { break }
+        let idx = try { number_index(w, mut t, item)? } catch {
+            PyErr { .. } => { decref(w, mut t, item); fail PyErr {} }
+        }
+        decref(w, mut t, item)
+        let (raw, fits) = int_as_i64(w, idx)
+        decref(w, mut t, idx)
+        let sig: i64 = if !fits || raw < -2147483648 || raw > 2147483647 {
+            -1
+        } else { raw }
+        if !sig_is_valid(sig) {
+            fail value_error(w, mut t,
+                "signal number $sig out of range [1; 64]")
+        }
+        if sig == 32 || sig == 33 {
+            warn_simple(w, mut t,
+                "invalid signal number $sig, please use valid_signals()",
+                T_RUNTIME_WARNING)?
+            continue
+        }
+        mask |= 1u64 << (sig - 1).to_u64()
+    }
+    mask
+}
+
 // @func _signal.pthread_sigmask
 pub fn signal_pthread_sigmask(w: World, mut t: Thread, slf: Val, args: Args)
     -> Val needs { Sys } fails { PyErr } {
     no_kwargs(w, mut t, args, "pthread_sigmask")?
     check_args(w, mut t, args, "pthread_sigmask", 2, 2)?
     let how = mod_as_i32(w, mut t, arg(w, args, 0))?
-    let it = obj_iter(w, mut t, arg(w, args, 1))?
-    defer decref(w, mut t, it)
-    let mask: u64 = 0
-    loop {
-        let item = iter_next(w, mut t, it)?
-        if item.bits == 0 { break }
-        let sig = try { as_ssize(w, mut t, item, T_OVERFLOW_ERROR)? } catch {
-            PyErr { .. } => { decref(w, mut t, item); fail PyErr {} }
-        }
-        decref(w, mut t, item)
-        if !sig_is_valid(sig) {
-            fail value_error(w, mut t, "signal number $sig out of range")
-        }
-        mask |= 1u64 << (sig - 1).to_u64()
-    }
+    let mask = sig_parse_sigset(w, mut t, arg(w, args, 1))?
     let out: [u64; 1] = [0]
     let _ = try { FcntlHost.pthread_sigmask(how, mask, mut out)? } catch {
         std.os.Errno { code } => fail posix_raise_errno(w, mut t,
@@ -618,4 +676,136 @@ pub fn signal_sigpending(w: World, mut t: Thread, slf: Val) -> Val
             code.to_i64(), NULL, NULL),
     }
     sig_mask_to_set(w, mut t, out[0])?
+}
+
+// @func1 _signal.sigwait
+pub fn signal_sigwait(w: World, mut t: Thread, slf: Val, sigset: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let mask = sig_parse_sigset(w, mut t, sigset)?
+    let out_sig: [i32; 1] = [0i32]
+    loop {
+        thread_detach(w, mut t)
+        let r: Result<i32, std.os.Errno> = try {
+            Result.Ok(FcntlHost.sigwait(mask, mut out_sig)?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        match r {
+            Result.Ok(_) => break,
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
+                }
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
+            }
+        }
+    }
+    int_from_i64(w, mut t, out_sig[0].to_i64())
+}
+
+// @func1 _signal.sigwaitinfo
+pub fn signal_sigwaitinfo(w: World, mut t: Thread, slf: Val, sigset: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let mask = sig_parse_sigset(w, mut t, sigset)?
+    let out7: [i64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    loop {
+        thread_detach(w, mut t)
+        let r: Result<i32, std.os.Errno> = try {
+            Result.Ok(FcntlHost.sigwaitinfo(mask, mut out7)?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        match r {
+            Result.Ok(_) => break,
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
+                }
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
+            }
+        }
+    }
+    siginfo_make(w, mut t, out7)
+}
+
+// @func _signal.sigtimedwait
+pub fn signal_sigtimedwait(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "sigtimedwait")?
+    check_args(w, mut t, args, "sigtimedwait", 2, 2)?
+    let mask = sig_parse_sigset(w, mut t, arg(w, args, 0))?
+    let timeout = sig_as_f64(w, mut t, arg(w, args, 1))?
+    if timeout < 0.0 || !timeout.is_finite() {
+        fail value_error(w, mut t, "timeout must be non-negative")
+    }
+    let sec: i64 = timeout.to_i64()
+    let rem = timeout - sec.to_f64()
+    let nsec: i64 = (rem * 1_000_000_000.0).to_i64()
+    if nsec < 0 { nsec = 0 }
+    if nsec >= 1_000_000_000 { sec += 1; nsec -= 1_000_000_000 }
+    let out7: [i64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    loop {
+        thread_detach(w, mut t)
+        let r: Result<i32, std.os.Errno> = try {
+            Result.Ok(FcntlHost.sigtimedwait(mask, sec, nsec, mut out7)?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        match r {
+            Result.Ok(rc) => {
+                if rc == 1 { return NONE }
+                return siginfo_make(w, mut t, out7)
+            }
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
+                }
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
+            }
+        }
+    }
+}
+
+// @func _signal.pthread_kill
+pub fn signal_pthread_kill(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "pthread_kill")?
+    check_args(w, mut t, args, "pthread_kill", 2, 2)?
+    let tid = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
+    let sig = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    if sig != 0 && !sig_is_valid(sig) {
+        fail value_error(w, mut t, "signal number out of range")
+    }
+    let pt = if tid <= 0 { 0u64 } else { thread_lookup_pthread(w, tid.to_u64()) }
+    if pt == 0 {
+        fail posix_raise_errno(w, mut t, 3, NULL, NULL) // ESRCH
+    }
+    let _ = try { FcntlHost.pthread_kill(pt, sig.to_i32())? } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), NULL, NULL),
+    }
+    if t.tid == 1 {
+        signal_deliver_pending(w, mut t)?
+    }
+    NONE
+}
+
+// @func _signal.pidfd_send_signal
+pub fn signal_pidfd_send_signal(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "pidfd_send_signal")?
+    check_args(w, mut t, args, "pidfd_send_signal", 2, 4)?
+    let pidfd = mod_as_i32(w, mut t, arg(w, args, 0))?
+    let sig = mod_as_i32(w, mut t, arg(w, args, 1))?
+    if args.n >= 3 && arg(w, args, 2).bits != NONE.bits {
+        fail type_error(w, mut t, "siginfo must be None")
+    }
+    let flags: u32 = if args.n >= 4 {
+        mod_as_i32(w, mut t, arg(w, args, 3))?.to_u32()
+    } else { 0u32 }
+    let _ = try { FcntlHost.pidfd_send_signal(pidfd, sig, flags)? } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), NULL, NULL),
+    }
+    NONE
 }
