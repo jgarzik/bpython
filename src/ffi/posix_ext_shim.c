@@ -1166,3 +1166,7 @@ int32_t bp_posix_const_get(int32_t idx, uint8_t *name_buf, size_t ncap,
     if (val_out != NULL && vcap >= 1) { val_out[0] = g_posix_consts[idx].val; }
     return (int32_t)len;
 }
+
+int32_t bp_char_is_signed(void) {
+    return (CHAR_MIN < 0) ? 1 : 0;
+}
