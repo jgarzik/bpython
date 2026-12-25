@@ -19,10 +19,12 @@ pub const RLOCK_HELD: u64 = 6 // 0 = unlocked, 1 = held, 2 = held with waiters
 pub const RLOCK_WORDS: u64 = 7
 
 // Waiter node layout in World.mem (allocated only while a thread parks).
+// Circular doubly-linked FIFO queue rooted at `wait_slot` (head = oldest).
 const WN_NEXT: u64 = 0
-const WN_SEM: u64 = 1
-const WN_WOKEN: u64 = 2
-const WN_WORDS: u64 = 3
+const WN_PREV: u64 = 1
+const WN_SEM: u64 = 2
+const WN_WOKEN: u64 = 3
+const WN_WORDS: u64 = 4
 
 pub const LOC_ARGS: u64 = 3
 pub const LOC_KW: u64 = 4
@@ -35,7 +37,8 @@ const JOB_TID: u64 = 1
 const JOB_FUNC: u64 = 2
 const JOB_ARGS: u64 = 3
 const JOB_KW: u64 = 4
-const JOB_WORDS: u64 = 5
+const JOB_SIGMASK: u64 = 5
+const JOB_WORDS: u64 = 6
 
 // @setup
 pub fn thread_mod_setup(w: World) {
@@ -140,10 +143,20 @@ fn word_lock_acquire(w: World, mut t: Thread, a: u64, wait_slot: u64,
     }
     while w.py_locks[sem].try_acquire(1) {}
     let node = alloc_raw(w, mut t, WN_WORDS)
-    st(w, node + WN_NEXT, ld(w, wait_slot))
     st(w, node + WN_SEM, sem)
     st(w, node + WN_WOKEN, 0)
-    st(w, wait_slot, node)
+    let head = ld(w, wait_slot)
+    if head == 0 {
+        st(w, node + WN_NEXT, node)
+        st(w, node + WN_PREV, node)
+        st(w, wait_slot, node)
+    } else {
+        let tail = ld(w, head + WN_PREV)
+        st(w, node + WN_NEXT, head)
+        st(w, node + WN_PREV, tail)
+        st(w, tail + WN_NEXT, node)
+        st(w, head + WN_PREV, node)
+    }
     obj_unlock_leaf(w, a, lk)
 
     thread_detach(w, mut t)
@@ -158,21 +171,17 @@ fn word_lock_acquire(w: World, mut t: Thread, a: u64, wait_slot: u64,
     let lk2 = obj_lock_leaf(w, a)
     let woken = ld(w, node + WN_WOKEN) != 0
     if !woken {
-        // Timed out before release() popped us: unlink `node` from wait_slot.
-        let prev: u64 = 0
-        let cur = ld(w, wait_slot)
-        while cur != 0 {
-            let nxt = ld(w, cur + WN_NEXT)
-            if cur == node {
-                if prev == 0 {
-                    st(w, wait_slot, nxt)
-                } else {
-                    st(w, prev + WN_NEXT, nxt)
-                }
-                break
+        // Timed out before release() popped us: unlink `node` in O(1).
+        let nxt = ld(w, node + WN_NEXT)
+        if nxt == node {
+            st(w, wait_slot, 0)
+        } else {
+            let prv = ld(w, node + WN_PREV)
+            st(w, prv + WN_NEXT, nxt)
+            st(w, nxt + WN_PREV, prv)
+            if ld(w, wait_slot) == node {
+                st(w, wait_slot, nxt)
             }
-            prev = cur
-            cur = nxt
         }
         if ld(w, wait_slot) == 0 && ld(w, held_slot) == 2 {
             st_rel(w, held_slot, 1)
@@ -204,8 +213,16 @@ fn word_lock_release(w: World, a: u64, wait_slot: u64, held_slot: u64) -> bool {
     let node = ld(w, wait_slot)
     if node != 0 {
         let nxt = ld(w, node + WN_NEXT)
-        st(w, wait_slot, nxt)
-        st_rel(w, held_slot, if nxt != 0 { 2 } else { 1 })
+        let has_more = nxt != node
+        if has_more {
+            let prv = ld(w, node + WN_PREV)
+            st(w, prv + WN_NEXT, nxt)
+            st(w, nxt + WN_PREV, prv)
+            st(w, wait_slot, nxt)
+        } else {
+            st(w, wait_slot, 0)
+        }
+        st_rel(w, held_slot, if has_more { 2 } else { 1 })
         st(w, node + WN_WOKEN, 1)
         let sem = ld(w, node + WN_SEM)
         obj_unlock_leaf(w, a, lk)
@@ -225,6 +242,11 @@ pub fn lock_new_raw(w: World, mut t: Thread) -> Val
     st(w, a + LOCK_SEM, 0)
     st(w, a + LOCK_HELD, 0)
     ptr(a)
+}
+
+pub fn lock_acquire_raw(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let _ = word_lock_acquire(w, mut t, a, a + LOCK_SEM, a + LOCK_HELD,
+        true, -1)
 }
 
 pub fn lock_release_raw(w: World, a: u64) -> bool {
@@ -561,10 +583,21 @@ fn local_get_dict(w: World, mut t: Thread, loc: u64) -> Val
     if init != 0 && init != N_OBJECT_INIT {
         let pos = ldv(w, loc + LOC_ARGS)
         let kw = ldv(w, loc + LOC_KW)
-        let init_fn = getattr_id(w, mut t, ptr(loc), SD_INIT)?
-        defer decref(w, mut t, init_fn)
-        let r = call_tuple_dict(w, mut t, init_fn, pos, kw)?
-        decref(w, mut t, r)
+        let init_ok = try {
+            let init_fn = getattr_id(w, mut t, ptr(loc), SD_INIT)?
+            defer decref(w, mut t, init_fn)
+            let r = call_tuple_dict(w, mut t, init_fn, pos, kw)?
+            decref(w, mut t, r)
+            true
+        } catch {
+            PyErr { .. } => false
+        }
+        if !init_ok {
+            let saved = err_take(mut t)
+            let _ = try { dict_del(w, mut t, dicts, tid_key)?; true }
+                catch { PyErr { .. } => { err_clear(w, mut t); false } }
+            fail err_restore(w, mut t, saved)
+        }
     }
     d
 }
@@ -634,6 +667,13 @@ pub fn local_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
 pub fn local_get_dict_attr(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     local_get_dict(w, mut t, slf.bits)?
+}
+
+// @setter T_THREAD_LOCAL.__dict__
+pub fn local_set_dict_attr(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+        "'${tname(w, slf)}' object attribute '__dict__' is read-only")
 }
 
 // @slot T_THREAD_LOCAL.tp_getattro
@@ -736,6 +776,11 @@ pub fn py_thread_worker(w: World, job: u64) needs { Sys } {
     let func = ldv(w, job + JOB_FUNC)
     let pos = ldv(w, job + JOB_ARGS)
     let kw = ldv(w, job + JOB_KW)
+    let parent_sigmask = ld(w, job + JOB_SIGMASK)
+    let saved_sigmask: [u64; 1] = [0]
+    let _ = try {
+        FcntlHost.pthread_sigmask(2i32, parent_sigmask, mut saved_sigmask)?
+    } catch { std.os.Errno { .. } => 0i32 }
     let t = Thread.new(tid)
     t.attached = false
     thread_attach(w, mut t)
@@ -744,17 +789,13 @@ pub fn py_thread_worker(w: World, job: u64) needs { Sys } {
 
     let res = try { call_tuple_dict(w, mut t, func, pos, kw)? } catch {
         PyErr { .. } => {
-            let exc = err_take(mut t)
-            if exc.bits != 0 {
-                if !type_is_subtype(w, obj_type(w, exc.bits), T_SYSTEM_EXIT) {
-                    let fr = try { repr_text(w, mut t, func)? } catch {
-                        PyErr { .. } => { err_clear(w, mut t); "<unknown>" }
-                    }
-                    std.sys.Stdio.eprintln(
-                        "Unhandled exception in thread started by $fr")
-                    print_exception(w, mut t, exc)
+            if t.exc.bits != 0 {
+                if type_is_subtype(w, obj_type(w, t.exc.bits), T_SYSTEM_EXIT) {
+                    err_clear(w, mut t)
+                } else {
+                    err_unraisable_obj(w, mut t, "in thread started by", true,
+                        func)
                 }
-                decref(w, mut t, exc)
             }
             NULL
         }
@@ -777,7 +818,12 @@ pub fn py_thread_worker(w: World, job: u64) needs { Sys } {
         drain_trash(w, mut t)
     }
 
+    thread_unregister_state(w, mut t)
     alloc_flush_thread(w, mut t)
+    let restore_dummy: [u64; 1] = [0]
+    let _ = try {
+        FcntlHost.pthread_sigmask(2i32, saved_sigmask[0], mut restore_dummy)?
+    } catch { std.os.Errno { .. } => 0i32 }
     thread_exit_worker(w, mut t)
 }
 
@@ -836,11 +882,16 @@ pub fn thread_start_new_thread(w: World, mut t: Thread, slf: Val, args: Args)
     }
     thread_enter_worker_spawn(w)
     let tid = mem_add(w, G_NEXT_TID, 1)
+    let cur_mask: [u64; 1] = [0]
+    let _ = try {
+        FcntlHost.pthread_sigmask(0i32, 0u64, mut cur_mask)?
+    } catch { std.os.Errno { .. } => 0i32 }
     let job = alloc_words(w, mut t, PRE_PLAIN, JOB_WORDS)
     st(w, job + JOB_TID, tid)
     stv(w, job + JOB_FUNC, newref(w, t, func))
     stv(w, job + JOB_ARGS, newref(w, t, pos))
     stv(w, job + JOB_KW, newref(w, t, kw))
+    st(w, job + JOB_SIGMASK, cur_mask[0])
     spawn_enqueue(w, job)
     w.spawn_sem.release(1)
     int_from_i64(w, mut t, tid.to_i64())
@@ -947,6 +998,70 @@ pub fn thread_interrupt_main(w: World, mut t: Thread, slf: Val, args: Args)
     NONE
 }
 
+// @func1 _thread._excepthook
+pub fn thread_excepthook(w: World, mut t: Thread, slf: Val, args_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let exc_type = getattr_id(w, mut t, args_v, S_EXC_TYPE)?
+    defer decref(w, mut t, exc_type)
+    if is_type(w, exc_type) && type_is_subtype(w, exc_type.bits, T_SYSTEM_EXIT) {
+        return NONE
+    }
+    let exc_val = getattr_id(w, mut t, args_v, S_EXC_VALUE)?
+    defer decref(w, mut t, exc_val)
+    let exc_tb = getattr_id(w, mut t, args_v, S_EXC_TRACEBACK)?
+    defer decref(w, mut t, exc_tb)
+    let th = getattr_id(w, mut t, args_v, S_THREAD)?
+    defer decref(w, mut t, th)
+    let tname_s = if th.bits != NONE.bits {
+        let nv = getattr_id(w, mut t, th, S_NAME) ?? NULL
+        if nv.bits != 0 {
+            defer decref(w, mut t, nv)
+            if has_flag(w, nv, TPF_STR) {
+                let s = str_text(w, nv.bits)
+                s.clone()
+            } else {
+                let sv = obj_str(w, mut t, nv) ?? NULL
+                if sv.bits != 0 {
+                    defer decref(w, mut t, sv)
+                    let s = str_text(w, sv.bits)
+                    s.clone()
+                } else {
+                    err_clear(w, mut t)
+                    "<unknown>"
+                }
+            }
+        } else {
+            err_clear(w, mut t)
+            "<unknown>"
+        }
+    } else {
+        "<unknown>"
+    }
+    let hdr = "Exception in thread $tname_s:\n"
+    let hb = std.bytes.of_str(hdr)
+    write_to_stderr(w, mut t, hb)
+    if is_exc_instance(w, exc_val) {
+        print_exception(w, mut t, exc_val)
+    }
+    NONE
+}
+
+fn excepthook_args_type(w: World, mut t: Thread) -> Val needs { Sys } {
+    let cur = ld_acq(w, G_EXCEPTHOOK_TYPE)
+    if cur != 0 { return Val { bits: cur } }
+    let fields: Vec<str> = [
+        "exc_type", "exc_value", "exc_traceback", "thread",
+    ]
+    let tp = structseq_new_type(w, mut t, "_thread._ExceptHookArgs", fields, 4)
+    let doc = str_new(w, mut t,
+        "ExceptHookArgs\n\nType used to pass arguments to threading.excepthook.")
+    type_dict_set(w, mut t, tp.bits, SD_DOC, doc)
+    decref(w, mut t, doc)
+    obj_immortalize(w, tp.bits)
+    st_rel(w, G_EXCEPTHOOK_TYPE, tp.bits)
+    tp
+}
+
 // @modinit _thread
 pub fn thread_modinit(w: World, mut t: Thread, d: u64)
     needs { Sys } {
@@ -954,6 +1069,8 @@ pub fn thread_modinit(w: World, mut t: Thread, d: u64)
     dict_put_text(w, mut t, d, "LockType", ptr(T_LOCK))
     dict_put_text(w, mut t, d, "RLock", ptr(T_RLOCK))
     dict_put_text(w, mut t, d, "_local", ptr(T_THREAD_LOCAL))
+    let eh = excepthook_args_type(w, mut t)
+    dict_put_text(w, mut t, d, "_ExceptHookArgs", newref(w, t, eh))
     let tmax = float_new(w, mut t, THREAD_TIMEOUT_MAX)
     dict_put_text(w, mut t, d, "TIMEOUT_MAX", tmax)
 }

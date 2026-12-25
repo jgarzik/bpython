@@ -62,6 +62,30 @@ fn gc_detach_ring(w: World, head: u64, mut out: Vec<u64>) {
 /// Partitions `objs` into reachable (linked into `live_head`) and
 /// unreachable (linked into `dead_head` with `OBF_GC_REACHABLE` set).
 /// Runs no Python code, so no refcount or ring can mutate mid-pass.
+fn gc_can_untrack(w: World, a: u64) -> bool {
+    let tp = obj_type(w, a)
+    if tp == T_DICT {
+        let pos: u64 = 0
+        loop {
+            let (e, next) = dict_next(w, a, pos)
+            if e == 0 { return true }
+            pos = next
+            if dict_val_needs_gc(w, ldv(w, e + E_KEY))
+                || dict_val_needs_gc(w, ldv(w, e + E_VALUE)) {
+                return false
+            }
+        }
+    }
+    if tp == T_TUPLE {
+        let n = tuple_len(w, a)
+        for i in 0..n {
+            if dict_val_needs_gc(w, tuple_get(w, a, i)) { return false }
+        }
+        return true
+    }
+    false
+}
+
 fn gc_partition(w: World, objs: [u64], live_head: u64, dead_head: u64) {
     let n = objs.len()
     if n == 0 { return }
@@ -118,7 +142,9 @@ fn gc_partition(w: World, objs: [u64], live_head: u64, dead_head: u64) {
         st(w, a - PRE_GC_PREV, 0)
         if state[i] != 0 {
             let _ = mem_and(w, a + OB_SHARED, clear_mask)
-            gc_link_into(w, live_head, a)
+            if !gc_can_untrack(w, a) {
+                gc_link_into(w, live_head, a)
+            }
         } else {
             let _ = mem_or(w, a + OB_SHARED, OBF_GC_REACHABLE)
             gc_link_into(w, dead_head, a)
@@ -309,26 +335,33 @@ pub fn gc_collect_gen(w: World, mut t: Thread, gen: u64) -> i64
         uncollectable = u
     }
 
+    let sb = G_GC_STATS_BASE + gen * 3
+    st(w, sb, ld(w, sb) + 1)
+    st(w, sb + 1, ld(w, sb + 1) + collected.to_u64())
+    st(w, sb + 2, ld(w, sb + 2) + uncollectable.to_u64())
+
+    if gen == 2 {
+        tuple_freelist_clear(w, mut t)
+    }
     gc_invoke_callbacks(w, mut t, "stop", gen, collected, uncollectable)
     collected + uncollectable
 }
 
 fn gc_collect_if_needed(w: World, mut t: Thread) needs { Sys } {
     if ld(w, G_GC_ENABLED) == 0 || ld(w, G_GC_COLLECTING) != 0 { return }
+    let t0 = ld(w, G_GC_THRESH0)
+    if t0 == 0 || ld(w, G_GC_COUNT0) <= t0 { return }
     let t2 = ld(w, G_GC_THRESH2)
-    if t2 > 0 && ld(w, G_GC_COUNT2) >= t2 {
+    if t2 > 0 && ld(w, G_GC_COUNT2) > t2 {
         let _ = gc_collect_gen(w, mut t, 2)
         return
     }
     let t1 = ld(w, G_GC_THRESH1)
-    if t1 > 0 && ld(w, G_GC_COUNT1) >= t1 {
+    if t1 > 0 && ld(w, G_GC_COUNT1) > t1 {
         let _ = gc_collect_gen(w, mut t, 1)
         return
     }
-    let t0 = ld(w, G_GC_THRESH0)
-    if t0 > 0 && ld(w, G_GC_COUNT0) > t0 {
-        let _ = gc_collect_gen(w, mut t, 0)
-    }
+    let _ = gc_collect_gen(w, mut t, 0)
 }
 
 /// Signals, collection and cross-thread requests between instructions.
@@ -496,6 +529,7 @@ pub fn gc_get_objects_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             "generation parameter must be less than the number of ",
             "available generations (3)")
     }
+    audit1(w, mut t, "gc.get_objects", imm(gen))?
     let out = list_new(w, mut t)
     let stw = stw_enter(w, mut t)
     if gen == -1 {
@@ -513,6 +547,11 @@ pub fn gc_get_objects_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn gc_get_referents_f(w: World, mut t: Thread, slf: Val, args: Args)
     -> Val needs { Sys } fails { PyErr } {
     no_kwargs(w, mut t, args, "get_referents")?
+    if audit_active(w) {
+        let tup = tuple_from_words(w, mut t, args.base, args.n)
+        defer decref(w, mut t, tup)
+        audit1(w, mut t, "gc.get_referents", tup)?
+    }
     let out = list_new(w, mut t)
     let children: Vec<u64> = []
     let stw = stw_enter(w, mut t)
@@ -571,16 +610,56 @@ pub fn gc_get_referrers_f(w: World, mut t: Thread, slf: Val, args: Args)
     out
 }
 
+// @func0 gc.freeze
+pub fn gc_freeze_f(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    let stw = stw_enter(w, mut t)
+    let perm = ld(w, G_GC_PERM)
+    for g in 0..3u64 {
+        gc_move_all(w, ld(w, G_GC_GEN0 + g), perm)
+    }
+    stw_leave(w, stw)
+    NONE
+}
+
+// @func0 gc.unfreeze
+pub fn gc_unfreeze_f(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    let stw = stw_enter(w, mut t)
+    gc_move_all(w, ld(w, G_GC_PERM), ld(w, G_GC_GEN0 + 2))
+    stw_leave(w, stw)
+    NONE
+}
+
+// @func0 gc.get_freeze_count
+pub fn gc_get_freeze_count_f(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    let stw = stw_enter(w, mut t)
+    let perm = ld(w, G_GC_PERM)
+    let n: i64 = 0
+    let cur = gc_next(w, perm)
+    while cur != perm {
+        n += 1
+        cur = gc_next(w, cur)
+    }
+    stw_leave(w, stw)
+    imm(n)
+}
+
 // @func0 gc.get_stats
 pub fn gc_get_stats_f(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } {
     let out = list_new(w, mut t)
     errdefer decref(w, mut t, out)
-    for _g in 0..3u64 {
+    for g in 0..3u64 {
+        let sb = G_GC_STATS_BASE + g * 3
         let d = dict_new(w, mut t)
-        dict_put_text(w, mut t, d.bits, "collections", imm(0))
-        dict_put_text(w, mut t, d.bits, "collected", imm(0))
-        dict_put_text(w, mut t, d.bits, "uncollectable", imm(0))
+        dict_put_text(w, mut t, d.bits, "collections",
+            imm(ld(w, sb).to_i64()))
+        dict_put_text(w, mut t, d.bits, "collected",
+            imm(ld(w, sb + 1).to_i64()))
+        dict_put_text(w, mut t, d.bits, "uncollectable",
+            imm(ld(w, sb + 2).to_i64()))
         list_push(w, mut t, out.bits, d)
     }
     out

@@ -870,6 +870,14 @@ int32_t bp_expat_parse_status(uint64_t handle) {
     return ctx->parse_status;
 }
 
+void bp_expat_set_utf8(uint64_t handle) {
+    if (!handle) return;
+    bp_expat_ctx_t *ctx = (bp_expat_ctx_t *)(uintptr_t)handle;
+    if (ctx->parser) {
+        XML_SetEncoding(ctx->parser, "utf-8");
+    }
+}
+
 uint64_t bp_expat_ev_len(uint64_t handle) {
     if (!handle) return 0;
     bp_expat_ctx_t *ctx = (bp_expat_ctx_t *)(uintptr_t)handle;

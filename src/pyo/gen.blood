@@ -64,7 +64,6 @@ pub fn gen_new(w: World, mut t: Thread, f: u64) -> Val needs { Sys } {
     stv(w, g + GEN_QUALNAME, newref(w, t, ldv(w, func + FN_QUALNAME)))
     stv(w, g + GEN_CODE, newref(w, t, ptr(code)))
     st(w, f + F_GEN, g)
-    gc_track(w, f)
     ptr(g)
 }
 
@@ -86,6 +85,9 @@ fn gen_drop_frame(w: World, mut t: Thread, g: u64) needs { Sys } {
     st(w, g + GEN_FRAME, 0)
     st(w, f + F_GEN, 0)
     st(w, f + F_STATE, FS_DONE)
+    if !gc_is_tracked(w, f) && refcount(w, f) > 1 {
+        gc_track(w, f)
+    }
     decref(w, mut t, ptr(f))
 }
 
@@ -110,6 +112,12 @@ fn gen_not_resumable(w: World, mut t: Thread, g: u64, state: u64,
     PyErr {}
 }
 
+fn gen_sync_handled(w: World, t: Thread) {
+    if t.state_node != 0 {
+        st(w, t.state_node + 2, t.handled.bits)
+    }
+}
+
 /// Runs the generator's frame with its own handled-exception state in
 /// place of the caller's.
 fn gen_run(w: World, mut t: Thread, g: u64, throwing: bool) -> Val
@@ -118,6 +126,7 @@ fn gen_run(w: World, mut t: Thread, g: u64, throwing: bool) -> Val
     t.exc_stack.push(t.handled)
     t.handled = ldv(w, g + GEN_EXC)
     st(w, g + GEN_EXC, 0)
+    gen_sync_handled(w, t)
     let r = try {
         if throwing {
             eval_frame_throw(w, mut t, f)?
@@ -131,6 +140,7 @@ fn gen_run(w: World, mut t: Thread, g: u64, throwing: bool) -> Val
     let last = t.exc_stack.len() - 1
     t.handled = t.exc_stack[last]
     t.exc_stack.truncate(last)
+    gen_sync_handled(w, t)
     if r.bits == 0 { fail PyErr {} }
     r
 }
@@ -378,10 +388,19 @@ pub fn gen_throw(w: World, mut t: Thread, gen: Val, typ: Val, val: Val,
         if closed { throw_set(w, mut t, typ, val, tb)? }
         return gen_resume_stop(w, mut t, gen, NULL, true)?
     }
+    t.exc_stack.push(t.handled)
+    t.handled = ldv(w, g + GEN_EXC)
+    st(w, g + GEN_EXC, 0)
+    gen_sync_handled(w, t)
     let r = try { throw_into_delegate(w, mut t, g, yf, typ, val, tb)? }
     catch {
         PyErr { .. } => NULL
     }
+    stv(w, g + GEN_EXC, t.handled)
+    let last = t.exc_stack.len() - 1
+    t.handled = t.exc_stack[last]
+    t.exc_stack.truncate(last)
+    gen_sync_handled(w, t)
     gen_set_state(w, g, state)
     if r.bits != 0 { return r }
     gen_resume_stop(w, mut t, gen, NULL, true)?
@@ -392,6 +411,11 @@ pub fn gen_throw(w: World, mut t: Thread, gen: Val, typ: Val, val: Val,
 pub fn gen_throw_m(w: World, mut t: Thread, gen: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "throw", 1, 3)?
+    if args.n >= 2 {
+        warn_simple(w, mut t,
+            "the (type, exc, tb) signature of throw() is deprecated, use the single-arg signature instead.",
+            T_DEPRECATION_WARNING)?
+    }
     gen_throw(w, mut t, gen, arg(w, args, 0), arg_or_null(w, args, 1),
         arg_or_null(w, args, 2))?
 }
@@ -401,7 +425,12 @@ pub fn gen_throw_m(w: World, mut t: Thread, gen: Val, args: Args) -> Val
 // @slot T_GENERATOR.tp_finalize
 // @slot T_COROUTINE.tp_finalize
 pub fn gen_finalize(w: World, mut t: Thread, g: u64) needs { Sys } {
-    if gen_state(w, g) != FS_SUSPENDED { return }
+    let st = gen_state(w, g)
+    if st == FS_CREATED {
+        gen_drop_frame(w, mut t, g)
+        return
+    }
+    if st != FS_SUSPENDED { return }
     let saved = err_take(mut t)
     let r = gen_close(w, mut t, ptr(g)) ?? NULL
     if r.bits == 0 {
@@ -431,7 +460,15 @@ pub fn gen_dealloc(w: World, mut t: Thread, g: u64) needs { Sys } {
 // @slot T_COROUTINE.tp_traverse
 // @slot T_ASYNC_GEN.tp_traverse
 pub fn gen_traverse(w: World, g: u64, mut out: Vec<u64>) {
-    for off in GEN_FRAME..GEN_WORDS { out.push(ld(w, g + off)) }
+    let f = ld(w, g + GEN_FRAME)
+    if f != 0 {
+        if gc_is_tracked(w, f) {
+            out.push(f)
+        } else if refcount(w, f) == 1 && ld(w, f + F_STATE) != FS_RUNNING {
+            frame_traverse(w, f, mut out)
+        }
+    }
+    for off in (GEN_FRAME + 1)..GEN_WORDS { out.push(ld(w, g + off)) }
 }
 
 // @slot T_GENERATOR.tp_clear
@@ -497,16 +534,35 @@ pub fn gen_set_qualname(w: World, mut t: Thread, gen: Val, v: Val)
 // @getter T_COROUTINE.cr_frame
 // @getter T_ASYNC_GEN.ag_frame
 pub fn gen_get_frame(w: World, mut t: Thread, gen: Val) -> Val
-    needs { Sys } {
+    needs { Sys } fails { PyErr } {
+    if audit_active(w) {
+        let tp = type_of(w, gen)
+        let attr = if tp == T_COROUTINE { "cr_frame" }
+            else if tp == T_ASYNC_GEN { "ag_frame" }
+            else { "gi_frame" }
+        audit_obj_getattr(w, mut t, gen, attr)?
+    }
     let f = ldv(w, gen.bits + GEN_FRAME)
-    if f.bits == 0 { NONE } else { newref(w, t, f) }
+    if f.bits == 0 {
+        NONE
+    } else {
+        if !gc_is_tracked(w, f.bits) { gc_track(w, f.bits) }
+        newref(w, t, f)
+    }
 }
 
 // @getter T_GENERATOR.gi_code
 // @getter T_COROUTINE.cr_code
 // @getter T_ASYNC_GEN.ag_code
 pub fn gen_get_code(w: World, mut t: Thread, gen: Val) -> Val
-    needs { Sys } {
+    needs { Sys } fails { PyErr } {
+    if audit_active(w) {
+        let tp = type_of(w, gen)
+        let attr = if tp == T_COROUTINE { "cr_code" }
+            else if tp == T_ASYNC_GEN { "ag_code" }
+            else { "gi_code" }
+        audit_obj_getattr(w, mut t, gen, attr)?
+    }
     newref(w, t, ldv(w, gen.bits + GEN_CODE))
 }
 
@@ -526,8 +582,13 @@ pub fn ag_get_running(w: World, mut t: Thread, gen: Val) -> Val
 
 // @getter T_GENERATOR.gi_suspended
 // @getter T_COROUTINE.cr_suspended
+// @getter T_ASYNC_GEN.ag_suspended
 pub fn gen_get_suspended(w: World, mut t: Thread, gen: Val) -> Val
     needs { Sys } {
+    if obj_type(w, gen.bits) == T_ASYNC_GEN {
+        return bool_val(gen_state(w, gen.bits) == FS_SUSPENDED
+            && !ag_has_flag(w, gen.bits, AGF_RUNNING_ASYNC))
+    }
     bool_val(gen_state(w, gen.bits) == FS_SUSPENDED)
 }
 

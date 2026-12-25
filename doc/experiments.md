@@ -551,3 +551,68 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   single-threaded compute geomean from `0.74x` to **`1.08x` vs CPython
   3.12** while raising differential conformance to **1,066 / 1,404** with
   zero regressions and zero lint warnings.
+
+## Milestone 8: conformance burn-down, POSIX/stdlib modules, and FIFO locks
+
+- **Hypothesis:** burning down differential failures across the compiler,
+  object model, GC, codecs, I/O, datetime, math/cmath, and native POSIX
+  modules (`pwd`, `grp`, `termios`, `syslog`, `_symtable`, PEP 578
+  `sys.audit`, POSIX `signal`/`time`/`posix` helpers) will surpass 1,200 /
+  1,403 differential tests (>85%) and expand unmodified CPython `Lib/test/`
+  coverage past 4,500 passing cases while preserving zero lint warnings and
+  100% `blood test` pass rate.
+- **Conformance progression (0 regressions throughout):**
+  - Baseline (`ccc90f6`): **1,066 / 1,404** difftest (75.9%), **1,331**
+    CPython `Lib/test/` cases across 19 suites (9 suites 100% OK).
+  - Phase 1–2 (`0d45328`..`7dfbeed`): MT `__dict__`/`lru_cache`/socket
+    fixes, PEP 578 `sys.audit`, `signal` waits/`pthread_kill`, native
+    `pwd`/`grp`/`termios`/`syslog`/`_symtable`, safe POSIX helpers.
+  - Phase 3 (`e6f12b7`..`0ab75fd`): drove `test_enum`, `test_re`,
+    `test_binascii`, `test_heapq`, `test_dataclasses`, `test_collections`,
+    `test_csv`, and `test_pyexpat` to 100% OK; eliminated `test_json`
+    crasher and thread-registry STW deadlock; expanded
+    `tools/run_cpython_tests.py` from 19 to **46** suites.
+  - Phase 4 (`a8582a7`..`27999c2`): 15 conformance batches spanning PEP 646
+    star annotations, PEP 626 frames/`f_lineno` jumps, PEP 495 datetime
+    `fold`/local zones, `site` startup import, `ResourceWarning`
+    finalizers, single-threaded small-tuple free list (sizes `1..=20`) and
+    GC scheduling parity, AST validation, `libm` special-function shims for
+    `math`/`cmath`/`float`/`complex`, and `posix_ext_shim.c` (`*at` stat,
+    `utimensat`, `chown`, `statvfs`, `tzset`, POSIX clocks, `sched_param`,
+    abstract `AF_UNIX`) -> **1,202 / 1,403** difftest (**85.7%**, +136 net,
+    0 regressions).
+  - Phase 5 (`3487853`..`25a1346`): fixed 30 verified findings from a
+    3-angle fresh-eyes code review of `main..updates` (FFI/POSIX/signal,
+    core runtime/GC/VM, compiler/stdlib), plus replaced the LIFO waiter
+    stack in `_thread` word locks (`word_lock_acquire`/`word_lock_release`)
+    with an `O(1)` circular doubly-linked FIFO queue, eliminating 18–90s+
+    starvation timeouts on `test_queue.PySimpleQueueTest` (now 5/5 runs at
+    7.6–9.0s, 54/54 OK).
+  - Final unmodified CPython `Lib/test/` (`tools/run_cpython_tests.py`):
+    **4,640** passing cases across **46** suites (**38 / 46** suites 100%
+    OK, 0 crashes, 0 timeouts).
+- **Performance measurements (`python3.12 tools/bench.py --rounds 5`,
+  Linux x86-64, 24 CPUs, Blood 0.0.20, Python 3.12.3, commit `25a1346`,
+  median of 5 runs, no `nice`):**
+  - Enabling CPython-compliant `import site` at startup adds ~3.4 ms to
+    default subprocess startup (loading 24 modules vs 12 previously;
+    bpython is still faster than CPython both with `site` at 6.93 ms vs
+    9.71 ms `1.40x` and with `-S` at 3.88 ms vs 5.16 ms `1.33x`). Because
+    Milestone 7 skipped `import site`, its `1.08x` end-to-end geomean
+    included a ~4 ms startup advantage on short 10–25 ms scripts.
+  - End-to-end with `import site` on both interpreters: `startup_py`
+    6.93 ms (`1.40x`), `startup_pyc` 7.57 ms (`1.16x`), `compile_100fn`
+    7.32 ms (`1.31x`), `mt_4threads` 20.19 ms (`1.53x`), `dict_list`
+    12.38 ms (`1.10x`), `str_fmt` 13.77 ms (`0.91x`), `gen_itertools`
+    18.23 ms (`0.76x`), `int_loop` 26.24 ms (`1.38x`), `oop_dispatch`
+    16.09 ms (`0.82x`), `float_math` 22.90 ms (`0.78x`), `fib_rec`
+    23.49 ms (`0.63x`), **7-workload compute geomean `0.88x`**.
+  - Pure-compute comparison (`-S`, matching Milestone 7's no-`site`
+    startup): `int_loop` 23.42 ms (vs 23.70 ms), `oop_dispatch` 13.29 ms
+    (vs 14.16 ms), `float_math` 19.96 ms (vs 22.22 ms), `dict_list`
+    9.84 ms (vs 9.72 ms) — compute loops remained flat or improved while
+    `mt_4threads` sped up from `1.17x` to **`1.53x`**.
+- **Conclusion:** Milestone 8 raises differential conformance by +136 net
+  tests to **1,202 / 1,403 (85.7%, 0 regressions)** and expands unmodified
+  CPython `Lib/test/` passes from 1,331 (9/19 OK) to **4,640 (38/46 OK)**
+  with zero lint warnings, zero crashes, and FIFO-fair `_thread` locks.

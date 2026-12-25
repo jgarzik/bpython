@@ -10,8 +10,10 @@ remaining work; this document describes what exists today.
   garbage collector, and pure-compute modules use safe Blood with no
   `std.Unsafe`. Thin C11 shims in `src/ffi/` wrap system C libraries
   (`libssl`/`libcrypto`, `libsqlite3`, `libexpat`, `libz`, `libbz2`,
-  `liblzma`) and POSIX syscalls not yet exposed by `std.sys` (`fcntl`,
-  `mmap`, `resource`, fd/process/affinity ops, `signal` timers and masks).
+  `liblzma`, `libm`) and POSIX syscalls not yet exposed by `std.sys`
+  (`fcntl`, `mmap`, `resource`, `posix` `*at`/stat/uid/gid/sched ops,
+  `pwd`/`grp`, `termios`, `syslog`, `signal` waits/masks/timers, `time`
+  POSIX clocks/tzset, and abstract `AF_UNIX` sockets).
 - **Free-threaded.** Several OS threads execute Python bytecode in parallel
   without a GIL. Shared heap storage lives in an atomic word array, and
   mutable objects synchronize with per-object locks.
@@ -113,8 +115,16 @@ mark-and-sweep cycle collector modeled on CPython's `gc` module:
   `G_EVAL_BREAKER` and waits for all attached threads to park at
   safepoints (`stw_poll`); blocking operations (`time.sleep`, lock waits,
   I/O waits, `SimpleQueue.get`) detach with `thread_detach` beforehand.
+  Word locks (`_thread.LockType`/`RLock`) park waiters in an `O(1)`
+  circular doubly-linked FIFO queue to prevent starvation under heavy
+  contention.
 - Unreachable cycles run PEP 442 finalizers (`__del__`), clear weakrefs,
-  and break cycles via `tp_clear`.
+  and break cycles via `tp_clear`. Small tuples (lengths `1..=20`, capped
+  per size) recycle through a single-threaded free list drained on
+  generation-2 GC, matching CPython's GC scheduling behavior.
+- Managed `__dict__` slots use a three-state `G_DICT_REASSIGNED` barrier
+  (`0` never reassigned -> `1` transitioning -> `2` barrier complete via
+  STW) so lock-free `__dict__` reads remain sound under multi-threading.
 
 ## Native functions and code generation
 
@@ -141,9 +151,9 @@ bpython includes a complete Python 3.12 compiler in safe Blood:
   allocated AST nodes (`u32` ids), bidirectional conversion to Python
   `_ast` objects, and full Python 3.12 grammar (pattern matching,
   `except*`, PEP 695 type parameters).
-- **Symtable (`symtable.blood`):** lexical scope analysis, cell/free
-  closure classification, PEP 709 comprehension inlining, and PEP 695
-  annotation/type-param scopes.
+- **Symtable (`symtable.blood`, `symtable_mod.blood`):** lexical scope
+  analysis, cell/free closure classification, PEP 709 comprehension
+  inlining, PEP 695 annotation/type-param scopes, and native `_symtable`.
 - **Emitter (`compile.blood`, `emit.blood`):** CPython 3.12 bytecode,
   PEP 626 location tables, exception tables, and `CodeType` objects.
 
@@ -159,7 +169,8 @@ isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 
 | Shim | Service host | Purpose |
 |------|--------------|---------|
-| `fcntl_shim.c` | `FcntlHost` | `fcntl`, `ioctl`, `flock`, `mmap`, `resource`, POSIX fd/process/affinity ops, `signal` timers and masks |
+| `fcntl_shim.c` | `FcntlHost` | `fcntl`, `ioctl`, `flock`, `mmap`, `resource`, POSIX fd/process/affinity ops, `signal` timers, waits, and masks |
+| `posix_ext_shim.c` | `PosixExtHost` | `pwd`/`grp`, `termios`, `syslog`, `posix` `*at`/statvfs/chown/sched ops, `time` POSIX clocks/`tzset`, `AF_UNIX`, and `libm` special functions |
 | `zlib_shim.c` | `ZlibHost` | `libz` streaming compression, decompression, and CRC32/Adler-32 |
 | `bz2_shim.c` | `Bz2Host` | `libbz2` streaming compression |
 | `lzma_shim.c` | `LzmaHost` | `liblzma` streaming compression |
@@ -228,11 +239,14 @@ and swap `Thread.handled` across resume/suspend boundaries.
 
 ## Imports and strings
 
-At startup (`src/vm/import.blood`), bpython executes CPython's unmodified
-`importlib._bootstrap` and `importlib._bootstrap_external` to populate
-`sys.meta_path`, `sys.path_hooks`, and standard `ModuleSpec` machinery.
-Both `.py` source files (compiled by `src/comp/`) and up-to-date
-`__pycache__/*.cpython-312.pyc` files are supported.
+At startup (`src/vm/import.blood`, `src/main.blood`), bpython executes
+CPython's unmodified `importlib._bootstrap`,
+`importlib._bootstrap_external`, and `site` (unless `-S` is passed) to
+populate `sys.meta_path`, `sys.path_hooks`, and standard `ModuleSpec`
+machinery, with PEP 578 `sys.audit` hooks active across startup, imports,
+compilation, and runtime events. Both `.py` source files (compiled by
+`src/comp/`) and up-to-date `__pycache__/*.cpython-312.pyc` files are
+supported.
 
 Strings (`src/pyo/str*.blood`) use canonical 1-, 2-, or 4-byte code-point
 arrays so indexing is `O(1)` and lone surrogates require no special

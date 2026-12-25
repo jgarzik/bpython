@@ -1,0 +1,1172 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <pthread.h>
+#include <pwd.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/times.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <dlfcn.h>
+#include <limits.h>
+#include <sched.h>
+#include <stdio.h>
+#include <sysexits.h>
+#include <syslog.h>
+#include <sys/random.h>
+#include <termios.h>
+#include <unistd.h>
+
+static pthread_mutex_t g_pw_mu = PTHREAD_MUTEX_INITIALIZER;
+extern void bp_env_lock(void);
+extern void bp_env_unlock(void);
+static pthread_mutex_t g_gr_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_syslog_mu = PTHREAD_MUTEX_INITIALIZER;
+static char *g_syslog_ident = NULL;
+
+/* ---- helpers for packing NUL-separated strings into caller buffer ---- */
+
+static int bp_pack_str(uint8_t *buf, size_t cap, size_t *pos, const char *s) {
+    const char *src = (s != NULL) ? s : "";
+    size_t n = strlen(src);
+    if (*pos + n + 1 > cap) {
+        return -1;
+    }
+    if (n > 0) {
+        memcpy(buf + *pos, src, n);
+    }
+    buf[*pos + n] = '\0';
+    *pos += n + 1;
+    return 0;
+}
+
+/* ---- pwd -------------------------------------------------------------- */
+
+static int32_t bp_pack_passwd(const struct passwd *pw, uint8_t *out,
+    size_t out_cap, uint32_t *ids_out, size_t ids_cap) {
+    if (ids_out != NULL && ids_cap >= 2) {
+        ids_out[0] = (uint32_t)pw->pw_uid;
+        ids_out[1] = (uint32_t)pw->pw_gid;
+    }
+    size_t pos = 0;
+    if (bp_pack_str(out, out_cap, &pos, pw->pw_name) != 0
+        || bp_pack_str(out, out_cap, &pos, pw->pw_passwd) != 0
+        || bp_pack_str(out, out_cap, &pos, pw->pw_gecos) != 0
+        || bp_pack_str(out, out_cap, &pos, pw->pw_dir) != 0
+        || bp_pack_str(out, out_cap, &pos, pw->pw_shell) != 0) {
+        errno = ERANGE;
+        return -1;
+    }
+    return (int32_t)pos;
+}
+
+/* Returns bytes written to `out` (5 NUL-terminated strings), 0 if not found,
+ * or -1 with errno set on error. */
+int32_t bp_getpwuid(uint32_t uid, uint8_t *out, size_t out_cap,
+    uint32_t *ids_out, size_t ids_cap) {
+    size_t bufsz = 4096;
+    for (;;) {
+        char *tmp = (char *)malloc(bufsz);
+        if (!tmp) { errno = ENOMEM; return -1; }
+        struct passwd pw;
+        struct passwd *res = NULL;
+        int rc = getpwuid_r((uid_t)uid, &pw, tmp, bufsz, &res);
+        if (rc == ERANGE && bufsz < 1048576) {
+            free(tmp);
+            bufsz *= 2;
+            continue;
+        }
+        if (rc != 0) {
+            free(tmp);
+            errno = rc;
+            return -1;
+        }
+        if (res == NULL) {
+            free(tmp);
+            return 0;
+        }
+        int32_t n = bp_pack_passwd(res, out, out_cap, ids_out, ids_cap);
+        free(tmp);
+        return n;
+    }
+}
+
+int32_t bp_getpwnam(const uint8_t *name, size_t nlen, uint8_t *out,
+    size_t out_cap, uint32_t *ids_out, size_t ids_cap) {
+    char *nb = (char *)malloc(nlen + 1);
+    if (!nb) { errno = ENOMEM; return -1; }
+    if (nlen > 0 && name != NULL) { memcpy(nb, name, nlen); }
+    nb[nlen] = '\0';
+    size_t bufsz = 4096;
+    for (;;) {
+        char *tmp = (char *)malloc(bufsz);
+        if (!tmp) { free(nb); errno = ENOMEM; return -1; }
+        struct passwd pw;
+        struct passwd *res = NULL;
+        int rc = getpwnam_r(nb, &pw, tmp, bufsz, &res);
+        if (rc == ERANGE && bufsz < 1048576) {
+            free(tmp);
+            bufsz *= 2;
+            continue;
+        }
+        if (rc != 0) {
+            free(tmp);
+            free(nb);
+            errno = rc;
+            return -1;
+        }
+        if (res == NULL) {
+            free(tmp);
+            free(nb);
+            return 0;
+        }
+        int32_t n = bp_pack_passwd(res, out, out_cap, ids_out, ids_cap);
+        free(tmp);
+        free(nb);
+        return n;
+    }
+}
+
+/* Packs all passwd entries into `out`:
+ *   [u32 uid, u32 gid, 5 NUL-terminated strings] repeated.
+ * Returns total bytes written, or -2 if buffer too small (caller grows). */
+int32_t bp_getpwall(uint8_t *out, size_t out_cap) {
+    pthread_mutex_lock(&g_pw_mu);
+    setpwent();
+    size_t pos = 0;
+    int overflow = 0;
+    struct passwd *pw = NULL;
+    while ((pw = getpwent()) != NULL) {
+        if (pos + 8 > out_cap) { overflow = 1; break; }
+        uint32_t uid = (uint32_t)pw->pw_uid;
+        uint32_t gid = (uint32_t)pw->pw_gid;
+        memcpy(out + pos, &uid, 4);
+        memcpy(out + pos + 4, &gid, 4);
+        pos += 8;
+        if (bp_pack_str(out, out_cap, &pos, pw->pw_name) != 0
+            || bp_pack_str(out, out_cap, &pos, pw->pw_passwd) != 0
+            || bp_pack_str(out, out_cap, &pos, pw->pw_gecos) != 0
+            || bp_pack_str(out, out_cap, &pos, pw->pw_dir) != 0
+            || bp_pack_str(out, out_cap, &pos, pw->pw_shell) != 0) {
+            overflow = 1;
+            break;
+        }
+    }
+    endpwent();
+    pthread_mutex_unlock(&g_pw_mu);
+    if (overflow) { return -2; }
+    return (int32_t)pos;
+}
+
+/* ---- grp -------------------------------------------------------------- */
+
+/* Packs a single group: [u32 gid, u32 nmem, name\0, passwd\0, m0\0, ...]. */
+static int bp_pack_group(const struct group *gr, uint8_t *out, size_t out_cap,
+    size_t *pos) {
+    uint32_t nmem = 0;
+    if (gr->gr_mem != NULL) {
+        while (gr->gr_mem[nmem] != NULL) { nmem++; }
+    }
+    if (*pos + 8 > out_cap) { return -1; }
+    uint32_t gid = (uint32_t)gr->gr_gid;
+    memcpy(out + *pos, &gid, 4);
+    memcpy(out + *pos + 4, &nmem, 4);
+    *pos += 8;
+    if (bp_pack_str(out, out_cap, pos, gr->gr_name) != 0
+        || bp_pack_str(out, out_cap, pos, gr->gr_passwd) != 0) {
+        return -1;
+    }
+    for (uint32_t i = 0; i < nmem; i++) {
+        if (bp_pack_str(out, out_cap, pos, gr->gr_mem[i]) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Returns bytes written, 0 if not found, -2 if buffer too small, -1 on error. */
+int32_t bp_getgrgid(uint32_t gid, uint8_t *out, size_t out_cap) {
+    size_t bufsz = 4096;
+    for (;;) {
+        char *tmp = (char *)malloc(bufsz);
+        if (!tmp) { errno = ENOMEM; return -1; }
+        struct group gr;
+        struct group *res = NULL;
+        int rc = getgrgid_r((gid_t)gid, &gr, tmp, bufsz, &res);
+        if (rc == ERANGE && bufsz < 1048576) {
+            free(tmp);
+            bufsz *= 2;
+            continue;
+        }
+        if (rc != 0) {
+            free(tmp);
+            errno = rc;
+            return -1;
+        }
+        if (res == NULL) {
+            free(tmp);
+            return 0;
+        }
+        size_t pos = 0;
+        int pr = bp_pack_group(res, out, out_cap, &pos);
+        free(tmp);
+        if (pr != 0) { errno = ERANGE; return -1; }
+        return (int32_t)pos;
+    }
+}
+
+int32_t bp_getgrnam(const uint8_t *name, size_t nlen, uint8_t *out,
+    size_t out_cap) {
+    char *nb = (char *)malloc(nlen + 1);
+    if (!nb) { errno = ENOMEM; return -1; }
+    if (nlen > 0 && name != NULL) { memcpy(nb, name, nlen); }
+    nb[nlen] = '\0';
+    size_t bufsz = 4096;
+    for (;;) {
+        char *tmp = (char *)malloc(bufsz);
+        if (!tmp) { free(nb); errno = ENOMEM; return -1; }
+        struct group gr;
+        struct group *res = NULL;
+        int rc = getgrnam_r(nb, &gr, tmp, bufsz, &res);
+        if (rc == ERANGE && bufsz < 1048576) {
+            free(tmp);
+            bufsz *= 2;
+            continue;
+        }
+        if (rc != 0) {
+            free(tmp);
+            free(nb);
+            errno = rc;
+            return -1;
+        }
+        if (res == NULL) {
+            free(tmp);
+            free(nb);
+            return 0;
+        }
+        size_t pos = 0;
+        int pr = bp_pack_group(res, out, out_cap, &pos);
+        free(tmp);
+        free(nb);
+        if (pr != 0) { errno = ERANGE; return -1; }
+        return (int32_t)pos;
+    }
+}
+
+int32_t bp_getgrall(uint8_t *out, size_t out_cap) {
+    pthread_mutex_lock(&g_gr_mu);
+    setgrent();
+    size_t pos = 0;
+    int overflow = 0;
+    struct group *gr = NULL;
+    while ((gr = getgrent()) != NULL) {
+        if (bp_pack_group(gr, out, out_cap, &pos) != 0) {
+            overflow = 1;
+            break;
+        }
+    }
+    endgrent();
+    pthread_mutex_unlock(&g_gr_mu);
+    if (overflow) { return -2; }
+    return (int32_t)pos;
+}
+
+/* ---- syslog ----------------------------------------------------------- */
+
+void bp_openlog(const uint8_t *ident, size_t ilen, int32_t logopt,
+    int32_t facility) {
+    char *copy = NULL;
+    if (ident != NULL && ilen > 0) {
+        copy = (char *)malloc(ilen + 1);
+        if (copy != NULL) {
+            memcpy(copy, ident, ilen);
+            copy[ilen] = '\0';
+        }
+    }
+    pthread_mutex_lock(&g_syslog_mu);
+    char *old = g_syslog_ident;
+    g_syslog_ident = copy;
+    openlog(g_syslog_ident, (int)logopt, (int)facility);
+    pthread_mutex_unlock(&g_syslog_mu);
+    free(old);
+}
+
+void bp_syslog(int32_t pri, const uint8_t *msg, size_t mlen) {
+    char *copy = (char *)malloc(mlen + 1);
+    if (!copy) { return; }
+    if (mlen > 0 && msg != NULL) { memcpy(copy, msg, mlen); }
+    copy[mlen] = '\0';
+    pthread_mutex_lock(&g_syslog_mu);
+    syslog((int)pri, "%s", copy);
+    pthread_mutex_unlock(&g_syslog_mu);
+    free(copy);
+}
+
+void bp_closelog(void) {
+    pthread_mutex_lock(&g_syslog_mu);
+    closelog();
+    char *old = g_syslog_ident;
+    g_syslog_ident = NULL;
+    pthread_mutex_unlock(&g_syslog_mu);
+    free(old);
+}
+
+int32_t bp_setlogmask(int32_t maskpri) {
+    pthread_mutex_lock(&g_syslog_mu);
+    int r = setlogmask((int)maskpri);
+    pthread_mutex_unlock(&g_syslog_mu);
+    return (int32_t)r;
+}
+
+/* ---- termios ---------------------------------------------------------- */
+
+int32_t bp_tcgetattr(int32_t fd, uint64_t *flags6, size_t fcap,
+    uint8_t *cc_out, size_t cccap) {
+    struct termios mode;
+    if (tcgetattr((int)fd, &mode) != 0) { return -1; }
+    if (flags6 != NULL && fcap >= 6) {
+        flags6[0] = (uint64_t)mode.c_iflag;
+        flags6[1] = (uint64_t)mode.c_oflag;
+        flags6[2] = (uint64_t)mode.c_cflag;
+        flags6[3] = (uint64_t)mode.c_lflag;
+        flags6[4] = (uint64_t)cfgetispeed(&mode);
+        flags6[5] = (uint64_t)cfgetospeed(&mode);
+    }
+    size_t n = (size_t)NCCS;
+    if (n > cccap) { n = cccap; }
+    if (cc_out != NULL && n > 0) {
+        memcpy(cc_out, mode.c_cc, n);
+    }
+    return (int32_t)NCCS;
+}
+
+int32_t bp_tcsetattr(int32_t fd, int32_t when, const uint64_t *flags6,
+    size_t fcap, const uint8_t *cc_in, size_t cclen) {
+    if (flags6 == NULL || fcap < 6 || cc_in == NULL || cclen < (size_t)NCCS) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct termios mode;
+    if (tcgetattr((int)fd, &mode) != 0) { return -1; }
+    mode.c_iflag = (tcflag_t)flags6[0];
+    mode.c_oflag = (tcflag_t)flags6[1];
+    mode.c_cflag = (tcflag_t)flags6[2];
+    mode.c_lflag = (tcflag_t)flags6[3];
+    if (cfsetispeed(&mode, (speed_t)flags6[4]) != 0) { return -1; }
+    if (cfsetospeed(&mode, (speed_t)flags6[5]) != 0) { return -1; }
+    memcpy(mode.c_cc, cc_in, (size_t)NCCS);
+    return (int32_t)tcsetattr((int)fd, (int)when, &mode);
+}
+
+int32_t bp_tcdrain(int32_t fd) {
+    return (int32_t)tcdrain((int)fd);
+}
+
+int32_t bp_tcflush(int32_t fd, int32_t queue) {
+    return (int32_t)tcflush((int)fd, (int)queue);
+}
+
+int32_t bp_tcflow(int32_t fd, int32_t action) {
+    return (int32_t)tcflow((int)fd, (int)action);
+}
+
+int32_t bp_tcsendbreak(int32_t fd, int32_t duration) {
+    return (int32_t)tcsendbreak((int)fd, (int)duration);
+}
+
+int32_t bp_tcgetwinsize(int32_t fd, int32_t *out2, size_t cap) {
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    if (ioctl((int)fd, TIOCGWINSZ, &ws) != 0) { return -1; }
+    if (out2 != NULL && cap >= 2) {
+        out2[0] = (int32_t)ws.ws_row;
+        out2[1] = (int32_t)ws.ws_col;
+    }
+    return 0;
+}
+
+int32_t bp_tcsetwinsize(int32_t fd, int32_t rows, int32_t cols) {
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_row = (unsigned short)rows;
+    ws.ws_col = (unsigned short)cols;
+    return (int32_t)ioctl((int)fd, TIOCSWINSZ, &ws);
+}
+
+struct bp_kv {
+    const char *name;
+    int64_t val;
+};
+
+static const struct bp_kv g_termios_consts[] = {
+    {"TCSANOW", TCSANOW}, {"TCSADRAIN", TCSADRAIN}, {"TCSAFLUSH", TCSAFLUSH},
+    {"TCIFLUSH", TCIFLUSH}, {"TCOFLUSH", TCOFLUSH}, {"TCIOFLUSH", TCIOFLUSH},
+    {"TCOOFF", TCOOFF}, {"TCOON", TCOON}, {"TCIOFF", TCIOFF}, {"TCION", TCION},
+    {"IGNBRK", IGNBRK}, {"BRKINT", BRKINT}, {"IGNPAR", IGNPAR},
+    {"PARMRK", PARMRK}, {"INPCK", INPCK}, {"ISTRIP", ISTRIP},
+    {"INLCR", INLCR}, {"IGNCR", IGNCR}, {"ICRNL", ICRNL},
+#ifdef IUCLC
+    {"IUCLC", IUCLC},
+#endif
+    {"IXON", IXON}, {"IXANY", IXANY}, {"IXOFF", IXOFF},
+#ifdef IMAXBEL
+    {"IMAXBEL", IMAXBEL},
+#endif
+#ifdef IUTF8
+    {"IUTF8", IUTF8},
+#endif
+    {"OPOST", OPOST},
+#ifdef OLCUC
+    {"OLCUC", OLCUC},
+#endif
+    {"ONLCR", ONLCR}, {"OCRNL", OCRNL}, {"ONOCR", ONOCR}, {"ONLRET", ONLRET},
+    {"OFILL", OFILL}, {"OFDEL", OFDEL}, {"NLDLY", NLDLY}, {"NL0", NL0},
+    {"NL1", NL1}, {"CRDLY", CRDLY}, {"CR0", CR0}, {"CR1", CR1}, {"CR2", CR2},
+    {"CR3", CR3}, {"TABDLY", TABDLY}, {"TAB0", TAB0}, {"TAB1", TAB1},
+    {"TAB2", TAB2}, {"TAB3", TAB3}, {"BSDLY", BSDLY}, {"BS0", BS0},
+    {"BS1", BS1}, {"VTDLY", VTDLY}, {"VT0", VT0}, {"VT1", VT1},
+    {"FFDLY", FFDLY}, {"FF0", FF0}, {"FF1", FF1},
+    {"CSIZE", CSIZE}, {"CS5", CS5}, {"CS6", CS6}, {"CS7", CS7}, {"CS8", CS8},
+    {"CSTOPB", CSTOPB}, {"CREAD", CREAD}, {"PARENB", PARENB},
+    {"PARODD", PARODD}, {"HUPCL", HUPCL}, {"CLOCAL", CLOCAL},
+#ifdef CRTSCTS
+    {"CRTSCTS", CRTSCTS},
+#endif
+    {"ISIG", ISIG}, {"ICANON", ICANON},
+#ifdef XCASE
+    {"XCASE", XCASE},
+#endif
+    {"ECHO", ECHO}, {"ECHOE", ECHOE}, {"ECHOK", ECHOK}, {"ECHONL", ECHONL},
+    {"NOFLSH", NOFLSH}, {"TOSTOP", TOSTOP},
+#ifdef ECHOCTL
+    {"ECHOCTL", ECHOCTL},
+#endif
+#ifdef ECHOPRT
+    {"ECHOPRT", ECHOPRT},
+#endif
+#ifdef ECHOKE
+    {"ECHOKE", ECHOKE},
+#endif
+#ifdef FLUSHO
+    {"FLUSHO", FLUSHO},
+#endif
+#ifdef PENDIN
+    {"PENDIN", PENDIN},
+#endif
+    {"IEXTEN", IEXTEN},
+    {"VINTR", VINTR}, {"VQUIT", VQUIT}, {"VERASE", VERASE}, {"VKILL", VKILL},
+    {"VEOF", VEOF}, {"VTIME", VTIME}, {"VMIN", VMIN},
+#ifdef VSWTC
+    {"VSWTC", VSWTC},
+#endif
+    {"VSTART", VSTART}, {"VSTOP", VSTOP}, {"VSUSP", VSUSP}, {"VEOL", VEOL},
+#ifdef VREPRINT
+    {"VREPRINT", VREPRINT},
+#endif
+#ifdef VDISCARD
+    {"VDISCARD", VDISCARD},
+#endif
+#ifdef VWERASE
+    {"VWERASE", VWERASE},
+#endif
+#ifdef VLNEXT
+    {"VLNEXT", VLNEXT},
+#endif
+#ifdef VEOL2
+    {"VEOL2", VEOL2},
+#endif
+    {"NCCS", NCCS},
+    {"B0", B0}, {"B50", B50}, {"B75", B75}, {"B110", B110}, {"B134", B134},
+    {"B150", B150}, {"B200", B200}, {"B300", B300}, {"B600", B600},
+    {"B1200", B1200}, {"B1800", B1800}, {"B2400", B2400}, {"B4800", B4800},
+    {"B9600", B9600}, {"B19200", B19200}, {"B38400", B38400},
+    {"B57600", B57600}, {"B115200", B115200}, {"B230400", B230400},
+#ifdef B460800
+    {"B460800", B460800},
+#endif
+#ifdef B500000
+    {"B500000", B500000},
+#endif
+#ifdef B576000
+    {"B576000", B576000},
+#endif
+#ifdef B921600
+    {"B921600", B921600},
+#endif
+#ifdef B1000000
+    {"B1000000", B1000000},
+#endif
+#ifdef B1152000
+    {"B1152000", B1152000},
+#endif
+#ifdef B1500000
+    {"B1500000", B1500000},
+#endif
+#ifdef B2000000
+    {"B2000000", B2000000},
+#endif
+#ifdef B2500000
+    {"B2500000", B2500000},
+#endif
+#ifdef B3000000
+    {"B3000000", B3000000},
+#endif
+#ifdef B3500000
+    {"B3500000", B3500000},
+#endif
+#ifdef B4000000
+    {"B4000000", B4000000},
+#endif
+#ifdef CBAUD
+    {"CBAUD", CBAUD},
+#endif
+#ifdef CBAUDEX
+    {"CBAUDEX", CBAUDEX},
+#endif
+    {"TIOCGWINSZ", (int64_t)TIOCGWINSZ},
+    {"TIOCSWINSZ", (int64_t)TIOCSWINSZ},
+    {"TIOCGPGRP", (int64_t)TIOCGPGRP},
+    {"TIOCSPGRP", (int64_t)TIOCSPGRP},
+    {"TIOCOUTQ", (int64_t)TIOCOUTQ},
+    {"TIOCSTI", (int64_t)TIOCSTI},
+    {"TIOCMBIS", (int64_t)TIOCMBIS},
+    {"TIOCMBIC", (int64_t)TIOCMBIC},
+    {"TIOCMGET", (int64_t)TIOCMGET},
+    {"TIOCMSET", (int64_t)TIOCMSET},
+    {"TIOCNOTTY", (int64_t)TIOCNOTTY},
+    {"TIOCSCTTY", (int64_t)TIOCSCTTY},
+    {"FIONREAD", (int64_t)FIONREAD},
+    {"FIONBIO", (int64_t)FIONBIO},
+    {"FIOCLEX", (int64_t)FIOCLEX},
+    {"FIONCLEX", (int64_t)FIONCLEX},
+    {"TCGETS", (int64_t)TCGETS},
+    {"TCSETS", (int64_t)TCSETS},
+    {"TCSETSW", (int64_t)TCSETSW},
+    {"TCSETSF", (int64_t)TCSETSF},
+    {"TCSBRK", (int64_t)TCSBRK},
+    {"TCXONC", (int64_t)TCXONC},
+    {"TCFLSH", (int64_t)TCFLSH},
+    {"TIOCEXCL", (int64_t)TIOCEXCL},
+    {"TIOCNXCL", (int64_t)TIOCNXCL},
+    {"TIOCINQ", (int64_t)TIOCINQ},
+};
+
+int32_t bp_termios_const_count(void) {
+    return (int32_t)(sizeof(g_termios_consts) / sizeof(g_termios_consts[0]));
+}
+
+int32_t bp_termios_const_get(int32_t idx, uint8_t *name_buf, size_t ncap,
+    int64_t *val_out, size_t vcap) {
+    int32_t n = bp_termios_const_count();
+    if (idx < 0 || idx >= n) { return -1; }
+    const char *nm = g_termios_consts[idx].name;
+    size_t len = strlen(nm);
+    if (len > ncap) { len = ncap; }
+    if (name_buf != NULL && len > 0) { memcpy(name_buf, nm, len); }
+    if (val_out != NULL && vcap >= 1) { val_out[0] = g_termios_consts[idx].val; }
+    return (int32_t)len;
+}
+
+/* ---- safe POSIX helpers: openpty, uname, umask, statvfs, getloadavg --- */
+
+int32_t bp_openpty(int32_t *out2, size_t cap) {
+    int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (master < 0) { return -1; }
+    if (grantpt(master) != 0 || unlockpt(master) != 0) {
+        int saved = errno;
+        close(master);
+        errno = saved;
+        return -1;
+    }
+    char name[256];
+    if (ptsname_r(master, name, sizeof(name)) != 0) {
+        int saved = errno;
+        close(master);
+        errno = saved;
+        return -1;
+    }
+    int slave = open(name, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (slave < 0) {
+        int saved = errno;
+        close(master);
+        errno = saved;
+        return -1;
+    }
+    if (out2 != NULL && cap >= 2) {
+        out2[0] = (int32_t)master;
+        out2[1] = (int32_t)slave;
+    }
+    return 0;
+}
+
+uint32_t bp_umask(uint32_t mask) {
+    return (uint32_t)umask((mode_t)mask);
+}
+
+int32_t bp_uname(uint8_t *out, size_t out_cap) {
+    struct utsname u;
+    if (uname(&u) != 0) { return -1; }
+    size_t pos = 0;
+    if (bp_pack_str(out, out_cap, &pos, u.sysname) != 0
+        || bp_pack_str(out, out_cap, &pos, u.nodename) != 0
+        || bp_pack_str(out, out_cap, &pos, u.release) != 0
+        || bp_pack_str(out, out_cap, &pos, u.version) != 0
+        || bp_pack_str(out, out_cap, &pos, u.machine) != 0) {
+        errno = ERANGE;
+        return -1;
+    }
+    return (int32_t)pos;
+}
+
+int32_t bp_statvfs_path(const uint8_t *path, size_t plen, int64_t *out11,
+    size_t cap) {
+    if (plen == 0 || plen >= 4096) {
+        errno = (plen == 0) ? ENOENT : ENAMETOOLONG;
+        return -1;
+    }
+    char buf[4096];
+    memcpy(buf, path, plen);
+    buf[plen] = '\0';
+    struct statvfs st;
+    if (statvfs(buf, &st) != 0) { return -1; }
+    if (out11 != NULL && cap >= 11) {
+        out11[0] = (int64_t)st.f_bsize;
+        out11[1] = (int64_t)st.f_frsize;
+        out11[2] = (int64_t)st.f_blocks;
+        out11[3] = (int64_t)st.f_bfree;
+        out11[4] = (int64_t)st.f_bavail;
+        out11[5] = (int64_t)st.f_files;
+        out11[6] = (int64_t)st.f_ffree;
+        out11[7] = (int64_t)st.f_favail;
+        out11[8] = (int64_t)st.f_flag;
+        out11[9] = (int64_t)st.f_namemax;
+        out11[10] = (int64_t)st.f_fsid;
+    }
+    return 0;
+}
+
+int32_t bp_statvfs_fd(int32_t fd, int64_t *out11, size_t cap) {
+    struct statvfs st;
+    if (fstatvfs((int)fd, &st) != 0) { return -1; }
+    if (out11 != NULL && cap >= 11) {
+        out11[0] = (int64_t)st.f_bsize;
+        out11[1] = (int64_t)st.f_frsize;
+        out11[2] = (int64_t)st.f_blocks;
+        out11[3] = (int64_t)st.f_bfree;
+        out11[4] = (int64_t)st.f_bavail;
+        out11[5] = (int64_t)st.f_files;
+        out11[6] = (int64_t)st.f_ffree;
+        out11[7] = (int64_t)st.f_favail;
+        out11[8] = (int64_t)st.f_flag;
+        out11[9] = (int64_t)st.f_namemax;
+        out11[10] = (int64_t)st.f_fsid;
+    }
+    return 0;
+}
+
+int32_t bp_getloadavg(double *out3, size_t cap) {
+    if (out3 == NULL || cap < 3) { errno = EINVAL; return -1; }
+    int n = getloadavg(out3, 3);
+    if (n != 3) { errno = ENOSYS; return -1; }
+    return 0;
+}
+
+int32_t bp_getgroups(uint32_t *out, size_t cap) {
+    int n = getgroups(0, NULL);
+    if (n <= 0) { return (int32_t)n; }
+    if (out == NULL || cap < (size_t)n) { return (int32_t)n; }
+    gid_t *tmp = (gid_t *)malloc((size_t)n * sizeof(gid_t));
+    if (!tmp) { errno = ENOMEM; return -1; }
+    int r = getgroups(n, tmp);
+    if (r < 0) { free(tmp); return -1; }
+    for (int i = 0; i < r; i++) { out[i] = (uint32_t)tmp[i]; }
+    free(tmp);
+    return (int32_t)r;
+}
+
+int32_t bp_ttyname(int32_t fd, uint8_t *out, size_t cap) {
+    char buf[256];
+    int rc = ttyname_r((int)fd, buf, sizeof(buf));
+    if (rc != 0) { errno = rc; return -1; }
+    size_t len = strlen(buf);
+    if (len > cap) { errno = ERANGE; return -1; }
+    if (out != NULL && len > 0) { memcpy(out, buf, len); }
+    return (int32_t)len;
+}
+
+int32_t bp_times(double *out5, size_t cap) {
+    if (out5 == NULL || cap < 5) { errno = EINVAL; return -1; }
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0) { hz = 100; }
+    struct tms t;
+    clock_t elapsed = times(&t);
+    if (elapsed == (clock_t)-1) { return -1; }
+    double dhz = (double)hz;
+    out5[0] = (double)t.tms_utime / dhz;
+    out5[1] = (double)t.tms_stime / dhz;
+    out5[2] = (double)t.tms_cutime / dhz;
+    out5[3] = (double)t.tms_cstime / dhz;
+    out5[4] = (double)(uint64_t)elapsed / dhz;
+    return 0;
+}
+
+static const struct bp_kv g_posix_consts[] = {
+#ifdef O_DIRECT
+    {"O_DIRECT", O_DIRECT},
+#endif
+#ifdef O_NOATIME
+    {"O_NOATIME", O_NOATIME},
+#endif
+#ifdef O_PATH
+    {"O_PATH", O_PATH},
+#endif
+#ifdef O_TMPFILE
+    {"O_TMPFILE", O_TMPFILE},
+#endif
+#ifdef O_SYNC
+    {"O_SYNC", O_SYNC},
+#endif
+#ifdef O_DSYNC
+    {"O_DSYNC", O_DSYNC},
+#endif
+#ifdef O_ASYNC
+    {"O_ASYNC", O_ASYNC},
+#endif
+#ifdef O_LARGEFILE
+    {"O_LARGEFILE", O_LARGEFILE},
+#endif
+    {"EX_USAGE", EX_USAGE}, {"EX_DATAERR", EX_DATAERR},
+    {"EX_NOINPUT", EX_NOINPUT}, {"EX_NOUSER", EX_NOUSER},
+    {"EX_NOHOST", EX_NOHOST}, {"EX_UNAVAILABLE", EX_UNAVAILABLE},
+    {"EX_SOFTWARE", EX_SOFTWARE}, {"EX_OSERR", EX_OSERR},
+    {"EX_OSFILE", EX_OSFILE}, {"EX_CANTCREAT", EX_CANTCREAT},
+    {"EX_IOERR", EX_IOERR}, {"EX_TEMPFAIL", EX_TEMPFAIL},
+    {"EX_PROTOCOL", EX_PROTOCOL}, {"EX_NOPERM", EX_NOPERM},
+    {"EX_CONFIG", EX_CONFIG},
+    {"ST_RDONLY", ST_RDONLY}, {"ST_NOSUID", ST_NOSUID},
+    {"ST_NODEV", ST_NODEV}, {"ST_NOEXEC", ST_NOEXEC},
+    {"ST_SYNCHRONOUS", ST_SYNCHRONOUS}, {"ST_MANDLOCK", ST_MANDLOCK},
+    {"ST_WRITE", ST_WRITE}, {"ST_APPEND", ST_APPEND},
+    {"ST_NOATIME", ST_NOATIME},
+    {"ST_NODIRATIME", ST_NODIRATIME},
+#ifdef ST_RELATIME
+    {"ST_RELATIME", ST_RELATIME},
+#endif
+    {"SCHED_OTHER", SCHED_OTHER}, {"SCHED_FIFO", SCHED_FIFO},
+    {"SCHED_RR", SCHED_RR},
+#ifdef SCHED_BATCH
+    {"SCHED_BATCH", SCHED_BATCH},
+#endif
+#ifdef SCHED_IDLE
+    {"SCHED_IDLE", SCHED_IDLE},
+#endif
+#ifdef SCHED_RESET_ON_FORK
+    {"SCHED_RESET_ON_FORK", SCHED_RESET_ON_FORK},
+#endif
+#ifdef SEEK_DATA
+    {"SEEK_DATA", SEEK_DATA},
+#endif
+#ifdef SEEK_HOLE
+    {"SEEK_HOLE", SEEK_HOLE},
+#endif
+#ifdef GRND_RANDOM
+    {"GRND_RANDOM", GRND_RANDOM},
+#endif
+#ifdef GRND_NONBLOCK
+    {"GRND_NONBLOCK", GRND_NONBLOCK},
+#endif
+    {"RTLD_LAZY", RTLD_LAZY}, {"RTLD_NOW", RTLD_NOW},
+    {"RTLD_GLOBAL", RTLD_GLOBAL}, {"RTLD_LOCAL", RTLD_LOCAL},
+    {"RTLD_NODELETE", RTLD_NODELETE}, {"RTLD_NOLOAD", RTLD_NOLOAD},
+#ifdef RTLD_DEEPBIND
+    {"RTLD_DEEPBIND", RTLD_DEEPBIND},
+#endif
+    {"POSIX_FADV_NORMAL", POSIX_FADV_NORMAL},
+    {"POSIX_FADV_RANDOM", POSIX_FADV_RANDOM},
+    {"POSIX_FADV_SEQUENTIAL", POSIX_FADV_SEQUENTIAL},
+    {"POSIX_FADV_WILLNEED", POSIX_FADV_WILLNEED},
+    {"POSIX_FADV_DONTNEED", POSIX_FADV_DONTNEED},
+    {"POSIX_FADV_NOREUSE", POSIX_FADV_NOREUSE},
+#ifdef RWF_DSYNC
+    {"RWF_DSYNC", RWF_DSYNC},
+#endif
+#ifdef RWF_HIPRI
+    {"RWF_HIPRI", RWF_HIPRI},
+#endif
+#ifdef RWF_SYNC
+    {"RWF_SYNC", RWF_SYNC},
+#endif
+#ifdef RWF_NOWAIT
+    {"RWF_NOWAIT", RWF_NOWAIT},
+#endif
+#ifdef RWF_APPEND
+    {"RWF_APPEND", RWF_APPEND},
+#endif
+    {"P_ALL", P_ALL}, {"P_PID", P_PID}, {"P_PGID", P_PGID},
+    {"P_PIDFD", 3},
+    {"WEXITED", WEXITED}, {"WSTOPPED", WSTOPPED}, {"WNOWAIT", WNOWAIT},
+    {"CLD_EXITED", CLD_EXITED}, {"CLD_KILLED", CLD_KILLED},
+    {"CLD_DUMPED", CLD_DUMPED}, {"CLD_TRAPPED", CLD_TRAPPED},
+    {"CLD_STOPPED", CLD_STOPPED}, {"CLD_CONTINUED", CLD_CONTINUED},
+    {"NGROUPS_MAX", NGROUPS_MAX}, {"TMP_MAX", TMP_MAX},
+    {"O_ACCMODE", O_ACCMODE},
+#ifdef O_FSYNC
+    {"O_FSYNC", O_FSYNC},
+#endif
+    {"O_SYNC", O_SYNC}, {"O_DSYNC", O_DSYNC},
+#ifdef O_RSYNC
+    {"O_RSYNC", O_RSYNC},
+#endif
+#ifdef O_DIRECT
+    {"O_DIRECT", O_DIRECT},
+#endif
+#ifdef O_NOATIME
+    {"O_NOATIME", O_NOATIME},
+#endif
+#ifdef O_PATH
+    {"O_PATH", O_PATH},
+#endif
+#ifdef O_TMPFILE
+    {"O_TMPFILE", O_TMPFILE},
+#endif
+    {"O_NDELAY", O_NDELAY}, {"O_NOCTTY", O_NOCTTY},
+    {"O_NOFOLLOW", O_NOFOLLOW}, {"O_DIRECTORY", O_DIRECTORY},
+    {"O_CLOEXEC", O_CLOEXEC},
+#ifdef O_LARGEFILE
+    {"O_LARGEFILE", O_LARGEFILE},
+#endif
+};
+
+int32_t bp_utimensat(int32_t dirfd, const uint8_t *path, size_t plen,
+    int32_t has_times, int64_t a_sec, int64_t a_nsec,
+    int64_t m_sec, int64_t m_nsec, int32_t follow) {
+    char *pb = (char *)malloc(plen + 1);
+    if (!pb) { errno = ENOMEM; return -1; }
+    if (plen > 0 && path != NULL) { memcpy(pb, path, plen); }
+    pb[plen] = '\0';
+    struct timespec ts[2];
+    const struct timespec *tsp = NULL;
+    if (has_times) {
+        ts[0].tv_sec = (time_t)a_sec;
+        ts[0].tv_nsec = (long)a_nsec;
+        ts[1].tv_sec = (time_t)m_sec;
+        ts[1].tv_nsec = (long)m_nsec;
+        tsp = ts;
+    }
+    int dfd = (dirfd == -100) ? AT_FDCWD : dirfd;
+    int flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
+    int rc = utimensat(dfd, pb, tsp, flags);
+    free(pb);
+    return (rc == 0) ? 0 : -1;
+}
+
+int32_t bp_futimens(int32_t fd, int32_t has_times, int64_t a_sec,
+    int64_t a_nsec, int64_t m_sec, int64_t m_nsec) {
+    struct timespec ts[2];
+    const struct timespec *tsp = NULL;
+    if (has_times) {
+        ts[0].tv_sec = (time_t)a_sec;
+        ts[0].tv_nsec = (long)a_nsec;
+        ts[1].tv_sec = (time_t)m_sec;
+        ts[1].tv_nsec = (long)m_nsec;
+        tsp = ts;
+    }
+    return (futimens(fd, tsp) == 0) ? 0 : -1;
+}
+
+int32_t bp_chown(int32_t dirfd, const uint8_t *path, size_t plen,
+    int64_t uid, int64_t gid, int32_t follow) {
+    if (uid < -1 || uid > 0xFFFFFFFFLL || gid < -1 || gid > 0xFFFFFFFFLL) {
+        errno = EINVAL;
+        return -1;
+    }
+    char *pb = (char *)malloc(plen + 1);
+    if (!pb) { errno = ENOMEM; return -1; }
+    if (plen > 0 && path != NULL) { memcpy(pb, path, plen); }
+    pb[plen] = '\0';
+    int dfd = (dirfd == -100) ? AT_FDCWD : dirfd;
+    int flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
+    int rc = fchownat(dfd, pb, (uid_t)uid, (gid_t)gid, flags);
+    free(pb);
+    return (rc == 0) ? 0 : -1;
+}
+
+int32_t bp_isatty(int32_t fd) {
+    return isatty(fd) ? 1 : 0;
+}
+
+int32_t bp_clock_gettime(int32_t clk_id, int64_t *out2, size_t cap) {
+    struct timespec ts;
+    if (clock_gettime((clockid_t)clk_id, &ts) != 0) { return -1; }
+    if (out2 != NULL && cap >= 2) {
+        out2[0] = (int64_t)ts.tv_sec;
+        out2[1] = (int64_t)ts.tv_nsec;
+    }
+    return 0;
+}
+
+int32_t bp_clock_getres(int32_t clk_id, int64_t *out2, size_t cap) {
+    struct timespec ts;
+    if (clock_getres((clockid_t)clk_id, &ts) != 0) { return -1; }
+    if (out2 != NULL && cap >= 2) {
+        out2[0] = (int64_t)ts.tv_sec;
+        out2[1] = (int64_t)ts.tv_nsec;
+    }
+    return 0;
+}
+
+int32_t bp_clock_settime(int32_t clk_id, int64_t sec, int64_t nsec) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)sec;
+    ts.tv_nsec = (long)nsec;
+    return (clock_settime((clockid_t)clk_id, &ts) == 0) ? 0 : -1;
+}
+
+int32_t bp_sock_info(int32_t fd, int32_t *out3, size_t cap) {
+    int dom = -1, st = -1, pr = 0;
+    socklen_t len = sizeof(int);
+    if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &dom, &len) != 0) { return -1; }
+    len = sizeof(int);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &st, &len) != 0) { return -1; }
+    len = sizeof(int);
+    if (getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &pr, &len) != 0) { pr = 0; }
+    if (out3 != NULL && cap >= 3) {
+        out3[0] = dom;
+        out3[1] = st;
+        out3[2] = pr;
+    }
+    return 0;
+}
+
+int32_t bp_unix_socket(int32_t stype) {
+    int fd = socket(AF_UNIX, stype | SOCK_CLOEXEC, 0);
+    return (fd >= 0) ? fd : -1;
+}
+
+int32_t bp_unix_bind(int32_t fd, const uint8_t *addr, size_t alen) {
+    struct sockaddr_un su;
+    memset(&su, 0, sizeof(su));
+    su.sun_family = AF_UNIX;
+    socklen_t slen;
+    if (alen == 0) {
+        /* Linux autobind */
+        slen = (socklen_t)offsetof(struct sockaddr_un, sun_path);
+    } else if (addr[0] == 0) {
+        /* Abstract namespace: no trailing NUL terminator */
+        if (alen > sizeof(su.sun_path)) { errno = EINVAL; return -1; }
+        memcpy(su.sun_path, addr, alen);
+        slen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + alen);
+    } else {
+        if (alen >= sizeof(su.sun_path)) { errno = EINVAL; return -1; }
+        memcpy(su.sun_path, addr, alen);
+        su.sun_path[alen] = '\0';
+        slen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + alen + 1);
+    }
+    return (bind(fd, (struct sockaddr *)&su, slen) == 0) ? 0 : -1;
+}
+
+int32_t bp_unix_connect(int32_t fd, const uint8_t *addr, size_t alen) {
+    struct sockaddr_un su;
+    memset(&su, 0, sizeof(su));
+    su.sun_family = AF_UNIX;
+    socklen_t slen;
+    if (alen > 0 && addr[0] == 0) {
+        if (alen > sizeof(su.sun_path)) { errno = EINVAL; return -1; }
+        memcpy(su.sun_path, addr, alen);
+        slen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + alen);
+    } else {
+        if (alen >= sizeof(su.sun_path)) { errno = EINVAL; return -1; }
+        if (alen > 0) { memcpy(su.sun_path, addr, alen); }
+        su.sun_path[alen] = '\0';
+        slen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + alen + 1);
+    }
+    return (connect(fd, (struct sockaddr *)&su, slen) == 0) ? 0 : -1;
+}
+
+int32_t bp_unix_listen(int32_t fd, int32_t backlog) {
+    return (listen(fd, backlog) == 0) ? 0 : -1;
+}
+
+int32_t bp_unix_getsockname(int32_t fd, uint8_t *out, size_t cap) {
+    struct sockaddr_un su;
+    memset(&su, 0, sizeof(su));
+    socklen_t slen = sizeof(su);
+    if (getsockname(fd, (struct sockaddr *)&su, &slen) != 0) { return -1; }
+    if (slen > (socklen_t)sizeof(su)) { slen = (socklen_t)sizeof(su); }
+    size_t hdr = offsetof(struct sockaddr_un, sun_path);
+    if (slen <= hdr) { return 0; }
+    size_t plen = (size_t)slen - hdr;
+    if (su.sun_path[0] == '\0') {
+        /* Abstract socket: exact length */
+        if (plen > cap) { plen = cap; }
+        if (out != NULL && plen > 0) { memcpy(out, su.sun_path, plen); }
+        return (int32_t)plen;
+    }
+    /* Pathname socket: strip trailing NUL(s) */
+    size_t n = strnlen(su.sun_path, plen);
+    if (n > cap) { n = cap; }
+    if (out != NULL && n > 0) { memcpy(out, su.sun_path, n); }
+    return (int32_t)n;
+}
+
+static void bp_fill_stat13(const struct stat *st, int64_t *out13, size_t cap) {
+    if (out13 == NULL || cap < 13) { return; }
+    out13[0] = (int64_t)st->st_mode;
+    out13[1] = (int64_t)st->st_ino;
+    out13[2] = (int64_t)st->st_dev;
+    out13[3] = (int64_t)st->st_nlink;
+    out13[4] = (int64_t)st->st_uid;
+    out13[5] = (int64_t)st->st_gid;
+    out13[6] = (int64_t)st->st_size;
+    out13[7] = (int64_t)st->st_atim.tv_sec;
+    out13[8] = (int64_t)st->st_atim.tv_nsec;
+    out13[9] = (int64_t)st->st_mtim.tv_sec;
+    out13[10] = (int64_t)st->st_mtim.tv_nsec;
+    out13[11] = (int64_t)st->st_ctim.tv_sec;
+    out13[12] = (int64_t)st->st_ctim.tv_nsec;
+}
+
+int32_t bp_stat_at(int32_t dirfd, const uint8_t *path, size_t plen,
+    int32_t follow, int64_t *out13, size_t cap) {
+    char *pb = (char *)malloc(plen + 1);
+    if (!pb) { errno = ENOMEM; return -1; }
+    if (plen > 0 && path != NULL) { memcpy(pb, path, plen); }
+    pb[plen] = '\0';
+    int dfd = (dirfd == -100) ? AT_FDCWD : dirfd;
+    int flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
+    struct stat st;
+    int rc = fstatat(dfd, pb, &st, flags);
+    free(pb);
+    if (rc != 0) { return -1; }
+    bp_fill_stat13(&st, out13, cap);
+    return 0;
+}
+
+int32_t bp_fstat(int32_t fd, int64_t *out13, size_t cap) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) { return -1; }
+    bp_fill_stat13(&st, out13, cap);
+    return 0;
+}
+
+int32_t bp_tzset_info(int64_t *out3, size_t ocap, uint8_t *names_buf,
+    size_t ncap) {
+    bp_env_lock();
+    tzset();
+    int64_t tz_off = (int64_t)timezone;
+    int64_t alt_off = tz_off;
+    int64_t dl = 0;
+    const char *n0 = (tzname[0] != NULL) ? tzname[0] : "";
+    const char *n1 = (tzname[1] != NULL) ? tzname[1] : n0;
+    /* Probe Jan 1 and Jul 1 of the current year (matching CPython timemodule.c)
+     * so 30-min DST, negative DST, and non-DST zones compute exact altzone. */
+    time_t now = time(NULL);
+    struct tm cur;
+    if (localtime_r(&now, &cur) != NULL) {
+        struct tm jan = {0};
+        jan.tm_year = cur.tm_year;
+        jan.tm_mon = 0;
+        jan.tm_mday = 1;
+        jan.tm_isdst = -1;
+        time_t t_jan = mktime(&jan);
+        struct tm jul = {0};
+        jul.tm_year = cur.tm_year;
+        jul.tm_mon = 6;
+        jul.tm_mday = 1;
+        jul.tm_isdst = -1;
+        time_t t_jul = mktime(&jul);
+        struct tm r_jan, r_jul;
+        if (t_jan != (time_t)-1 && t_jul != (time_t)-1
+            && localtime_r(&t_jan, &r_jan) != NULL
+            && localtime_r(&t_jul, &r_jul) != NULL) {
+            if (r_jan.tm_isdst <= 0 && r_jul.tm_isdst > 0) {
+                tz_off = -(int64_t)r_jan.tm_gmtoff;
+                alt_off = -(int64_t)r_jul.tm_gmtoff;
+                dl = 1;
+                if (r_jan.tm_zone) { n0 = r_jan.tm_zone; }
+                if (r_jul.tm_zone) { n1 = r_jul.tm_zone; }
+            } else if (r_jul.tm_isdst <= 0 && r_jan.tm_isdst > 0) {
+                tz_off = -(int64_t)r_jul.tm_gmtoff;
+                alt_off = -(int64_t)r_jan.tm_gmtoff;
+                dl = 1;
+                if (r_jul.tm_zone) { n0 = r_jul.tm_zone; }
+                if (r_jan.tm_zone) { n1 = r_jan.tm_zone; }
+            } else {
+                tz_off = -(int64_t)r_jan.tm_gmtoff;
+                alt_off = tz_off;
+                dl = 0;
+                if (r_jan.tm_zone) { n0 = r_jan.tm_zone; }
+                n1 = n0;
+            }
+        }
+    }
+    if (out3 != NULL && ocap >= 3) {
+        out3[0] = tz_off;
+        out3[1] = alt_off;
+        out3[2] = dl;
+    }
+    size_t pos = 0;
+    int pack_err = 0;
+    if (names_buf != NULL && ncap > 0) {
+        if (bp_pack_str(names_buf, ncap, &pos, n0) != 0
+            || bp_pack_str(names_buf, ncap, &pos, n1) != 0) {
+            pack_err = 1;
+        }
+    }
+    bp_env_unlock();
+    return pack_err ? -1 : (int32_t)pos;
+}
+
+int32_t bp_localtime_off(int64_t secs, int64_t *out2, size_t ocap,
+    uint8_t *zbuf, size_t zcap) {
+    time_t t = (time_t)secs;
+    struct tm tm;
+    bp_env_lock();
+    struct tm *res = localtime_r(&t, &tm);
+    if (res == NULL) {
+        bp_env_unlock();
+        errno = EOVERFLOW;
+        return -1;
+    }
+    if (out2 != NULL && ocap >= 2) {
+        out2[0] = (int64_t)tm.tm_gmtoff;
+        out2[1] = (int64_t)tm.tm_isdst;
+    }
+    const char *zn = (tm.tm_zone != NULL) ? tm.tm_zone : "";
+    size_t len = strlen(zn);
+    if (len > zcap) { len = zcap; }
+    if (zbuf != NULL && len > 0) { memcpy(zbuf, zn, len); }
+    bp_env_unlock();
+    return (int32_t)len;
+}
+
+int32_t bp_posix_const_count(void) {
+    return (int32_t)(sizeof(g_posix_consts) / sizeof(g_posix_consts[0]));
+}
+
+int32_t bp_posix_const_get(int32_t idx, uint8_t *name_buf, size_t ncap,
+    int64_t *val_out, size_t vcap) {
+    int32_t n = bp_posix_const_count();
+    if (idx < 0 || idx >= n) { return -1; }
+    const char *nm = g_posix_consts[idx].name;
+    size_t len = strlen(nm);
+    if (len > ncap) { len = ncap; }
+    if (name_buf != NULL && len > 0) { memcpy(name_buf, nm, len); }
+    if (val_out != NULL && vcap >= 1) { val_out[0] = g_posix_consts[idx].val; }
+    return (int32_t)len;
+}
+
+int32_t bp_char_is_signed(void) {
+    return (CHAR_MIN < 0) ? 1 : 0;
+}

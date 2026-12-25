@@ -1,7 +1,7 @@
 /// High-level compiler driver and the `compile`, `eval`, `exec` built-ins.
 namespace bpython
 
-const COMPILE_VALID_FLAGS: u64 = CO_FUTURE_MASK | 0x400 | 0x1000 | 0x2000
+const COMPILE_VALID_FLAGS: u64 = CO_FUTURE_MASK | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000
 
 /// Rejects embedded NUL bytes in a source string with CPython 3.12's
 /// exact `SyntaxError` message.
@@ -69,8 +69,7 @@ fn compile_filename(w: World, mut t: Thread, v: Val) -> str
 fn compile_parse_mode(w: World, mut t: Thread, v: Val, flags: u64) -> u8
     needs { Sys } fails { PyErr } {
     if !has_flag(w, v, TPF_STR) {
-        fail type_error2(w, mut t, "compile() argument 3 must be str, not ",
-            tname(w, v))
+        fail bad_arg(w, mut t, "compile", "argument 'mode'", "str", v)
     }
     let s = str_text(w, v.bits)
     if s == "exec" { return PARSE_EXEC }
@@ -116,8 +115,8 @@ fn is_ast_instance(w: World, mut t: Thread, v: Val) -> bool
 }
 
 /// Validates that an AST root kind matches the requested `compile()` mode.
-fn check_ast_mode(w: World, mut t: Thread, root: AstMod, mode: u8)
-    needs { Sys } fails { PyErr } {
+fn check_ast_mode(w: World, mut t: Thread, root: AstMod, mode: u8,
+    got_name: str) needs { Sys } fails { PyErr } {
     let ok = match mode {
         PARSE_EXEC => match root { AstMod.Module { .. } => true, _ => false },
         PARSE_EVAL =>
@@ -135,7 +134,7 @@ fn check_ast_mode(w: World, mut t: Thread, root: AstMod, mode: u8)
             PARSE_SINGLE => "Interactive",
             _ => "FunctionType",
         }
-        fail type_error(w, mut t, "expected $want node")
+        fail type_error(w, mut t, "expected $want node, got $got_name")
     }
 }
 
@@ -161,7 +160,12 @@ fn source_bytes_like(w: World, mut t: Thread, v: Val) -> (Vec<u8>, bool)
         return (vec, true)
     }
     if is_exact(w, v, T_MEMORYVIEW) {
-        let b = call_method0(w, mut t, v, S_TOBYTES)?
+        let b = try { call_method0(w, mut t, v, S_TOBYTES)? } catch {
+            PyErr { .. } => {
+                err_swallow(w, mut t, T_VALUE_ERROR)?
+                return ([], false)
+            }
+        }
         defer decref(w, mut t, b)
         return source_bytes_like(w, mut t, b)?
     }
@@ -207,16 +211,38 @@ pub fn bi_compile(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let mode = compile_parse_mode(w, mut t, out[2], flags)?
 
     if is_ast_instance(w, mut t, source)? {
+        if audit_active(w) {
+            let fn_v = str_new(w, mut t, filename)
+            defer decref(w, mut t, fn_v)
+            audit2(w, mut t, "compile", source, fn_v)?
+        }
+        if (flags & PYCF_ONLY_AST.to_u64()) != 0 {
+            return newref(w, t, source)
+        }
+        let got_nm = tname(w, source)
+        let want_nm = match mode {
+            PARSE_EXEC => "Module",
+            PARSE_EVAL => "Expression",
+            PARSE_SINGLE => "Interactive",
+            _ => "FunctionType",
+        }
+        let ast_mod = import_module(w, mut t, "_ast")?
+        defer decref(w, mut t, ast_mod)
+        let want_k = str_new(w, mut t, want_nm)
+        defer decref(w, mut t, want_k)
+        let want_tp = dict_get_str(w, t, module_dict(w, mut t, ast_mod.bits),
+            want_k)
+        defer decref(w, mut t, want_tp)
+        if want_tp.bits == 0 || !is_type(w, want_tp)
+            || !type_is_subtype(w, type_of(w, source), want_tp.bits) {
+            fail type_error(w, mut t, "expected $want_nm node, got $got_nm")
+        }
         let arena = py_to_ast(w, mut t, source, filename)?
-        let ok = try { check_ast_mode(w, mut t, arena.root, mode)?; true }
+        let ok = try { check_ast_mode(w, mut t, arena.root, mode, got_nm)?; true }
             catch { PyErr { .. } => false }
         if !ok {
             AstArena.release_pyvals(w, mut t, arena)
             fail PyErr {}
-        }
-        if (flags & PYCF_ONLY_AST.to_u64()) != 0 {
-            AstArena.release_pyvals(w, mut t, arena)
-            return newref(w, t, source)
         }
         let code = try { compile_ast(w, mut t, arena, eff_opt, flags)? }
             catch {
@@ -230,10 +256,24 @@ pub fn bi_compile(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     }
     if has_flag(w, source, TPF_STR) {
         let src_s = str_text(w, source.bits)
+        if audit_active(w) {
+            let sb = bytes_new(w, mut t, std.bytes.of_str(src_s).view_of())
+            defer decref(w, mut t, sb)
+            let fn_v = str_new(w, mut t, filename)
+            defer decref(w, mut t, fn_v)
+            audit2(w, mut t, "compile", sb, fn_v)?
+        }
         return compile_str(w, mut t, src_s, filename, mode, flags, eff_opt)?
     }
     let (raw, is_bytes) = source_bytes_like(w, mut t, source)?
     if is_bytes {
+        if audit_active(w) {
+            let sb = bytes_new(w, mut t, raw.view_of())
+            defer decref(w, mut t, sb)
+            let fn_v = str_new(w, mut t, filename)
+            defer decref(w, mut t, fn_v)
+            audit2(w, mut t, "compile", sb, fn_v)?
+        }
         return compile_bytes(w, mut t, raw, filename, mode, flags, eff_opt)?
     }
     fail type_error(w, mut t,
@@ -248,12 +288,15 @@ fn resolve_eval_env(w: World, mut t: Thread, g_in: Val, l_in: Val,
     let l_none = l_in.bits == 0 || l_in.bits == NONE.bits
     let globals: Val = NULL
     let locals: Val = NULL
+    errdefer {
+        if globals.bits != 0 { decref(w, mut t, globals) }
+        if locals.bits != 0 { decref(w, mut t, locals) }
+    }
     if g_none {
         if t.frame == 0 {
             fail system_error(w, mut t, "$fn_name(): no current frame")
         }
         globals = newref(w, t, ldv(w, t.frame + F_GLOBALS))
-        errdefer decref(w, mut t, globals)
         if l_none {
             locals = frame_locals_dict(w, mut t, t.frame)?
         } else {
@@ -269,7 +312,6 @@ fn resolve_eval_env(w: World, mut t: Thread, g_in: Val, l_in: Val,
                 "globals must be a real dict; try $fn_name passed a mapping")
         }
         globals = newref(w, t, g_in)
-        errdefer decref(w, mut t, globals)
         if l_none {
             locals = newref(w, t, g_in)
         } else {
@@ -280,9 +322,9 @@ fn resolve_eval_env(w: World, mut t: Thread, g_in: Val, l_in: Val,
             locals = newref(w, t, l_in)
         }
     }
-    if !dict_has_str(w, globals.bits, nm(w, SD_BUILTINS)) {
-        dict_set_str(w, mut t, globals.bits, nm(w, SD_BUILTINS),
-            ldv(w, G_BUILTINS))
+    if !dict_contains(w, mut t, globals.bits, nm(w, SD_BUILTINS))? {
+        dict_set(w, mut t, globals.bits, nm(w, SD_BUILTINS),
+            ldv(w, G_BUILTINS))?
     }
     (globals, locals)
 }
@@ -344,26 +386,26 @@ fn validate_exec_closure(w: World, mut t: Thread, code: Val, closure: Val)
     -> Val needs { Sys } fails { PyErr } {
     let nfree = ld(w, code.bits + CODE_NFREE)
     let has_c = closure.bits != 0 && closure.bits != NONE.bits
-    if !has_c {
-        if nfree != 0 {
+    if nfree == 0 {
+        if has_c {
             fail type_error(w, mut t,
-                "code object requires a closure of exactly length $nfree")
+                "cannot use a closure with this code object")
         }
         return NULL
     }
-    if !is_exact(w, closure, T_TUPLE) {
-        fail type_error(w, mut t, "closure must be a tuple of cell objects")
+    if !has_c || !is_exact(w, closure, T_TUPLE) {
+        fail type_error(w, mut t,
+            "code object requires a closure of exactly length $nfree")
     }
     let got = tuple_len(w, closure.bits)
     if got != nfree {
-        fail value_error2(w, mut t,
-            "code object requires a closure of exactly length $nfree ",
-            "(got $got)")
+        fail type_error(w, mut t,
+            "code object requires a closure of exactly length $nfree")
     }
     for i in 0..got {
         if !is_exact(w, tuple_get(w, closure.bits, i), T_CELL) {
             fail type_error(w, mut t,
-                "closure must be a tuple of cell objects")
+                "code object requires a closure of exactly length $nfree")
         }
     }
     closure

@@ -370,6 +370,7 @@ fn run_dir_or_zip(w: World, mut t: Thread, path: str, is_zip: bool)
     defer decref(w, mut t, fn_v)
     let mn = str_new(w, mut t, "__main__")
     defer decref(w, mut t, mn)
+    audit1(w, mut t, "cpython.run_module", mn)?
     let r = call2(w, mut t, fn_v, mn, FALSE)?
     decref(w, mut t, r)
 }
@@ -391,6 +392,11 @@ fn run_file_path(w: World, mut t: Thread, path: str, optimize: i64,
     if is_dir || is_zip {
         run_dir_or_zip(w, mut t, path, is_zip)?
         return
+    }
+    if audit_active(w) {
+        let pv = str_new(w, mut t, path)
+        defer decref(w, mut t, pv)
+        audit1(w, mut t, "cpython.run_file", pv)?
     }
     let code: Val = NULL
     if !source {
@@ -459,6 +465,11 @@ fn run_cli_body(w: World, mut t: Thread, opts: CliOpts)
     needs { Sys } fails { PyErr } {
     let opt = opts.optimize.to_i64()
     if opts.mode == CLI_CMD {
+        if audit_active(w) {
+            let cv = str_new(w, mut t, "${opts.target}\n")
+            defer decref(w, mut t, cv)
+            audit1(w, mut t, "cpython.run_command", cv)?
+        }
         let code = compile_str(w, mut t, opts.target, "<string>",
             PARSE_EXEC, 0, opt)?
         defer decref(w, mut t, code)
@@ -466,6 +477,11 @@ fn run_cli_body(w: World, mut t: Thread, opts: CliOpts)
         return
     }
     if opts.mode == CLI_MOD {
+        if audit_active(w) {
+            let mv = str_new(w, mut t, opts.target)
+            defer decref(w, mut t, mv)
+            audit1(w, mut t, "cpython.run_module", mv)?
+        }
         run_module_as_main(w, mut t, opts.target)?
         return
     }
@@ -483,6 +499,7 @@ fn run_cli(w: World, mut t: Thread, opts: CliOpts)
             run_repl(w, mut t, !opts.quiet, opt)?
             return
         }
+        audit0(w, mut t, "cpython.run_stdin")?
         let raw = read_all_stdin()
         let code = compile_bytes(w, mut t, raw, "<stdin>",
             PARSE_EXEC, 0, opt)?
@@ -522,12 +539,30 @@ fn exit_status(w: World, mut t: Thread, exc: Val) -> u8 needs { Sys } {
         let hook = if sys_d != 0 {
             dict_get_str(w, t, sys_d, nm(w, S_EXCEPTHOOK))
         } else { NULL }
+        defer decref(w, mut t, hook)
+        let etype = ptr(obj_type(w, exc.bits))
+        let tb_raw = ldv(w, exc.bits + EXC_TB)
+        let etb = if tb_raw.bits != 0 { newref(w, t, tb_raw) } else { NONE }
+        defer decref(w, mut t, etb)
+        if audit_active(w) {
+            let h_arg = if hook.bits != 0 { hook } else { NONE }
+            let suppressed = try {
+                audit4(w, mut t, "sys.excepthook", h_arg, etype, exc, etb)?
+                false
+            } catch {
+                PyErr { .. } => {
+                    if is_instance_plain(w, t.exc, T_RUNTIME_ERROR) {
+                        err_clear(w, mut t)
+                        true
+                    } else {
+                        err_unraisable(w, mut t, "sys.excepthook")
+                        false
+                    }
+                }
+            }
+            if suppressed { return 1 }
+        }
         if hook.bits != 0 {
-            defer decref(w, mut t, hook)
-            let etype = ptr(obj_type(w, exc.bits))
-            let tb_raw = ldv(w, exc.bits + EXC_TB)
-            let etb = if tb_raw.bits != 0 { newref(w, t, tb_raw) } else { NONE }
-            defer decref(w, mut t, etb)
             let ran = try {
                 let r = call3(w, mut t, hook, etype, exc, etb)?
                 decref(w, mut t, r)
@@ -598,6 +633,19 @@ pub fn flush_stream(w: World, mut t: Thread, attr: str) -> bool needs { Sys } {
     if strm.bits == 0 || strm.bits == NONE.bits {
         decref(w, mut t, strm)
         return true
+    }
+    let closed_v = try { getattr_id(w, mut t, strm, S_CLOSED)? } catch {
+        PyErr { .. } => { err_clear(w, mut t); NULL }
+    }
+    if closed_v.bits != 0 {
+        let is_closed = try { obj_truth(w, mut t, closed_v)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); false }
+        }
+        decref(w, mut t, closed_v)
+        if is_closed {
+            decref(w, mut t, strm)
+            return true
+        }
     }
     let ok = try {
         let r = call_method0(w, mut t, strm, S_FLUSH)?
@@ -743,57 +791,72 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
     if eff_opt > 0 {
         dict_put_text(w, mut t, ld(w, G_BUILTINS), "__debug__", FALSE)
     }
+    let eff_warnopts: Vec<str> = []
+    if opts.dev_mode { eff_warnopts.push("default") }
+    if !opts.ignore_env {
+        let pw = w.env.get("PYTHONWARNINGS") ?? ""
+        for part in pw.split(",") {
+            if part.len() > 0 { eff_warnopts.push("$part") }
+        }
+    }
+    for wo in opts.warnopts { eff_warnopts.push(wo.clone()) }
+    if opts.bytes_warning == 1 {
+        eff_warnopts.push("default::BytesWarning")
+    } else if opts.bytes_warning >= 2 {
+        eff_warnopts.push("error::BytesWarning")
+    }
     let first_path = if opts.mode == CLI_CMD || opts.mode == CLI_STDIN {
         ""
     } else if opts.mode == CLI_MOD {
         path_abs(".")
     } else {
-        "\x01"
+        path_dirname(path_abs(opts.target))
     }
-    sys_init_opts(w, mut t, opts.py_argv, opts.warnopts, first_path)
+    sys_init_opts(w, mut t, opts.py_argv, eff_warnopts, "\x02")
     sys_set_xoptions(w, mut t, opts.xoptions)
     sys_init_stdio(w, mut t, eff_unbuf)
     importlib_bootstrap_init(w, mut t)
     FcntlHost.signal_init_main()
-    provide { std.sys.Signals.Live } {
-        let ch = std.sync.Channel.new<std.sys.SignalWatcher>(1)
-        let _ = try {
-            let ws: Vec<std.sys.Signal> = [
-                std.sys.Signal.Int,
-                std.sys.Signal.Term,
-                std.sys.Signal.Hup,
-                std.sys.Signal.Quit,
-                std.sys.Signal.Usr1,
-                std.sys.Signal.Usr2,
-            ]
-            let sw = std.sys.Signals.open(ws)?
-            match ch.try_send(move sw) {
-                std.Result.Ok { .. } => st_rel(w, G_SIG_WATCHER_ACTIVE, 1),
-                std.Result.Err { error: se } => {
-                    match se {
-                        std.sync.SendError.Full { item } => {
-                            let _ = try std.sys.Signals.close(move item)
+    st_rel(w, G_SIG_WATCHER_ACTIVE, 1)
+    let exit_code: u8 = provide { std.tasks.PoolTasks } {
+        let raw_cap = std.tasks.Tasks.carrier_limit()
+        let carrier_cap = if raw_cap > 8 { raw_cap - 8 } else { 1 }
+        let lim = FcntlHost.rlimit_thread_cap(carrier_cap)
+        st_rel(w, G_THREAD_LIMIT, lim)
+        scope {
+            let sup = fork { thread_supervisor(w) }
+            let subp_sup = fork { subp_supervisor(w) }
+            let sig_task = fork { signal_pump(w) }
+            let code: u8 = 0
+            if !opts.no_site {
+                let _ = try {
+                    let sm = import_module(w, mut t, "site")?
+                    decref(w, mut t, sm)
+                    true
+                } catch {
+                    PyErr { .. } => {
+                        if is_instance_plain(w, t.exc, T_MODULE_NOT_FOUND_ERROR) {
+                            err_clear(w, mut t)
+                        } else {
+                            let exc = err_take(mut t)
+                            code = exit_status(w, mut t, exc)
                         }
-                        std.sync.SendError.Closed { item } => {
-                            let _ = try std.sys.Signals.close(move item)
-                        }
+                        false
                     }
                 }
             }
-        } catch {
-            std.sys.IoError { .. } => st_rel(w, G_SIG_WATCHER_ACTIVE, 0),
-        }
-        ch.close()
-        let exit_code: u8 = provide { std.tasks.PoolTasks } {
-            let raw_cap = std.tasks.Tasks.carrier_limit()
-            let carrier_cap = if raw_cap > 8 { raw_cap - 8 } else { 1 }
-            let lim = FcntlHost.rlimit_thread_cap(carrier_cap)
-            st_rel(w, G_THREAD_LIMIT, lim)
-            scope {
-                let sup = fork { thread_supervisor(w) }
-                let subp_sup = fork { subp_supervisor(w) }
-                let sig_task = fork { signal_pump(w, ch) }
-                let code: u8 = 0
+            if code == 0 && !opts.safe_path {
+                let sys_d = ld(w, G_SYS_DICT)
+                let pk = str_new(w, mut t, "path")
+                let sp = dict_get_str(w, t, sys_d, pk)
+                decref(w, mut t, pk)
+                if is_exact(w, sp, T_LIST) {
+                    let fp = str_new(w, mut t, first_path)
+                    list_splice(w, mut t, sp.bits, 0, 0, [fp])
+                }
+                decref(w, mut t, sp)
+            }
+            if code == 0 {
                 try { run_cli(w, mut t, opts)? } catch {
                     PyErr { .. } => {
                         let exc = err_take(mut t)
@@ -802,29 +865,26 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
                         code = exit_status(w, mut t, exc)
                     }
                 }
-                // CPython shutdown order: join non-daemon threads FIRST, then
-                // run atexit handlers, then clean thread locals & flush stdio.
-                threading_join_threads(w, mut t)
-                atexit_run_all(w, mut t)
-                thread_cleanup_locals(w, mut t)
-                let ok_out = flush_stream(w, mut t, "stdout")
-                let ok_err = flush_stream(w, mut t, "stderr")
-                if (!ok_out || !ok_err) && code == 0 {
-                    code = 120
-                }
-                st_rel(w, G_SPAWN_STOP, 1)
-                w.spawn_sem.release(1)
-                w.subp_sem.release(1)
-                std.sys.Process.exit(code)
-                let _ = std.tasks.Task.join(move sup)
-                let _ = std.tasks.Task.join(move subp_sup)
-                let _ = std.tasks.Task.join(move sig_task)
-                code
             }
+            // CPython shutdown order: join non-daemon threads FIRST, then
+            // run atexit handlers, then clean thread locals & flush stdio.
+            threading_join_threads(w, mut t)
+            atexit_run_all(w, mut t)
+            thread_cleanup_locals(w, mut t)
+            let ok_out = flush_stream(w, mut t, "stdout")
+            let ok_err = flush_stream(w, mut t, "stderr")
+            if (!ok_out || !ok_err) && code == 0 {
+                code = 120
+            }
+            st_rel(w, G_SPAWN_STOP, 1)
+            w.spawn_sem.release(1)
+            w.subp_sem.release(1)
+            std.sys.Process.exit(code)
+            let _ = std.tasks.Task.join(move sup)
+            let _ = std.tasks.Task.join(move subp_sup)
+            let _ = std.tasks.Task.join(move sig_task)
+            code
         }
-        ch.close_drain(|move sw| {
-            let _ = try std.sys.Signals.close(move sw)
-        })
-        exit_code
     }
+    exit_code
 }

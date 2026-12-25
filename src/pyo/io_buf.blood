@@ -10,7 +10,9 @@ pub const BUF_SIZE: u64 = 5
 pub const BUF_RBUF: u64 = 6
 pub const BUF_RPOS: u64 = 7
 pub const BUF_WBUF: u64 = 8
-pub const BUF_WORDS: u64 = 9
+pub const BUF_LOCK: u64 = 9
+pub const BUF_OWNER: u64 = 10
+pub const BUF_WORDS: u64 = 11
 
 const BUF_S_OK: u64 = 1 << 0
 const BUF_S_DETACHED: u64 = 1 << 1
@@ -32,6 +34,28 @@ pub fn io_buf_setup(w: World) {
 }
 
 // ---- shared buffered helpers -------------------------------------------
+
+fn buf_enter(w: World, mut t: Thread, a: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let lk = ldv(w, a + BUF_LOCK)
+    if lk.bits == 0 { return NULL }
+    incref(w, t, lk)
+    if ld_acq(w, a + BUF_OWNER) == t.tid {
+        decref(w, mut t, lk)
+        fail runtime_error(w, mut t,
+            "reentrant call inside buffered stream")
+    }
+    lock_acquire_raw(w, mut t, lk.bits)
+    st_rel(w, a + BUF_OWNER, t.tid)
+    lk
+}
+
+fn buf_leave(w: World, mut t: Thread, a: u64, lk: Val) needs { Sys } {
+    if lk.bits == 0 { return }
+    st_rel(w, a + BUF_OWNER, 0)
+    let _ = lock_release_raw(w, lk.bits)
+    decref(w, mut t, lk)
+}
 
 fn buf_check_init(w: World, mut t: Thread, a: u64)
     needs { Sys } fails { PyErr } {
@@ -212,6 +236,9 @@ fn buf_init_common(w: World, mut t: Thread, a: u64, raw: Val, bsz: i64,
     st(w, a + BUF_RPOS, 0)
     let wb = bytearray_alloc(w, mut t, 0)
     set_slot(w, mut t, a + BUF_WBUF, ptr(wb))
+    let lk = lock_new_raw(w, mut t)?
+    set_slot(w, mut t, a + BUF_LOCK, lk)
+    st_rel(w, a + BUF_OWNER, 0)
     let state = BUF_S_OK
     if want_r { state |= BUF_S_READABLE }
     if want_w { state |= BUF_S_WRITABLE }
@@ -283,6 +310,7 @@ pub fn buf_traverse(w: World, a: u64, mut out: Vec<u64>) {
     out.push(ld(w, a + BUF_RAW))
     out.push(ld(w, a + BUF_RBUF))
     out.push(ld(w, a + BUF_WBUF))
+    out.push(ld(w, a + BUF_LOCK))
     out.push(ld(w, a - PRE_DICT))
 }
 
@@ -293,6 +321,7 @@ pub fn buf_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
     clear_slot(w, mut t, a + BUF_RAW)
     clear_slot(w, mut t, a + BUF_RBUF)
     clear_slot(w, mut t, a + BUF_WBUF)
+    clear_slot(w, mut t, a + BUF_LOCK)
     clear_slot(w, mut t, a - PRE_DICT)
 }
 
@@ -358,6 +387,26 @@ pub fn buf_get_mode(w: World, mut t: Thread, slf: Val) -> Val
 }
 
 // ---- Buffered common methods -------------------------------------------
+
+// @meth1 T_BUFFERED_READER._dealloc_warn
+// @meth1 T_BUFFERED_WRITER._dealloc_warn
+// @meth1 T_BUFFERED_RANDOM._dealloc_warn
+pub fn buf_dealloc_warn(w: World, mut t: Thread, slf: Val, source: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let raw = ldv(w, slf.bits + BUF_RAW)
+    if raw.bits == 0 { return NONE }
+    incref(w, t, raw)
+    defer decref(w, mut t, raw)
+    let dk = str_new(w, mut t, "_dealloc_warn")
+    defer decref(w, mut t, dk)
+    let dw = obj_lookup_attr(w, mut t, raw, dk)?
+    if dw.bits != 0 {
+        defer decref(w, mut t, dw)
+        let r = call1(w, mut t, dw, source)?
+        decref(w, mut t, r)
+    }
+    NONE
+}
 
 // @meth0 T_BUFFERED_READER.fileno
 // @meth0 T_BUFFERED_WRITER.fileno
@@ -428,6 +477,8 @@ pub fn buf_seekable(w: World, mut t: Thread, slf: Val) -> Val
 pub fn buf_flush(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
+    let blk = buf_enter(w, mut t, a)?
+    defer buf_leave(w, mut t, a, blk)
     buf_check_closed(w, mut t, a)?
     buf_flush_write(w, mut t, a)?
     if buf_unread(w, a) > 0 {
@@ -460,6 +511,13 @@ pub fn buf_close(w: World, mut t: Thread, slf: Val) -> Val
     } catch {
         PyErr { .. } => err_take(mut t)
     }
+    let blk = try { buf_enter(w, mut t, a)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, flush_exc)
+            fail PyErr {}
+        }
+    }
+    defer buf_leave(w, mut t, a, blk)
     let raw = newref(w, t, ldv(w, a + BUF_RAW))
     defer decref(w, mut t, raw)
     let close_ok = if raw.bits == 0 { true } else {
@@ -489,6 +547,8 @@ pub fn buf_detach(w: World, mut t: Thread, slf: Val) -> Val
     buf_check_init(w, mut t, a)?
     let r = call_method0(w, mut t, slf, S_FLUSH)?
     decref(w, mut t, r)
+    let blk = buf_enter(w, mut t, a)?
+    defer buf_leave(w, mut t, a, blk)
     let raw = newref(w, t, ldv(w, a + BUF_RAW))
     if raw.bits == 0 { fail io_detached_err(w, mut t) }
     clear_slot(w, mut t, a + BUF_RAW)
@@ -504,6 +564,8 @@ pub fn buf_detach(w: World, mut t: Thread, slf: Val) -> Val
 pub fn buf_tell(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
+    let blk = buf_enter(w, mut t, a)?
+    defer buf_leave(w, mut t, a, blk)
     buf_check_closed(w, mut t, a)?
     let raw = newref(w, t, ldv(w, a + BUF_RAW))
     defer decref(w, mut t, raw)
@@ -529,6 +591,8 @@ pub fn buf_seek(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "seek", 1, 2)?
     let a = slf.bits
+    let blk = buf_enter(w, mut t, a)?
+    defer buf_leave(w, mut t, a, blk)
     buf_check_closed(w, mut t, a)?
     let raw_sk = newref(w, t, ldv(w, a + BUF_RAW))
     defer decref(w, mut t, raw_sk)
@@ -574,6 +638,8 @@ pub fn buf_truncate(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "truncate", 0, 1)?
     let a = slf.bits
+    let blk = buf_enter(w, mut t, a)?
+    defer buf_leave(w, mut t, a, blk)
     buf_check_closed(w, mut t, a)?
     buf_flush_write(w, mut t, a)?
     if buf_unread(w, a) > 0 { buf_rewind_read(w, mut t, a)? }
@@ -609,6 +675,8 @@ pub fn buf_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     check_args(w, mut t, args, "read", 0, 1)?
     let size = io_opt_size(w, mut t, arg_or_null(w, args, 0), -1)?
     let a = slf.bits
+    let blk = buf_enter(w, mut t, a)?
+    defer buf_leave(w, mut t, a, blk)
     buf_check_closed(w, mut t, a)?
     buf_flush_write(w, mut t, a)?
     if size == 0 { return bytes_empty(w) }
@@ -676,8 +744,12 @@ pub fn buf_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn buf_read1(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "read1", 0, 1)?
-    let size = io_opt_size(w, mut t, arg_or_null(w, args, 0), -1)?
+    let size: i64 = if args.n == 0 { -1 } else {
+        as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
+    }
     let a = slf.bits
+    let blk = buf_enter(w, mut t, a)?
+    defer buf_leave(w, mut t, a, blk)
     buf_check_closed(w, mut t, a)?
     buf_flush_write(w, mut t, a)?
     if size == 0 { return bytes_empty(w) }
@@ -714,8 +786,12 @@ pub fn buf_read1(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn buf_peek(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "peek", 0, 1)?
-    let _ = io_opt_size(w, mut t, arg_or_null(w, args, 0), 0)?
+    if args.n == 1 {
+        let _ = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
+    }
     let a = slf.bits
+    let blk = buf_enter(w, mut t, a)?
+    defer buf_leave(w, mut t, a, blk)
     buf_check_closed(w, mut t, a)?
     buf_flush_write(w, mut t, a)?
     if buf_unread(w, a) == 0 {
@@ -738,6 +814,8 @@ pub fn buf_readline(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     check_args(w, mut t, args, "readline", 0, 1)?
     let limit = io_opt_size(w, mut t, arg_or_null(w, args, 0), -1)?
     let a = slf.bits
+    let blk = buf_enter(w, mut t, a)?
+    defer buf_leave(w, mut t, a, blk)
     buf_check_closed(w, mut t, a)?
     buf_flush_write(w, mut t, a)?
     if limit == 0 { return bytes_empty(w) }
@@ -779,6 +857,8 @@ pub fn buf_readline(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn buf_write(w: World, mut t: Thread, slf: Val, b: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
+    let blk = buf_enter(w, mut t, a)?
+    defer buf_leave(w, mut t, a, blk)
     buf_check_closed(w, mut t, a)?
     if buf_unread(w, a) > 0 { buf_rewind_read(w, mut t, a)? }
     let data = bytes_like_vec(w, mut t, b)?

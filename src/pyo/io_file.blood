@@ -210,7 +210,7 @@ fn fileio_init_impl(w: World, mut t: Thread, a: u64, nameobj: Val,
     let has_w = mode_s.contains("w")
     if closefd { flags |= FIO_F_CLOSEFD }
 
-    let is_fd = is_int(w, nameobj) || has_index(w, nameobj)
+    let is_fd = is_int(w, nameobj)
     let raw: i32 = -1
     let fd_is_own = false
     if is_fd {
@@ -222,6 +222,13 @@ fn fileio_init_impl(w: World, mut t: Thread, a: u64, nameobj: Val,
             fail type_error2(w, mut t, "expected str, bytes or os.PathLike ",
                 "object, not ${tname(w, nameobj)}")
         }
+        if audit_active(w) {
+            let oflags = fio_posix_flags(flags, has_w) | std.os.O_CLOEXEC
+            let mv = str_new(w, mut t, mode_s)
+            defer decref(w, mut t, mv)
+            audit3(w, mut t, "open", imm(fd_val), mv,
+                imm(oflags.to_i64()))?
+        }
         raw = fd_val.to_i32()
     } else {
         if !closefd {
@@ -231,6 +238,13 @@ fn fileio_init_impl(w: World, mut t: Thread, a: u64, nameobj: Val,
         let path_val = io_fspath(w, mut t, nameobj)?
         defer decref(w, mut t, path_val)
         let path = io_path_str(w, mut t, path_val)?
+        if audit_active(w) {
+            let oflags = fio_posix_flags(flags, has_w) | std.os.O_CLOEXEC
+            let mv = str_new(w, mut t, mode_s)
+            defer decref(w, mut t, mv)
+            audit3(w, mut t, "open", path_val, mv,
+                imm(oflags.to_i64()))?
+        }
         if opener.bits != 0 && opener.bits != NONE.bits {
             let oflags = fio_posix_flags(flags, has_w)
             let res = call2(w, mut t, opener, nameobj, imm(oflags.to_i64()))?
@@ -477,16 +491,49 @@ pub fn fileio_get_blksize(w: World, mut t: Thread, slf: Val) -> Val
     imm(ld(w, slf.bits + FIO_BLKSIZE).to_i64())
 }
 
+// @meth1 T_FILE_IO._dealloc_warn
+pub fn fileio_dealloc_warn(w: World, mut t: Thread, slf: Val, source: Val)
+    -> Val needs { Sys } {
+    let a = slf.bits
+    if fio_fd(w, a) >= 0 && (fio_flags(w, a) & FIO_F_CLOSEFD) != 0 {
+        let src = if source.bits == 0 || source.bits == NONE.bits { slf }
+            else { source }
+        let r = try { repr_text(w, mut t, src)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); "<file>" }
+        }
+        warn_resource(w, mut t, "unclosed file $r", src)
+    }
+    NONE
+}
+
 // @meth0 T_FILE_IO.close
 pub fn fileio_close(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
     if fio_fd(w, a) < 0 { return NONE }
-    try { fio_internal_close(w, a)? } catch {
+    let flush_exc = try {
+        let r = call_method0(w, mut t, slf, S_FLUSH)?
+        decref(w, mut t, r)
+        NULL
+    } catch {
+        PyErr { .. } => err_take(mut t)
+    }
+    let close_ok = try {
+        fio_internal_close(w, a)?
+        true
+    } catch {
         std.sys.IoError { kind, path } => {
-            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+            let _ = io_os_error(w, mut t, std.sys.IoError { kind, path },
+                NULL)
+            false
         }
     }
+    if flush_exc.bits != 0 {
+        if close_ok { fail err_restore(w, mut t, flush_exc) }
+        decref(w, mut t, flush_exc)
+        fail PyErr {}
+    }
+    if !close_ok { fail PyErr {} }
     NONE
 }
 
@@ -630,7 +677,7 @@ pub fn fileio_readinto(w: World, mut t: Thread, slf: Val, b: Val) -> Val
     if (fio_flags(w, a) & FIO_F_READABLE) == 0 {
         fail io_unsupported(w, mut t, "File not open for reading")
     }
-    let dst = io_writable_buf(w, mut t, b)?
+    let dst = io_writable_buf(w, mut t, b, "argument 1")?
     defer buffer_release(w, mut t, mut dst)
     let blen = dst.len
     if blen == 0 { return imm(0) }
@@ -688,10 +735,6 @@ pub fn fileio_seek(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     }
     if (fio_flags(w, a) & FIO_F_SEEKABLE) == 0 {
         fail io_os_error_errno(w, mut t, 29, "Illegal seek", NULL)
-    }
-    if whence != IO_SEEK_SET && whence != IO_SEEK_CUR && whence != IO_SEEK_END {
-        fail value_error(w, mut t,
-            "invalid whence ($whence, should be 0, 1 or 2)")
     }
     let target = try { FcntlHost.lseek(fd, offset, whence.to_i32())? } catch {
         std.os.Errno { code } => fail posix_raise_errno(w, mut t,
@@ -1023,7 +1066,7 @@ pub fn bytesio_readinto(w: World, mut t: Thread, slf: Val, b: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
     let buf = bio_buf(w, mut t, a)?
-    let dst = io_writable_buf(w, mut t, b)?
+    let dst = io_writable_buf(w, mut t, b, "argument")?
     defer buffer_release(w, mut t, mut dst)
     let blen = dst.len
     let pos = ld(w, a + BIO_POS)
@@ -1140,4 +1183,64 @@ pub fn bytesio_iternext(w: World, mut t: Thread, slf: Val) -> Val
         return NULL
     }
     line
+}
+
+// @meth0 T_BYTES_IO.__getstate__
+pub fn bytesio_getstate(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let _ = bio_buf(w, mut t, a)?
+    let initval = bytesio_getvalue(w, mut t, slf)?
+    defer decref(w, mut t, initval)
+    let pos_v = int_from_u64(w, mut t, ld(w, a + BIO_POS))
+    defer decref(w, mut t, pos_v)
+    let slot = dict_slot(w, slf)
+    let d_v = if slot != 0 {
+        let cur = dict_slot_get_owned(w, t, a, slot)
+        if cur.bits != 0 {
+            let cp = if dict_len(w, cur.bits) > 0 {
+                dict_copy(w, mut t, cur.bits)
+            } else { NONE }
+            decref(w, mut t, cur)
+            cp
+        } else { NONE }
+    } else { NONE }
+    defer decref(w, mut t, d_v)
+    tuple3(w, mut t, initval, pos_v, d_v)
+}
+
+// @meth1 T_BYTES_IO.__setstate__
+pub fn bytesio_setstate(w: World, mut t: Thread, slf: Val, state: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let _ = bio_buf(w, mut t, a)?
+    if !has_flag(w, state, TPF_TUPLE) || tuple_len(w, state.bits) != 3 {
+        fail type_error(w, mut t,
+            "BytesIO.__setstate__() argument must be 3-tuple")
+    }
+    let initval = tuple_get(w, state.bits, 0)
+    let pos_v = tuple_get(w, state.bits, 1)
+    let d_v = tuple_get(w, state.bits, 2)
+    let pos = as_ssize(w, mut t, pos_v, T_OVERFLOW_ERROR)?
+    if pos < 0 {
+        fail value_error(w, mut t, "position value cannot be negative")
+    }
+    let init_args = tuple1(w, mut t, initval)
+    defer decref(w, mut t, init_args)
+    let args = Args { base: init_args.bits + TUPLE_ITEMS, n: 1, kw: NULL }
+    bytesio_init(w, mut t, slf, args)?
+    st(w, a + BIO_POS, pos.to_u64())
+    if d_v.bits != NONE.bits {
+        if !has_flag(w, d_v, TPF_DICT) {
+            fail type_error(w, mut t,
+                "third item of state should be a dict, got a ${tname(w, d_v)}")
+        }
+        let slot = dict_slot(w, slf)
+        if slot != 0 {
+            let dst = dict_slot_ensure_owned(w, mut t, a, slot)
+            defer decref(w, mut t, dst)
+            dict_merge(w, mut t, dst.bits, d_v)?
+        }
+    }
+    NONE
 }

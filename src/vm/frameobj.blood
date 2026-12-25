@@ -128,12 +128,18 @@ pub fn frame_locals_dict(w: World, mut t: Thread, f: u64) -> Val
 pub fn frame_get_back(w: World, mut t: Thread, f: Val) -> Val
     needs { Sys } {
     let back = ld(w, f.bits + F_BACK)
-    if back == 0 { NONE } else { newref(w, t, ptr(back)) }
+    if back == 0 {
+        NONE
+    } else {
+        if !gc_is_tracked(w, back) { gc_track(w, back) }
+        newref(w, t, ptr(back))
+    }
 }
 
 // @getter T_FRAME.f_code
 pub fn frame_get_code(w: World, mut t: Thread, f: Val) -> Val
-    needs { Sys } {
+    needs { Sys } fails { PyErr } {
+    audit_obj_getattr(w, mut t, f, "f_code")?
     newref(w, t, ldv(w, f.bits + F_CODE))
 }
 
@@ -159,14 +165,192 @@ pub fn frame_get_locals(w: World, mut t: Thread, f: Val) -> Val
 pub fn frame_get_lineno(w: World, mut t: Thread, f: Val) -> Val
     needs { Sys } {
     let line = frame_line(w, f.bits)
-    if line < 0 {
-        let tl = ldi(w, f.bits + F_TRACE_LINE)
-        if tl >= 0 { return imm(tl) }
-        let fl = ld(w, ld(w, f.bits + F_CODE) + CODE_FIRSTLINENO).to_i64()
-        if fl > 0 { return imm(fl) }
-        return NONE
-    }
+    if line < 0 { return NONE }
     imm(line)
+}
+
+const SK_VAL: u64 = 0
+const SK_FOR_BASE: u64 = 1 << 32
+const SK_EXC_BASE: u64 = 2 << 32
+const SK_KIND_MASK: u64 = 3 << 32
+
+fn sk_pop(src: [u64], n: u64) -> Vec<u64> {
+    let keep = if n >= src.len() { 0 } else { src.len() - n }
+    let out: Vec<u64> = Vec.with_capacity(keep)
+    for i in 0..keep { out.push(src[i]) }
+    out
+}
+
+fn sk_clone(src: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+fn sk_enqueue(pc: u64, st: [u64], n: u64, mut visited: Vec<bool>,
+    mut stacks: Vec<Vec<u64>>, mut wl: Vec<u64>) {
+    if pc >= n || visited[pc] { return }
+    visited[pc] = true
+    stacks[pc] = sk_clone(st)
+    wl.push(pc)
+}
+
+/// Computes the abstract value-stack shape (tagging loop iterators and
+/// `PUSH_EXC_INFO` slots by their originating PC) at every reachable PC.
+fn frame_analyze_stacks(w: World, code: u64) -> (Vec<bool>, Vec<Vec<u64>>) {
+    let n = ld(w, code + CODE_NINSTR)
+    let instr = ld(w, code + CODE_INSTR)
+    let visited: Vec<bool> = Vec.with_capacity(n)
+    let stacks: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        visited.push(false)
+        stacks.push([])
+    }
+    if n == 0 { return (move visited, move stacks) }
+    let wl: Vec<u64> = [0]
+    visited[0] = true
+    while wl.len() > 0 {
+        let last = wl.len() - 1
+        let pc = wl[last]
+        wl.truncate(last)
+        let cur = sk_clone(stacks[pc])
+
+        // Exception handler edge covering `pc`.
+        let h = code_handler(w, code, pc)
+        if h != 0 {
+            let target = ld(w, h + H_TARGET)
+            let dl = ld(w, h + H_DEPTH_LASTI)
+            let rd = dl >> 1
+            let hst: Vec<u64> = Vec.with_capacity(rd + 2)
+            for i in 0..rd {
+                hst.push(if i < cur.len() { cur[i] } else { SK_VAL })
+            }
+            if (dl & 1) != 0 { hst.push(SK_VAL) }
+            hst.push(SK_VAL)
+            sk_enqueue(target, hst, n, mut visited, mut stacks, mut wl)
+        }
+
+        let ins = ld(w, instr + pc)
+        let op = ins & 0xFF
+        let arg = ins >> 8
+        let fall = pc + 1 + op_caches(op)
+        match op {
+            OP_JUMP_FORWARD => {
+                sk_enqueue(pc + 1 + arg, cur, n, mut visited,
+                    mut stacks, mut wl)
+            },
+            OP_JUMP_BACKWARD | OP_JUMP_BACKWARD_NO_INTERRUPT => {
+                if pc + 1 >= arg {
+                    sk_enqueue(pc + 1 - arg, cur, n, mut visited,
+                        mut stacks, mut wl)
+                }
+            },
+            OP_POP_JUMP_IF_FALSE | OP_POP_JUMP_IF_TRUE
+                | OP_POP_JUMP_IF_NONE | OP_POP_JUMP_IF_NOT_NONE => {
+                let nxt = sk_pop(cur, 1)
+                sk_enqueue(pc + 1 + arg, nxt, n, mut visited,
+                    mut stacks, mut wl)
+                sk_enqueue(pc + 1, nxt, n, mut visited, mut stacks, mut wl)
+            },
+            OP_FOR_ITER => {
+                let jst = sk_pop(cur, 1)
+                sk_enqueue(pc + 3 + arg, jst, n, mut visited,
+                    mut stacks, mut wl)
+                let fst = sk_clone(cur)
+                if fst.len() >= 1 { fst[fst.len() - 1] = SK_FOR_BASE | pc }
+                fst.push(SK_VAL)
+                sk_enqueue(pc + 2, fst, n, mut visited, mut stacks, mut wl)
+            },
+            OP_SEND => {
+                sk_enqueue(pc + 2 + arg, cur, n, mut visited,
+                    mut stacks, mut wl)
+                sk_enqueue(pc + 2, cur, n, mut visited, mut stacks, mut wl)
+            },
+            OP_RETURN_VALUE | OP_RETURN_CONST | OP_RAISE_VARARGS
+                | OP_RERAISE => {},
+            OP_GET_AITER => {
+                let fst = sk_clone(cur)
+                if fst.len() >= 1 { fst[fst.len() - 1] = SK_FOR_BASE | pc }
+                sk_enqueue(fall, fst, n, mut visited, mut stacks, mut wl)
+            },
+            OP_PUSH_EXC_INFO => {
+                let fst = sk_clone(cur)
+                if fst.len() >= 1 { fst[fst.len() - 1] = SK_EXC_BASE | pc }
+                fst.push(SK_VAL)
+                sk_enqueue(fall, fst, n, mut visited, mut stacks, mut wl)
+            },
+            OP_POP_EXCEPT => {
+                let nxt = sk_pop(cur, 1)
+                sk_enqueue(fall, nxt, n, mut visited, mut stacks, mut wl)
+            },
+            OP_COPY => {
+                let fst = sk_clone(cur)
+                let v = if arg >= 1 && arg <= fst.len() {
+                    fst[fst.len() - arg]
+                } else {
+                    SK_VAL
+                }
+                fst.push(v)
+                sk_enqueue(fall, fst, n, mut visited, mut stacks, mut wl)
+            },
+            OP_SWAP => {
+                let fst = sk_clone(cur)
+                if arg >= 2 && arg <= fst.len() {
+                    let top = fst.len() - 1
+                    let oth = fst.len() - arg
+                    let tmp = fst[top]
+                    fst[top] = fst[oth]
+                    fst[oth] = tmp
+                }
+                sk_enqueue(fall, fst, n, mut visited, mut stacks, mut wl)
+            },
+            _ => {
+                let eff = op_stack_effect(op, arg, false)
+                let fst = if eff < 0 {
+                    sk_pop(cur, (-eff).to_u64())
+                } else {
+                    let out = sk_clone(cur)
+                    for _ in 0..eff.to_u64() { out.push(SK_VAL) }
+                    out
+                }
+                sk_enqueue(fall, fst, n, mut visited, mut stacks, mut wl)
+            },
+        }
+    }
+    (move visited, move stacks)
+}
+
+/// Checks whether jumping from `cur_st` to `tgt_st` is legal.
+/// Returns `""` when legal, or the `ValueError` reason string otherwise.
+fn frame_jump_check(cur_st: [u64], tgt_st: [u64]) -> str {
+    let cur_d = cur_st.len()
+    let tgt_d = tgt_st.len()
+    if tgt_d > cur_d {
+        for i in cur_d..tgt_d {
+            let k = tgt_st[i] & SK_KIND_MASK
+            if k == SK_EXC_BASE {
+                return "can't jump into an 'except' block as there's no exception"
+            }
+            if k == SK_FOR_BASE {
+                return "can't jump into the body of a for loop"
+            }
+        }
+        return "can't jump into a block that increases stack depth"
+    }
+    for i in 0..tgt_d {
+        let tk = tgt_st[i] & SK_KIND_MASK
+        let ck = cur_st[i] & SK_KIND_MASK
+        if tk == SK_EXC_BASE && cur_st[i] != tgt_st[i] {
+            return "can't jump into an 'except' block as there's no exception"
+        }
+        if tk == SK_FOR_BASE && cur_st[i] != tgt_st[i] {
+            return "can't jump into the body of a for loop"
+        }
+        if ck == SK_EXC_BASE && cur_st[i] != tgt_st[i] {
+            return "can't jump into a block that changes exception state"
+        }
+    }
+    ""
 }
 
 // @setter T_FRAME.f_lineno
@@ -177,7 +361,129 @@ pub fn frame_set_lineno(w: World, mut t: Thread, f: Val, v: Val)
             "cannot delete attribute 'f_lineno' of 'frame' objects",
             f, nm(w, S_F_LINENO))
     }
-    fail value_error(w, mut t, "f_lineno can only be set in a trace function")
+    if t.trace_event == TEV_NONE || t.trace_frame != f.bits {
+        fail value_error(w, mut t,
+            "f_lineno can only be set in a trace function")
+    }
+    if t.trace_event == TEV_CALL {
+        fail value_error(w, mut t,
+            "can't jump from the 'call' trace event of a new frame")
+    }
+    if t.trace_event != TEV_LINE {
+        fail value_error(w, mut t,
+            "can only jump from a 'line' trace event")
+    }
+    if !v.is_int() && !is_exact(w, v, T_INT) {
+        fail value_error(w, mut t, "lineno must be an integer")
+    }
+    let code = ld(w, f.bits + F_CODE)
+    let first_line = ldi(w, code + CODE_FIRSTLINENO)
+    let target_line: i64 = if v.is_int() {
+        v.int()
+    } else if int_sign(w, v) < 0 {
+        fail value_error(w, mut t,
+            "line comes before the current code block")
+    } else {
+        try { as_ssize(w, mut t, v, T_OVERFLOW_ERROR)? } catch {
+            PyErr { .. } => {
+                err_clear(w, mut t)
+                fail value_error(w, mut t,
+                    "line comes after the current code block")
+            }
+        }
+    }
+    if target_line < first_line {
+        fail value_error(w, mut t,
+            "line $target_line comes before the current code block")
+    }
+
+    let lines = code_all_lines(w, code)
+    let n = lines.len()
+    let max_line = first_line
+    let resolved: i64 = -1
+    for pc in 0..n {
+        let ln = lines[pc]
+        if ln < 0 { continue }
+        if ln > max_line { max_line = ln }
+        if ln >= target_line && (resolved < 0 || ln < resolved) {
+            resolved = ln
+        }
+    }
+    if target_line > max_line || resolved < 0 {
+        fail value_error(w, mut t,
+            "line $target_line comes after the current code block")
+    }
+
+    let lasti = frame_lasti(w, f.bits)
+    if lasti < 0 || lasti.to_u64() >= n {
+        fail value_error(w, mut t,
+            "f_lineno can only be set in a trace function")
+    }
+    let cur_pc = lasti.to_u64()
+    let (visited, stacks) = frame_analyze_stacks(w, code)
+    if !visited[cur_pc] {
+        fail value_error(w, mut t, "cannot jump from unreachable bytecode")
+    }
+    let cur_st = sk_clone(stacks[cur_pc])
+    let stack_base = ld(w, f.bits + F_STACK)
+    let cur_sp = ld(w, f.bits + F_SP)
+    let actual_d = if cur_sp >= stack_base { cur_sp - stack_base } else { 0 }
+
+    let instr = ld(w, code + CODE_INSTR)
+    let best_pc: i64 = -1
+    let best_d: i64 = -1
+    let last_err = ""
+    for pc in 0..n {
+        if lines[pc] != resolved { continue }
+        if pc > 0 && lines[pc - 1] == resolved { continue }
+        if (ld(w, instr + pc) & 0xFF) == OP_CACHE { continue }
+        if !visited[pc] { continue }
+        let reason = frame_jump_check(cur_st, stacks[pc])
+        if reason == "" {
+            let td = stacks[pc].len().to_i64()
+            if td <= actual_d.to_i64() && td > best_d {
+                best_pc = pc.to_i64()
+                best_d = td
+            }
+        } else if last_err == "" {
+            last_err = reason
+        }
+    }
+    if best_pc < 0 {
+        let msg = if last_err != "" {
+            last_err
+        } else {
+            "line $target_line cannot be jumped to"
+        }
+        fail value_error(w, mut t, msg)
+    }
+
+    // Unwind excess stack items (and restore t.handled for popped SK_EXC).
+    let tgt_d = best_d.to_u64()
+    let sp = cur_sp
+    let depth = actual_d
+    while depth > tgt_d {
+        depth -= 1
+        sp -= 1
+        let item = ldv(w, sp)
+        st(w, sp, 0)
+        let is_exc = depth < cur_st.len()
+            && (cur_st[depth] & SK_KIND_MASK) == SK_EXC_BASE
+        if is_exc {
+            let old = t.handled
+            t.handled = if item.bits == NONE.bits { NULL } else { item }
+            if t.state_node != 0 { st(w, t.state_node + 2, t.handled.bits) }
+            decref(w, mut t, old)
+        } else {
+            decref(w, mut t, item)
+        }
+    }
+    st(w, f.bits + F_SP, sp)
+    st(w, f.bits + F_PC, best_pc.to_u64())
+    st(w, f.bits + F_LASTI, best_pc.to_u64() + 1)
+    sti(w, f.bits + F_TRACE_LINE, resolved)
+    let fl = ld(w, f.bits + F_TRACE_FLAGS)
+    st(w, f.bits + F_TRACE_FLAGS, fl | FTF_JUMPED)
 }
 
 /// `f_lasti` counts bytes of bytecode, two per instruction index.
@@ -202,10 +508,8 @@ pub fn frame_set_trace(w: World, mut t: Thread, f: Val, v: Val)
         clear_slot(w, mut t, f.bits + F_TRACE)
     } else {
         set_slot(w, mut t, f.bits + F_TRACE, newref(w, t, v))
-        if ldi(w, f.bits + F_TRACE_LINE) < 0 {
-            let ln = frame_line(w, f.bits)
-            if ln >= 0 { sti(w, f.bits + F_TRACE_LINE, ln) }
-        }
+        let ln = frame_line(w, f.bits)
+        if ln >= 0 { sti(w, f.bits + F_TRACE_LINE, ln) }
         trace_update_flag(w, mut t)
     }
 }
