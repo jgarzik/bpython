@@ -69,11 +69,16 @@ tm = time.gmtime(0)
 print("gmtime still structseq:", type(tm) is old_st, tm.tm_year)
 time.struct_time = old_st
 
-# 9. time.strftime rejects embedded NUL.
-try:
-    time.strftime("a\x00b", time.gmtime(0))
-except ValueError as e:
-    print("strftime nul:", e)
+# 9. time.strftime embedded NUL (rejected in 3.12.0-3.12.3, accepted in 3.12.4+).
+if sys.version_info < (3, 12, 4):
+    try:
+        time.strftime("a\x00b", time.gmtime(0))
+        assert False
+    except ValueError as e:
+        assert "embedded null" in str(e)
+else:
+    assert time.strftime("a\x00b", time.gmtime(0)) == "a\x00b"
+print("strftime nul ok")
 
 # 10. FileIO fd overflow (> 2**31-1) and BytesIO seek overflow.
 try:
