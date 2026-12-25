@@ -8,14 +8,21 @@ const THREAD_MIN_STACK: i64 = 32_768
 
 // ---- object layouts ----------------------------------------------------
 
-pub const LOCK_SEM: u64 = 3
-pub const LOCK_HELD: u64 = 4
+pub const LOCK_SEM: u64 = 3   // waiter list head (0 when no waiters)
+pub const LOCK_HELD: u64 = 4  // 0 = unlocked, 1 = held, 2 = held with waiters
 pub const LOCK_WORDS: u64 = 5
 
-pub const RLOCK_SEM: u64 = 3
+pub const RLOCK_SEM: u64 = 3  // waiter list head (0 when no waiters)
 pub const RLOCK_OWNER: u64 = 4
 pub const RLOCK_COUNT: u64 = 5
-pub const RLOCK_WORDS: u64 = 6
+pub const RLOCK_HELD: u64 = 6 // 0 = unlocked, 1 = held, 2 = held with waiters
+pub const RLOCK_WORDS: u64 = 7
+
+// Waiter node layout in World.mem (allocated only while a thread parks).
+const WN_NEXT: u64 = 0
+const WN_SEM: u64 = 1
+const WN_WOKEN: u64 = 2
+const WN_WORDS: u64 = 3
 
 pub const LOC_ARGS: u64 = 3
 pub const LOC_KW: u64 = 4
@@ -84,63 +91,148 @@ fn parse_acquire_args(w: World, mut t: Thread, args: Args, name: str)
     (blocking, ns)
 }
 
-fn sem_acquire_py_lock(w: World, mut t: Thread, sem: u64, held_slot: u64,
-    blocking: bool, timeout_ns: i64) -> bool {
-    if !blocking {
-        if w.py_locks[sem].try_acquire_one() {
-            if held_slot != 0 { st_rel(w, held_slot, 1) }
-            return true
+/// Word-memory lock acquire over `(a, wait_slot, held_slot)` where
+/// `held_slot` is `0` (unlocked), `1` (held, no waiters), or `2` (held with
+/// waiters). Only borrows a Blood `std.sync.Semaphore` from `w.py_locks`
+/// while a thread is actively parked, so unlimited lock objects can exist
+/// and Blood's `PoolTasks` scheduler sees blocked carriers.
+fn word_lock_acquire(w: World, mut t: Thread, a: u64, wait_slot: u64,
+    held_slot: u64, blocking: bool, timeout_ns: i64) -> bool needs { Sys } {
+    if mem_cas(w, held_slot, 0, 1) { return true }
+    if !blocking || timeout_ns == 0 { return false }
+
+    // Slow path: transition held_slot 1 -> 2 via CAS under `a`'s spinlock
+    // so a concurrent fast-path release (1 -> 0) can never be overwritten.
+    let lk = obj_lock_leaf(w, a)
+    loop {
+        let cur = ld_acq(w, held_slot)
+        if cur == 0 {
+            if mem_cas(w, held_slot, 0, 1) {
+                obj_unlock_leaf(w, a, lk)
+                return true
+            }
+            continue
         }
-        return false
+        if cur == 1 {
+            if !mem_cas(w, held_slot, 1, 2) { continue }
+        }
+        break
     }
-    if w.py_locks[sem].try_acquire_one() {
-        if held_slot != 0 { st_rel(w, held_slot, 1) }
-        return true
+    let sem = py_sem_alloc(w)
+    if sem >= PY_LOCK_POOL_SIZE {
+        // Pool saturated (>2048 concurrent blocked waiters): restore state if
+        // no other waiters are queued, then spin-yield fallback.
+        if ld(w, wait_slot) == 0 {
+            let _ = mem_cas(w, held_slot, 2, 1)
+        }
+        obj_unlock_leaf(w, a, lk)
+        let deadline: u64 = if timeout_ns > 0 {
+            std.sys.Clock.now().wrapping_add(timeout_ns.to_u64())
+        } else { 0 }
+        loop {
+            if mem_cas(w, held_slot, 0, 1) { return true }
+            if timeout_ns > 0 && std.sys.Clock.now() >= deadline { return false }
+            thread_detach(w, mut t)
+            std.sys.Clock.sleep(std.time.Duration { ns: 100_000 })
+            thread_attach(w, mut t)
+        }
     }
-    if timeout_ns == 0 { return false }
+    while w.py_locks[sem].try_acquire(1) {}
+    let node = alloc_raw(w, mut t, WN_WORDS)
+    st(w, node + WN_NEXT, ld(w, wait_slot))
+    st(w, node + WN_SEM, sem)
+    st(w, node + WN_WOKEN, 0)
+    st(w, wait_slot, node)
+    obj_unlock_leaf(w, a, lk)
+
     thread_detach(w, mut t)
-    let got = if timeout_ns < 0 {
+    let got_permit = if timeout_ns < 0 {
         w.py_locks[sem].acquire(1)
         true
     } else {
-        w.py_locks[sem].acquire_timeout(1,
-            std.time.Duration { ns: timeout_ns })
+        w.py_locks[sem].acquire_timeout(1, std.time.Duration { ns: timeout_ns })
     }
-    if got && held_slot != 0 { st_rel(w, held_slot, 1) }
     thread_attach(w, mut t)
-    got
+
+    let lk2 = obj_lock_leaf(w, a)
+    let woken = ld(w, node + WN_WOKEN) != 0
+    if !woken {
+        // Timed out before release() popped us: unlink `node` from wait_slot.
+        let prev: u64 = 0
+        let cur = ld(w, wait_slot)
+        while cur != 0 {
+            let nxt = ld(w, cur + WN_NEXT)
+            if cur == node {
+                if prev == 0 {
+                    st(w, wait_slot, nxt)
+                } else {
+                    st(w, prev + WN_NEXT, nxt)
+                }
+                break
+            }
+            prev = cur
+            cur = nxt
+        }
+        if ld(w, wait_slot) == 0 && ld(w, held_slot) == 2 {
+            st_rel(w, held_slot, 1)
+        }
+    }
+    obj_unlock_leaf(w, a, lk2)
+
+    // If release() already popped us and set WN_WOKEN=1 just as acquire_timeout
+    // expired, wait for its incoming release(1) before returning `sem` to pool.
+    if woken && !got_permit {
+        thread_detach(w, mut t)
+        w.py_locks[sem].acquire(1)
+        thread_attach(w, mut t)
+    }
+    py_sem_free(w, sem)
+    free_words(w, mut t, node)
+    woken
 }
 
-fn sem_acquire_py(w: World, mut t: Thread, sem: u64, blocking: bool,
-    timeout_ns: i64) -> bool {
-    sem_acquire_py_lock(w, mut t, sem, 0, blocking, timeout_ns)
+fn word_lock_release(w: World, a: u64, wait_slot: u64, held_slot: u64) -> bool {
+    if mem_cas(w, held_slot, 1, 0) { return true }
+    if ld_acq(w, held_slot) == 0 { return false }
+    let lk = obj_lock_leaf(w, a)
+    let cur = ld_acq(w, held_slot)
+    if cur == 0 {
+        obj_unlock_leaf(w, a, lk)
+        return false
+    }
+    let node = ld(w, wait_slot)
+    if node != 0 {
+        let nxt = ld(w, node + WN_NEXT)
+        st(w, wait_slot, nxt)
+        st_rel(w, held_slot, if nxt != 0 { 2 } else { 1 })
+        st(w, node + WN_WOKEN, 1)
+        let sem = ld(w, node + WN_SEM)
+        obj_unlock_leaf(w, a, lk)
+        w.py_locks[sem].release(1)
+        return true
+    }
+    st_rel(w, held_slot, 0)
+    obj_unlock_leaf(w, a, lk)
+    true
 }
 
 // ---- LockType (`_thread.lock`) -----------------------------------------
 
 pub fn lock_new_raw(w: World, mut t: Thread) -> Val
     needs { Sys } fails { PyErr } {
-    let sem = py_sem_alloc(w)
-    if sem >= PY_LOCK_POOL_SIZE {
-        fail raise_msg(w, mut t, T_RUNTIME_ERROR, "can't allocate lock")
-    }
     let a = obj_new(w, mut t, T_LOCK)
-    st(w, a + LOCK_SEM, sem)
+    st(w, a + LOCK_SEM, 0)
     st(w, a + LOCK_HELD, 0)
     ptr(a)
 }
 
 pub fn lock_release_raw(w: World, a: u64) -> bool {
-    if !mem_cas(w, a + LOCK_HELD, 1, 0) { return false }
-    let sem = ld(w, a + LOCK_SEM)
-    w.py_locks[sem].release(1)
-    true
+    word_lock_release(w, a, a + LOCK_SEM, a + LOCK_HELD)
 }
 
 // @slot T_LOCK.tp_dealloc
 pub fn lock_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
     weakrefs_clear(w, mut t, a)
-    py_sem_free(w, ld(w, a + LOCK_SEM))
     obj_free(w, mut t, a)
 }
 
@@ -162,8 +254,8 @@ pub fn lock_acquire(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     let (blocking, timeout_ns) = parse_acquire_args(w, mut t, args, "acquire")?
     let a = slf.bits
-    let sem = ld(w, a + LOCK_SEM)
-    if sem_acquire_py_lock(w, mut t, sem, a + LOCK_HELD, blocking, timeout_ns) {
+    if word_lock_acquire(w, mut t, a, a + LOCK_SEM, a + LOCK_HELD, blocking,
+        timeout_ns) {
         return TRUE
     }
     FALSE
@@ -206,8 +298,8 @@ pub fn lock_locked_lock(w: World, mut t: Thread, slf: Val) -> Val
 pub fn lock_enter(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
-    let sem = ld(w, a + LOCK_SEM)
-    let _ = sem_acquire_py_lock(w, mut t, sem, a + LOCK_HELD, true, -1)
+    let _ = word_lock_acquire(w, mut t, a, a + LOCK_SEM, a + LOCK_HELD,
+        true, -1)
     TRUE
 }
 
@@ -221,10 +313,8 @@ pub fn lock_exit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn lock_at_fork_reinit(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
-    let sem = ld(w, a + LOCK_SEM)
+    st(w, a + LOCK_SEM, 0)
     st_rel(w, a + LOCK_HELD, 0)
-    while w.py_locks[sem].try_acquire_one() {}
-    w.py_locks[sem].release(1)
     NONE
 }
 
@@ -233,21 +323,17 @@ pub fn lock_at_fork_reinit(w: World, mut t: Thread, slf: Val) -> Val
 // @slot T_RLOCK.tp_new
 pub fn rlock_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
-    let sem = py_sem_alloc(w)
-    if sem >= PY_LOCK_POOL_SIZE {
-        fail raise_msg(w, mut t, T_RUNTIME_ERROR, "can't allocate lock")
-    }
     let a = type_alloc(w, mut t, tv.bits, 0)
-    st(w, a + RLOCK_SEM, sem)
+    st(w, a + RLOCK_SEM, 0)
     st(w, a + RLOCK_OWNER, 0)
     st(w, a + RLOCK_COUNT, 0)
+    st(w, a + RLOCK_HELD, 0)
     ptr(a)
 }
 
 // @slot T_RLOCK.tp_dealloc
 pub fn rlock_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
     weakrefs_clear(w, mut t, a)
-    py_sem_free(w, ld(w, a + RLOCK_SEM))
     obj_free(w, mut t, a)
 }
 
@@ -277,8 +363,8 @@ pub fn rlock_acquire(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         st(w, a + RLOCK_COUNT, c + 1)
         return TRUE
     }
-    let sem = ld(w, a + RLOCK_SEM)
-    if sem_acquire_py(w, mut t, sem, blocking, timeout_ns) {
+    if word_lock_acquire(w, mut t, a, a + RLOCK_SEM, a + RLOCK_HELD, blocking,
+        timeout_ns) {
         st(w, a + RLOCK_COUNT, 1)
         st_rel(w, a + RLOCK_OWNER, t.tid)
         return TRUE
@@ -298,7 +384,7 @@ pub fn rlock_release(w: World, mut t: Thread, slf: Val) -> Val
     st(w, a + RLOCK_COUNT, c)
     if c == 0 {
         st_rel(w, a + RLOCK_OWNER, 0)
-        w.py_locks[ld(w, a + RLOCK_SEM)].release(1)
+        let _ = word_lock_release(w, a, a + RLOCK_SEM, a + RLOCK_HELD)
     }
     NONE
 }
@@ -329,7 +415,7 @@ pub fn rlock_release_save(w: World, mut t: Thread, slf: Val) -> Val
     let owner = t.tid
     st(w, a + RLOCK_COUNT, 0)
     st_rel(w, a + RLOCK_OWNER, 0)
-    w.py_locks[ld(w, a + RLOCK_SEM)].release(1)
+    let _ = word_lock_release(w, a, a + RLOCK_SEM, a + RLOCK_HELD)
     let c_v = int_from_i64(w, mut t, count.to_i64())
     let o_v = int_from_i64(w, mut t, owner.to_i64())
     let tup = tuple_alloc(w, mut t, 2)
@@ -349,8 +435,8 @@ pub fn rlock_acquire_restore(w: World, mut t: Thread, slf: Val, state: Val)
     let owner = as_ssize(w, mut t, tuple_get(w, state.bits, 1),
         T_OVERFLOW_ERROR)?
     let a = slf.bits
-    let sem = ld(w, a + RLOCK_SEM)
-    let _ = sem_acquire_py(w, mut t, sem, true, -1)
+    let _ = word_lock_acquire(w, mut t, a, a + RLOCK_SEM, a + RLOCK_HELD,
+        true, -1)
     st(w, a + RLOCK_COUNT, count.to_u64())
     st_rel(w, a + RLOCK_OWNER, owner.to_u64())
     NONE
@@ -364,8 +450,8 @@ pub fn rlock_enter(w: World, mut t: Thread, slf: Val) -> Val
         st(w, a + RLOCK_COUNT, ld(w, a + RLOCK_COUNT) + 1)
         return TRUE
     }
-    let sem = ld(w, a + RLOCK_SEM)
-    let _ = sem_acquire_py(w, mut t, sem, true, -1)
+    let _ = word_lock_acquire(w, mut t, a, a + RLOCK_SEM, a + RLOCK_HELD,
+        true, -1)
     st(w, a + RLOCK_COUNT, 1)
     st_rel(w, a + RLOCK_OWNER, t.tid)
     TRUE
@@ -381,11 +467,10 @@ pub fn rlock_exit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn rlock_at_fork_reinit(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
-    let sem = ld(w, a + RLOCK_SEM)
     st(w, a + RLOCK_COUNT, 0)
     st_rel(w, a + RLOCK_OWNER, 0)
-    while w.py_locks[sem].try_acquire_one() {}
-    w.py_locks[sem].release(1)
+    st(w, a + RLOCK_SEM, 0)
+    st_rel(w, a + RLOCK_HELD, 0)
     NONE
 }
 
@@ -695,6 +780,9 @@ pub fn py_thread_worker(w: World, job: u64) needs { Sys } {
 /// Background supervisor running inside `main`'s `PoolTasks` scope.
 /// Wakes on `w.spawn_sem` to fork real OS worker tasks for each job.
 pub fn thread_supervisor(w: World) needs { Sys, std.tasks.Tasks } {
+    let cap = std.tasks.Tasks.carrier_limit()
+    let lim = if cap > 8 { cap - 8 } else { 1 }
+    st_rel(w, G_THREAD_LIMIT, lim)
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         loop {
@@ -732,6 +820,16 @@ pub fn thread_start_new_thread(w: World, mut t: Thread, slf: Val, args: Args)
     if kw.bits != 0 && !has_flag(w, kw, TPF_DICT) {
         fail type_error(w, mut t, "optional 3rd arg must be a dictionary")
     }
+    // Enforce PoolTasks carrier limit so Thread.start() fails cleanly with
+    // RuntimeError instead of deadlocking in the pool queue.
+    let lim = ld_acq(w, G_THREAD_LIMIT)
+    loop {
+        let cur = ld_acq(w, G_THREAD_COUNT)
+        if lim > 0 && cur >= lim {
+            fail raise_msg(w, mut t, T_RUNTIME_ERROR, "can't start new thread")
+        }
+        if mem_cas(w, G_THREAD_COUNT, cur, cur + 1) { break }
+    }
     st_rel(w, G_THREADED, 1)
     let tid = mem_add(w, G_NEXT_TID, 1)
     let job = alloc_words(w, mut t, PRE_PLAIN, JOB_WORDS)
@@ -739,7 +837,6 @@ pub fn thread_start_new_thread(w: World, mut t: Thread, slf: Val, args: Args)
     stv(w, job + JOB_FUNC, newref(w, t, func))
     stv(w, job + JOB_ARGS, newref(w, t, pos))
     stv(w, job + JOB_KW, newref(w, t, kw))
-    let _ = mem_add(w, G_THREAD_COUNT, 1)
     spawn_enqueue(w, job)
     w.spawn_sem.release(1)
     int_from_i64(w, mut t, tid.to_i64())
