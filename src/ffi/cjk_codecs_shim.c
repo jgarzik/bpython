@@ -363,7 +363,6 @@ int32_t bp_cjk_decode_step(int32_t cid, uint64_t *state, size_t scap,
                     if (b1 == '{') { st = 1u; ip += 2; continue; }
                     if (b1 == '~') { out[op++] = '~'; ip += 2; continue; }
                     if (b1 == '\n') { ip += 2; continue; }
-                    if (b1 == '}') { st = 0u; ip += 2; continue; }
                     meta4[0] = ip; meta4[1] = op; meta4[2] = 1; meta4[3] = 0;
                     *state = st; return -1;
                 } else {
@@ -522,6 +521,15 @@ int32_t bp_cjk_decode_step(int32_t cid, uint64_t *state, size_t scap,
                     out[op++] = (uint32_t)(b0 | 0x80u);
                     ip += 1; continue;
                 }
+                if (g2 == ISO_8859_7) {
+                    uint16_t gu = g_iso8859_7_dec[b0 - 0x20u];
+                    if (gu == 0) {
+                        meta4[0] = ip; meta4[1] = op; meta4[2] = 1; meta4[3] = 0;
+                        *state = st; return -1;
+                    }
+                    out[op++] = (uint32_t)gu;
+                    ip += 1; continue;
+                }
                 out[op++] = (uint32_t)(b0 | 0x80u);
                 ip += 1; continue;
             }
@@ -581,7 +589,12 @@ int32_t bp_cjk_decode_step(int32_t cid, uint64_t *state, size_t scap,
 
         /* ---- ASCII fast path for all non-stateful codecs ---- */
         if (b0 < 0x80) {
-            out[op++] = b0;
+            if ((cid == CJK_SHIFT_JIS_2004 || cid == CJK_SHIFT_JISX0213)
+                && (b0 == 0x5C || b0 == 0x7E)) {
+                out[op++] = (b0 == 0x5C) ? 0x00A5u : 0x203Eu;
+            } else {
+                out[op++] = b0;
+            }
             ip += 1;
             continue;
         }
@@ -649,8 +662,14 @@ int32_t bp_cjk_decode_step(int32_t cid, uint64_t *state, size_t scap,
                 meta4[0] = ip; meta4[1] = op; meta4[2] = 1; meta4[3] = 0;
                 return -1;
             }
-            int32_t v = find_kv16(g_gbk_dec, ARRLEN(g_gbk_dec),
-                (uint16_t)(((uint16_t)b0 << 8) | b1));
+            uint16_t key2 = (uint16_t)(((uint16_t)b0 << 8) | b1);
+            int32_t v = -1;
+            if (cid == CJK_GB18030) {
+                v = find_kv16(g_gb18030_2b_dec, ARRLEN(g_gb18030_2b_dec), key2);
+            }
+            if (v < 0) {
+                v = find_kv16(g_gbk_dec, ARRLEN(g_gbk_dec), key2);
+            }
             if (v < 0) {
                 meta4[0] = ip; meta4[1] = op; meta4[2] = 2; meta4[3] = 0;
                 return -1;
@@ -866,6 +885,7 @@ static int encode_jis213_single(int32_t cid, uint32_t u, uint64_t *st,
     int is_iso = (cid == CJK_ISO2022_JP_2004 || cid == CJK_ISO2022_JP_3);
 
     if (u < 0x80) {
+        if (is_sjis && (u == 0x5C || u == 0x7E)) { return 0; }
         if (is_iso) {
             uint8_t g0 = (uint8_t)(*st & 0xFFu);
             if (g0 != ISO_ASCII) {
@@ -876,6 +896,11 @@ static int encode_jis213_single(int32_t cid, uint32_t u, uint64_t *st,
         }
         if (*op + 1 > ocap) { return -2; }
         out[(*op)++] = (uint8_t)u;
+        return 1;
+    }
+    if (is_sjis && (u == 0x00A5u || u == 0x203Eu)) {
+        if (*op + 1 > ocap) { return -2; }
+        out[(*op)++] = (u == 0x00A5u) ? 0x5Cu : 0x7Eu;
         return 1;
     }
     if (!is_iso && u >= 0xFF61u && u <= 0xFF9Fu) {
@@ -993,7 +1018,7 @@ int32_t bp_cjk_encode_step(int32_t cid, uint64_t *state, size_t scap,
             if (pkt >= 0) {
                 st &= 0xFFFFFFFFull;
                 int r = encode_jis213_kt1(cid, (uint16_t)pkt, &st, out, &op, ocap);
-                if (r == -2) { goto done; }
+                if (r == -2) { st |= ((uint64_t)pending << 32); goto done; }
                 ip += 1;
             } else {
                 st &= 0xFFFFFFFFull;
@@ -1011,7 +1036,7 @@ int32_t bp_cjk_encode_step(int32_t cid, uint64_t *state, size_t scap,
         }
     }
 
-    while (ip < ilen && op + 8 <= ocap) {
+    while (ip < ilen && op + 12 <= ocap) {
         uint32_t u = in[ip];
 
         /* ---- HZ ---- */
@@ -1099,6 +1124,14 @@ int32_t bp_cjk_encode_step(int32_t cid, uint64_t *state, size_t scap,
                 out[op++] = (uint8_t)u; ip += 1; continue;
             }
             if (u >= 0x10000u) { goto enc_err; }
+            if (cid == CJK_ISO2022_JP_EXT && u >= 0xFF61u && u <= 0xFF9Fu) {
+                if (g0 != ISO_JISX0201_K) {
+                    out[op++] = 0x1B; out[op++] = '('; out[op++] = 'I';
+                    st = (st & ~0xFFull) | ISO_JISX0201_K;
+                }
+                out[op++] = (uint8_t)(0x21u + (u - 0xFF61u));
+                ip += 1; continue;
+            }
             int32_t kt = find_kv16(g_jis0208_enc, ARRLEN(g_jis0208_enc),
                 (uint16_t)u);
             uint8_t want_cs = ISO_JISX0208;
@@ -1165,7 +1198,14 @@ int32_t bp_cjk_encode_step(int32_t cid, uint64_t *state, size_t scap,
         /* ---- GBK / GB18030 ---- */
         if (cid == CJK_GBK || cid == CJK_GB18030) {
             if (u < 0x10000u) {
-                int32_t v = find_kv16(g_gbk_enc, ARRLEN(g_gbk_enc), (uint16_t)u);
+                int32_t v = -1;
+                if (cid == CJK_GB18030) {
+                    v = find_kv16(g_gb18030_2b_enc, ARRLEN(g_gb18030_2b_enc),
+                        (uint16_t)u);
+                }
+                if (v < 0) {
+                    v = find_kv16(g_gbk_enc, ARRLEN(g_gbk_enc), (uint16_t)u);
+                }
                 if (v >= 0) {
                     out[op++] = (uint8_t)(v >> 8);
                     out[op++] = (uint8_t)(v & 0xFF);

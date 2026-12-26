@@ -145,6 +145,27 @@ def build_header():
     fmt_pair_table_16(lines, "cjk_kv16_t", "g_gbk_dec", gbk_dec)
     fmt_pair_table_16(lines, "cjk_kv16_t", "g_gbk_enc", gbk_enc)
 
+    # 2b. GB18030 2-byte delta over GBK (includes Euro U+20AC <-> 0xA2E3, etc.)
+    gb18_dec_all, gb18_enc_all = extract_2byte_codec("gb18030", range(0x81, 0xFF), [(0x40, 0x7E), (0x80, 0xFE)])
+    gbk_dec_map = dict(gbk_dec)
+    gbk_enc_map = dict(gbk_enc)
+    gb18_dec_delta = sorted((k, v) for k, v in gb18_dec_all if gbk_dec_map.get(k) != v)
+    gb18_enc_delta = sorted((k, v) for k, v in gb18_enc_all if gbk_enc_map.get(k) != v)
+    fmt_pair_table_16(lines, "cjk_kv16_t", "g_gb18030_2b_dec", gb18_dec_delta)
+    fmt_pair_table_16(lines, "cjk_kv16_t", "g_gb18030_2b_enc", gb18_enc_delta)
+
+    # 2c. ISO-8859-7 Greek G2 decode table (0xA0..0xFF -> Unicode or 0 if unmapped)
+    iso8859_7 = []
+    for b in range(0xA0, 0x100):
+        try:
+            iso8859_7.append(ord(bytes([b]).decode("iso8859_7")))
+        except UnicodeDecodeError:
+            iso8859_7.append(0)
+    lines.append("static const uint16_t g_iso8859_7_dec[96] = {")
+    for idx in range(0, 96, 12):
+        lines.append("    " + ",".join(f"{x}u" for x in iso8859_7[idx:idx + 12]) + ",")
+    lines.append("};")
+
     # 3. GB18030 4-byte BMP ranges
     gb4 = extract_gb18030_ranges()
     lines.append(f"static const cjk_gb4_t g_gb18030_bmp[{len(gb4)}] = {{")

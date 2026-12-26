@@ -1272,7 +1272,7 @@ int32_t bp_listdir(const uint8_t *path, size_t plen, int32_t fd,
     uint8_t *out, size_t ocap, uint64_t *need_out, size_t ncap) {
     DIR *d = NULL;
     if (fd >= 0) {
-        int dfd = dup((int)fd);
+        int dfd = fcntl((int)fd, F_DUPFD_CLOEXEC, 0);
         if (dfd < 0) { return -1; }
         d = fdopendir(dfd);
         if (d == NULL) {
@@ -1606,7 +1606,7 @@ int32_t bp_faccessat(int32_t dirfd, const uint8_t *path, size_t plen,
     int32_t mode, int32_t eff_ids, int32_t follow) {
     char sb[4096];
     char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
-    if (cp == NULL) { return -1; }
+    if (cp == NULL) { return 0; }
     int dfd = (dirfd == -100) ? AT_FDCWD : (int)dirfd;
     int flags = (eff_ids ? AT_EACCESS : 0) | (follow ? 0 : AT_SYMLINK_NOFOLLOW);
     int rc = faccessat(dfd, cp, (int)mode, flags);
@@ -1647,7 +1647,7 @@ int32_t bp_scandir(const uint8_t *path, size_t plen, int32_t fd,
     uint64_t *need_out, size_t ncap) {
     DIR *d = NULL;
     if (fd >= 0) {
-        int dfd = dup((int)fd);
+        int dfd = fcntl((int)fd, F_DUPFD_CLOEXEC, 0);
         if (dfd < 0) { return -1; }
         d = fdopendir(dfd);
         if (d == NULL) {
@@ -1893,8 +1893,14 @@ int32_t bp_spawnve(int32_t mode, const uint8_t *path, size_t plen,
         }
     }
     pid_t pid = 0;
-    int rc = posix_spawn(&pid, cp, NULL, NULL, argv,
-        has_env ? envp : environ);
+    int rc;
+    if (has_env) {
+        rc = posix_spawn(&pid, cp, NULL, NULL, argv, envp);
+    } else {
+        bp_env_lock();
+        rc = posix_spawn(&pid, cp, NULL, NULL, argv, environ);
+        bp_env_unlock();
+    }
     if (cp != sb) { free(cp); }
     bp_free_strv(argv);
     bp_free_strv(envp);
