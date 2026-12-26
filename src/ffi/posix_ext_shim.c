@@ -3319,3 +3319,59 @@ int32_t bp_sem_getvalue(uint64_t handle, int32_t *out1, size_t cap) {
     if (out1 != NULL && cap >= 1) { out1[0] = (int32_t)v; }
     return 0;
 }
+
+/* ---- sysconf ---------------------------------------------------------- */
+
+typedef struct { const char *name; int32_t val; } bp_sc_entry_t;
+static const bp_sc_entry_t g_sysconf_names[] = {
+    {"SC_ARG_MAX", _SC_ARG_MAX},
+    {"SC_CHILD_MAX", _SC_CHILD_MAX},
+    {"SC_CLK_TCK", _SC_CLK_TCK},
+    {"SC_NGROUPS_MAX", _SC_NGROUPS_MAX},
+    {"SC_OPEN_MAX", _SC_OPEN_MAX},
+    {"SC_STREAM_MAX", _SC_STREAM_MAX},
+    {"SC_TZNAME_MAX", _SC_TZNAME_MAX},
+    {"SC_PAGESIZE", _SC_PAGESIZE},
+    {"SC_PAGE_SIZE", _SC_PAGE_SIZE},
+    {"SC_IOV_MAX", _SC_IOV_MAX},
+    {"SC_LINE_MAX", _SC_LINE_MAX},
+    {"SC_HOST_NAME_MAX", _SC_HOST_NAME_MAX},
+    {"SC_LOGIN_NAME_MAX", _SC_LOGIN_NAME_MAX},
+    {"SC_TTY_NAME_MAX", _SC_TTY_NAME_MAX},
+    {"SC_SYMLOOP_MAX", _SC_SYMLOOP_MAX},
+    {"SC_GETPW_R_SIZE_MAX", _SC_GETPW_R_SIZE_MAX},
+    {"SC_GETGR_R_SIZE_MAX", _SC_GETGR_R_SIZE_MAX},
+    {"SC_THREAD_STACK_MIN", _SC_THREAD_STACK_MIN},
+    {"SC_NPROCESSORS_CONF", _SC_NPROCESSORS_CONF},
+    {"SC_NPROCESSORS_ONLN", _SC_NPROCESSORS_ONLN},
+    {"SC_PHYS_PAGES", _SC_PHYS_PAGES},
+    {"SC_AVPHYS_PAGES", _SC_AVPHYS_PAGES},
+    {"SC_SEM_VALUE_MAX", _SC_SEM_VALUE_MAX},
+    {"SC_VERSION", _SC_VERSION},
+    {"SC_JOB_CONTROL", _SC_JOB_CONTROL},
+    {"SC_SAVED_IDS", _SC_SAVED_IDS},
+};
+
+int32_t bp_sysconf_count(void) {
+    return (int32_t)(sizeof(g_sysconf_names) / sizeof(g_sysconf_names[0]));
+}
+
+int32_t bp_sysconf_get(int32_t idx, uint8_t *nbuf, size_t ncap,
+    int32_t *vout, size_t vcap) {
+    int32_t n = bp_sysconf_count();
+    if (idx < 0 || idx >= n) { return -1; }
+    const char *nm = g_sysconf_names[idx].name;
+    size_t len = strlen(nm);
+    if (len > ncap) { len = ncap; }
+    if (nbuf != NULL && len > 0) { memcpy(nbuf, nm, len); }
+    if (vout != NULL && vcap >= 1) { vout[0] = g_sysconf_names[idx].val; }
+    return (int32_t)len;
+}
+
+int32_t bp_sysconf(int32_t name, int64_t *out1, size_t cap) {
+    errno = 0;
+    long v = sysconf((int)name);
+    if (v == -1 && errno != 0) { return -1; }
+    if (out1 != NULL && cap >= 1) { out1[0] = (int64_t)v; }
+    return 0;
+}

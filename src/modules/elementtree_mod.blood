@@ -1,0 +1,1523 @@
+/// Native `_elementtree` accelerator module (`Modules/_elementtree.c`):
+/// `Element`, `SubElement`, `TreeBuilder`, `XMLParser`, `ParseError`, and
+/// `_set_factories`, backed by native `pyexpat`.
+namespace bpython
+
+// ---- Element layout ----------------------------------------------------
+
+const ET_TAG: u64 = 3
+const ET_ATTRIB: u64 = 4
+const ET_TEXT: u64 = 5
+const ET_TAIL: u64 = 6
+const ET_CHILDREN: u64 = 7
+const ET_WORDS: u64 = 8
+
+// ---- TreeBuilder layout ------------------------------------------------
+
+const ETB_FACTORY: u64 = 3
+const ETB_COMMENT_F: u64 = 4
+const ETB_PI_F: u64 = 5
+const ETB_INS_COMMENTS: u64 = 6
+const ETB_INS_PIS: u64 = 7
+const ETB_DATA: u64 = 8      // list of pending str chunks
+const ETB_ELEM: u64 = 9      // stack of open elements
+const ETB_LAST: u64 = 10     // most recently created/closed element
+const ETB_TAIL: u64 = 11     // 0=append to text, 1=append to tail
+const ETB_WORDS: u64 = 12
+
+// ---- XMLParser layout --------------------------------------------------
+
+const XP_PARSER: u64 = 3    // pyexpat xmlparser object
+const XP_TARGET: u64 = 4    // TreeBuilder or custom target
+const XP_ENTITY: u64 = 5    // dict
+const XP_VERSION: u64 = 6   // str
+const XP_EVENTS: u64 = 7    // optional list for _setevents
+const XP_EV_MASK: u64 = 8   // bitmask: 1=start,2=end,4=start-ns,8=end-ns,16=comment,32=pi
+const XP_WORDS: u64 = 9
+
+const XPE_START: u64 = 1 << 0
+const XPE_END: u64 = 1 << 1
+const XPE_START_NS: u64 = 1 << 2
+const XPE_END_NS: u64 = 1 << 3
+const XPE_COMMENT: u64 = 1 << 4
+const XPE_PI: u64 = 1 << 5
+
+// @setup
+pub fn elementtree_mod_setup(w: World) {
+    type_spec(w, T_ET_PARSEERROR, EXC_WORDS, PRE_GC_DICT,
+        TPF_BASETYPE | TPF_BASE_EXC | TPF_MANAGED_DICT | TPF_WEAKREFABLE
+            | TPF_DOTTED)
+    type_spec(w, T_ET_ELEMENT, ET_WORDS, PRE_GC,
+        TPF_BASETYPE | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_ET_TREEBUILDER, ETB_WORDS, PRE_GC,
+        TPF_BASETYPE | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_ET_XMLPARSER, XP_WORDS, PRE_GC,
+        TPF_BASETYPE | TPF_WEAKREFABLE | TPF_DOTTED)
+}
+
+// ---- Element slots & methods -------------------------------------------
+
+// @slot T_ET_ELEMENT.tp_traverse
+pub fn et_elem_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let tp = obj_type(w, a)
+    if type_is_heap(w, tp) { out.push(tp) }
+    for off in [ET_TAG, ET_ATTRIB, ET_TEXT, ET_TAIL, ET_CHILDREN] {
+        let v = ldv(w, a + off)
+        if v.is_ptr() { out.push(v.bits) }
+    }
+}
+
+// @slot T_ET_ELEMENT.tp_clear
+pub fn et_elem_clear_slot(w: World, mut t: Thread, a: u64) needs { Sys } {
+    for off in [ET_TAG, ET_ATTRIB, ET_TEXT, ET_TAIL, ET_CHILDREN] {
+        clear_slot(w, mut t, a + off)
+    }
+}
+
+// @slot T_ET_ELEMENT.tp_dealloc
+pub fn et_elem_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    et_elem_clear_slot(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+fn et_make_attrib(w: World, mut t: Thread, attrib: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = dict_new(w, mut t)
+    errdefer decref(w, mut t, d)
+    if attrib.bits != 0 && attrib.bits != NONE.bits {
+        if !has_flag(w, attrib, TPF_DICT) {
+            fail type_error2(w, mut t, "attrib must be dict, not ",
+                tname(w, attrib))
+        }
+        let pos: u64 = 0
+        loop {
+            let (e, next) = dict_next(w, attrib.bits, pos)
+            if e == 0 { break }
+            pos = next
+            dict_set(w, mut t, d.bits, ldv(w, e + E_KEY), ldv(w, e + E_VALUE))?
+        }
+    }
+    if args.kw.bits != 0 {
+        let nkw = tuple_len(w, args.kw.bits)
+        for i in 0..nkw {
+            let kn = tuple_get(w, args.kw.bits, i)
+            let kv = ldv(w, args.base + args.n + i)
+            if str_is(w, kn.bits, "attrib") && attrib.bits == 0 {
+                if !has_flag(w, kv, TPF_DICT) {
+                    fail type_error2(w, mut t, "attrib must be dict, not ",
+                        tname(w, kv))
+                }
+                let pos: u64 = 0
+                loop {
+                    let (e, next) = dict_next(w, kv.bits, pos)
+                    if e == 0 { break }
+                    pos = next
+                    dict_set(w, mut t, d.bits, ldv(w, e + E_KEY),
+                        ldv(w, e + E_VALUE))?
+                }
+            } else {
+                dict_set(w, mut t, d.bits, kn, kv)?
+            }
+        }
+    }
+    d
+}
+
+fn et_elem_alloc(w: World, mut t: Thread, cls: u64, tag: Val, attrib: Val)
+    -> Val needs { Sys } {
+    let a = type_alloc(w, mut t, cls, 0)
+    stv(w, a + ET_TAG, newref(w, t, tag))
+    stv(w, a + ET_ATTRIB, attrib) // steals ref
+    stv(w, a + ET_TEXT, NONE)
+    stv(w, a + ET_TAIL, NONE)
+    stv(w, a + ET_CHILDREN, list_new(w, mut t))
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_ET_ELEMENT.tp_new
+pub fn et_elem_new(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = dict_new(w, mut t)
+    et_elem_alloc(w, mut t, cls.bits, NONE, d)
+}
+
+// @slot T_ET_ELEMENT.tp_init
+pub fn et_elem_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    let tag = NULL
+    let attrib_in = NULL
+    if args.n >= 1 { tag = arg(w, args, 0) }
+    if args.n >= 2 { attrib_in = arg(w, args, 1) }
+    if args.n > 2 {
+        fail type_error(w, mut t,
+            "Element() takes at most 2 positional arguments (${args.n} given)")
+    }
+    if tag.bits == 0 && args.kw.bits != 0 {
+        let nkw = tuple_len(w, args.kw.bits)
+        for i in 0..nkw {
+            if str_is(w, tuple_get(w, args.kw.bits, i).bits, "tag") {
+                tag = ldv(w, args.base + args.n + i)
+            }
+        }
+    }
+    if tag.bits == 0 {
+        fail type_error(w, mut t, "Element() missing required argument 'tag'")
+    }
+    let d = dict_new(w, mut t)
+    errdefer decref(w, mut t, d)
+    if attrib_in.bits != 0 {
+        if !has_flag(w, attrib_in, TPF_DICT) {
+            fail type_error2(w, mut t, "attrib must be dict, not ",
+                tname(w, attrib_in))
+        }
+        let pos: u64 = 0
+        loop {
+            let (e, next) = dict_next(w, attrib_in.bits, pos)
+            if e == 0 { break }
+            pos = next
+            dict_set(w, mut t, d.bits, ldv(w, e + E_KEY), ldv(w, e + E_VALUE))?
+        }
+    }
+    if args.kw.bits != 0 {
+        let nkw = tuple_len(w, args.kw.bits)
+        for i in 0..nkw {
+            let kn = tuple_get(w, args.kw.bits, i)
+            let kv = ldv(w, args.base + args.n + i)
+            if str_is(w, kn.bits, "tag") && args.n == 0 { continue }
+            if str_is(w, kn.bits, "attrib") && args.n < 2 {
+                if !has_flag(w, kv, TPF_DICT) {
+                    fail type_error2(w, mut t, "attrib must be dict, not ",
+                        tname(w, kv))
+                }
+                let pos: u64 = 0
+                loop {
+                    let (e, next) = dict_next(w, kv.bits, pos)
+                    if e == 0 { break }
+                    pos = next
+                    dict_set(w, mut t, d.bits, ldv(w, e + E_KEY),
+                        ldv(w, e + E_VALUE))?
+                }
+                continue
+            }
+            dict_set(w, mut t, d.bits, kn, kv)?
+        }
+    }
+    set_slot(w, mut t, slf.bits + ET_TAG, newref(w, t, tag))
+    set_slot(w, mut t, slf.bits + ET_ATTRIB, d)
+    set_slot(w, mut t, slf.bits + ET_TEXT, NONE)
+    set_slot(w, mut t, slf.bits + ET_TAIL, NONE)
+    let ch = ld(w, slf.bits + ET_CHILDREN)
+    if ch != 0 { list_splice(w, mut t, ch, 0, list_len(w, ch), []) }
+}
+
+// @slot T_ET_ELEMENT.tp_repr
+pub fn et_elem_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tag_r = repr_text(w, mut t, ldv(w, slf.bits + ET_TAG))?
+    str_new(w, mut t, "<Element $tag_r at 0x${slf.bits}>")
+}
+
+// @slot T_ET_ELEMENT.mp_length
+pub fn et_elem_len(w: World, mut t: Thread, slf: Val) -> i64 needs { Sys } {
+    list_len(w, ld(w, slf.bits + ET_CHILDREN)).to_i64()
+}
+
+// @slot T_ET_ELEMENT.nb_bool
+pub fn et_elem_bool(w: World, mut t: Thread, slf: Val) -> bool needs { Sys } {
+    list_len(w, ld(w, slf.bits + ET_CHILDREN)) > 0
+}
+
+// @slot T_ET_ELEMENT.tp_iter
+pub fn et_elem_iter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    obj_iter(w, mut t, ldv(w, slf.bits + ET_CHILDREN))?
+}
+
+// @slot T_ET_ELEMENT.mp_subscript
+pub fn et_elem_getitem(w: World, mut t: Thread, slf: Val, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    list_subscript(w, mut t, ldv(w, slf.bits + ET_CHILDREN), key)?
+}
+
+// @slot T_ET_ELEMENT.mp_ass_subscript
+pub fn et_elem_setitem(w: World, mut t: Thread, slf: Val, key: Val, val: Val)
+    needs { Sys } fails { PyErr } {
+    let ch = ldv(w, slf.bits + ET_CHILDREN)
+    if val.bits != 0 && !is_exact(w, key, T_SLICE) {
+        if !is_instance_plain(w, val, T_ET_ELEMENT) {
+            fail type_error2(w, mut t, "expected an Element, not ",
+                tname(w, val))
+        }
+    }
+    list_ass_subscript(w, mut t, ch, key, val)?
+}
+
+// @getter T_ET_ELEMENT.tag
+pub fn et_get_tag(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    newref(w, t, ldv(w, slf.bits + ET_TAG))
+}
+
+// @setter T_ET_ELEMENT.tag
+pub fn et_set_tag(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR, "cannot delete tag attribute")
+    }
+    set_slot(w, mut t, slf.bits + ET_TAG, newref(w, t, v))
+}
+
+// @getter T_ET_ELEMENT.attrib
+pub fn et_get_attrib(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    newref(w, t, ldv(w, slf.bits + ET_ATTRIB))
+}
+
+// @setter T_ET_ELEMENT.attrib
+pub fn et_set_attrib(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR, "cannot delete attrib")
+    }
+    if !has_flag(w, v, TPF_DICT) {
+        fail type_error2(w, mut t, "attrib must be dict, not ", tname(w, v))
+    }
+    set_slot(w, mut t, slf.bits + ET_ATTRIB, newref(w, t, v))
+}
+
+// @getter T_ET_ELEMENT.text
+pub fn et_get_text(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    newref(w, t, ldv(w, slf.bits + ET_TEXT))
+}
+
+// @setter T_ET_ELEMENT.text
+pub fn et_set_text(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR, "cannot delete text attribute")
+    }
+    set_slot(w, mut t, slf.bits + ET_TEXT, newref(w, t, v))
+}
+
+// @getter T_ET_ELEMENT.tail
+pub fn et_get_tail(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    newref(w, t, ldv(w, slf.bits + ET_TAIL))
+}
+
+// @setter T_ET_ELEMENT.tail
+pub fn et_set_tail(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR, "cannot delete tail attribute")
+    }
+    set_slot(w, mut t, slf.bits + ET_TAIL, newref(w, t, v))
+}
+
+// @meth1 T_ET_ELEMENT.append
+pub fn et_append(w: World, mut t: Thread, slf: Val, sub: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_instance_plain(w, sub, T_ET_ELEMENT) {
+        fail type_error2(w, mut t, "expected an Element, not ", tname(w, sub))
+    }
+    list_append(w, mut t, ld(w, slf.bits + ET_CHILDREN), sub)
+    NONE
+}
+
+// @meth1 T_ET_ELEMENT.extend
+pub fn et_extend(w: World, mut t: Thread, slf: Val, seq: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let it = obj_iter(w, mut t, seq)?
+    defer decref(w, mut t, it)
+    let tmp: Vec<Val> = []
+    defer {
+        for i in 0..tmp.len() { decref(w, mut t, tmp[i]) }
+    }
+    loop {
+        let item = iter_next(w, mut t, it)?
+        if item.bits == 0 { break }
+        if !is_instance_plain(w, item, T_ET_ELEMENT) {
+            decref(w, mut t, item)
+            fail type_error2(w, mut t, "expected an Element, not ",
+                tname(w, item))
+        }
+        tmp.push(item)
+    }
+    let ch = ld(w, slf.bits + ET_CHILDREN)
+    for i in 0..tmp.len() { list_append(w, mut t, ch, tmp[i]) }
+    NONE
+}
+
+// @meth T_ET_ELEMENT.insert
+pub fn et_insert(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "insert")?
+    check_args(w, mut t, args, "insert", 2, 2)?
+    let idx = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
+    let sub = arg(w, args, 1)
+    if !is_instance_plain(w, sub, T_ET_ELEMENT) {
+        fail type_error2(w, mut t, "expected an Element, not ", tname(w, sub))
+    }
+    let ch = ld(w, slf.bits + ET_CHILDREN)
+    let n = list_len(w, ch).to_i64()
+    let pos = idx
+    if pos < 0 { pos += n; if pos < 0 { pos = 0 } }
+    if pos > n { pos = n }
+    list_splice(w, mut t, ch, pos.to_u64(), pos.to_u64(), [newref(w, t, sub)])
+    NONE
+}
+
+// @meth1 T_ET_ELEMENT.remove
+pub fn et_remove(w: World, mut t: Thread, slf: Val, sub: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let ch = ld(w, slf.bits + ET_CHILDREN)
+    let i: u64 = 0
+    while i < list_len(w, ch) {
+        let cur = newref(w, t, list_get(w, ch, i))
+        defer decref(w, mut t, cur)
+        let matched = if cur.bits == sub.bits { true }
+            else { obj_eq(w, mut t, cur, sub)? }
+        if matched {
+            if i < list_len(w, ch) {
+                list_splice(w, mut t, ch, i, i + 1, [])
+            }
+            return NONE
+        }
+        i += 1
+    }
+    fail value_error(w, mut t, "list.remove(x): x not in list")
+}
+
+// @meth0 T_ET_ELEMENT.clear
+pub fn et_clear_m(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    dict_clear(w, mut t, ld(w, slf.bits + ET_ATTRIB))
+    let ch = ld(w, slf.bits + ET_CHILDREN)
+    list_splice(w, mut t, ch, 0, list_len(w, ch), [])
+    set_slot(w, mut t, slf.bits + ET_TEXT, NONE)
+    set_slot(w, mut t, slf.bits + ET_TAIL, NONE)
+    NONE
+}
+
+// @meth T_ET_ELEMENT.get
+pub fn et_get(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_KEY, S_DEFAULT]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "get", names, 0, 2, 1, mut out)?
+    let defv = if out[1].bits == 0 { NONE } else { out[1] }
+    let r = dict_get(w, mut t, ld(w, slf.bits + ET_ATTRIB), out[0])?
+    if r.bits != 0 { return r }
+    newref(w, t, defv)
+}
+
+// @meth T_ET_ELEMENT.set
+pub fn et_set(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "set")?
+    check_args(w, mut t, args, "set", 2, 2)?
+    dict_set(w, mut t, ld(w, slf.bits + ET_ATTRIB), arg(w, args, 0),
+        arg(w, args, 1))?
+    NONE
+}
+
+// @meth0 T_ET_ELEMENT.keys
+pub fn et_keys(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    let lst = list_new(w, mut t)
+    let d = ld(w, slf.bits + ET_ATTRIB)
+    let pos: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, d, pos)
+        if e == 0 { break }
+        pos = next
+        list_append(w, mut t, lst.bits, ldv(w, e + E_KEY))
+    }
+    lst
+}
+
+// @meth0 T_ET_ELEMENT.items
+pub fn et_items(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    let lst = list_new(w, mut t)
+    let d = ld(w, slf.bits + ET_ATTRIB)
+    let pos: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, d, pos)
+        if e == 0 { break }
+        pos = next
+        let p = tuple_from_owned(w, mut t,
+            [newref(w, t, ldv(w, e + E_KEY)), newref(w, t, ldv(w, e + E_VALUE))])
+        list_push(w, mut t, lst.bits, p)
+    }
+    lst
+}
+
+fn et_collect_iter(w: World, mut t: Thread, el: Val, tag: Val, out: u64)
+    needs { Sys } fails { PyErr } {
+    let include = if tag.bits == 0 || tag.bits == NONE.bits {
+        true
+    } else if has_flag(w, tag, TPF_STR) && str_is(w, tag.bits, "*") {
+        true
+    } else {
+        obj_eq(w, mut t, ldv(w, el.bits + ET_TAG), tag)?
+    }
+    if include { list_append(w, mut t, out, el) }
+    let ch = ld(w, el.bits + ET_CHILDREN)
+    let n = list_len(w, ch)
+    for i in 0..n {
+        let c = newref(w, t, list_get(w, ch, i))
+        defer decref(w, mut t, c)
+        et_collect_iter(w, mut t, c, tag, out)?
+    }
+}
+
+// @meth T_ET_ELEMENT.iter
+pub fn et_iter_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_TAG]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "iter", names, 0, 1, 0, mut out)?
+    let lst = list_new(w, mut t)
+    defer decref(w, mut t, lst)
+    et_collect_iter(w, mut t, slf, out[0], lst.bits)?
+    obj_iter(w, mut t, lst)?
+}
+
+fn et_collect_text(w: World, mut t: Thread, el: Val, out: u64) needs { Sys } {
+    let txt = ldv(w, el.bits + ET_TEXT)
+    if txt.bits != NONE.bits && txt.bits != 0 {
+        list_append(w, mut t, out, txt)
+    }
+    let ch = ld(w, el.bits + ET_CHILDREN)
+    let n = list_len(w, ch)
+    for i in 0..n {
+        let c = newref(w, t, list_get(w, ch, i))
+        defer decref(w, mut t, c)
+        et_collect_text(w, mut t, c, out)
+        let tl = ldv(w, c.bits + ET_TAIL)
+        if tl.bits != NONE.bits && tl.bits != 0 {
+            list_append(w, mut t, out, tl)
+        }
+    }
+}
+
+// @meth0 T_ET_ELEMENT.itertext
+pub fn et_itertext_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let lst = list_new(w, mut t)
+    defer decref(w, mut t, lst)
+    et_collect_text(w, mut t, slf, lst.bits)
+    obj_iter(w, mut t, lst)?
+}
+
+fn et_ep_call(w: World, mut t: Thread, fn_name: str, slf: Val, path: Val,
+    ns: Val) -> Val needs { Sys } fails { PyErr } {
+    let ep = import_module(w, mut t, "xml.etree.ElementPath")?
+    defer decref(w, mut t, ep)
+    let fk = str_new(w, mut t, fn_name)
+    defer decref(w, mut t, fk)
+    let f = obj_getattr(w, mut t, ep, fk)?
+    defer decref(w, mut t, f)
+    call3(w, mut t, f, slf, path, ns)?
+}
+
+// @meth T_ET_ELEMENT.find
+pub fn et_find(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_PATH, S_NAMESPACES]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "find", names, 0, 2, 1, mut out)?
+    let ns = if out[1].bits == 0 { NONE } else { out[1] }
+    et_ep_call(w, mut t, "find", slf, out[0], ns)?
+}
+
+// @meth T_ET_ELEMENT.findall
+pub fn et_findall(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_PATH, S_NAMESPACES]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "findall", names, 0, 2, 1, mut out)?
+    let ns = if out[1].bits == 0 { NONE } else { out[1] }
+    et_ep_call(w, mut t, "findall", slf, out[0], ns)?
+}
+
+// @meth T_ET_ELEMENT.iterfind
+pub fn et_iterfind(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_PATH, S_NAMESPACES]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "iterfind", names, 0, 2, 1, mut out)?
+    let ns = if out[1].bits == 0 { NONE } else { out[1] }
+    et_ep_call(w, mut t, "iterfind", slf, out[0], ns)?
+}
+
+// @meth T_ET_ELEMENT.findtext
+pub fn et_findtext(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_PATH, S_DEFAULT, S_NAMESPACES]
+    let out: Vec<Val> = [NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "findtext", names, 0, 3, 1, mut out)?
+    let defv = if out[1].bits == 0 { NONE } else { out[1] }
+    let ns = if out[2].bits == 0 { NONE } else { out[2] }
+    let ep = import_module(w, mut t, "xml.etree.ElementPath")?
+    defer decref(w, mut t, ep)
+    let fk = str_new(w, mut t, "findtext")
+    defer decref(w, mut t, fk)
+    let f = obj_getattr(w, mut t, ep, fk)?
+    defer decref(w, mut t, f)
+    call4(w, mut t, f, slf, out[0], defv, ns)?
+}
+
+// @meth T_ET_ELEMENT.makeelement
+pub fn et_makeelement(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "makeelement")?
+    check_args(w, mut t, args, "makeelement", 2, 2)?
+    let cls = ptr(obj_type(w, slf.bits))
+    call2(w, mut t, cls, arg(w, args, 0), arg(w, args, 1))?
+}
+
+// @meth0 T_ET_ELEMENT.__copy__
+pub fn et_copy(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = dict_new(w, mut t)
+    errdefer decref(w, mut t, d)
+    let src_d = ld(w, slf.bits + ET_ATTRIB)
+    let pos: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, src_d, pos)
+        if e == 0 { break }
+        pos = next
+        dict_set(w, mut t, d.bits, ldv(w, e + E_KEY), ldv(w, e + E_VALUE))?
+    }
+    let elem = et_elem_alloc(w, mut t, obj_type(w, slf.bits),
+        ldv(w, slf.bits + ET_TAG), d)
+    set_slot(w, mut t, elem.bits + ET_TEXT,
+        newref(w, t, ldv(w, slf.bits + ET_TEXT)))
+    set_slot(w, mut t, elem.bits + ET_TAIL,
+        newref(w, t, ldv(w, slf.bits + ET_TAIL)))
+    let ch = ld(w, slf.bits + ET_CHILDREN)
+    let dst_ch = ld(w, elem.bits + ET_CHILDREN)
+    for i in 0..list_len(w, ch) {
+        list_append(w, mut t, dst_ch, list_get(w, ch, i))
+    }
+    elem
+}
+
+// @meth1 T_ET_ELEMENT.__deepcopy__
+pub fn et_deepcopy(w: World, mut t: Thread, slf: Val, memo: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let cmod = import_module(w, mut t, "copy")?
+    defer decref(w, mut t, cmod)
+    let dk = str_new(w, mut t, "deepcopy")
+    defer decref(w, mut t, dk)
+    let dc = obj_getattr(w, mut t, cmod, dk)?
+    defer decref(w, mut t, dc)
+    let tag_c = call2(w, mut t, dc, ldv(w, slf.bits + ET_TAG), memo)?
+    defer decref(w, mut t, tag_c)
+    let attr_c = call2(w, mut t, dc, ldv(w, slf.bits + ET_ATTRIB), memo)?
+    let elem = et_elem_alloc(w, mut t, obj_type(w, slf.bits), tag_c, attr_c)
+    errdefer decref(w, mut t, elem)
+    let txt_c = call2(w, mut t, dc, ldv(w, slf.bits + ET_TEXT), memo)?
+    set_slot(w, mut t, elem.bits + ET_TEXT, txt_c)
+    let tl_c = call2(w, mut t, dc, ldv(w, slf.bits + ET_TAIL), memo)?
+    set_slot(w, mut t, elem.bits + ET_TAIL, tl_c)
+    let ch = ld(w, slf.bits + ET_CHILDREN)
+    let dst_ch = ld(w, elem.bits + ET_CHILDREN)
+    for i in 0..list_len(w, ch) {
+        let child = newref(w, t, list_get(w, ch, i))
+        let cc = try { call2(w, mut t, dc, child, memo)? } catch {
+            PyErr { .. } => { decref(w, mut t, child); fail PyErr {} }
+        }
+        decref(w, mut t, child)
+        list_push(w, mut t, dst_ch, cc)
+    }
+    elem
+}
+
+// @meth0 T_ET_ELEMENT.__getstate__
+pub fn et_getstate(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    let d = dict_new(w, mut t)
+    dict_put_text(w, mut t, d.bits, "tag",
+        newref(w, t, ldv(w, slf.bits + ET_TAG)))
+    dict_put_text(w, mut t, d.bits, "attrib",
+        newref(w, t, ldv(w, slf.bits + ET_ATTRIB)))
+    dict_put_text(w, mut t, d.bits, "text",
+        newref(w, t, ldv(w, slf.bits + ET_TEXT)))
+    dict_put_text(w, mut t, d.bits, "tail",
+        newref(w, t, ldv(w, slf.bits + ET_TAIL)))
+    dict_put_text(w, mut t, d.bits, "_children",
+        newref(w, t, ldv(w, slf.bits + ET_CHILDREN)))
+    d
+}
+
+// @meth1 T_ET_ELEMENT.__setstate__
+pub fn et_setstate(w: World, mut t: Thread, slf: Val, state: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !has_flag(w, state, TPF_DICT) {
+        fail type_error(w, mut t, "state must be a dict")
+    }
+    let tk = str_new(w, mut t, "tag"); defer decref(w, mut t, tk)
+    let tv = dict_get(w, mut t, state.bits, tk)?
+    if tv.bits != 0 { set_slot(w, mut t, slf.bits + ET_TAG, tv) }
+    let ak = str_new(w, mut t, "attrib"); defer decref(w, mut t, ak)
+    let av = dict_get(w, mut t, state.bits, ak)?
+    if av.bits != 0 { set_slot(w, mut t, slf.bits + ET_ATTRIB, av) }
+    let xk = str_new(w, mut t, "text"); defer decref(w, mut t, xk)
+    let xv = dict_get(w, mut t, state.bits, xk)?
+    if xv.bits != 0 { set_slot(w, mut t, slf.bits + ET_TEXT, xv) }
+    let lk = str_new(w, mut t, "tail"); defer decref(w, mut t, lk)
+    let lv = dict_get(w, mut t, state.bits, lk)?
+    if lv.bits != 0 { set_slot(w, mut t, slf.bits + ET_TAIL, lv) }
+    let ck = str_new(w, mut t, "_children"); defer decref(w, mut t, ck)
+    let cv = dict_get(w, mut t, state.bits, ck)?
+    if cv.bits != 0 { set_slot(w, mut t, slf.bits + ET_CHILDREN, cv) }
+    NONE
+}
+
+// @meth0 T_ET_ELEMENT.__reduce__
+pub fn et_reduce(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    let cls = newref(w, t, ptr(obj_type(w, slf.bits)))
+    let args_t = tuple_from_owned(w, mut t,
+        [newref(w, t, ldv(w, slf.bits + ET_TAG))])
+    let st = et_getstate(w, mut t, slf)
+    tuple_from_owned(w, mut t, [cls, args_t, st])
+}
+
+// ---- SubElement & _set_factories ---------------------------------------
+
+// @func _elementtree.SubElement
+pub fn et_subelement(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n < 2 || args.n > 3 {
+        fail type_error(w, mut t,
+            "SubElement() takes 2 or 3 positional arguments (${args.n} given)")
+    }
+    let parent = arg(w, args, 0)
+    let tag = arg(w, args, 1)
+    let attrib_in = if args.n == 3 { arg(w, args, 2) } else { NULL }
+    let d = et_make_attrib(w, mut t, attrib_in, args)?
+    defer decref(w, mut t, d)
+    let elem = if is_exact(w, parent, T_ET_ELEMENT) {
+        et_elem_alloc(w, mut t, T_ET_ELEMENT, tag, newref(w, t, d))
+    } else {
+        let mk = str_new(w, mut t, "makeelement")
+        defer decref(w, mut t, mk)
+        let mf = obj_getattr(w, mut t, parent, mk)?
+        defer decref(w, mut t, mf)
+        call2(w, mut t, mf, tag, d)?
+    }
+    errdefer decref(w, mut t, elem)
+    if is_exact(w, parent, T_ET_ELEMENT) {
+        list_append(w, mut t, ld(w, parent.bits + ET_CHILDREN), elem)
+    } else {
+        let r = call_method1(w, mut t, parent, S_APPEND, elem)?
+        decref(w, mut t, r)
+    }
+    elem
+}
+
+// @func _elementtree._set_factories
+pub fn et_set_factories(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "_set_factories")?
+    check_args(w, mut t, args, "_set_factories", 2, 2)?
+    let old_c = ldv(w, G_ET_COMMENT_FACTORY)
+    let old_p = ldv(w, G_ET_PI_FACTORY)
+    stv(w, G_ET_COMMENT_FACTORY, newref(w, t, arg(w, args, 0)))
+    stv(w, G_ET_PI_FACTORY, newref(w, t, arg(w, args, 1)))
+    tuple_from_owned(w, mut t, [
+        if old_c.bits != 0 { old_c } else { NONE },
+        if old_p.bits != 0 { old_p } else { NONE },
+    ])
+}
+
+// ---- TreeBuilder -------------------------------------------------------
+
+// @slot T_ET_TREEBUILDER.tp_traverse
+pub fn tb_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let tp = obj_type(w, a)
+    if type_is_heap(w, tp) { out.push(tp) }
+    for off in [ETB_FACTORY, ETB_COMMENT_F, ETB_PI_F, ETB_DATA, ETB_ELEM, ETB_LAST] {
+        let v = ldv(w, a + off)
+        if v.is_ptr() { out.push(v.bits) }
+    }
+}
+
+// @slot T_ET_TREEBUILDER.tp_clear
+pub fn tb_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    for off in [ETB_FACTORY, ETB_COMMENT_F, ETB_PI_F, ETB_DATA, ETB_ELEM, ETB_LAST] {
+        clear_slot(w, mut t, a + off)
+    }
+}
+
+// @slot T_ET_TREEBUILDER.tp_dealloc
+pub fn tb_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    tb_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_ET_TREEBUILDER.tp_new
+pub fn tb_new(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_ELEMENT_FACTORY, S_COMMENT_FACTORY, S_PI_FACTORY,
+        S_INSERT_COMMENTS, S_INSERT_PIS]
+    let out: Vec<Val> = [NULL, NULL, NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "TreeBuilder", names, 0, 1, 0, mut out)?
+    let fac = if out[0].bits == 0 || out[0].bits == NONE.bits {
+        ptr(T_ET_ELEMENT)
+    } else { out[0] }
+    let cfac = if out[1].bits == 0 || out[1].bits == NONE.bits {
+        NONE
+    } else { out[1] }
+    let pfac = if out[2].bits == 0 || out[2].bits == NONE.bits {
+        NONE
+    } else { out[2] }
+    let ins_c = if out[3].bits == 0 { false } else { obj_truth(w, mut t, out[3])? }
+    let ins_p = if out[4].bits == 0 { false } else { obj_truth(w, mut t, out[4])? }
+    let a = type_alloc(w, mut t, cls.bits, 0)
+    stv(w, a + ETB_FACTORY, newref(w, t, fac))
+    stv(w, a + ETB_COMMENT_F, newref(w, t, cfac))
+    stv(w, a + ETB_PI_F, newref(w, t, pfac))
+    st(w, a + ETB_INS_COMMENTS, if ins_c { 1 } else { 0 })
+    st(w, a + ETB_INS_PIS, if ins_p { 1 } else { 0 })
+    stv(w, a + ETB_DATA, list_new(w, mut t))
+    stv(w, a + ETB_ELEM, list_new(w, mut t))
+    stv(w, a + ETB_LAST, NONE)
+    st(w, a + ETB_TAIL, 0)
+    gc_track(w, a)
+    ptr(a)
+}
+
+fn tb_flush(w: World, mut t: Thread, a: u64) needs { Sys } fails { PyErr } {
+    let dl = ld(w, a + ETB_DATA)
+    let n = list_len(w, dl)
+    if n == 0 { return }
+    let last = ldv(w, a + ETB_LAST)
+    if last.bits != NONE.bits && last.bits != 0 {
+        let empty = str_new(w, mut t, "")
+        defer decref(w, mut t, empty)
+        let joined = call_method1(w, mut t, empty, S_JOIN, ptr(dl))?
+        defer decref(w, mut t, joined)
+        if ld(w, a + ETB_TAIL) != 0 {
+            if is_instance_plain(w, last, T_ET_ELEMENT) {
+                set_slot(w, mut t, last.bits + ET_TAIL, newref(w, t, joined))
+            } else {
+                let tk = str_new(w, mut t, "tail"); defer decref(w, mut t, tk)
+                obj_setattr(w, mut t, last, tk, joined)?
+            }
+        } else {
+            if is_instance_plain(w, last, T_ET_ELEMENT) {
+                set_slot(w, mut t, last.bits + ET_TEXT, newref(w, t, joined))
+            } else {
+                let tk = str_new(w, mut t, "text"); defer decref(w, mut t, tk)
+                obj_setattr(w, mut t, last, tk, joined)?
+            }
+        }
+    }
+    list_splice(w, mut t, dl, 0, n, [])
+}
+
+// @meth1 T_ET_TREEBUILDER.data
+pub fn tb_data(w: World, mut t: Thread, slf: Val, data: Val) -> Val
+    needs { Sys } {
+    list_append(w, mut t, ld(w, slf.bits + ETB_DATA), data)
+    NONE
+}
+
+// @meth T_ET_TREEBUILDER.start
+pub fn tb_start(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "start")?
+    check_args(w, mut t, args, "start", 2, 2)?
+    let a = slf.bits
+    tb_flush(w, mut t, a)?
+    let fac = ldv(w, a + ETB_FACTORY)
+    let elem = call2(w, mut t, fac, arg(w, args, 0), arg(w, args, 1))?
+    errdefer decref(w, mut t, elem)
+    let stack = ld(w, a + ETB_ELEM)
+    let sn = list_len(w, stack)
+    if sn > 0 {
+        let parent = newref(w, t, list_get(w, stack, sn - 1))
+        defer decref(w, mut t, parent)
+        if is_exact(w, parent, T_ET_ELEMENT) {
+            list_append(w, mut t, ld(w, parent.bits + ET_CHILDREN), elem)
+        } else {
+            let r = call_method1(w, mut t, parent, S_APPEND, elem)?
+            decref(w, mut t, r)
+        }
+    }
+    list_append(w, mut t, stack, elem)
+    set_slot(w, mut t, a + ETB_LAST, newref(w, t, elem))
+    st(w, a + ETB_TAIL, 0)
+    elem
+}
+
+// @meth1 T_ET_TREEBUILDER.end
+pub fn tb_end(w: World, mut t: Thread, slf: Val, tag: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    tb_flush(w, mut t, a)?
+    let stack = ld(w, a + ETB_ELEM)
+    let sn = list_len(w, stack)
+    if sn == 0 {
+        fail raise_msg(w, mut t, T_ASSERTION_ERROR, "end tag without start tag")
+    }
+    let last = newref(w, t, list_get(w, stack, sn - 1))
+    list_splice(w, mut t, stack, sn - 1, sn, [])
+    set_slot(w, mut t, a + ETB_LAST, newref(w, t, last))
+    st(w, a + ETB_TAIL, 1)
+    last
+}
+
+// @meth0 T_ET_TREEBUILDER.close
+pub fn tb_close(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    tb_flush(w, mut t, a)?
+    let stack = ld(w, a + ETB_ELEM)
+    if list_len(w, stack) != 0 {
+        fail raise_msg(w, mut t, T_ASSERTION_ERROR,
+            "missing end tags")
+    }
+    newref(w, t, ldv(w, a + ETB_LAST))
+}
+
+// @meth1 T_ET_TREEBUILDER.comment
+pub fn tb_comment(w: World, mut t: Thread, slf: Val, text: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let cfac = ldv(w, a + ETB_COMMENT_F)
+    if cfac.bits == NONE.bits || cfac.bits == 0 {
+        cfac = ldv(w, G_ET_COMMENT_FACTORY)
+    }
+    if cfac.bits == NONE.bits || cfac.bits == 0 { return NONE }
+    let elem = call1(w, mut t, cfac, text)?
+    if ld(w, a + ETB_INS_COMMENTS) != 0 {
+        tb_flush(w, mut t, a)?
+        let stack = ld(w, a + ETB_ELEM)
+        let sn = list_len(w, stack)
+        if sn > 0 {
+            let parent = newref(w, t, list_get(w, stack, sn - 1))
+            defer decref(w, mut t, parent)
+            let r = call_method1(w, mut t, parent, S_APPEND, elem)?
+            decref(w, mut t, r)
+        }
+        set_slot(w, mut t, a + ETB_LAST, newref(w, t, elem))
+        st(w, a + ETB_TAIL, 1)
+    }
+    elem
+}
+
+// @meth T_ET_TREEBUILDER.pi
+pub fn tb_pi(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "pi")?
+    check_args(w, mut t, args, "pi", 1, 2)?
+    let a = slf.bits
+    let pfac = ldv(w, a + ETB_PI_F)
+    if pfac.bits == NONE.bits || pfac.bits == 0 {
+        pfac = ldv(w, G_ET_PI_FACTORY)
+    }
+    if pfac.bits == NONE.bits || pfac.bits == 0 { return NONE }
+    let target = arg(w, args, 0)
+    let text = if args.n == 2 { arg(w, args, 1) } else { NONE }
+    let elem = call2(w, mut t, pfac, target, text)?
+    if ld(w, a + ETB_INS_PIS) != 0 {
+        tb_flush(w, mut t, a)?
+        let stack = ld(w, a + ETB_ELEM)
+        let sn = list_len(w, stack)
+        if sn > 0 {
+            let parent = newref(w, t, list_get(w, stack, sn - 1))
+            defer decref(w, mut t, parent)
+            let r = call_method1(w, mut t, parent, S_APPEND, elem)?
+            decref(w, mut t, r)
+        }
+        set_slot(w, mut t, a + ETB_LAST, newref(w, t, elem))
+        st(w, a + ETB_TAIL, 1)
+    }
+    elem
+}
+
+// ---- XMLParser (wrapping pyexpat) --------------------------------------
+
+// @slot T_ET_XMLPARSER.tp_traverse
+pub fn xp_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let tp = obj_type(w, a)
+    if type_is_heap(w, tp) { out.push(tp) }
+    for off in [XP_PARSER, XP_TARGET, XP_ENTITY, XP_VERSION, XP_EVENTS] {
+        let v = ldv(w, a + off)
+        if v.is_ptr() { out.push(v.bits) }
+    }
+}
+
+// @slot T_ET_XMLPARSER.tp_clear
+pub fn xp_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    for off in [XP_PARSER, XP_TARGET, XP_ENTITY, XP_VERSION, XP_EVENTS] {
+        clear_slot(w, mut t, a + off)
+    }
+}
+
+// @slot T_ET_XMLPARSER.tp_dealloc
+pub fn xp_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    xp_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+fn xp_fixname(w: World, mut t: Thread, name: Val) -> Val needs { Sys } {
+    if !has_flag(w, name, TPF_STR) { return newref(w, t, name) }
+    let s = str_text(w, name.bits)
+    let raw = std.bytes.of_str(s)
+    let idx = std.bytes.find_byte(raw, 0, raw.len(), '}')
+    if idx < raw.len() {
+        return str_new(w, mut t, "{$s")
+    }
+    newref(w, t, name)
+}
+
+fn xp_raise_expat_err(w: World, mut t: Thread, exc: Val)
+    needs { Sys } fails { PyErr } {
+    let ck = str_new(w, mut t, "code"); defer decref(w, mut t, ck)
+    let code_v = obj_getattr(w, mut t, exc, ck) ?? imm(0)
+    if code_v.bits == 0 { err_clear(w, mut t) }
+    defer decref(w, mut t, code_v)
+    let lk = str_new(w, mut t, "lineno"); defer decref(w, mut t, lk)
+    let ln_v = obj_getattr(w, mut t, exc, lk) ?? imm(1)
+    if ln_v.bits == 0 { err_clear(w, mut t) }
+    defer decref(w, mut t, ln_v)
+    let ok = str_new(w, mut t, "offset"); defer decref(w, mut t, ok)
+    let off_v = obj_getattr(w, mut t, exc, ok) ?? imm(0)
+    if off_v.bits == 0 { err_clear(w, mut t) }
+    defer decref(w, mut t, off_v)
+    let msg_v = obj_str(w, mut t, exc)?
+    defer decref(w, mut t, msg_v)
+    let pe = call1(w, mut t, ptr(T_ET_PARSEERROR), msg_v)?
+    defer decref(w, mut t, pe)
+    obj_setattr(w, mut t, pe, ck, code_v)?
+    let pk = str_new(w, mut t, "position"); defer decref(w, mut t, pk)
+    let pos_t = tuple_from_owned(w, mut t,
+        [newref(w, t, ln_v), newref(w, t, off_v)])
+    defer decref(w, mut t, pos_t)
+    obj_setattr(w, mut t, pe, pk, pos_t)?
+    fail raise_obj(w, mut t, newref(w, t, pe))
+}
+
+fn xp_emit_event(w: World, mut t: Thread, a: u64, ev_name: str, val: Val)
+    needs { Sys } fails { PyErr } {
+    let evs = ldv(w, a + XP_EVENTS)
+    if evs.bits == 0 || evs.bits == NONE.bits { return }
+    let s_ev = str_new(w, mut t, ev_name)
+    let pair = tuple_from_owned(w, mut t, [s_ev, newref(w, t, val)])
+    defer decref(w, mut t, pair)
+    if is_exact(w, evs, T_LIST) {
+        list_append(w, mut t, evs.bits, pair)
+    } else {
+        let r = call_method1(w, mut t, evs, S_APPEND, pair)?
+        decref(w, mut t, r)
+    }
+}
+
+// Expat handler callbacks bound as methods on T_ET_XMLPARSER:
+
+// @meth T_ET_XMLPARSER._et_start
+pub fn xp_cb_start(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let tag = xp_fixname(w, mut t, arg(w, args, 0))
+    defer decref(w, mut t, tag)
+    let raw_attrs = arg(w, args, 1)
+    let attrib = dict_new(w, mut t)
+    defer decref(w, mut t, attrib)
+    if has_flag(w, raw_attrs, TPF_LIST) {
+        let n = list_len(w, raw_attrs.bits)
+        let i: u64 = 0
+        while i + 1 < n {
+            let ak = xp_fixname(w, mut t, list_get(w, raw_attrs.bits, i))
+            let av = list_get(w, raw_attrs.bits, i + 1)
+            dict_set(w, mut t, attrib.bits, ak, av)?
+            decref(w, mut t, ak)
+            i += 2
+        }
+    } else if has_flag(w, raw_attrs, TPF_DICT) {
+        let pos: u64 = 0
+        loop {
+            let (e, next) = dict_next(w, raw_attrs.bits, pos)
+            if e == 0 { break }
+            pos = next
+            let ak = xp_fixname(w, mut t, ldv(w, e + E_KEY))
+            dict_set(w, mut t, attrib.bits, ak, ldv(w, e + E_VALUE))?
+            decref(w, mut t, ak)
+        }
+    }
+    let tgt = ldv(w, a + XP_TARGET)
+    let sk = str_new(w, mut t, "start"); defer decref(w, mut t, sk)
+    let sf = obj_getattr(w, mut t, tgt, sk) ?? NULL
+    let elem = if sf.bits != 0 {
+        defer decref(w, mut t, sf)
+        call2(w, mut t, sf, tag, attrib)?
+    } else {
+        err_clear(w, mut t)
+        NONE
+    }
+    defer decref(w, mut t, elem)
+    if (ld(w, a + XP_EV_MASK) & XPE_START) != 0 {
+        xp_emit_event(w, mut t, a, "start", elem)?
+    }
+    NONE
+}
+
+// @meth1 T_ET_XMLPARSER._et_end
+pub fn xp_cb_end(w: World, mut t: Thread, slf: Val, tag_in: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let tag = xp_fixname(w, mut t, tag_in)
+    defer decref(w, mut t, tag)
+    let tgt = ldv(w, a + XP_TARGET)
+    let ek = str_new(w, mut t, "end"); defer decref(w, mut t, ek)
+    let ef = obj_getattr(w, mut t, tgt, ek) ?? NULL
+    let elem = if ef.bits != 0 {
+        defer decref(w, mut t, ef)
+        call1(w, mut t, ef, tag)?
+    } else {
+        err_clear(w, mut t)
+        NONE
+    }
+    defer decref(w, mut t, elem)
+    if (ld(w, a + XP_EV_MASK) & XPE_END) != 0 {
+        xp_emit_event(w, mut t, a, "end", elem)?
+    }
+    NONE
+}
+
+// @meth1 T_ET_XMLPARSER._et_data
+pub fn xp_cb_data(w: World, mut t: Thread, slf: Val, text: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tgt = ldv(w, slf.bits + XP_TARGET)
+    let dk = str_new(w, mut t, "data"); defer decref(w, mut t, dk)
+    let df = obj_getattr(w, mut t, tgt, dk) ?? NULL
+    if df.bits != 0 {
+        defer decref(w, mut t, df)
+        let r = call1(w, mut t, df, text)?
+        decref(w, mut t, r)
+    } else {
+        err_clear(w, mut t)
+    }
+    NONE
+}
+
+// @meth1 T_ET_XMLPARSER._et_comment
+pub fn xp_cb_comment(w: World, mut t: Thread, slf: Val, text: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let tgt = ldv(w, a + XP_TARGET)
+    let ck = str_new(w, mut t, "comment"); defer decref(w, mut t, ck)
+    let cf = obj_getattr(w, mut t, tgt, ck) ?? NULL
+    if cf.bits == 0 { err_clear(w, mut t); return NONE }
+    defer decref(w, mut t, cf)
+    let elem = call1(w, mut t, cf, text)?
+    defer decref(w, mut t, elem)
+    if (ld(w, a + XP_EV_MASK) & XPE_COMMENT) != 0 {
+        xp_emit_event(w, mut t, a, "comment", elem)?
+    }
+    NONE
+}
+
+// @meth T_ET_XMLPARSER._et_pi
+pub fn xp_cb_pi(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let tgt = ldv(w, a + XP_TARGET)
+    let pk = str_new(w, mut t, "pi"); defer decref(w, mut t, pk)
+    let pf = obj_getattr(w, mut t, tgt, pk) ?? NULL
+    if pf.bits == 0 { err_clear(w, mut t); return NONE }
+    defer decref(w, mut t, pf)
+    let elem = call2(w, mut t, pf, arg(w, args, 0), arg(w, args, 1))?
+    defer decref(w, mut t, elem)
+    if (ld(w, a + XP_EV_MASK) & XPE_PI) != 0 {
+        xp_emit_event(w, mut t, a, "pi", elem)?
+    }
+    NONE
+}
+
+// @meth T_ET_XMLPARSER._et_start_ns
+pub fn xp_cb_start_ns(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let pfx = arg(w, args, 0)
+    let uri = arg(w, args, 1)
+    let pfx_s = if pfx.bits == NONE.bits { str_new(w, mut t, "") }
+        else { newref(w, t, pfx) }
+    defer decref(w, mut t, pfx_s)
+    let uri_s = if uri.bits == NONE.bits { str_new(w, mut t, "") }
+        else { newref(w, t, uri) }
+    defer decref(w, mut t, uri_s)
+    let tgt = ldv(w, a + XP_TARGET)
+    let sk = str_new(w, mut t, "start_ns"); defer decref(w, mut t, sk)
+    let sf = obj_getattr(w, mut t, tgt, sk) ?? NULL
+    if sf.bits != 0 {
+        defer decref(w, mut t, sf)
+        let r = call2(w, mut t, sf, pfx_s, uri_s)?
+        decref(w, mut t, r)
+    } else { err_clear(w, mut t) }
+    if (ld(w, a + XP_EV_MASK) & XPE_START_NS) != 0 {
+        let ns_t = tuple_from_owned(w, mut t,
+            [newref(w, t, pfx_s), newref(w, t, uri_s)])
+        defer decref(w, mut t, ns_t)
+        xp_emit_event(w, mut t, a, "start-ns", ns_t)?
+    }
+    NONE
+}
+
+// @meth1 T_ET_XMLPARSER._et_end_ns
+pub fn xp_cb_end_ns(w: World, mut t: Thread, slf: Val, pfx: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let pfx_s = if pfx.bits == NONE.bits { str_new(w, mut t, "") }
+        else { newref(w, t, pfx) }
+    defer decref(w, mut t, pfx_s)
+    let tgt = ldv(w, a + XP_TARGET)
+    let ek = str_new(w, mut t, "end_ns"); defer decref(w, mut t, ek)
+    let ef = obj_getattr(w, mut t, tgt, ek) ?? NULL
+    if ef.bits != 0 {
+        defer decref(w, mut t, ef)
+        let r = call1(w, mut t, ef, pfx_s)?
+        decref(w, mut t, r)
+    } else { err_clear(w, mut t) }
+    if (ld(w, a + XP_EV_MASK) & XPE_END_NS) != 0 {
+        xp_emit_event(w, mut t, a, "end-ns", NONE)?
+    }
+    NONE
+}
+
+// @meth1 T_ET_XMLPARSER._et_default
+pub fn xp_cb_default(w: World, mut t: Thread, slf: Val, text: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !has_flag(w, text, TPF_STR) { return NONE }
+    let s = str_text(w, text.bits)
+    let raw = std.bytes.of_str(s)
+    if raw.len() >= 3 && raw[0] == '&' && raw[raw.len() - 1] == ';' {
+        let name = str_from_utf8(w, mut t, raw[1..raw.len() - 1])
+        defer decref(w, mut t, name)
+        let val = dict_get(w, mut t, ld(w, slf.bits + XP_ENTITY), name)?
+        if val.bits != 0 {
+            defer decref(w, mut t, val)
+            let tgt = ldv(w, slf.bits + XP_TARGET)
+            let dk = str_new(w, mut t, "data"); defer decref(w, mut t, dk)
+            let df = obj_getattr(w, mut t, tgt, dk) ?? NULL
+            if df.bits != 0 {
+                defer decref(w, mut t, df)
+                let r = call1(w, mut t, df, val)?
+                decref(w, mut t, r)
+            } else { err_clear(w, mut t) }
+            return NONE
+        }
+        // Undefined entity -> raise ParseError (code 11 = XML_ERROR_UNDEFINED_ENTITY)
+        let parser = ldv(w, slf.bits + XP_PARSER)
+        let lk = str_new(w, mut t, "CurrentLineNumber")
+        defer decref(w, mut t, lk)
+        let ln_v = obj_getattr(w, mut t, parser, lk) ?? imm(1)
+        if ln_v.bits == 0 { err_clear(w, mut t) }
+        defer decref(w, mut t, ln_v)
+        let ck = str_new(w, mut t, "CurrentColumnNumber")
+        defer decref(w, mut t, ck)
+        let col_v = obj_getattr(w, mut t, parser, ck) ?? imm(0)
+        if col_v.bits == 0 { err_clear(w, mut t) }
+        defer decref(w, mut t, col_v)
+        let ln_i = as_ssize(w, mut t, ln_v, T_OVERFLOW_ERROR) ?? 1
+        let col_i = as_ssize(w, mut t, col_v, T_OVERFLOW_ERROR) ?? 0
+        let msg = str_new(w, mut t,
+            "undefined entity $s: line $ln_i, column $col_i")
+        defer decref(w, mut t, msg)
+        let pe = call1(w, mut t, ptr(T_ET_PARSEERROR), msg)?
+        defer decref(w, mut t, pe)
+        let code_k = str_new(w, mut t, "code"); defer decref(w, mut t, code_k)
+        obj_setattr(w, mut t, pe, code_k, imm(11))?
+        let pos_k = str_new(w, mut t, "position")
+        defer decref(w, mut t, pos_k)
+        let pos_t = tuple_from_owned(w, mut t,
+            [newref(w, t, ln_v), newref(w, t, col_v)])
+        defer decref(w, mut t, pos_t)
+        obj_setattr(w, mut t, pe, pos_k, pos_t)?
+        fail raise_obj(w, mut t, newref(w, t, pe))
+    }
+    NONE
+}
+
+// @meth T_ET_XMLPARSER._et_doctype
+pub fn xp_cb_doctype(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let tgt = ldv(w, slf.bits + XP_TARGET)
+    let dk = str_new(w, mut t, "doctype"); defer decref(w, mut t, dk)
+    let df = obj_getattr(w, mut t, tgt, dk) ?? NULL
+    if df.bits != 0 {
+        defer decref(w, mut t, df)
+        let name = if args.n >= 1 { arg(w, args, 0) } else { NONE }
+        let sysid = if args.n >= 2 { arg(w, args, 1) } else { NONE }
+        let pubid = if args.n >= 3 { arg(w, args, 2) } else { NONE }
+        let r = call3(w, mut t, df, name, pubid, sysid)?
+        decref(w, mut t, r)
+    } else {
+        err_clear(w, mut t)
+    }
+    NONE
+}
+
+// @slot T_ET_XMLPARSER.tp_new
+pub fn xp_new(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_TARGET, S_ENCODING]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "XMLParser", names, 0, 0, 0, mut out)?
+    let tgt = if out[0].bits == 0 || out[0].bits == NONE.bits {
+        call0(w, mut t, ptr(T_ET_TREEBUILDER))?
+    } else {
+        newref(w, t, out[0])
+    }
+    errdefer decref(w, mut t, tgt)
+    let enc = if out[1].bits == 0 { NONE } else { out[1] }
+    let pyexpat = import_module(w, mut t, "pyexpat")?
+    defer decref(w, mut t, pyexpat)
+    let pck = str_new(w, mut t, "ParserCreate"); defer decref(w, mut t, pck)
+    let pcf = obj_getattr(w, mut t, pyexpat, pck)?
+    defer decref(w, mut t, pcf)
+    let sep = str_new(w, mut t, "}"); defer decref(w, mut t, sep)
+    let parser = call2(w, mut t, pcf, enc, sep)?
+    errdefer decref(w, mut t, parser)
+    let bt_k = str_new(w, mut t, "buffer_text"); defer decref(w, mut t, bt_k)
+    obj_setattr(w, mut t, parser, bt_k, TRUE)?
+    let oa_k = str_new(w, mut t, "ordered_attributes")
+    defer decref(w, mut t, oa_k)
+    obj_setattr(w, mut t, parser, oa_k, TRUE)?
+    let ev_k = str_new(w, mut t, "EXPAT_VERSION"); defer decref(w, mut t, ev_k)
+    let raw_ver = obj_getattr(w, mut t, pyexpat, ev_k) ?? NULL
+    let ver = if raw_ver.bits != 0 && has_flag(w, raw_ver, TPF_STR) {
+        let vs = str_text(w, raw_ver.bits)
+        let vr = std.bytes.of_str(vs)
+        let out_v = if vr.len() > 6 && vr[0] == 'e' && vr[1] == 'x'
+            && vr[2] == 'p' && vr[3] == 'a' && vr[4] == 't' && vr[5] == '_' {
+            let suf = str_from_utf8(w, mut t, vr[6..vr.len()])
+            let sfx = str_text(w, suf.bits)
+            let res = str_new(w, mut t, "Expat $sfx")
+            decref(w, mut t, suf)
+            res
+        } else {
+            newref(w, t, raw_ver)
+        }
+        decref(w, mut t, raw_ver)
+        out_v
+    } else {
+        if raw_ver.bits == 0 { err_clear(w, mut t) } else { decref(w, mut t, raw_ver) }
+        str_new(w, mut t, "Expat")
+    }
+    let a = type_alloc(w, mut t, cls.bits, 0)
+    stv(w, a + XP_PARSER, parser)
+    stv(w, a + XP_TARGET, tgt)
+    stv(w, a + XP_ENTITY, dict_new(w, mut t))
+    stv(w, a + XP_VERSION, ver)
+    st(w, a + XP_EVENTS, 0)
+    st(w, a + XP_EV_MASK, 0)
+    gc_track(w, a)
+    let slf = ptr(a)
+    errdefer decref(w, mut t, slf)
+    // Wire expat handlers onto `parser`
+    let pairs: [(str, str); 9] = [
+        ("StartElementHandler", "_et_start"),
+        ("EndElementHandler", "_et_end"),
+        ("CharacterDataHandler", "_et_data"),
+        ("CommentHandler", "_et_comment"),
+        ("ProcessingInstructionHandler", "_et_pi"),
+        ("StartNamespaceDeclHandler", "_et_start_ns"),
+        ("EndNamespaceDeclHandler", "_et_end_ns"),
+        ("DefaultHandlerExpand", "_et_default"),
+        ("StartDoctypeDeclHandler", "_et_doctype"),
+    ]
+    for (ek, mk) in pairs {
+        let h_nm = str_new(w, mut t, ek); defer decref(w, mut t, h_nm)
+        let m_nm = str_new(w, mut t, mk); defer decref(w, mut t, m_nm)
+        let cb = obj_getattr(w, mut t, slf, m_nm)?
+        defer decref(w, mut t, cb)
+        obj_setattr(w, mut t, parser, h_nm, cb)?
+    }
+    slf
+}
+
+// @getter T_ET_XMLPARSER.entity
+pub fn xp_get_entity(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    newref(w, t, ldv(w, slf.bits + XP_ENTITY))
+}
+
+// @getter T_ET_XMLPARSER.target
+pub fn xp_get_target(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    newref(w, t, ldv(w, slf.bits + XP_TARGET))
+}
+
+// @getter T_ET_XMLPARSER.version
+pub fn xp_get_version(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    newref(w, t, ldv(w, slf.bits + XP_VERSION))
+}
+
+// @meth1 T_ET_XMLPARSER.feed
+pub fn xp_feed(w: World, mut t: Thread, slf: Val, data: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let parser = ldv(w, slf.bits + XP_PARSER)
+    let pk = str_new(w, mut t, "Parse"); defer decref(w, mut t, pk)
+    let pf = obj_getattr(w, mut t, parser, pk)?
+    defer decref(w, mut t, pf)
+    let ok = try {
+        let r = call2(w, mut t, pf, data, FALSE)?
+        decref(w, mut t, r)
+        true
+    } catch { PyErr { .. } => false }
+    if !ok {
+        let exc = err_take(mut t)
+        defer decref(w, mut t, exc)
+        let pyexpat = import_module(w, mut t, "pyexpat")?
+        defer decref(w, mut t, pyexpat)
+        let ek = str_new(w, mut t, "ExpatError"); defer decref(w, mut t, ek)
+        let ecls = obj_getattr(w, mut t, pyexpat, ek)?
+        defer decref(w, mut t, ecls)
+        if is_type(w, ecls) && is_instance_plain(w, exc, ecls.bits) {
+            xp_raise_expat_err(w, mut t, exc)?
+        }
+        fail raise_obj(w, mut t, newref(w, t, exc))
+    }
+    NONE
+}
+
+// @meth0 T_ET_XMLPARSER.close
+pub fn xp_close(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let parser = ldv(w, slf.bits + XP_PARSER)
+    let pk = str_new(w, mut t, "Parse"); defer decref(w, mut t, pk)
+    let pf = obj_getattr(w, mut t, parser, pk)?
+    defer decref(w, mut t, pf)
+    let empty = bytes_empty(w)
+    let ok = try {
+        let r = call2(w, mut t, pf, empty, TRUE)?
+        decref(w, mut t, r)
+        true
+    } catch { PyErr { .. } => false }
+    if !ok {
+        let exc = err_take(mut t)
+        defer decref(w, mut t, exc)
+        let pyexpat = import_module(w, mut t, "pyexpat")?
+        defer decref(w, mut t, pyexpat)
+        let ek = str_new(w, mut t, "ExpatError"); defer decref(w, mut t, ek)
+        let ecls = obj_getattr(w, mut t, pyexpat, ek)?
+        defer decref(w, mut t, ecls)
+        if is_type(w, ecls) && is_instance_plain(w, exc, ecls.bits) {
+            xp_raise_expat_err(w, mut t, exc)?
+        }
+        fail raise_obj(w, mut t, newref(w, t, exc))
+    }
+    let tgt = ldv(w, slf.bits + XP_TARGET)
+    let ck = str_new(w, mut t, "close"); defer decref(w, mut t, ck)
+    let cf = obj_getattr(w, mut t, tgt, ck) ?? NULL
+    if cf.bits == 0 { err_clear(w, mut t); return NONE }
+    defer decref(w, mut t, cf)
+    call0(w, mut t, cf)?
+}
+
+// @meth0 T_ET_XMLPARSER.flush
+pub fn xp_flush(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let parser = ldv(w, slf.bits + XP_PARSER)
+    let gk = str_new(w, mut t, "GetReparseDeferralEnabled")
+    defer decref(w, mut t, gk)
+    let gf = obj_getattr(w, mut t, parser, gk) ?? NULL
+    let was_deferred = false
+    if gf.bits != 0 {
+        defer decref(w, mut t, gf)
+        let bv = call0(w, mut t, gf)?
+        was_deferred = obj_truth(w, mut t, bv)?
+        decref(w, mut t, bv)
+    } else { err_clear(w, mut t) }
+    if was_deferred {
+        let sk = str_new(w, mut t, "SetReparseDeferralEnabled")
+        defer decref(w, mut t, sk)
+        let sf = obj_getattr(w, mut t, parser, sk) ?? NULL
+        if sf.bits != 0 {
+            defer decref(w, mut t, sf)
+            let r1 = call1(w, mut t, sf, FALSE)?
+            decref(w, mut t, r1)
+            let ok = try {
+                let _ = xp_feed(w, mut t, slf, bytes_empty(w))?
+                true
+            } catch { PyErr { .. } => false }
+            if !ok {
+                let exc = err_take(mut t)
+                let r2 = try { call1(w, mut t, sf, TRUE)? } catch {
+                    PyErr { .. } => { err_clear(w, mut t); NULL }
+                }
+                decref(w, mut t, r2)
+                fail raise_obj(w, mut t, exc)
+            }
+            let r2 = call1(w, mut t, sf, TRUE)?
+            decref(w, mut t, r2)
+        } else { err_clear(w, mut t) }
+    }
+    let tgt = ldv(w, slf.bits + XP_TARGET)
+    if is_instance_plain(w, tgt, T_ET_TREEBUILDER) {
+        tb_flush(w, mut t, tgt.bits)?
+    }
+    NONE
+}
+
+// @meth T_ET_XMLPARSER._setevents
+pub fn xp_setevents(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "_setevents")?
+    check_args(w, mut t, args, "_setevents", 1, 2)?
+    let ev_queue = arg(w, args, 0)
+    let mask: u64 = 0
+    if args.n == 1 || arg(w, args, 1).bits == NONE.bits {
+        mask = XPE_END
+    } else {
+        let it = obj_iter(w, mut t, arg(w, args, 1))?
+        defer decref(w, mut t, it)
+        loop {
+            let item = iter_next(w, mut t, it)?
+            if item.bits == 0 { break }
+            defer decref(w, mut t, item)
+            if !has_flag(w, item, TPF_STR) {
+                fail value_error(w, mut t, "unknown event")
+            }
+            let s = str_text(w, item.bits)
+            if s == "start" { mask |= XPE_START }
+            else if s == "end" { mask |= XPE_END }
+            else if s == "start-ns" { mask |= XPE_START_NS }
+            else if s == "end-ns" { mask |= XPE_END_NS }
+            else if s == "comment" { mask |= XPE_COMMENT }
+            else if s == "pi" { mask |= XPE_PI }
+            else { fail value_error(w, mut t, "unknown event '$s'") }
+        }
+    }
+    set_slot(w, mut t, slf.bits + XP_EVENTS, newref(w, t, ev_queue))
+    st(w, slf.bits + XP_EV_MASK, mask)
+    NONE
+}
+
+// @meth1 T_ET_XMLPARSER._parse_whole
+pub fn xp_parse_whole(w: World, mut t: Thread, slf: Val, file_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    loop {
+        let chunk = call_method1(w, mut t, file_v, S_READ, imm(65536))?
+        defer decref(w, mut t, chunk)
+        let n = obj_len(w, mut t, chunk)?
+        if n == 0 { break }
+        let _ = xp_feed(w, mut t, slf, chunk)?
+    }
+    xp_close(w, mut t, slf)?
+}
+
+// @modinit _elementtree
+pub fn elementtree_mod_init(w: World, mut t: Thread, d: u64) needs { Sys } {
+    dict_put_text(w, mut t, d, "ParseError",
+        newref(w, t, ptr(T_ET_PARSEERROR)))
+    dict_put_text(w, mut t, d, "Element", newref(w, t, ptr(T_ET_ELEMENT)))
+    dict_put_text(w, mut t, d, "TreeBuilder",
+        newref(w, t, ptr(T_ET_TREEBUILDER)))
+    dict_put_text(w, mut t, d, "XMLParser", newref(w, t, ptr(T_ET_XMLPARSER)))
+}
