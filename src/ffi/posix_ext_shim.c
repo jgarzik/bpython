@@ -3080,3 +3080,126 @@ void bp_exit_raw(int32_t code) {
 void bp_abort(void) {
     abort();
 }
+
+/* ---- socket sendmsg / recvmsg / CMSG helpers -------------------------- */
+
+int64_t bp_cmsg_len(int64_t len) {
+    return (int64_t)CMSG_LEN((size_t)len);
+}
+
+int64_t bp_cmsg_space(int64_t len) {
+    return (int64_t)CMSG_SPACE((size_t)len);
+}
+
+int64_t bp_sendmsg(int32_t fd, const uint8_t *data, size_t dlen,
+    const int32_t *anc_hdr, size_t ah_len,
+    const uint8_t *anc_data, size_t ad_len, int32_t flags) {
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    struct iovec iov;
+    iov.iov_base = (void *)(uintptr_t)data;
+    iov.iov_len = dlen;
+    if (dlen > 0) {
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+    }
+    uint8_t *cbuf = NULL;
+    size_t n_anc = ah_len / 3;
+    if (n_anc > 0 && anc_hdr != NULL) {
+        size_t total_c = 0;
+        for (size_t i = 0; i < n_anc; i++) {
+            int32_t clen = anc_hdr[i * 3 + 2];
+            if (clen < 0) { errno = EINVAL; return -1; }
+            total_c += CMSG_SPACE((size_t)clen);
+        }
+        cbuf = (uint8_t *)calloc(1, total_c);
+        if (cbuf == NULL) { errno = ENOMEM; return -1; }
+        msg.msg_control = cbuf;
+        msg.msg_controllen = total_c;
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+        size_t doff = 0;
+        for (size_t i = 0; i < n_anc && cm != NULL; i++) {
+            int32_t lvl = anc_hdr[i * 3 + 0];
+            int32_t ctp = anc_hdr[i * 3 + 1];
+            size_t clen = (size_t)anc_hdr[i * 3 + 2];
+            if (doff + clen > ad_len) {
+                free(cbuf);
+                errno = EINVAL;
+                return -1;
+            }
+            cm->cmsg_level = (int)lvl;
+            cm->cmsg_type = (int)ctp;
+            cm->cmsg_len = CMSG_LEN(clen);
+            if (clen > 0) {
+                memcpy(CMSG_DATA(cm), anc_data + doff, clen);
+            }
+            doff += clen;
+            cm = CMSG_NXTHDR(&msg, cm);
+        }
+        msg.msg_controllen = total_c;
+    }
+    ssize_t rc = sendmsg((int)fd, &msg, (int)flags);
+    int saved = errno;
+    free(cbuf);
+    if (rc < 0) { errno = saved; return -1; }
+    return (int64_t)rc;
+}
+
+int64_t bp_recvmsg(int32_t fd, uint8_t *data, size_t dlen,
+    int32_t ancbufsize, int32_t flags,
+    int32_t *out_flags, size_t of_cap,
+    int32_t *anc_hdr_out, size_t ah_cap,
+    uint8_t *anc_data_out, size_t ad_cap,
+    int32_t *out_counts2, size_t oc_cap) {
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    struct iovec iov;
+    iov.iov_base = data;
+    iov.iov_len = dlen;
+    if (dlen > 0) {
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+    }
+    uint8_t *cbuf = NULL;
+    if (ancbufsize > 0) {
+        cbuf = (uint8_t *)calloc(1, (size_t)ancbufsize);
+        if (cbuf == NULL) { errno = ENOMEM; return -1; }
+        msg.msg_control = cbuf;
+        msg.msg_controllen = (size_t)ancbufsize;
+    }
+    ssize_t rc = recvmsg((int)fd, &msg, (int)flags);
+    int saved = errno;
+    if (rc < 0) {
+        free(cbuf);
+        errno = saved;
+        return -1;
+    }
+    if (out_flags != NULL && of_cap >= 1) {
+        out_flags[0] = (int32_t)msg.msg_flags;
+    }
+    int32_t n_anc = 0;
+    size_t ad_pos = 0;
+    if (cbuf != NULL && msg.msg_controllen > 0) {
+        for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL;
+             cm = CMSG_NXTHDR(&msg, cm)) {
+            if (cm->cmsg_len < CMSG_LEN(0)) { break; }
+            size_t clen = (size_t)(cm->cmsg_len - CMSG_LEN(0));
+            if ((size_t)(n_anc * 3 + 3) <= ah_cap && ad_pos + clen <= ad_cap) {
+                anc_hdr_out[n_anc * 3 + 0] = (int32_t)cm->cmsg_level;
+                anc_hdr_out[n_anc * 3 + 1] = (int32_t)cm->cmsg_type;
+                anc_hdr_out[n_anc * 3 + 2] = (int32_t)clen;
+                if (clen > 0) {
+                    memcpy(anc_data_out + ad_pos, CMSG_DATA(cm), clen);
+                }
+                ad_pos += clen;
+                n_anc++;
+            }
+        }
+    }
+    if (out_counts2 != NULL && oc_cap >= 2) {
+        out_counts2[0] = n_anc;
+        out_counts2[1] = (int32_t)ad_pos;
+    }
+    free(cbuf);
+    return (int64_t)rc;
+}
