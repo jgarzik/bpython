@@ -62,6 +62,7 @@ DEFAULT_SUITES = [
     "test.test_filecmp",
     "test.test_fileinput",
     "test.test_float",
+    "test.test_flufl",
     "test.test_fnmatch",
     "test.test_format",
     "test.test_fractions",
