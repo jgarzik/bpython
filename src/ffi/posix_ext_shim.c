@@ -1093,6 +1093,11 @@ static void bp_fill_stat13(const struct stat *st, int64_t *out13, size_t cap) {
     out13[10] = (int64_t)st->st_mtim.tv_nsec;
     out13[11] = (int64_t)st->st_ctim.tv_sec;
     out13[12] = (int64_t)st->st_ctim.tv_nsec;
+    if (cap >= 16) {
+        out13[13] = (int64_t)st->st_blksize;
+        out13[14] = (int64_t)st->st_blocks;
+        out13[15] = (int64_t)st->st_rdev;
+    }
 }
 
 int32_t bp_stat_at(int32_t dirfd, const uint8_t *path, size_t plen,
