@@ -45,6 +45,7 @@ DEFAULT_SUITES = [
     "test.test_contextlib",
     "test.test_copy",
     "test.test_copyreg",
+    "test.test_coroutines",
     "test.test_csv",
     "test.test_dataclasses",
     "test.test_decorators",
