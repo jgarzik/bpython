@@ -36,6 +36,7 @@ struct CliOpts {
     utf8_mode: i8
     warn_default_encoding: bool
     no_debug_ranges: bool
+    import_time: bool
     check_hash_pycs: u64
 }
 
@@ -53,6 +54,7 @@ fn cli_apply_xopt(mut opts: CliOpts, opt: str) {
     else if opt == "utf8=0" { opts.utf8_mode = 0 }
     else if opt == "warn_default_encoding" { opts.warn_default_encoding = true }
     else if opt == "no_debug_ranges" { opts.no_debug_ranges = true }
+    else if opt == "importtime" { opts.import_time = true }
 }
 
 /// Parses CPython-compatible CLI flags (`-c`, `-m`, `-V`/`--version`,
@@ -84,6 +86,7 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
         utf8_mode: -1,
         warn_default_encoding: false,
         no_debug_ranges: false,
+        import_time: false,
         check_hash_pycs: 0,
     }
     let i: u64 = 0
@@ -839,6 +842,146 @@ fn resolve_hash_seed(env: std.sys.EnvMap, ignore_env: bool) -> (u64, bool, bool)
     (z, true, true)
 }
 
+/// Reads raw NUL-delimited `argv` bytes from `/proc/self/cmdline`.
+fn read_raw_cmdline() -> Vec<Vec<u8>> needs { Sys } {
+    let raw = try { std.sys.Fs.read("/proc/self/cmdline")? } catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let out: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = []
+    for b in raw {
+        if b == 0 {
+            out.push(move cur)
+            cur = []
+        } else {
+            cur.push(b)
+        }
+    }
+    if cur.len() > 0 { out.push(move cur) }
+    out
+}
+
+/// Finds the raw byte slice of the `-c` command in `raw_argv[1..]`, or empty.
+fn find_raw_c_arg(raw_argv: [Vec<u8>]) -> Vec<u8> {
+    let i: u64 = 1
+    while i < raw_argv.len() {
+        let a: [u8] = raw_argv[i]
+        if a.len() == 2 && a[0] == '-' && a[1] == '-' { return [] }
+        if a.len() >= 2 && a[0] == '-' {
+            let j: u64 = 1
+            let skip_next = false
+            while j < a.len() {
+                let c = a[j]
+                if c == 'c' {
+                    if j + 1 < a.len() {
+                        let out: Vec<u8> = []
+                        for k in (j + 1)..a.len() { out.push(a[k]) }
+                        return out
+                    }
+                    if i + 1 < raw_argv.len() {
+                        let out: Vec<u8> = []
+                        for b in raw_argv[i + 1] { out.push(b) }
+                        return out
+                    }
+                    return []
+                }
+                if c == 'm' { return [] }
+                if c == 'W' || c == 'X' {
+                    if j + 1 == a.len() { skip_next = true }
+                    break
+                }
+                j += 1
+            }
+            i += if skip_next { 2 } else { 1 }
+            continue
+        }
+        return []
+    }
+    []
+}
+
+/// Checks for `<exe>._pth` next to the invoked executable path (preserving
+/// symlinks from `argv[0]`). Returns `(found, import_site, entries)`.
+fn load_underpth(raw_argv: [Vec<u8>]) -> (bool, bool, Vec<str>) needs { Sys } {
+    let exe_path = ""
+    if raw_argv.len() > 0 {
+        let a0 = std.text.from_utf8_lossy(raw_argv[0])
+        let has_slash = false
+        for i in 0..a0.len() {
+            if a0.byte(i) == '/' { has_slash = true; break }
+        }
+        if has_slash {
+            exe_path = path_abs(a0)
+        }
+    }
+    if exe_path.len() == 0 {
+        exe_path = std.sys.Process.self_path() ?? ""
+    }
+    if exe_path.len() == 0 { return (false, false, []) }
+    let pth_path = "${exe_path}._pth"
+    let raw = try { std.sys.Fs.read(pth_path)? } catch {
+        std.sys.IoError { .. } => return (false, false, []),
+    }
+    let dir = path_dirname(pth_path)
+    let text = std.text.from_utf8_lossy(raw)
+    let do_site = false
+    let entries: Vec<str> = []
+    for raw_line in text.split("\n") {
+        let line: view str = raw_line
+        if line.len() > 0 && line.byte(line.len() - 1) == '\r' {
+            line = line[0..line.len() - 1]
+        }
+        if line.len() == 0 || line.byte(0) == '#' { continue }
+        if line == "import site" {
+            do_site = true
+            continue
+        }
+        if line == "." {
+            entries.push(dir.clone())
+        } else if line.byte(0) == '/' {
+            entries.push("$line")
+        } else {
+            entries.push("$dir/$line")
+        }
+    }
+    (true, do_site, entries)
+}
+
+/// PEP 538 C locale coercion. Returns `true` when the effective locale remains
+/// ASCII (no coercion performed) and UTF-8 mode was not forced on.
+fn apply_locale_coercion(env: std.sys.EnvMap, utf8_mode: i8) -> bool
+    needs { Sys } {
+    let lc_all = env.get("LC_ALL") ?? ""
+    let lc_ctype = env.get("LC_CTYPE") ?? ""
+    let lang = env.get("LANG") ?? ""
+    let eff = if lc_all.len() > 0 { lc_all }
+        else if lc_ctype.len() > 0 { lc_ctype }
+        else { lang }
+    let is_c = eff.len() == 0 || eff == "C" || eff == "POSIX"
+    if !is_c { return false }
+    let coerce = env.get("PYTHONCOERCECLOCALE") ?? ""
+    if coerce == "0" {
+        return utf8_mode != 1
+    }
+    if lc_all.len() > 0 {
+        if coerce == "warn" {
+            std.sys.Stdio.eprintln(
+                "Python runtime initialized with LC_CTYPE=C (a locale with default ASCII encoding), which may cause Unicode compatibility problems. Using C.UTF-8, C.utf8, or UTF-8 (if available) as alternative Unicode-compatible locales is recommended.")
+        }
+        return utf8_mode != 1
+    }
+    let _ = try {
+        FcntlHost.setenv(std.bytes.of_str("LC_CTYPE").view_of(),
+            std.bytes.of_str("C.UTF-8").view_of())?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if coerce == "warn" {
+        std.sys.Stdio.eprintln(
+            "Python detected LC_CTYPE=C: LC_CTYPE coerced to C.UTF-8 (set another locale or PYTHONCOERCECLOCALE=0 to disable this locale coercion behavior).")
+    }
+    false
+}
+
 pub fn main() -> u8 needs { Sys, std.sys.Env } {
     let args = std.os.args()
     let (opts, ok) = parse_cli(args)
@@ -849,6 +992,30 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
     }
     if opts.mode == CLI_HELP {
         return usage()
+    }
+    let pre_env = std.sys.Env.snapshot()
+    let eff_utf8 = opts.utf8_mode
+    if eff_utf8 < 0 && !opts.ignore_env {
+        let eu8 = pre_env.get("PYTHONUTF8") ?? ""
+        if eu8 == "1" { eff_utf8 = 1 }
+        else if eu8 == "0" { eff_utf8 = 0 }
+    }
+    let fs_ascii = apply_locale_coercion(pre_env, eff_utf8)
+    let raw_argv = read_raw_cmdline()
+    if opts.mode == CLI_CMD && fs_ascii {
+        let raw_c = find_raw_c_arg(raw_argv)
+        for b in raw_c {
+            if b >= 0x80 {
+                std.sys.Stdio.eprintln(
+                    "Unable to decode the command from the command line:\nUnicodeDecodeError: 'ascii' codec can't decode byte in position 0: ordinal not in range(128)")
+                return 1
+            }
+        }
+    }
+    let (has_pth, pth_site, pth_entries) = load_underpth(raw_argv)
+    if has_pth {
+        opts.no_site = !pth_site
+        opts.safe_path = true
     }
     let env = std.sys.Env.snapshot()
     let (hash_seed, hash_rand, seed_ok) = resolve_hash_seed(env, opts.ignore_env)
@@ -885,6 +1052,9 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
         if (w.env.get("PYTHONWARNDEFAULTENCODING") ?? "").len() > 0 {
             opts.warn_default_encoding = true
         }
+        if (w.env.get("PYTHONPROFILEIMPORTTIME") ?? "").len() > 0 {
+            opts.import_time = true
+        }
     }
     let cli_flags: u64 = 0
     if opts.no_site { cli_flags |= CLIF_NO_SITE }
@@ -899,6 +1069,8 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
     if opts.utf8_mode == 1 { cli_flags |= CLIF_UTF8_MODE }
     if opts.warn_default_encoding { cli_flags |= CLIF_WARN_DEF_ENC }
     if opts.no_debug_ranges { cli_flags |= CLIF_NO_DEBUG_RANGES }
+    if opts.import_time { cli_flags |= CLIF_IMPORT_TIME }
+    if fs_ascii { cli_flags |= CLIF_FS_ASCII }
     cli_flags |= (opts.bytes_warning & 0xF) << CLIF_BYTES_WARN_SHIFT
     cli_flags |= (opts.verbose & 0xF) << CLIF_VERBOSE_SHIFT
     cli_flags |= (opts.debug & 0xF) << CLIF_DEBUG_SHIFT
@@ -931,6 +1103,14 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
         path_dirname(path_abs(opts.target))
     }
     sys_init_opts(w, mut t, opts.py_argv, eff_warnopts, "\x02")
+    if has_pth {
+        let pth_list = list_new(w, mut t)
+        for pe in pth_entries {
+            let sv = str_new(w, mut t, pe)
+            list_push(w, mut t, pth_list.bits, sv)
+        }
+        dict_put_text(w, mut t, ld(w, G_SYS_DICT), "path", pth_list)
+    }
     sys_set_xoptions(w, mut t, opts.xoptions)
     sys_init_stdio(w, mut t, eff_unbuf)
     importlib_bootstrap_init(w, mut t)
