@@ -29,6 +29,7 @@ static pthread_mutex_t g_env_mu = PTHREAD_MUTEX_INITIALIZER;
 
 void bp_env_lock(void) { pthread_mutex_lock(&g_env_mu); }
 void bp_env_unlock(void) { pthread_mutex_unlock(&g_env_mu); }
+void bp_env_reinit_child(void) { pthread_mutex_init(&g_env_mu, NULL); }
 
 static int bp_wake_sig(void) {
 #ifdef SIGRTMIN
@@ -126,6 +127,11 @@ void bp_signal_update_main_tid(void) {
     atomic_store_explicit(&g_main_tid, (uintptr_t)pthread_self(),
         memory_order_release);
     atomic_store_explicit(&g_main_tid_set, 1, memory_order_release);
+}
+
+void bp_signal_reset_child(void) {
+    atomic_store_explicit(&g_shim_sig_pending, 0, memory_order_release);
+    bp_signal_update_main_tid();
 }
 
 void bp_signal_wake_main(void) {

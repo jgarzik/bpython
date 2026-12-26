@@ -1214,7 +1214,7 @@ pub fn posix_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     for _ in 0..cap { v.push(0) }
     let bb = std.bytes.Bytes.from_vec(move v)
     loop {
-        if t.tid == 1 { FcntlHost.signal_update_main_tid() }
+        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
         thread_detach(w, mut t)
         let r: Result<i64, std.os.Errno> = try {
             Result.Ok(FcntlHost.read(raw, mut bb.slice_mut(0, cap))?)
@@ -1222,7 +1222,7 @@ pub fn posix_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         thread_attach(w, mut t)
         match r {
             Result.Ok(got) => {
-                if t.tid == 1 && (ld_acq(w, G_SIG_PENDING) != 0
+                if is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
                     || FcntlHost.peek_shim_signals() != 0) {
                     signal_deliver_pending(w, mut t)?
                 }
@@ -1250,7 +1250,7 @@ pub fn posix_write(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     bytes_like_out(w, mut t, arg(w, args, 1), mut buf)?
     let view: [u8] = buf.view_of()
     loop {
-        if t.tid == 1 { FcntlHost.signal_update_main_tid() }
+        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
         thread_detach(w, mut t)
         let r: Result<i64, std.os.Errno> = try {
             Result.Ok(FcntlHost.write(raw, view)?)
@@ -1760,6 +1760,12 @@ pub fn posix_waitpid(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     subp_waitpid(w, mut t, pid, opts)?
 }
 
+// @func0 posix.wait
+pub fn posix_wait(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    subp_waitpid(w, mut t, -1, 0)?
+}
+
 // @func1 posix.WIFEXITED
 pub fn posix_wifexited(w: World, mut t: Thread, slf: Val, v: Val) -> Val
     needs { Sys } fails { PyErr } {
@@ -2135,6 +2141,34 @@ pub fn posix_tcgetpgrp(w: World, mut t: Thread, slf: Val, fd_v: Val) -> Val
     imm(p.to_i64())
 }
 
+fn atfork_ensure_list(w: World, mut t: Thread, slot: u64) -> u64
+    needs { Sys } {
+    let cur = ld_acq(w, slot)
+    if cur != 0 { return cur }
+    let lst = list_new(w, mut t)
+    if mem_cas(w, slot, 0, lst.bits) {
+        lst.bits
+    } else {
+        decref(w, mut t, lst)
+        ld_acq(w, slot)
+    }
+}
+
+fn atfork_snapshot(w: World, mut t: Thread, slot: u64) -> Vec<Val>
+    needs { Sys } {
+    let out: Vec<Val> = []
+    let la = ld_acq(w, slot)
+    if la == 0 { return out }
+    let lk = obj_lock(w, mut t, la)
+    let n = list_len(w, la)
+    for i in 0..n {
+        let item = list_get(w, la, i)
+        out.push(newref(w, t, item))
+    }
+    obj_unlock(w, mut t, la, lk)
+    out
+}
+
 // @func posix.register_at_fork
 pub fn posix_register_at_fork(w: World, mut t: Thread, slf: Val, args: Args)
     -> Val needs { Sys } fails { PyErr } {
@@ -2142,13 +2176,148 @@ pub fn posix_register_at_fork(w: World, mut t: Thread, slf: Val, args: Args)
     let out: Vec<Val> = [NULL, NULL, NULL]
     unpack_args(w, mut t, args, "register_at_fork", names, 0, 0, 0, mut out)?
     let labels: [str; 3] = ["before", "after_in_parent", "after_in_child"]
+    let any = false
     for i in 0..3u64 {
-        if out[i].bits != 0 && !is_callable(w, out[i]) {
-            fail type_error2(w, mut t, "'${labels[i]}' must be callable, not ",
-                tname(w, out[i]))
+        if out[i].bits != 0 {
+            any = true
+            if !is_callable(w, out[i]) {
+                fail type_error2(w, mut t,
+                    "'${labels[i]}' must be callable, not ", tname(w, out[i]))
+            }
         }
     }
+    if !any {
+        fail type_error(w, mut t, "At least one argument is required.")
+    }
+    if out[0].bits != 0 {
+        let la = atfork_ensure_list(w, mut t, G_ATFORK_BEFORE)
+        list_append(w, mut t, la, out[0])
+    }
+    if out[1].bits != 0 {
+        let la = atfork_ensure_list(w, mut t, G_ATFORK_PARENT)
+        list_append(w, mut t, la, out[1])
+    }
+    if out[2].bits != 0 {
+        let la = atfork_ensure_list(w, mut t, G_ATFORK_CHILD)
+        list_append(w, mut t, la, out[2])
+    }
     NONE
+}
+
+fn posix_fork_impl(w: World, mut t: Thread, is_pty: bool) -> Val
+    needs { Sys } fails { PyErr } {
+    let ev_name = if is_pty { "os.forkpty" } else { "os.fork" }
+    audit0(w, mut t, ev_name)?
+    if ld(w, G_SHUTTING_DOWN) != 0 {
+        fail raise_msg(w, mut t, T_RUNTIME_ERROR,
+            "can't fork at interpreter shutdown")
+    }
+    let before = atfork_snapshot(w, mut t, G_ATFORK_BEFORE)
+    defer {
+        for i in 0..before.len() { decref(w, mut t, before[i]) }
+    }
+    let bi = before.len()
+    while bi > 0 {
+        bi -= 1
+        let r = call0(w, mut t, before[bi])?
+        decref(w, mut t, r)
+    }
+    let _ = imp_acquire_lock(w, mut t, NONE)?
+    let mt_warn = ld_acq(w, G_THREAD_COUNT) > 0
+    let entered = stw_enter(w, mut t)
+    let mfd: Vec<i32> = [-1]
+    let pid_res: Result<i32, std.os.Errno> = try {
+        if is_pty {
+            Result.Ok(PosixExtHost.forkpty(mut mfd)?)
+        } else {
+            Result.Ok(PosixExtHost.fork()?)
+        }
+    } catch { e => Result.Err(e) }
+    match pid_res {
+        Result.Err(std.os.Errno { code }) => {
+            stw_leave(w, entered)
+            let _ = try { imp_release_lock(w, mut t, NONE)? }
+                catch { PyErr { .. } => { err_clear(w, mut t); NONE } }
+            fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
+        }
+        Result.Ok(pid) => {
+            if pid == 0 {
+                fork_reset_child_world(w, mut t)
+                let _ = try { imp_release_lock(w, mut t, NONE)? }
+                    catch { PyErr { .. } => { err_clear(w, mut t); NONE } }
+                let after_c = atfork_snapshot(w, mut t, G_ATFORK_CHILD)
+                defer {
+                    for i in 0..after_c.len() { decref(w, mut t, after_c[i]) }
+                }
+                for i in 0..after_c.len() {
+                    let cb = after_c[i]
+                    let r = try { call0(w, mut t, cb)? } catch {
+                        PyErr { .. } => {
+                            err_unraisable_obj(w, mut t, "in at_fork", true,
+                                cb)
+                            NULL
+                        }
+                    }
+                    decref(w, mut t, r)
+                }
+                let _ = mem_or(w, G_EVAL_BREAKER, EB_FORK_REENTER)
+                if is_pty {
+                    return tuple_from_owned(w, mut t, [imm(0), imm(-1)])
+                }
+                return imm(0)
+            }
+            stw_leave(w, entered)
+            let _ = try { imp_release_lock(w, mut t, NONE)? }
+                catch { PyErr { .. } => { err_clear(w, mut t); NONE } }
+            if mt_warn {
+                let my_pid = std.sys.Process.pid()
+                let fn_nm = if is_pty { "forkpty" } else { "fork" }
+                let msg = "This process (pid=$my_pid) is multi-threaded, use of ${fn_nm}() may lead to deadlocks in the child."
+                let _ = try {
+                    warn_simple(w, mut t, msg, T_DEPRECATION_WARNING)?
+                    true
+                } catch {
+                    PyErr { .. } => { err_clear(w, mut t); false }
+                }
+            }
+            let after_p = atfork_snapshot(w, mut t, G_ATFORK_PARENT)
+            defer {
+                for i in 0..after_p.len() { decref(w, mut t, after_p[i]) }
+            }
+            for i in 0..after_p.len() {
+                let cb = after_p[i]
+                let r = try { call0(w, mut t, cb)? } catch {
+                    PyErr { .. } => {
+                        err_unraisable_obj(w, mut t, "in at_fork", true, cb)
+                        NULL
+                    }
+                }
+                decref(w, mut t, r)
+            }
+            if is_pty {
+                tuple_from_owned(w, mut t,
+                    [imm(pid.to_i64()), imm(mfd[0].to_i64())])
+            } else {
+                imm(pid.to_i64())
+            }
+        }
+    }
+}
+
+// @func posix.fork
+pub fn posix_fork(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "fork")?
+    check_args(w, mut t, args, "fork", 0, 0)?
+    posix_fork_impl(w, mut t, false)?
+}
+
+// @func posix.forkpty
+pub fn posix_forkpty(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "forkpty")?
+    check_args(w, mut t, args, "forkpty", 0, 0)?
+    posix_fork_impl(w, mut t, true)?
 }
 
 // @func posix.makedev

@@ -39,6 +39,8 @@ extern char **environ;
 static pthread_mutex_t g_pw_mu = PTHREAD_MUTEX_INITIALIZER;
 extern void bp_env_lock(void);
 extern void bp_env_unlock(void);
+extern void bp_env_reinit_child(void);
+extern void bp_signal_reset_child(void);
 static pthread_mutex_t g_gr_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_syslog_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_locale_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1926,4 +1928,103 @@ int32_t bp_spawnve(int32_t mode, const uint8_t *path, size_t plen,
     }
     if (out1 != NULL && cap >= 1) { out1[0] = res; }
     return 0;
+}
+
+int32_t bp_fork(void) {
+    bp_env_lock();
+    pthread_mutex_lock(&g_pw_mu);
+    pthread_mutex_lock(&g_gr_mu);
+    pthread_mutex_lock(&g_syslog_mu);
+    pthread_mutex_lock(&g_locale_mu);
+    pid_t pid = fork();
+    int saved = errno;
+    if (pid == 0) {
+        bp_env_reinit_child();
+        pthread_mutex_init(&g_pw_mu, NULL);
+        pthread_mutex_init(&g_gr_mu, NULL);
+        pthread_mutex_init(&g_syslog_mu, NULL);
+        pthread_mutex_init(&g_locale_mu, NULL);
+        bp_signal_reset_child();
+        return 0;
+    }
+    pthread_mutex_unlock(&g_locale_mu);
+    pthread_mutex_unlock(&g_syslog_mu);
+    pthread_mutex_unlock(&g_gr_mu);
+    pthread_mutex_unlock(&g_pw_mu);
+    bp_env_unlock();
+    if (pid < 0) {
+        errno = saved;
+        return -1;
+    }
+    return (int32_t)pid;
+}
+
+int32_t bp_forkpty(int32_t *out_fd, size_t cap) {
+    int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (master < 0) { return -1; }
+    if (grantpt(master) != 0 || unlockpt(master) != 0) {
+        int saved = errno;
+        close(master);
+        errno = saved;
+        return -1;
+    }
+    char name[256];
+    if (ptsname_r(master, name, sizeof(name)) != 0) {
+        int saved = errno;
+        close(master);
+        errno = saved;
+        return -1;
+    }
+    int slave = open(name, O_RDWR | O_NOCTTY);
+    if (slave < 0) {
+        int saved = errno;
+        close(master);
+        errno = saved;
+        return -1;
+    }
+    bp_env_lock();
+    pthread_mutex_lock(&g_pw_mu);
+    pthread_mutex_lock(&g_gr_mu);
+    pthread_mutex_lock(&g_syslog_mu);
+    pthread_mutex_lock(&g_locale_mu);
+    pid_t pid = fork();
+    int saved = errno;
+    if (pid == 0) {
+        bp_env_reinit_child();
+        pthread_mutex_init(&g_pw_mu, NULL);
+        pthread_mutex_init(&g_gr_mu, NULL);
+        pthread_mutex_init(&g_syslog_mu, NULL);
+        pthread_mutex_init(&g_locale_mu, NULL);
+        bp_signal_reset_child();
+        close(master);
+        setsid();
+        (void)ioctl(slave, TIOCSCTTY, 0);
+        (void)dup2(slave, 0);
+        (void)dup2(slave, 1);
+        (void)dup2(slave, 2);
+        if (slave > 2) { close(slave); }
+        if (out_fd != NULL && cap >= 1) { out_fd[0] = -1; }
+        return 0;
+    }
+    pthread_mutex_unlock(&g_locale_mu);
+    pthread_mutex_unlock(&g_syslog_mu);
+    pthread_mutex_unlock(&g_gr_mu);
+    pthread_mutex_unlock(&g_pw_mu);
+    bp_env_unlock();
+    close(slave);
+    if (pid < 0) {
+        close(master);
+        errno = saved;
+        return -1;
+    }
+    if (out_fd != NULL && cap >= 1) { out_fd[0] = master; }
+    return (int32_t)pid;
+}
+
+int32_t bp_waitpid(int32_t pid, int32_t opts, int32_t *out_status, size_t cap) {
+    int st = 0;
+    pid_t rc = waitpid((pid_t)pid, &st, (int)opts);
+    if (rc < 0) { return -1; }
+    if (out_status != NULL && cap >= 1) { out_status[0] = (int32_t)st; }
+    return (int32_t)rc;
 }

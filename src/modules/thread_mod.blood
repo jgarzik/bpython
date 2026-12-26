@@ -747,7 +747,7 @@ pub fn local_setattro(w: World, mut t: Thread, obj: Val, name: Val,
 
 // ---- thread spawn queue & worker lifecycle -----------------------------
 
-fn spawn_enqueue(w: World, job: u64) {
+fn spawn_enqueue(w: World, job: u64) -> bool {
     st(w, job + JOB_NEXT, 0)
     spin_lock(w, G_SPAWN_LOCK)
     let tail = ld(w, G_SPAWN_TAIL)
@@ -758,21 +758,48 @@ fn spawn_enqueue(w: World, job: u64) {
         st(w, tail + JOB_NEXT, job)
         st(w, G_SPAWN_TAIL, job)
     }
+    let idle = ld(w, G_IDLE_WORKERS)
+    let woke_idle = if idle > 0 {
+        st(w, G_IDLE_WORKERS, idle - 1)
+        true
+    } else {
+        false
+    }
     spin_unlock(w, G_SPAWN_LOCK)
+    woke_idle
 }
 
-fn spawn_dequeue(w: World) -> u64 {
-    spin_lock(w, G_SPAWN_LOCK)
-    let head = ld(w, G_SPAWN_HEAD)
-    if head == 0 {
+fn spawn_dequeue_or_park(w: World) -> u64 {
+    loop {
+        spin_lock(w, G_SPAWN_LOCK)
+        let head = ld(w, G_SPAWN_HEAD)
+        if head != 0 {
+            let next = ld(w, head + JOB_NEXT)
+            st(w, G_SPAWN_HEAD, next)
+            if next == 0 { st(w, G_SPAWN_TAIL, 0) }
+            spin_unlock(w, G_SPAWN_LOCK)
+            return head
+        }
+        if ld_acq(w, G_SPAWN_STOP) != 0 {
+            spin_unlock(w, G_SPAWN_LOCK)
+            return 0
+        }
+        st(w, G_IDLE_WORKERS, ld(w, G_IDLE_WORKERS) + 1)
         spin_unlock(w, G_SPAWN_LOCK)
-        return 0
+        w.worker_sem.acquire(1)
     }
-    let next = ld(w, head + JOB_NEXT)
-    st(w, G_SPAWN_HEAD, next)
-    if next == 0 { st(w, G_SPAWN_TAIL, 0) }
-    spin_unlock(w, G_SPAWN_LOCK)
-    head
+}
+
+/// Pooled OS worker loop inside `PoolTasks`: runs Python thread jobs and
+/// parks on `w.worker_sem` between jobs so carriers stay managed by bpython
+/// (preventing unbounded `Task` handle growth and keeping `PoolTasks` free
+/// of stale idle carriers across `os.fork()`).
+pub fn py_thread_worker_loop(w: World) needs { Sys } {
+    loop {
+        let job = spawn_dequeue_or_park(w)
+        if job == 0 { break }
+        py_thread_worker(w, job)
+    }
 }
 
 /// Entry point of a newly spawned Python thread inside `PoolTasks`.
@@ -833,20 +860,18 @@ pub fn py_thread_worker(w: World, job: u64) needs { Sys } {
 }
 
 /// Background supervisor running inside `main`'s `PoolTasks` scope.
-/// Wakes on `w.spawn_sem` to fork real OS worker tasks for each job.
+/// Wakes on `w.spawn_sem` to fork pooled OS worker tasks on demand.
 pub fn thread_supervisor(w: World) needs { Sys, std.tasks.Tasks } {
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         loop {
             w.spawn_sem.acquire(1)
-            loop {
-                let job = spawn_dequeue(w)
-                if job == 0 { break }
-                let task = fork { py_thread_worker(w, job) }
-                tasks.push_linear(move task)
-            }
             if ld_acq(w, G_SPAWN_STOP) != 0 { break }
+            let task = fork { py_thread_worker_loop(w) }
+            tasks.push_linear(move task)
         }
+        let n = tasks.len()
+        if n > 0 { w.worker_sem.release(n) }
         for task in move tasks {
             let _ = std.tasks.Task.join(move task)
         }
@@ -875,6 +900,14 @@ pub fn thread_start_new_thread(w: World, mut t: Thread, slf: Val, args: Args)
     if kw.bits != 0 && !has_flag(w, kw, TPF_DICT) {
         fail type_error(w, mut t, "optional 3rd arg must be a dictionary")
     }
+    if ld(w, G_SHUTTING_DOWN) != 0 {
+        fail raise_msg(w, mut t, T_RUNTIME_ERROR,
+            "can't create new thread at interpreter shutdown")
+    }
+    if ld_acq(w, G_IS_FORKED_CHILD) != 0 {
+        fail raise_msg(w, mut t, T_RUNTIME_ERROR,
+            "can't start new thread in forked child")
+    }
     // Enforce PoolTasks carrier limit so Thread.start() fails cleanly with
     // RuntimeError instead of deadlocking in the pool queue.
     let lim = ld_acq(w, G_THREAD_LIMIT)
@@ -897,8 +930,11 @@ pub fn thread_start_new_thread(w: World, mut t: Thread, slf: Val, args: Args)
     stv(w, job + JOB_ARGS, newref(w, t, pos))
     stv(w, job + JOB_KW, newref(w, t, kw))
     st(w, job + JOB_SIGMASK, cur_mask[0])
-    spawn_enqueue(w, job)
-    w.spawn_sem.release(1)
+    if spawn_enqueue(w, job) {
+        w.worker_sem.release(1)
+    } else {
+        w.spawn_sem.release(1)
+    }
     int_from_i64(w, mut t, tid.to_i64())
 }
 
@@ -1046,12 +1082,51 @@ pub fn thread_excepthook(w: World, mut t: Thread, slf: Val, args_v: Val) -> Val
     } else {
         "<unknown>"
     }
-    let hdr = "Exception in thread $tname_s:\n"
-    let hb = std.bytes.of_str(hdr)
-    write_to_stderr(w, mut t, hb)
-    if is_exc_instance(w, exc_val) {
-        print_exception(w, mut t, exc_val)
+    // Resolve output stream: sys.stderr, falling back to thread._stderr.
+    let strm = NULL
+    let sys_d = ld(w, G_SYS_DICT)
+    if sys_d != 0 {
+        let k = str_new(w, mut t, "stderr")
+        strm = dict_get_str(w, t, sys_d, k)
+        decref(w, mut t, k)
     }
+    if (strm.bits == 0 || strm.bits == NONE.bits) && th.bits != NONE.bits {
+        decref(w, mut t, strm)
+        let fk = str_new(w, mut t, "_stderr")
+        strm = obj_getattr(w, mut t, th, fk) ?? NULL
+        decref(w, mut t, fk)
+        if strm.bits == 0 { err_clear(w, mut t) }
+    }
+    defer decref(w, mut t, strm)
+    if strm.bits == 0 || strm.bits == NONE.bits {
+        return NONE
+    }
+    let hdr = "Exception in thread $tname_s:\n"
+    let hv = str_new(w, mut t, hdr)
+    let ok1 = try {
+        let r = call_method1(w, mut t, strm, S_WRITE, hv)?
+        decref(w, mut t, r)
+        true
+    } catch { PyErr { .. } => { err_clear(w, mut t); false } }
+    decref(w, mut t, hv)
+    let _ = ok1
+    if is_exc_instance(w, exc_val) {
+        let text = exception_display(w, mut t, exc_val)
+        let tv = str_from_utf8(w, mut t, text.view_of())
+        let ok2 = try {
+            let r = call_method1(w, mut t, strm, S_WRITE, tv)?
+            decref(w, mut t, r)
+            true
+        } catch { PyErr { .. } => { err_clear(w, mut t); false } }
+        decref(w, mut t, tv)
+        let _ = ok2
+    }
+    let ok3 = try {
+        let fr = call_method0(w, mut t, strm, S_FLUSH)?
+        decref(w, mut t, fr)
+        true
+    } catch { PyErr { .. } => { err_clear(w, mut t); false } }
+    let _ = ok3
     NONE
 }
 
