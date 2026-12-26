@@ -131,6 +131,71 @@ pub fn frame_new(w: World, mut t: Thread, func: Val, locals: Val) -> u64
     f
 }
 
+/// Combined fast-call frame allocation + link + register switch for exact
+/// positional Python calls. Avoids dead header stores and Store-To-Load
+/// Forwarding stalls from writing then re-reading `F_CODE`/`F_PC`/`F_SP`.
+pub fn frame_enter_fast(w: World, mut t: Thread, mut ev: Eval, func: Val,
+    code: u64, slot: u64, args_base: u64, argcount: u64)
+    needs { Sys } fails { PyErr } {
+    if t.depth >= ld(w, G_RECURSION_LIMIT) {
+        fail recursion_error(w, mut t, "")
+    }
+    ev.sp = slot
+    save_frame(w, ev)
+    let nlp = ld(w, code + CODE_NLOCALSPLUS)
+    let size = F_LOCALSPLUS + nlp + ld(w, code + CODE_STACKSIZE) + 4
+    let stack: u64 = 0
+    let f: u64 = 0
+    let n = t.frame_pool.len()
+    if n > 0 && block_capacity(w, t.frame_pool[n - 1]) >= size {
+        f = t.frame_pool[n - 1]
+        t.frame_pool.truncate(n - 1)
+        t.alloc_blocks += 1
+        stack = f + F_LOCALSPLUS + nlp
+        st(w, f + OB_REF, 1)
+        st(w, f + F_BACK, t.frame)
+        stv(w, f + F_FUNC, func)
+        stv(w, f + F_CODE, newref(w, t, ptr(code)))
+        st(w, f + F_GLOBALS, ld(w, func.bits + FN_GLOBALS))
+        st(w, f + F_BUILTINS, ld(w, func.bits + FN_BUILTINS))
+        st(w, f + F_PC, 0)
+        st(w, f + F_SP, stack)
+        st(w, f + F_STATE, FS_RUNNING)
+        st(w, f + F_STACK, stack)
+    } else {
+        f = frame_take_block(w, mut t, size)
+        frame_init_header(w, t, f, func, code, NULL, nlp)
+        st(w, f + F_BACK, t.frame)
+        st(w, f + F_STATE, FS_RUNNING)
+        stack = f + F_LOCALSPLUS + nlp
+    }
+    let lp = f + F_LOCALSPLUS
+    for i in 0..argcount {
+        st(w, lp + i, ld(w, args_base + i))
+    }
+    if nlp > argcount {
+        mem_fill(w, lp + argcount, nlp - argcount, 0)
+    }
+    t.depth += 1
+    t.frame = f
+    if t.state_node != 0 { st(w, t.state_node + 1, f) }
+    ev.f = f
+    ev.instr = ld(w, code + CODE_INSTR)
+    ev.pc = 0
+    ev.ipc = 0
+    ev.sp = stack
+    ev.lp = lp
+    ev.consts = ld(w, code + CODE_CONSTS) + TUPLE_ITEMS
+    ev.names = ld(w, code + CODE_NAMES) + TUPLE_ITEMS
+    ev.kwnames = NULL
+    if t.tracing != 0 {
+        st(w, f + F_LASTI, 0)
+        if (ld(w, code + CODE_FLAGS) & CO_ANY_GENERATOR) == 0 {
+            trace_call(w, mut t, f)?
+        }
+    }
+}
+
 /// Fast path for a Python-to-Python call with exact positional arguments and
 /// no keywords/varargs/defaults. Takes ownership of `func` and the `argcount`
 /// values at `args_base..args_base+argcount` directly without incref/decref.
@@ -206,24 +271,29 @@ pub fn frame_tp_clear(w: World, mut t: Thread, f: u64) needs { Sys } {
     clear_slot(w, mut t, f + F_LOCALS)
 }
 
+@cold
+fn frame_finish_slow(w: World, mut t: Thread, f: u64) needs { Sys } {
+    if refcount(w, f) > 1 {
+        let back = ldv(w, f + F_BACK)
+        if back.bits != 0 {
+            incref(w, t, back)
+            st(w, f + F_FLAGS, ld(w, f + F_FLAGS) | FF_BACK_OWNED)
+        }
+        gc_track(w, f)
+    } else {
+        st(w, f + F_BACK, 0)
+    }
+    decref(w, mut t, ptr(f))
+}
+
 /// Ends a frame that has returned or been unwound, dropping the running
 /// thread's reference. When something else still refers to the frame, it
 /// keeps its locals and gains a reference to its caller, so `f_back`
 /// stays valid. Otherwise the frame block is recycled onto the thread pool.
 pub fn frame_finish(w: World, mut t: Thread, f: u64) needs { Sys } {
     st(w, f + F_STATE, FS_DONE)
-    if ld(w, G_THREADED) != 0 || refcount(w, f) > 1 {
-        if refcount(w, f) > 1 {
-            let back = ldv(w, f + F_BACK)
-            if back.bits != 0 {
-                incref(w, t, back)
-                st(w, f + F_FLAGS, ld(w, f + F_FLAGS) | FF_BACK_OWNED)
-            }
-            gc_track(w, f)
-        } else {
-            st(w, f + F_BACK, 0)
-        }
-        decref(w, mut t, ptr(f))
+    if ld(w, G_THREADED) != 0 || ld(w, f + OB_REF) > 1 {
+        frame_finish_slow(w, mut t, f)
         return
     }
     st(w, f + F_BACK, 0)
@@ -252,6 +322,12 @@ pub fn frame_finish(w: World, mut t: Thread, f: u64) needs { Sys } {
     if !gc_is_tracked(w, f)
         && t.frame_pool.len() < FRAME_POOL_MAX
         && block_capacity(w, f) <= FRAME_POOL_MAX_WORDS {
+        st(w, f + F_FLAGS, 0)
+        st(w, f + F_TRACE_FLAGS, FTF_LINES)
+        if (t.tracing | ld(w, G_MON_ACTIVE)) != 0 {
+            sti(w, f + F_TRACE_LINE, -1)
+            sti(w, f + F_MON_LINE, -1)
+        }
         t.alloc_blocks -= 1
         t.frame_pool.push(f)
         return
