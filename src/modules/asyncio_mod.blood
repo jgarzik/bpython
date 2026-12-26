@@ -44,11 +44,13 @@ const TASK_WORDS: u64 = 21
 // @setup
 pub fn asyncio_setup(w: World) {
     type_spec(w, T_ASYNCIO_FUTURE, FUT_WORDS, PRE_DICT,
-        TPF_BASETYPE | TPF_HAVE_GC | TPF_MANAGED_DICT | TPF_WEAKREFABLE)
+        TPF_BASETYPE | TPF_HAVE_GC | TPF_MANAGED_DICT | TPF_WEAKREFABLE
+            | TPF_HAS_FINALIZE)
     type_spec(w, T_ASYNCIO_FUT_ITER, FI_WORDS, PRE_GC,
         TPF_HAVE_GC | TPF_NO_INSTANCES)
     type_spec(w, T_ASYNCIO_TASK, TASK_WORDS, PRE_DICT,
-        TPF_BASETYPE | TPF_HAVE_GC | TPF_MANAGED_DICT | TPF_WEAKREFABLE)
+        TPF_BASETYPE | TPF_HAVE_GC | TPF_MANAGED_DICT | TPF_WEAKREFABLE
+            | TPF_HAS_FINALIZE)
 }
 
 // ---- helpers -----------------------------------------------------------
@@ -437,8 +439,45 @@ fn fut_traverse_fields(w: World, a: u64, mut out: Vec<u64>) {
     out.push(ld(w, a + FUT_SOURCE_TB))
 }
 
+// @slot T_ASYNCIO_FUTURE.tp_finalize
+// @slot T_ASYNCIO_TASK.tp_finalize
+pub fn fut_finalize(w: World, mut t: Thread, a: u64) needs { Sys } {
+    if ld(w, a + FUT_LOG_TB) == 0 { return }
+    let exc = ldv(w, a + FUT_EXC)
+    let loop_v = ldv(w, a + FUT_LOOP)
+    if exc.bits == 0 || loop_v.bits == 0 { return }
+    st(w, a + FUT_LOG_TB, 0)
+    let saved = err_take(mut t)
+    let ctx = dict_new(w, mut t)
+    let tname_s = type_short_name(w, obj_type(w, a))
+    let msg = str_new(w, mut t, "$tname_s exception was never retrieved")
+    dict_put_text(w, mut t, ctx.bits, "message", msg)
+    dict_put_text(w, mut t, ctx.bits, "exception", newref(w, t, exc))
+    dict_put_text(w, mut t, ctx.bits, "future", newref(w, t, ptr(a)))
+    let stb = ldv(w, a + FUT_SOURCE_TB)
+    if stb.bits != 0 && stb.bits != NONE.bits {
+        dict_put_text(w, mut t, ctx.bits, "source_traceback", newref(w, t, stb))
+    }
+    let hk = str_new(w, mut t, "call_exception_handler")
+    let _ = try {
+        let hfn = obj_getattr(w, mut t, loop_v, hk)?
+        defer decref(w, mut t, hfn)
+        let r = call1(w, mut t, hfn, ctx)?
+        decref(w, mut t, r)
+    } catch {
+        PyErr { .. } => err_clear(w, mut t)
+    }
+    decref(w, mut t, hk)
+    decref(w, mut t, ctx)
+    if saved.bits != 0 { let _ = err_restore(w, mut t, saved) }
+}
+
 // @slot T_ASYNCIO_FUTURE.tp_dealloc
 pub fn fut_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let tp = obj_type(w, a)
+    if ld(w, tp + TP_FINALIZE) != 0 && finalize_survives(w, mut t, a, tp) {
+        return
+    }
     gc_untrack(w, a)
     weakrefs_clear(w, mut t, a)
     fut_clear_fields(w, mut t, a)
@@ -468,6 +507,12 @@ pub fn fut_repr(w: World, mut t: Thread, slf: Val) -> Val
     }
     defer decref(w, mut t, f)
     call1(w, mut t, f, slf)?
+}
+
+// @meth0 T_ASYNCIO_FUTURE._make_cancelled_error
+pub fn fut_make_cancelled_error(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    asyncio_make_cancelled_error(w, mut t, ldv(w, slf.bits + FUT_CANCEL_MSG))?
 }
 
 // @meth0 T_ASYNCIO_FUTURE.get_loop
@@ -722,6 +767,23 @@ pub fn fut_set_log_tb(w: World, mut t: Thread, slf: Val, v: Val)
     st(w, slf.bits + FUT_LOG_TB, 0)
 }
 
+// @getter T_ASYNCIO_FUTURE._cancel_message
+pub fn fut_get_cancel_msg(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    let m = ldv(w, slf.bits + FUT_CANCEL_MSG)
+    if m.bits == 0 { NONE } else { newref(w, t, m) }
+}
+
+// @setter T_ASYNCIO_FUTURE._cancel_message
+pub fn fut_set_cancel_msg(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } {
+    if v.bits == 0 || v.bits == NONE.bits {
+        clear_slot(w, mut t, slf.bits + FUT_CANCEL_MSG)
+    } else {
+        set_slot(w, mut t, slf.bits + FUT_CANCEL_MSG, newref(w, t, v))
+    }
+}
+
 // @getter T_ASYNCIO_FUTURE._source_traceback
 pub fn fut_get_source_tb(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } {
@@ -840,6 +902,10 @@ pub fn task_new(w: World, mut t: Thread, cls: Val, args: Args) -> Val
 
 // @slot T_ASYNCIO_TASK.tp_dealloc
 pub fn task_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let tp = obj_type(w, a)
+    if ld(w, tp + TP_FINALIZE) != 0 && finalize_survives(w, mut t, a, tp) {
+        return
+    }
     gc_untrack(w, a)
     weakrefs_clear(w, mut t, a)
     clear_slot(w, mut t, a + TASK_CORO)
@@ -1113,8 +1179,21 @@ pub fn task_init(w: World, mut t: Thread, slf: Val, args: Args)
     let out: Vec<Val> = [NULL, NULL, NULL, NULL, NULL]
     unpack_args(w, mut t, args, "Task", names, 0, 1, 1, mut out)?
     let a = slf.bits
-    fut_init_fields(w, mut t, a, out[1])?
     let coro = out[0]
+    let is_coro = is_exact(w, coro, T_COROUTINE)
+    if !is_coro {
+        let chk = asyncio_import_attr(w, mut t, "asyncio.coroutines",
+            "iscoroutine")?
+        defer decref(w, mut t, chk)
+        let cr = call1(w, mut t, chk, coro)?
+        is_coro = obj_truth(w, mut t, cr)?
+        decref(w, mut t, cr)
+    }
+    if !is_coro {
+        let rep = repr_text(w, mut t, coro)?
+        fail type_error(w, mut t, "a coroutine was expected, got $rep")
+    }
+    fut_init_fields(w, mut t, a, out[1])?
     set_slot(w, mut t, a + TASK_CORO, newref(w, t, coro))
     let name_v = if out[2].bits == 0 || out[2].bits == NONE.bits {
         let cnt = mem_add(w, G_ASYNCIO_TASK_CNT, 1) + 1
