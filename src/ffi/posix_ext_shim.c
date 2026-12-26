@@ -24,11 +24,17 @@
 #include <locale.h>
 #include <sched.h>
 #include <stdio.h>
+#include <spawn.h>
 #include <sysexits.h>
 #include <syslog.h>
+#include <sys/eventfd.h>
 #include <sys/random.h>
+#include <sys/sendfile.h>
+#include <sys/sysmacros.h>
 #include <termios.h>
 #include <unistd.h>
+
+extern char **environ;
 
 static pthread_mutex_t g_pw_mu = PTHREAD_MUTEX_INITIALIZER;
 extern void bp_env_lock(void);
@@ -849,6 +855,55 @@ static const struct bp_kv g_posix_consts[] = {
 #ifdef O_LARGEFILE
     {"O_LARGEFILE", O_LARGEFILE},
 #endif
+#ifdef CLONE_NEWNS
+    {"CLONE_NEWNS", CLONE_NEWNS},
+#endif
+#ifdef CLONE_NEWCGROUP
+    {"CLONE_NEWCGROUP", CLONE_NEWCGROUP},
+#endif
+#ifdef CLONE_NEWUTS
+    {"CLONE_NEWUTS", CLONE_NEWUTS},
+#endif
+#ifdef CLONE_NEWIPC
+    {"CLONE_NEWIPC", CLONE_NEWIPC},
+#endif
+#ifdef CLONE_NEWUSER
+    {"CLONE_NEWUSER", CLONE_NEWUSER},
+#endif
+#ifdef CLONE_NEWPID
+    {"CLONE_NEWPID", CLONE_NEWPID},
+#endif
+#ifdef CLONE_NEWNET
+    {"CLONE_NEWNET", CLONE_NEWNET},
+#endif
+#ifdef CLONE_NEWTIME
+    {"CLONE_NEWTIME", CLONE_NEWTIME},
+#endif
+#ifdef CLONE_FS
+    {"CLONE_FS", CLONE_FS},
+#endif
+#ifdef CLONE_FILES
+    {"CLONE_FILES", CLONE_FILES},
+#endif
+#ifdef CLONE_SIGHAND
+    {"CLONE_SIGHAND", CLONE_SIGHAND},
+#endif
+#ifdef CLONE_THREAD
+    {"CLONE_THREAD", CLONE_THREAD},
+#endif
+#ifdef CLONE_SYSVSEM
+    {"CLONE_SYSVSEM", CLONE_SYSVSEM},
+#endif
+#ifdef EFD_CLOEXEC
+    {"EFD_CLOEXEC", EFD_CLOEXEC},
+#endif
+#ifdef EFD_NONBLOCK
+    {"EFD_NONBLOCK", EFD_NONBLOCK},
+#endif
+#ifdef EFD_SEMAPHORE
+    {"EFD_SEMAPHORE", EFD_SEMAPHORE},
+#endif
+    {"P_WAIT", 0}, {"P_NOWAIT", 1}, {"P_NOWAITO", 1},
 };
 
 int32_t bp_utimensat(int32_t dirfd, const uint8_t *path, size_t plen,
@@ -1401,4 +1456,463 @@ int32_t bp_strxfrm(const uint8_t *a, size_t alen, uint8_t *out, size_t ocap) {
     free(ca);
     if (need > 0x7FFFFFFFu) { return -1; }
     return (int32_t)need;
+}
+
+/* ---- *at / dir_fd / scandir / Linux posix extensions ------------------ */
+
+static char *bp_dup_cpath(const uint8_t *path, size_t plen, char *stack_buf,
+    size_t scap) {
+    if (plen == 0) { errno = ENOENT; return NULL; }
+    for (size_t i = 0; i < plen; i++) {
+        if (path[i] == 0) { errno = EINVAL; return NULL; }
+    }
+    char *cpath = stack_buf;
+    if (plen >= scap) {
+        cpath = (char *)malloc(plen + 1);
+        if (cpath == NULL) { errno = ENOMEM; return NULL; }
+    }
+    memcpy(cpath, path, plen);
+    cpath[plen] = '\0';
+    return cpath;
+}
+
+int32_t bp_openat(int32_t dirfd, const uint8_t *path, size_t plen,
+    int32_t flags, uint32_t mode) {
+    char sb[4096];
+    char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+    if (cp == NULL) { return -1; }
+    int dfd = (dirfd == -100) ? AT_FDCWD : (int)dirfd;
+    int fd;
+    do {
+        fd = openat(dfd, cp, (int)flags | O_CLOEXEC, (mode_t)mode);
+    } while (fd < 0 && errno == EINTR);
+    int saved = errno;
+    if (cp != sb) { free(cp); }
+    errno = saved;
+    return (int32_t)fd;
+}
+
+int32_t bp_unlinkat(int32_t dirfd, const uint8_t *path, size_t plen,
+    int32_t is_dir) {
+    char sb[4096];
+    char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+    if (cp == NULL) { return -1; }
+    int dfd = (dirfd == -100) ? AT_FDCWD : (int)dirfd;
+    int rc = unlinkat(dfd, cp, is_dir ? AT_REMOVEDIR : 0);
+    int saved = errno;
+    if (cp != sb) { free(cp); }
+    errno = saved;
+    return (rc < 0) ? -1 : 0;
+}
+
+int32_t bp_mkdirat(int32_t dirfd, const uint8_t *path, size_t plen,
+    uint32_t mode) {
+    char sb[4096];
+    char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+    if (cp == NULL) { return -1; }
+    int dfd = (dirfd == -100) ? AT_FDCWD : (int)dirfd;
+    int rc = mkdirat(dfd, cp, (mode_t)mode);
+    int saved = errno;
+    if (cp != sb) { free(cp); }
+    errno = saved;
+    return (rc < 0) ? -1 : 0;
+}
+
+int32_t bp_renameat(int32_t odfd, const uint8_t *op, size_t olen,
+    int32_t ndfd, const uint8_t *np, size_t nlen) {
+    char sb1[4096], sb2[4096];
+    char *c1 = bp_dup_cpath(op, olen, sb1, sizeof(sb1));
+    if (c1 == NULL) { return -1; }
+    char *c2 = bp_dup_cpath(np, nlen, sb2, sizeof(sb2));
+    if (c2 == NULL) {
+        int saved = errno;
+        if (c1 != sb1) { free(c1); }
+        errno = saved;
+        return -1;
+    }
+    int d1 = (odfd == -100) ? AT_FDCWD : (int)odfd;
+    int d2 = (ndfd == -100) ? AT_FDCWD : (int)ndfd;
+    int rc = renameat(d1, c1, d2, c2);
+    int saved = errno;
+    if (c1 != sb1) { free(c1); }
+    if (c2 != sb2) { free(c2); }
+    errno = saved;
+    return (rc < 0) ? -1 : 0;
+}
+
+int32_t bp_linkat(int32_t odfd, const uint8_t *op, size_t olen,
+    int32_t ndfd, const uint8_t *np, size_t nlen, int32_t follow) {
+    char sb1[4096], sb2[4096];
+    char *c1 = bp_dup_cpath(op, olen, sb1, sizeof(sb1));
+    if (c1 == NULL) { return -1; }
+    char *c2 = bp_dup_cpath(np, nlen, sb2, sizeof(sb2));
+    if (c2 == NULL) {
+        int saved = errno;
+        if (c1 != sb1) { free(c1); }
+        errno = saved;
+        return -1;
+    }
+    int d1 = (odfd == -100) ? AT_FDCWD : (int)odfd;
+    int d2 = (ndfd == -100) ? AT_FDCWD : (int)ndfd;
+    int rc = linkat(d1, c1, d2, c2, follow ? AT_SYMLINK_FOLLOW : 0);
+    int saved = errno;
+    if (c1 != sb1) { free(c1); }
+    if (c2 != sb2) { free(c2); }
+    errno = saved;
+    return (rc < 0) ? -1 : 0;
+}
+
+int32_t bp_symlinkat(const uint8_t *target, size_t tlen, int32_t dirfd,
+    const uint8_t *lp, size_t llen) {
+    char sb1[4096], sb2[4096];
+    char *c1 = bp_dup_cpath(target, tlen, sb1, sizeof(sb1));
+    if (c1 == NULL) { return -1; }
+    char *c2 = bp_dup_cpath(lp, llen, sb2, sizeof(sb2));
+    if (c2 == NULL) {
+        int saved = errno;
+        if (c1 != sb1) { free(c1); }
+        errno = saved;
+        return -1;
+    }
+    int dfd = (dirfd == -100) ? AT_FDCWD : (int)dirfd;
+    int rc = symlinkat(c1, dfd, c2);
+    int saved = errno;
+    if (c1 != sb1) { free(c1); }
+    if (c2 != sb2) { free(c2); }
+    errno = saved;
+    return (rc < 0) ? -1 : 0;
+}
+
+int32_t bp_readlinkat(int32_t dirfd, const uint8_t *path, size_t plen,
+    uint8_t *out, size_t ocap) {
+    char sb[4096];
+    char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+    if (cp == NULL) { return -1; }
+    int dfd = (dirfd == -100) ? AT_FDCWD : (int)dirfd;
+    ssize_t n = readlinkat(dfd, cp, (char *)out, ocap);
+    int saved = errno;
+    if (cp != sb) { free(cp); }
+    errno = saved;
+    if (n < 0) { return -1; }
+    return (int32_t)n;
+}
+
+int32_t bp_faccessat(int32_t dirfd, const uint8_t *path, size_t plen,
+    int32_t mode, int32_t eff_ids, int32_t follow) {
+    char sb[4096];
+    char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+    if (cp == NULL) { return -1; }
+    int dfd = (dirfd == -100) ? AT_FDCWD : (int)dirfd;
+    int flags = (eff_ids ? AT_EACCESS : 0) | (follow ? 0 : AT_SYMLINK_NOFOLLOW);
+    int rc = faccessat(dfd, cp, (int)mode, flags);
+    int saved = errno;
+    if (cp != sb) { free(cp); }
+    errno = saved;
+    return (rc == 0) ? 1 : 0;
+}
+
+int32_t bp_mkfifoat(int32_t dirfd, const uint8_t *path, size_t plen,
+    uint32_t mode) {
+    char sb[4096];
+    char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+    if (cp == NULL) { return -1; }
+    int dfd = (dirfd == -100) ? AT_FDCWD : (int)dirfd;
+    int rc = mkfifoat(dfd, cp, (mode_t)mode);
+    int saved = errno;
+    if (cp != sb) { free(cp); }
+    errno = saved;
+    return (rc < 0) ? -1 : 0;
+}
+
+int32_t bp_mknodat(int32_t dirfd, const uint8_t *path, size_t plen,
+    uint32_t mode, uint64_t dev) {
+    char sb[4096];
+    char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+    if (cp == NULL) { return -1; }
+    int dfd = (dirfd == -100) ? AT_FDCWD : (int)dirfd;
+    int rc = mknodat(dfd, cp, (mode_t)mode, (dev_t)dev);
+    int saved = errno;
+    if (cp != sb) { free(cp); }
+    errno = saved;
+    return (rc < 0) ? -1 : 0;
+}
+
+int32_t bp_scandir(const uint8_t *path, size_t plen, int32_t fd,
+    uint8_t *out, size_t ocap, uint8_t *kinds, size_t kcap,
+    uint64_t *need_out, size_t ncap) {
+    DIR *d = NULL;
+    if (fd >= 0) {
+        int dfd = dup((int)fd);
+        if (dfd < 0) { return -1; }
+        d = fdopendir(dfd);
+        if (d == NULL) {
+            int saved = errno;
+            close(dfd);
+            errno = saved;
+            return -1;
+        }
+        rewinddir(d);
+    } else {
+        char sb[4096];
+        char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+        if (cp == NULL) { return -1; }
+        d = opendir(cp);
+        int saved = errno;
+        if (cp != sb) { free(cp); }
+        if (d == NULL) { errno = saved; return -1; }
+    }
+    size_t total = 0;
+    size_t pos = 0;
+    size_t count = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(d);
+        if (ent == NULL) {
+            if (errno != 0) {
+                int saved = errno;
+                closedir(d);
+                errno = saved;
+                return -1;
+            }
+            break;
+        }
+        const char *nm = ent->d_name;
+        if (nm[0] == '.' && (nm[1] == '\0'
+            || (nm[1] == '.' && nm[2] == '\0'))) {
+            continue;
+        }
+        size_t len = strlen(nm);
+        if (out != NULL && pos + len + 1 <= ocap) {
+            memcpy(out + pos, nm, len);
+            out[pos + len] = '\0';
+            pos += len + 1;
+        }
+        uint8_t k = 0;
+        if (ent->d_type == DT_REG) { k = 1; }
+        else if (ent->d_type == DT_DIR) { k = 2; }
+        else if (ent->d_type == DT_LNK) { k = 3; }
+        else if (ent->d_type != DT_UNKNOWN) { k = 4; }
+        if (kinds != NULL && count < kcap) {
+            kinds[count] = k;
+        }
+        total += len + 1;
+        count++;
+    }
+    closedir(d);
+    if (need_out != NULL && ncap >= 2) {
+        need_out[0] = (uint64_t)total;
+        need_out[1] = (uint64_t)count;
+    }
+    return 0;
+}
+
+int32_t bp_unshare(int32_t flags) {
+    return (unshare((int)flags) == 0) ? 0 : -1;
+}
+
+int32_t bp_setns(int32_t fd, int32_t nstype) {
+    return (setns((int)fd, (int)nstype) == 0) ? 0 : -1;
+}
+
+int32_t bp_tcsetpgrp(int32_t fd, int32_t pgid) {
+    return (tcsetpgrp((int)fd, (pid_t)pgid) == 0) ? 0 : -1;
+}
+
+int32_t bp_tcgetpgrp(int32_t fd) {
+    pid_t p = tcgetpgrp((int)fd);
+    return (p < 0) ? -1 : (int32_t)p;
+}
+
+int64_t bp_makedev(int64_t maj, int64_t min) {
+    if (maj == -1 && min == -1) { return -1; }
+    return (int64_t)makedev((unsigned int)maj, (unsigned int)min);
+}
+
+int64_t bp_major(int64_t dev) {
+    if (dev == -1) { return -1; }
+    return (int64_t)major((dev_t)dev);
+}
+
+int64_t bp_minor(int64_t dev) {
+    if (dev == -1) { return -1; }
+    return (int64_t)minor((dev_t)dev);
+}
+
+int32_t bp_eventfd(uint32_t initval, int32_t flags) {
+    int fd = eventfd((unsigned int)initval, (int)flags);
+    return (fd < 0) ? -1 : (int32_t)fd;
+}
+
+int32_t bp_eventfd_read(int32_t fd, uint64_t *out1, size_t cap) {
+    eventfd_t v = 0;
+    if (eventfd_read((int)fd, &v) != 0) { return -1; }
+    if (out1 != NULL && cap >= 1) { out1[0] = (uint64_t)v; }
+    return 0;
+}
+
+int32_t bp_eventfd_write(int32_t fd, uint64_t val) {
+    return (eventfd_write((int)fd, (eventfd_t)val) == 0) ? 0 : -1;
+}
+
+int32_t bp_pathconf_path(const uint8_t *path, size_t plen, int32_t name,
+    int64_t *out1, size_t cap) {
+    char sb[4096];
+    char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+    if (cp == NULL) { return -1; }
+    errno = 0;
+    long r = pathconf(cp, (int)name);
+    int saved = errno;
+    if (cp != sb) { free(cp); }
+    if (r == -1 && saved != 0) { errno = saved; return -1; }
+    if (out1 != NULL && cap >= 1) { out1[0] = (int64_t)r; }
+    return 0;
+}
+
+int32_t bp_fpathconf(int32_t fd, int32_t name, int64_t *out1, size_t cap) {
+    errno = 0;
+    long r = fpathconf((int)fd, (int)name);
+    if (r == -1 && errno != 0) { return -1; }
+    if (out1 != NULL && cap >= 1) { out1[0] = (int64_t)r; }
+    return 0;
+}
+
+int32_t bp_sendfile(int32_t out_fd, int32_t in_fd, int32_t has_off,
+    int64_t off, uint64_t count, int64_t *out1, size_t cap) {
+    off_t o = (off_t)off;
+    ssize_t n;
+    do {
+        n = sendfile((int)out_fd, (int)in_fd, has_off ? &o : NULL,
+            (size_t)count);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) { return -1; }
+    if (out1 != NULL && cap >= 1) { out1[0] = (int64_t)n; }
+    return 0;
+}
+
+int32_t bp_setuid(uint32_t uid) {
+    return (setuid((uid_t)uid) == 0) ? 0 : -1;
+}
+
+int32_t bp_setgid(uint32_t gid) {
+    return (setgid((gid_t)gid) == 0) ? 0 : -1;
+}
+
+static char **bp_unpack_strv(const uint8_t *buf, size_t len, int32_t count) {
+    if (count < 0) { errno = EINVAL; return NULL; }
+    char **vec = (char **)malloc(((size_t)count + 1) * sizeof(char *));
+    if (vec == NULL) { errno = ENOMEM; return NULL; }
+    size_t pos = 0;
+    for (int32_t i = 0; i < count; i++) {
+        size_t start = pos;
+        while (pos < len && buf[pos] != 0) { pos++; }
+        size_t slen = pos - start;
+        char *s = (char *)malloc(slen + 1);
+        if (s == NULL) {
+            for (int32_t j = 0; j < i; j++) { free(vec[j]); }
+            free(vec);
+            errno = ENOMEM;
+            return NULL;
+        }
+        if (slen > 0) { memcpy(s, buf + start, slen); }
+        s[slen] = '\0';
+        vec[i] = s;
+        if (pos < len) { pos++; }
+    }
+    vec[count] = NULL;
+    return vec;
+}
+
+static void bp_free_strv(char **vec) {
+    if (vec == NULL) { return; }
+    for (size_t i = 0; vec[i] != NULL; i++) { free(vec[i]); }
+    free(vec);
+}
+
+int32_t bp_execve(int32_t is_fd, int32_t fd, const uint8_t *path, size_t plen,
+    const uint8_t *argv_p, size_t alen, int32_t argc, int32_t has_env,
+    const uint8_t *env_p, size_t elen, int32_t envc) {
+    char **argv = bp_unpack_strv(argv_p, alen, argc);
+    if (argv == NULL) { return -1; }
+    char **envp = NULL;
+    if (has_env) {
+        envp = bp_unpack_strv(env_p, elen, envc);
+        if (envp == NULL) {
+            int saved = errno;
+            bp_free_strv(argv);
+            errno = saved;
+            return -1;
+        }
+    }
+    if (is_fd) {
+        fexecve((int)fd, argv, has_env ? envp : environ);
+    } else {
+        char sb[4096];
+        char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+        if (cp != NULL) {
+            execve(cp, argv, has_env ? envp : environ);
+            int saved = errno;
+            if (cp != sb) { free(cp); }
+            errno = saved;
+        }
+    }
+    int saved = errno;
+    bp_free_strv(argv);
+    bp_free_strv(envp);
+    errno = saved;
+    return -1;
+}
+
+int32_t bp_spawnve(int32_t mode, const uint8_t *path, size_t plen,
+    const uint8_t *argv_p, size_t alen, int32_t argc, int32_t has_env,
+    const uint8_t *env_p, size_t elen, int32_t envc, int64_t *out1,
+    size_t cap) {
+    char sb[4096];
+    char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+    if (cp == NULL) { return -1; }
+    char **argv = bp_unpack_strv(argv_p, alen, argc);
+    if (argv == NULL) {
+        int saved = errno;
+        if (cp != sb) { free(cp); }
+        errno = saved;
+        return -1;
+    }
+    char **envp = NULL;
+    if (has_env) {
+        envp = bp_unpack_strv(env_p, elen, envc);
+        if (envp == NULL) {
+            int saved = errno;
+            if (cp != sb) { free(cp); }
+            bp_free_strv(argv);
+            errno = saved;
+            return -1;
+        }
+    }
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, cp, NULL, NULL, argv,
+        has_env ? envp : environ);
+    if (cp != sb) { free(cp); }
+    bp_free_strv(argv);
+    bp_free_strv(envp);
+    if (rc != 0) {
+        errno = rc;
+        return -1;
+    }
+    if (mode == 1) { /* P_NOWAIT / P_NOWAITO */
+        if (out1 != NULL && cap >= 1) { out1[0] = (int64_t)pid; }
+        return 0;
+    }
+    int status = 0;
+    pid_t wrc;
+    do {
+        wrc = waitpid(pid, &status, 0);
+    } while (wrc < 0 && errno == EINTR);
+    if (wrc < 0) { return -1; }
+    int64_t res = 0;
+    if (WIFEXITED(status)) {
+        res = (int64_t)WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        res = -(int64_t)WTERMSIG(status);
+    }
+    if (out1 != NULL && cap >= 1) { out1[0] = res; }
+    return 0;
 }
