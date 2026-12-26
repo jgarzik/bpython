@@ -247,6 +247,10 @@ fn eval_fork_child_pool(w: World, mut t: Thread, mut ev: Eval) -> Val
     needs { Sys } fails { PyErr } {
     st_rel(w, G_IS_FORKED_CHILD, 0)
     st_rel(w, G_SPAWN_STOP, 0)
+    st(w, G_IDLE_WORKERS, 0)
+    st(w, G_SPAWNED_WORKERS, 0)
+    while w.spawn_sem.try_acquire(1) {}
+    while w.worker_sem.try_acquire(1) {}
     let _ = mem_and(w, G_EVAL_BREAKER, 0xFFFF_FFFF_FFFF_FFFF ^ EB_CHILD_SIG)
     let is_top = t.native_depth <= 1
     let res: Val = NULL
@@ -266,7 +270,9 @@ fn eval_fork_child_pool(w: World, mut t: Thread, mut ev: Eval) -> Val
                     NULL
                 }
             }
-            if is_top {
+            let exit_now = is_top || (failed && t.exc.bits != 0
+                && type_is_subtype(w, obj_type(w, t.exc.bits), T_SYSTEM_EXIT))
+            if exit_now {
                 if failed {
                     let exc = err_take(mut t)
                     let _ = flush_stream(w, mut t, "stdout")
@@ -294,9 +300,13 @@ fn eval_fork_child_pool(w: World, mut t: Thread, mut ev: Eval) -> Val
             let _ = std.tasks.Task.join(move sig)
         }
     }
+    while w.spawn_sem.try_acquire(1) {}
+    while w.worker_sem.try_acquire(1) {}
+    st(w, G_IDLE_WORKERS, 0)
+    st(w, G_SPAWNED_WORKERS, 0)
     st_rel(w, G_SPAWN_STOP, 0)
     st_rel(w, G_IS_FORKED_CHILD, 1)
-    let _ = mem_or(w, G_EVAL_BREAKER, EB_CHILD_SIG)
+    let _ = mem_or(w, G_EVAL_BREAKER, EB_CHILD_SIG | EB_FORK_REENTER)
     if failed { fail PyErr {} }
     res
 }
@@ -379,6 +389,13 @@ pub fn eval_frame_gen(w: World, mut t: Thread, f: u64) -> Val needs { Sys } {
         }
         if r.bits != 0 {
             res = r
+            break
+        }
+        if t.fork_reenter {
+            t.fork_reenter = false
+            res = try { eval_fork_child_pool(w, mut t, mut ev)? } catch {
+                PyErr { .. } => NULL
+            }
             break
         }
         if !unwind(w, mut t, mut ev) { break }
@@ -489,6 +506,44 @@ pub fn eval_sum_gen_ints(w: World, mut t: Thread, gen: Val, islice_addr: u64,
         }
         let _ = cont
         if !exc_hit { return (acc, stopper, done) }
+        if t.fork_reenter {
+            t.fork_reenter = false
+            let r = try { eval_fork_child_pool(w, mut t, mut ev)? } catch {
+                PyErr { .. } => NULL
+            }
+            if t.handled.bits != 0 {
+                stv(w, g + GEN_EXC, t.handled)
+                t.handled = NULL
+                if t.state_node != 0 { st(w, t.state_node + 2, 0) }
+            }
+            if r.bits == 0 {
+                gen_drop_frame(w, mut t, g)
+                if islice_addr != 0 {
+                    clear_slot(w, mut t, islice_addr + ISL_IT)
+                }
+                fail PyErr {}
+            }
+            if ld(w, f + F_STATE) != FS_SUSPENDED {
+                gen_drop_frame(w, mut t, g)
+                if islice_addr != 0 {
+                    clear_slot(w, mut t, islice_addr + ISL_IT)
+                }
+                decref(w, mut t, r)
+                return (acc, NULL, true)
+            }
+            if islice_addr != 0 {
+                if ld(w, islice_addr + ISL_IT) == g {
+                    let c = ldi(w, islice_addr + ISL_CNT)
+                    let stp = ldi(w, islice_addr + ISL_STOP)
+                    if c < std.i64.MAX { sti(w, islice_addr + ISL_CNT, c + 1) }
+                    let n = ldi(w, islice_addr + ISL_NEXT)
+                    if n < std.i64.MAX && (stp == -1 || n < stp) {
+                        sti(w, islice_addr + ISL_NEXT, n + 1)
+                    }
+                }
+            }
+            return (acc, r, false)
+        }
         if unwind(w, mut t, mut ev) {
             // Caught inside the generator: finish the current step.
             let r = try { eval_loop(w, mut t, mut ev)? } catch {
@@ -612,7 +667,14 @@ pub fn eval_code(w: World, mut t: Thread, code: Val, globals: Val,
 pub fn eval_breaker(w: World, mut t: Thread)
     needs { Sys } fails { PyErr } {
     if ld(w, G_EVAL_BREAKER) == 0 { return }
-    pending_work(w, mut t)?
+    pending_work(w, mut t, false)?
+}
+
+@inline
+pub fn eval_breaker_vm(w: World, mut t: Thread)
+    needs { Sys } fails { PyErr } {
+    if ld(w, G_EVAL_BREAKER) == 0 { return }
+    pending_work(w, mut t, true)?
 }
 
 /// Switches to a new frame for a call made by the running frame, whose
@@ -849,10 +911,10 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
             OP_NOP => {},
             OP_CACHE => {},
             OP_RESUME => {
-                if arg < 2 { eval_breaker(w, mut t)? }
                 if ld(w, G_MON_ACTIVE) != 0 {
                     eval_hook_resume(w, mut t, ev, arg)?
                 }
+                if arg < 2 { eval_breaker_vm(w, mut t)? }
             },
             OP_COPY => {
                 let v = peek(w, ev, arg)
@@ -885,7 +947,7 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                     eval_hook_jump_back(w, mut t, ev, dst)?
                 }
                 ev.pc = dst
-                eval_breaker(w, mut t)?
+                eval_breaker_vm(w, mut t)?
             },
             OP_JUMP_BACKWARD_NO_INTERRUPT => {
                 let dst = ev.pc - arg
