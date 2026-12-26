@@ -27,6 +27,7 @@
 #define BP_SSL_ERR_CERT    9
 #define BP_SSL_ERR_MEM     10
 #define BP_SSL_ERR_SNI     11
+#define BP_SSL_ERR_OS      12
 
 /* Handshake coroutine events */
 #define BSSL_EV_DONE 0
@@ -712,8 +713,13 @@ uint64_t bp_ssl_ctx_new(int32_t protocol) {
 
     uint64_t opts = (uint64_t)SSL_OP_ALL | (uint64_t)SSL_OP_NO_SSLv2 |
                     (uint64_t)SSL_OP_NO_SSLv3 | (uint64_t)SSL_OP_NO_COMPRESSION |
+                    (uint64_t)SSL_OP_CIPHER_SERVER_PREFERENCE |
                     (uint64_t)SSL_OP_SINGLE_DH_USE | (uint64_t)SSL_OP_SINGLE_ECDH_USE;
     SSL_CTX_set_options(ctx, opts);
+    X509_VERIFY_PARAM *vparam = SSL_CTX_get0_param(ctx);
+    if (vparam) {
+        X509_VERIFY_PARAM_set_flags(vparam, X509_V_FLAG_TRUSTED_FIRST);
+    }
     SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY | SSL_MODE_RELEASE_BUFFERS |
                           SSL_MODE_ENABLE_PARTIAL_WRITE);
     SSL_CTX_set_session_id_context(ctx, (const unsigned char *)"bpython", 7);
@@ -1280,6 +1286,7 @@ void bp_ssl_sess_info(uint64_t sh, int64_t *out4, size_t out4_n) {
 /* ---- _SSLSocket / SSLObject -------------------------------------------- */
 
 static int32_t bp_ssl_classify_err(bp_ssl_obj_t *so, int ret) {
+    int saved_errno = errno;
     int err = SSL_get_error(so->ssl, ret);
     so->last_verify_code = 0;
     so->last_lib[0] = '\0';
@@ -1291,8 +1298,12 @@ static int32_t bp_ssl_classify_err(bp_ssl_obj_t *so, int ret) {
     if (err == SSL_ERROR_WANT_WRITE) return BP_SSL_WANT_WRITE;
     if (err == SSL_ERROR_ZERO_RETURN) return BP_SSL_ZERO_RETURN;
     if (err == SSL_ERROR_SYSCALL) {
-        if (ret == 0 && ERR_peek_error() == 0) {
-            return BP_SSL_EOF;
+        if (ERR_peek_error() == 0) {
+            if (ret == 0 || saved_errno == 0) {
+                return BP_SSL_EOF;
+            }
+            so->last_verify_code = (int32_t)saved_errno;
+            return BP_SSL_ERR_OS;
         }
         bp_ssl_capture_err(so->last_lib, sizeof(so->last_lib),
             so->last_reason, sizeof(so->last_reason),
@@ -1642,6 +1653,55 @@ int32_t bp_ssl_shutdown(uint64_t soh) {
 int32_t bp_ssl_pending(uint64_t soh) {
     bp_ssl_obj_t *so = (bp_ssl_obj_t *)(uintptr_t)soh;
     return (int32_t)SSL_pending(so->ssl);
+}
+
+int32_t bp_ssl_get_cert_chain(uint64_t soh, int32_t verified, uint8_t *buf,
+                              size_t cap) {
+    bp_ssl_obj_t *so = (bp_ssl_obj_t *)(uintptr_t)soh;
+    STACK_OF(X509) *chain = verified ? SSL_get0_verified_chain(so->ssl)
+                                     : SSL_get_peer_cert_chain(so->ssl);
+    X509 *peer = NULL;
+    if (!verified && so->server_side) {
+        peer = SSL_get1_peer_certificate(so->ssl);
+    }
+    int n = chain ? sk_X509_num(chain) : 0;
+    if (n <= 0 && peer == NULL) {
+        return 0;
+    }
+    int total_certs = n + (peer ? 1 : 0);
+    bp_sbuf_t sb = {0};
+    sbuf_put_i32(&sb, (int32_t)total_certs);
+    if (peer) {
+        unsigned char *der = NULL;
+        int dlen = i2d_X509(peer, &der);
+        if (dlen > 0 && der) {
+            sbuf_put_strn(&sb, (const char *)der, dlen);
+            OPENSSL_free(der);
+        } else {
+            sbuf_put_i32(&sb, 0);
+        }
+        X509_free(peer);
+    }
+    for (int i = 0; i < n; i++) {
+        X509 *c = sk_X509_value(chain, i);
+        unsigned char *der = NULL;
+        int dlen = c ? i2d_X509(c, &der) : 0;
+        if (dlen > 0 && der) {
+            sbuf_put_strn(&sb, (const char *)der, dlen);
+            OPENSSL_free(der);
+        } else {
+            sbuf_put_i32(&sb, 0);
+        }
+    }
+    if (sb.data == NULL && total_certs > 0) {
+        return -1;
+    }
+    size_t need = sb.len;
+    if (buf && cap >= need) {
+        memcpy(buf, sb.data, need);
+    }
+    free(sb.data);
+    return (int32_t)need;
 }
 
 int32_t bp_ssl_version(uint64_t soh, uint8_t *buf, size_t cap) {

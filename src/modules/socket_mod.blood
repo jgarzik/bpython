@@ -1352,10 +1352,24 @@ pub fn sock_init(w: World, mut t: Thread, slf: Val, args: Args)
     let to = if nonblock { 0.0 } else { sock_default_timeout(w) }
     st(w, a + SOCK_TIMEOUT, to.to_bits())
     if to == 0.0 { sock_set_nb_raw(raw, true) }
-    // If wrapping an accepted/existing fd, mark stream connected & query local port
+    // If wrapping an existing fd, query real OS peer/local addresses instead
+    // of blindly assuming the socket is connected (e.g. ssl.wrap_socket on an
+    // unconnected socket dup's the fd and calls getpeername() to detect it).
     if fd_v.bits != 0 && fd_v.bits != NONE.bits {
-        if base_type == SOCK_STREAM {
+        let pbuf: [u8; 256] = [0u8; 256]
+        let pmeta: [i32; 4] = [0i32; 4]
+        let pn = try {
+            PosixExtHost.sock_getpeername(raw, mut pbuf, mut pmeta)?
+        } catch {
+            std.os.Errno { .. } => -1i32,
+        }
+        if pn >= 0 {
             st(w, a + SOCK_FLAGS, SF_CONNECTED)
+            let paddr = sock_peer_from_raw(w, mut t, pmeta,
+                pbuf[0..pn.to_u64()])
+            if paddr.bits != 0 {
+                sock_set_addr_slot(w, mut t, a, SOCK_PADDR, paddr)
+            }
         }
         if fam == AF_INET || fam == AF_INET6 {
             let fd = std.os.from_raw(raw)
@@ -1543,7 +1557,6 @@ pub fn sock_bind_m(w: World, mut t: Thread, slf: Val, addr_v: Val) -> Val
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
     let fam = ld(w, a + SOCK_FAMILY).to_i64()
-    let base_type = ld(w, a + SOCK_TYPE).to_i64() & 0xff
     let fl = ld(w, a + SOCK_FLAGS)
 
     if fam == AF_UNIX {
@@ -1572,36 +1585,6 @@ pub fn sock_bind_m(w: World, mut t: Thread, slf: Val, addr_v: Val) -> Val
     }
 
     let sa = sock_parse_ip_addr(w, mut t, fam, addr_v)?
-    if base_type == SOCK_STREAM {
-        let opts = std.sys.ListenOptions {
-            reuse_addr: (fl & SF_REUSEADDR) != 0,
-            reuse_port: (fl & SF_REUSEPORT) != 0,
-            backlog: 128,
-        }
-        let lfd = try { std.sys.Net.listen(sa, opts)? } catch {
-            std.sys.IoError { kind, path } => {
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
-            }
-        }
-        let actual_port = try { std.sys.Net.local_port(lfd)? } catch {
-            std.sys.IoError { .. } => std.sys.SocketAddr.port(sa)
-        }
-        let new_raw = sock_replace_fd(w, a, std.os.into_raw(move lfd))
-        let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-        if to == 0.0 { sock_set_nb_raw(new_raw, true) }
-        let actual_sa = match sa {
-            .V4 { ip, .. } => std.sys.SocketAddr.v4(ip, actual_port),
-            .V6 { ip, scope_id, .. } => {
-                std.sys.SocketAddr.v6_scoped(ip, actual_port, scope_id)
-            },
-        }
-        st(w, a + SOCK_FLAGS, fl | SF_BOUND | SF_LISTENING)
-        let py_sa = sock_addr_to_py(w, mut t, actual_sa)
-        sock_set_addr_slot(w, mut t, a, SOCK_LADDR, py_sa)
-        return NONE
-    }
-
-    // UDP / SOCK_DGRAM
     let fd = std.os.from_raw(raw)
     let ok = try { std.sys.Net.bind(fd, sa)?; true } catch {
         std.sys.IoError { kind, path } => {
@@ -1632,7 +1615,7 @@ pub fn sock_listen_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "listen", 0, 1)?
     let a = slf.bits
-    let _ = sock_require_fd(w, mut t, a)?
+    let raw = sock_require_fd(w, mut t, a)?
     let backlog: i32 = if args.n == 1 {
         let b = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
         if b < -2147483648 || b > 2147483647 {
@@ -1642,51 +1625,30 @@ pub fn sock_listen_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         if b < 0 { 0 } else { b.to_i32() }
     } else { 128 }
     let fl = ld(w, a + SOCK_FLAGS)
-    if (fl & SF_LISTENING) != 0 { return NONE }
-    let fam = ld(w, a + SOCK_FAMILY).to_i64()
-    if fam == AF_UNIX {
-        let raw = sock_require_fd(w, mut t, a)?
-        let rl: Result<i32, std.os.Errno> = try {
-            Result.Ok(PosixExtHost.unix_listen(raw, backlog)?)
-        } catch { e => Result.Err(e) }
-        match rl {
-            Result.Ok(_) => {
-                st(w, a + SOCK_FLAGS, fl | SF_LISTENING)
-                return NONE
-            }
-            Result.Err(std.os.Errno { code }) =>
-                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL),
-        }
+    let rl: Result<i32, std.os.Errno> = try {
+        Result.Ok(PosixExtHost.unix_listen(raw, backlog)?)
+    } catch { e => Result.Err(e) }
+    match rl {
+        Result.Ok(_) => (),
+        Result.Err(std.os.Errno { code }) =>
+            fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL),
     }
-    if fam == AF_INET || fam == AF_INET6 {
-        let sa = if fam == AF_INET { std.sys.SocketAddr.unspecified(0) }
-            else { std.sys.SocketAddr.unspecified_v6(0) }
-        let opts = std.sys.ListenOptions {
-            reuse_addr: (fl & SF_REUSEADDR) != 0,
-            reuse_port: (fl & SF_REUSEPORT) != 0,
-            backlog: backlog,
-        }
-        let lfd = try { std.sys.Net.listen(sa, opts)? } catch {
-            std.sys.IoError { kind, path } => {
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
-            }
-        }
-        let actual_port = try { std.sys.Net.local_port(lfd)? } catch {
+    let fam = ld(w, a + SOCK_FAMILY).to_i64()
+    if (fl & SF_BOUND) == 0 && (fam == AF_INET || fam == AF_INET6) {
+        let fd = std.os.from_raw(raw)
+        let actual_port = try { std.sys.Net.local_port(fd)? } catch {
             std.sys.IoError { .. } => 0u16
         }
-        let new_raw = sock_replace_fd(w, a, std.os.into_raw(move lfd))
-        if f64.from_bits(ld(w, a + SOCK_TIMEOUT)) == 0.0 {
-            sock_set_nb_raw(new_raw, true)
-        }
+        let _ = std.os.into_raw(move fd)
         let actual_sa = if fam == AF_INET {
             std.sys.SocketAddr.unspecified(actual_port)
         } else {
             std.sys.SocketAddr.unspecified_v6(actual_port)
         }
-        st(w, a + SOCK_FLAGS, fl | SF_BOUND | SF_LISTENING)
         let py_sa = sock_addr_to_py(w, mut t, actual_sa)
         sock_set_addr_slot(w, mut t, a, SOCK_LADDR, py_sa)
     }
+    st(w, a + SOCK_FLAGS, fl | SF_BOUND | SF_LISTENING)
     NONE
 }
 
@@ -2358,22 +2320,45 @@ pub fn sock_getsockname_m(w: World, mut t: Thread, slf: Val) -> Val
     sock_addr_to_py(w, mut t, sa)
 }
 
+fn sock_peer_from_raw(w: World, mut t: Thread, meta: [i32], raw: [u8]) -> Val
+    needs { Sys } {
+    let f = meta[0].to_i64()
+    if f == AF_INET {
+        let host = str_from_utf8(w, mut t, raw)
+        return tuple_from_owned(w, mut t, [host, imm(meta[1].to_i64())])
+    }
+    if f == AF_INET6 {
+        let host = str_from_utf8(w, mut t, raw)
+        return tuple_from_owned(w, mut t, [host, imm(meta[1].to_i64()),
+            imm(meta[2].to_i64()), imm(meta[3].to_i64())])
+    }
+    if f == AF_UNIX {
+        if raw.len() > 0 && raw[0] == 0u8 {
+            return bytes_new(w, mut t, raw)
+        }
+        return str_from_utf8(w, mut t, raw)
+    }
+    NULL
+}
+
 // @meth0 T_SOCKET.getpeername
 pub fn sock_getpeername_m(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
-    let _ = sock_require_fd(w, mut t, a)?
+    let raw = sock_require_fd(w, mut t, a)?
+    let pbuf: [u8; 256] = [0u8; 256]
+    let pmeta: [i32; 4] = [0i32; 4]
+    let pn = try {
+        PosixExtHost.sock_getpeername(raw, mut pbuf, mut pmeta)?
+    } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), NULL, NULL),
+    }
+    let res = sock_peer_from_raw(w, mut t, pmeta, pbuf[0..pn.to_u64()])
+    if res.bits != 0 { return res }
     let pa = sock_get_addr_slot(w, mut t, a, SOCK_PADDR)
     if pa.bits != 0 { return pa }
-    if (ld(w, a + SOCK_FLAGS) & SF_CONNECTED) == 0 {
-        fail io_os_error_errno(w, mut t, 107,
-            "Transport endpoint is not connected", NULL)
-    }
-    let fam = ld(w, a + SOCK_FAMILY).to_i64()
-    if fam == AF_UNIX { return str_new(w, mut t, "") }
-    let sa = if fam == AF_INET { std.sys.SocketAddr.localhost(0) }
-        else { std.sys.SocketAddr.localhost_v6(0) }
-    sock_addr_to_py(w, mut t, sa)
+    str_new(w, mut t, "")
 }
 
 // @meth T_SOCKET.setsockopt

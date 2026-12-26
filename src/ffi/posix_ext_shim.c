@@ -1,8 +1,10 @@
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <pwd.h>
 #include <stddef.h>
@@ -3490,4 +3492,69 @@ int64_t bp_mmap_find(uint64_t addr, uint64_t start, uint64_t stop,
         }
         return -1;
     }
+}
+
+/* ---- Real POSIX getpeername(2) for socket(fileno=...) & getpeername() -- */
+
+int32_t bp_sock_getpeername(int32_t fd, uint8_t *addr_buf, size_t cap,
+    int32_t *meta4, size_t mcap) {
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    memset(&ss, 0, sizeof(ss));
+    if (getpeername((int)fd, (struct sockaddr *)&ss, &slen) < 0) {
+        return -1;
+    }
+    if (meta4 != NULL && mcap >= 4) {
+        meta4[0] = (int32_t)ss.ss_family;
+        meta4[1] = 0;
+        meta4[2] = 0;
+        meta4[3] = 0;
+    }
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)&ss;
+        char txt[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &s4->sin_addr, txt, sizeof(txt)) == NULL) {
+            return -1;
+        }
+        size_t n = strlen(txt);
+        if (n > cap) { n = cap; }
+        if (addr_buf != NULL && n > 0) { memcpy(addr_buf, txt, n); }
+        if (meta4 != NULL && mcap >= 4) {
+            meta4[1] = (int32_t)ntohs(s4->sin_port);
+        }
+        return (int32_t)n;
+    }
+    if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)&ss;
+        char txt[INET6_ADDRSTRLEN];
+        if (inet_ntop(AF_INET6, &s6->sin6_addr, txt, sizeof(txt)) == NULL) {
+            return -1;
+        }
+        size_t n = strlen(txt);
+        if (n > cap) { n = cap; }
+        if (addr_buf != NULL && n > 0) { memcpy(addr_buf, txt, n); }
+        if (meta4 != NULL && mcap >= 4) {
+            meta4[1] = (int32_t)ntohs(s6->sin6_port);
+            meta4[2] = (int32_t)ntohl(s6->sin6_flowinfo);
+            meta4[3] = (int32_t)s6->sin6_scope_id;
+        }
+        return (int32_t)n;
+    }
+    if (ss.ss_family == AF_UNIX) {
+        const struct sockaddr_un *su = (const struct sockaddr_un *)&ss;
+        size_t hdr = offsetof(struct sockaddr_un, sun_path);
+        size_t n = 0;
+        if ((size_t)slen > hdr) {
+            size_t avail = (size_t)slen - hdr;
+            if (su->sun_path[0] == '\0') {
+                n = avail;
+            } else {
+                n = strnlen(su->sun_path, avail);
+            }
+        }
+        if (n > cap) { n = cap; }
+        if (addr_buf != NULL && n > 0) { memcpy(addr_buf, su->sun_path, n); }
+        return (int32_t)n;
+    }
+    return 0;
 }
