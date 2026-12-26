@@ -117,14 +117,14 @@ fn leave_frame(w: World, mut t: Thread, mut ev: Eval) -> bool
     needs { Sys } {
     let f = ev.f
     let entry = (ld(w, f + F_FLAGS) & FF_ENTRY) != 0
-    st(w, f + F_SP, ev.sp)
     let back = unlink_frame(w, mut t, f)
     if ld(w, f + F_GEN) != 0 {
         // The generator owns the frame and clears it.
+        st(w, f + F_SP, ev.sp)
         st(w, f + F_BACK, 0)
         st(w, f + F_STATE, FS_DONE)
     } else {
-        frame_finish(w, mut t, f)
+        frame_finish(w, mut t, f, ev.sp)
     }
     if t.tracing != 0 { trace_update_flag(w, mut t) }
     if entry { return true }
@@ -319,6 +319,157 @@ pub fn eval_frame_gen(w: World, mut t: Thread, f: u64) -> Val needs { Sys } {
     }
     t.native_depth -= 1
     res
+}
+
+/// Drives a suspended generator (optionally wrapped in a step-1 `islice`)
+/// directly inside `sum()` with a single `try/catch` and a reused `Eval`
+/// struct, returning `(new_acc, stopper_or_NULL, done)`.
+pub fn eval_sum_gen_ints(w: World, mut t: Thread, gen: Val, islice_addr: u64,
+    start_acc: i64) -> (i64, Val, bool) needs { Sys } fails { PyErr } {
+    let g = gen.bits
+    let f = ld(w, g + GEN_FRAME)
+    if f == 0 || ld(w, f + F_STATE) != FS_SUSPENDED
+        || t.handled.bits != 0 || ld(w, g + GEN_EXC) != 0
+        || t.tracing != 0 || ld(w, G_MON_ACTIVE) != 0
+        || t.native_depth >= EVAL_NATIVE_MAX
+        || t.depth >= ld(w, G_RECURSION_LIMIT) {
+        return (start_acc, NULL, false)
+    }
+    let acc = start_acc
+    let ev = blank_eval()
+    load_frame(w, mut ev, f)
+    incref(w, t, gen)
+    defer decref(w, mut t, gen)
+    t.native_depth += 1
+    defer leave(mut t)
+    let stopper = NULL
+    let done = false
+    loop {
+        let exc_hit = false
+        let cont = try {
+            loop {
+                if islice_addr != 0 {
+                    let stop = ldi(w, islice_addr + ISL_STOP)
+                    let cnt = ldi(w, islice_addr + ISL_CNT)
+                    if stop != -1 && cnt >= stop {
+                        clear_slot(w, mut t, islice_addr + ISL_IT)
+                        done = true
+                        break
+                    }
+                    if ld(w, islice_addr + ISL_IT) != g
+                        || cnt != ldi(w, islice_addr + ISL_NEXT)
+                        || ldi(w, islice_addr + ISL_STEP) != 1 {
+                        break
+                    }
+                }
+                if ld(w, g + GEN_FRAME) != f
+                    || ld(w, f + F_STATE) != FS_SUSPENDED
+                    || ld(w, g + GEN_EXC) != 0
+                    || t.tracing != 0 || ld(w, G_MON_ACTIVE) != 0 {
+                    break
+                }
+                ev.pc = ld(w, f + F_PC)
+                ev.sp = ld(w, f + F_SP)
+                push(w, mut ev, NONE)
+                t.depth += 1
+                st(w, f + F_BACK, t.frame)
+                st(w, f + F_FLAGS, ld(w, f + F_FLAGS) | FF_ENTRY)
+                st(w, f + F_STATE, FS_RUNNING)
+                t.frame = f
+                if t.state_node != 0 { st(w, t.state_node + 1, f) }
+                let r = run(w, mut t, mut ev)?
+                if t.handled.bits != 0 {
+                    stv(w, g + GEN_EXC, t.handled)
+                    t.handled = NULL
+                    if t.state_node != 0 { st(w, t.state_node + 2, 0) }
+                }
+                if ld(w, f + F_STATE) != FS_SUSPENDED {
+                    gen_drop_frame(w, mut t, g)
+                    if islice_addr != 0 {
+                        clear_slot(w, mut t, islice_addr + ISL_IT)
+                    }
+                    decref(w, mut t, r)
+                    done = true
+                    break
+                }
+                if islice_addr != 0 {
+                    let c = ldi(w, islice_addr + ISL_CNT)
+                    sti(w, islice_addr + ISL_CNT, c + 1)
+                    let n = ldi(w, islice_addr + ISL_NEXT)
+                    let stp = ldi(w, islice_addr + ISL_STOP)
+                    if stp == -1 || n < stp {
+                        sti(w, islice_addr + ISL_NEXT, n + 1)
+                    }
+                }
+                if r.is_int()
+                    && acc >= -4_000_000_000_000_000_000
+                    && acc <= 4_000_000_000_000_000_000 {
+                    acc += r.int()
+                    continue
+                }
+                stopper = r
+                break
+            }
+            false
+        } catch {
+            PyErr { .. } => {
+                exc_hit = true
+                false
+            }
+        }
+        let _ = cont
+        if !exc_hit { return (acc, stopper, done) }
+        if unwind(w, mut t, mut ev) {
+            // Caught inside the generator: finish the current step.
+            let r = try { eval_loop(w, mut t, mut ev)? } catch {
+                PyErr { .. } => NULL
+            }
+            if t.handled.bits != 0 {
+                stv(w, g + GEN_EXC, t.handled)
+                t.handled = NULL
+                if t.state_node != 0 { st(w, t.state_node + 2, 0) }
+            }
+            if r.bits == 0 {
+                gen_drop_frame(w, mut t, g)
+                if islice_addr != 0 {
+                    clear_slot(w, mut t, islice_addr + ISL_IT)
+                }
+                fail PyErr {}
+            }
+            if ld(w, f + F_STATE) != FS_SUSPENDED {
+                gen_drop_frame(w, mut t, g)
+                if islice_addr != 0 {
+                    clear_slot(w, mut t, islice_addr + ISL_IT)
+                }
+                decref(w, mut t, r)
+                return (acc, NULL, true)
+            }
+            if islice_addr != 0 {
+                let c = ldi(w, islice_addr + ISL_CNT)
+                sti(w, islice_addr + ISL_CNT, c + 1)
+                let n = ldi(w, islice_addr + ISL_NEXT)
+                let stp = ldi(w, islice_addr + ISL_STOP)
+                if stp == -1 || n < stp {
+                    sti(w, islice_addr + ISL_NEXT, n + 1)
+                }
+            }
+            if r.is_int()
+                && acc >= -4_000_000_000_000_000_000
+                && acc <= 4_000_000_000_000_000_000 {
+                acc += r.int()
+                continue
+            }
+            return (acc, r, false)
+        }
+        if t.handled.bits != 0 {
+            stv(w, g + GEN_EXC, t.handled)
+            t.handled = NULL
+            if t.state_node != 0 { st(w, t.state_node + 2, 0) }
+        }
+        gen_drop_frame(w, mut t, g)
+        if islice_addr != 0 { clear_slot(w, mut t, islice_addr + ISL_IT) }
+        fail PyErr {}
+    }
 }
 
 /// Resumes a suspended generator frame with the exception in flight
@@ -720,6 +871,13 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                 let a = pop(w, mut ev)
                 if a.is_int() && b.is_int() {
                     let r = imm_binop(a, b, arg)
+                    if r.bits != 0 {
+                        push(w, mut ev, r)
+                        continue
+                    }
+                } else if (a.is_float() || a.is_int())
+                    && (b.is_float() || b.is_int()) {
+                    let r = float_binop_fast(a, b, arg)
                     if r.bits != 0 {
                         push(w, mut ev, r)
                         continue
