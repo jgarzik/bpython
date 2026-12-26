@@ -9,7 +9,8 @@ const SL_MAXVAL: u64 = 5    // i64 maxvalue
 const SL_COUNT: u64 = 6     // i64 recursive/acquire count in this process
 const SL_LAST_TID: u64 = 7  // u64 thread ident of current owner
 const SL_NAME: u64 = 8      // Val (str or NONE)
-const SL_WORDS: u64 = 9
+const SL_OWNED: u64 = 9     // 1 if this object owns the sem_t* and may sem_close it
+const SL_WORDS: u64 = 10
 
 const SL_KIND_RMUTEX: i64 = 0
 const SL_KIND_SEM: i64 = 1
@@ -23,8 +24,6 @@ pub fn mp_mod_setup(w: World) {
 
 // @slot T_SEMLOCK.tp_traverse
 pub fn semlock_traverse(w: World, a: u64, mut out: Vec<u64>) {
-    let tp = obj_type(w, a)
-    if type_is_heap(w, tp) { out.push(tp) }
     let nm_v = ldv(w, a + SL_NAME)
     if nm_v.is_ptr() { out.push(nm_v.bits) }
 }
@@ -41,9 +40,10 @@ pub fn semlock_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
     gc_untrack(w, a)
     weakrefs_clear(w, mut t, a)
     let h = ld(w, a + SL_HANDLE)
+    let owned = ld(w, a + SL_OWNED)
     if h != 0 {
         st(w, a + SL_HANDLE, 0)
-        PosixExtHost.sem_close(h)
+        if owned != 0 { PosixExtHost.sem_close(h) }
     }
     let nm_v = ldv(w, a + SL_NAME)
     st(w, a + SL_NAME, 0)
@@ -52,7 +52,7 @@ pub fn semlock_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
 }
 
 fn semlock_alloc(w: World, mut t: Thread, cls: u64, handle: u64, kind: i64,
-    maxval: i64, name: Val) -> Val needs { Sys } fails { PyErr } {
+    maxval: i64, name: Val, owned: u64) -> Val needs { Sys } fails { PyErr } {
     let a = type_alloc(w, mut t, cls, 0)
     st(w, a + SL_HANDLE, handle)
     sti(w, a + SL_KIND, kind)
@@ -60,6 +60,7 @@ fn semlock_alloc(w: World, mut t: Thread, cls: u64, handle: u64, kind: i64,
     sti(w, a + SL_COUNT, 0)
     st(w, a + SL_LAST_TID, 0)
     stv(w, a + SL_NAME, newref(w, t, name))
+    st(w, a + SL_OWNED, owned)
     gc_track(w, a)
     ptr(a)
 }
@@ -111,7 +112,7 @@ pub fn semlock_new(w: World, mut t: Thread, cls: Val, args: Args) -> Val
     } else {
         out[3]
     }
-    semlock_alloc(w, mut t, cls.bits, handle, kind, maxval, stored_name)?
+    semlock_alloc(w, mut t, cls.bits, handle, kind, maxval, stored_name, 1)?
 }
 
 // @meth T_SEMLOCK._rebuild class
@@ -122,23 +123,31 @@ pub fn semlock_rebuild(w: World, mut t: Thread, cls: Val, args: Args) -> Val
     let handle_in = as_ssize(w, mut t, arg(w, args, 0),
         T_OVERFLOW_ERROR)?.to_u64()
     let kind = mod_as_i32(w, mut t, arg(w, args, 1))?.to_i64()
+    if kind != SL_KIND_RMUTEX && kind != SL_KIND_SEM {
+        fail value_error(w, mut t, "unrecognized kind")
+    }
     let maxval = mod_as_i32(w, mut t, arg(w, args, 2))?.to_i64()
+    if maxval < 0 || maxval > SL_SEM_VALUE_MAX {
+        fail value_error(w, mut t, "maxvalue out of range")
+    }
     let name_v = arg(w, args, 3)
-    let handle: u64 = if name_v.bits != NONE.bits {
+    if name_v.bits != NONE.bits {
         if !has_flag(w, name_v, TPF_STR) {
             fail type_error(w, mut t, "name must be str or None")
         }
         let nbs = std.bytes.of_str(str_text(w, name_v.bits))
+        if std.bytes.find_byte(nbs, 0, nbs.len(), 0u8) < nbs.len() {
+            fail value_error(w, mut t, "embedded null character")
+        }
         let h_out: Vec<u64> = [0]
         let _ = try { PosixExtHost.sem_open_existing(nbs, mut h_out)? } catch {
             std.os.Errno { code } => fail posix_raise_errno(w, mut t,
                 code.to_i64(), name_v, NULL),
         }
-        h_out[0]
-    } else {
-        handle_in
+        return semlock_alloc(w, mut t, cls.bits, h_out[0], kind, maxval,
+            name_v, 1)?
     }
-    semlock_alloc(w, mut t, cls.bits, handle, kind, maxval, name_v)?
+    semlock_alloc(w, mut t, cls.bits, handle_in, kind, maxval, name_v, 0)?
 }
 
 fn semlock_acquire_impl(w: World, mut t: Thread, a: u64, blocking: bool,
@@ -188,27 +197,39 @@ fn semlock_acquire_impl(w: World, mut t: Thread, a: u64, blocking: bool,
             }
         }
     } else {
-        if timeout_s <= 0.0 {
-            let r: Result<i32, std.os.Errno> = try {
-                Result.Ok(PosixExtHost.sem_trywait(h)?)
-            } catch { e => Result.Err(e) }
-            match r {
-                Result.Ok(_) => { got = true }
-                Result.Err(std.os.Errno { code }) => {
-                    if code == 11 { return FALSE }
+        if timeout_s.is_nan() {
+            fail value_error(w, mut t, "timeout value must not be NaN")
+        }
+        // Always try immediate non-blocking acquire first (handles timeout <= 0,
+        // sub-nanosecond timeouts, and avoids scheduling race on unlocked locks).
+        let r0: Result<i32, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.sem_trywait(h)?)
+        } catch { e => Result.Err(e) }
+        match r0 {
+            Result.Ok(_) => { got = true }
+            Result.Err(std.os.Errno { code }) => {
+                if code != 11 {
                     fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
                 }
             }
-        } else {
+        }
+        if !got {
+            if timeout_s <= 0.0 { return FALSE }
             let ns_f = timeout_s * 1_000_000_000.0
             let total_ns: u64 = if ns_f >= 9223372036854775807.0 {
                 9_223_372_036_854_775_807u64
             } else { ns_f.to_i64().to_u64() }
-            let deadline = std.sys.Clock.now().wrapping_add(total_ns)
+            let now0 = std.sys.Clock.now()
+            let deadline = if total_ns > 0xFFFF_FFFF_FFFF_FFFFu64 - now0 {
+                0xFFFF_FFFF_FFFF_FFFFu64
+            } else { now0 + total_ns }
             loop {
                 let now = std.sys.Clock.now()
                 if now >= deadline { return FALSE }
-                let rem = (deadline - now).to_i64()
+                let rem_u = deadline - now
+                let rem = if rem_u > 9_223_372_036_854_775_807u64 {
+                    9_223_372_036_854_775_807i64
+                } else { rem_u.to_i64() }
                 if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
                 thread_detach(w, mut t)
                 let r: Result<i32, std.os.Errno> = try {
