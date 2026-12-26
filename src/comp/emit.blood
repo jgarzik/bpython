@@ -14,6 +14,7 @@ pub fn span_none() -> Span {
     Span { lineno: 0, col: 0, end_lineno: 0, end_col: 0 }
 }
 
+@derive(Copy)
 pub struct Ins {
     pub op: u64
     pub arg: u64
@@ -21,11 +22,13 @@ pub struct Ins {
     pub target: u32
     pub span: Span
     pub exc_id: i32
+    pub cold: bool
 }
 
 pub struct ExcRegion {
     pub target: u32
     pub start_ins: u64
+    pub start_cold: bool
     pub depth_delta: i64
     pub lasti: bool
 }
@@ -33,6 +36,8 @@ pub struct ExcRegion {
 pub struct Emitter {
     pub insns: Vec<Ins>
     pub labels: Vec<i64>
+    pub label_cold: Vec<bool>
+    pub cold_depth: u64
     pub exc_regions: Vec<ExcRegion>
     pub exc_stack: Vec<i32>
     pub consts: Vec<Val>
@@ -59,6 +64,8 @@ pub fn emitter_new(filename: str, name: str, qualname: str,
     Emitter {
         insns: [],
         labels: [],
+        label_cold: [],
+        cold_depth: 0,
         exc_regions: [],
         exc_stack: [],
         consts: [],
@@ -90,11 +97,22 @@ pub fn emitter_free(w: World, mut t: Thread, mut em: Emitter)
 pub fn emit_new_label(mut em: Emitter) -> u32 {
     let id = em.labels.len().to_u32()
     em.labels.push(-1)
+    em.label_cold.push(false)
     id
 }
 
 pub fn emit_label(mut em: Emitter, lbl: u32) {
-    em.labels[lbl.to_u64()] = em.insns.len().to_i64()
+    let idx = lbl.to_u64()
+    em.labels[idx] = em.insns.len().to_i64()
+    em.label_cold[idx] = em.cold_depth > 0
+}
+
+pub fn emit_last_span(em: Emitter) -> Span {
+    let n = em.insns.len()
+    if n > 0 && em.insns[n - 1].span.lineno > 0 {
+        return em.insns[n - 1].span
+    }
+    span_none()
 }
 
 pub fn emit_exc_push(mut em: Emitter, target: u32, depth_delta: i64,
@@ -103,6 +121,7 @@ pub fn emit_exc_push(mut em: Emitter, target: u32, depth_delta: i64,
     em.exc_regions.push(ExcRegion {
         target,
         start_ins: em.insns.len(),
+        start_cold: em.cold_depth > 0,
         depth_delta,
         lasti,
     })
@@ -138,6 +157,7 @@ pub fn emit_op(mut em: Emitter, op: u64, arg: u64, sp: Span) {
         target: NO_LABEL,
         span: sp,
         exc_id,
+        cold: em.cold_depth > 0,
     })
 }
 
@@ -150,6 +170,7 @@ pub fn emit_jump(mut em: Emitter, op: u64, target: u32, sp: Span) {
         target,
         span: sp,
         exc_id,
+        cold: em.cold_depth > 0,
     })
 }
 
@@ -773,8 +794,127 @@ fn encode_exctable(em: Emitter, ins_cu: [u64], exc_depths: [i64],
 /// Resolves labels, extended args, stacksize, linetable, and exception table,
 /// and builds the final `T_CODE` object. Releases all temporary owned refs
 /// held by `em`.
+fn is_uncond_jump(op: u64) -> bool {
+    op == OP_JUMP_FORWARD || op == OP_JUMP_BACKWARD
+        || op == OP_JUMP_BACKWARD_NO_INTERRUPT
+}
+
+/// Relocates cold exception-handler blocks after the hot path, threads
+/// chained unconditional jumps (preserving source spans), and removes
+/// zero-offset fall-through jumps.
+fn optimize_cfg(mut em: Emitter) {
+    let n = em.insns.len()
+    if n == 0 { return }
+
+    // 1. Move cold blocks after hot instructions.
+    let has_cold = false
+    for i in 0..n {
+        if em.insns[i].cold { has_cold = true; break }
+    }
+    if has_cold {
+        let new_idx: Vec<u64> = Vec.with_capacity(n)
+        for _ in 0..n { new_idx.push(0) }
+        let reordered: Vec<Ins> = Vec.with_capacity(n)
+        for i in 0..n {
+            if !em.insns[i].cold {
+                new_idx[i] = reordered.len()
+                reordered.push(em.insns[i])
+            }
+        }
+        let hot_len = reordered.len()
+        for i in 0..n {
+            if em.insns[i].cold {
+                new_idx[i] = reordered.len()
+                reordered.push(em.insns[i])
+            }
+        }
+        for l in 0..em.labels.len() {
+            let p = em.labels[l]
+            if p < 0 { continue }
+            let want = em.label_cold[l]
+            let k = p.to_u64()
+            let mapped = if want { n } else { hot_len }
+            while k < n {
+                if em.insns[k].cold == want {
+                    mapped = new_idx[k]
+                    break
+                }
+                k += 1
+            }
+            em.labels[l] = mapped.to_i64()
+        }
+        for r in 0..em.exc_regions.len() {
+            let want = em.exc_regions[r].start_cold
+            let k = em.exc_regions[r].start_ins
+            let mapped = if want { n } else { hot_len }
+            while k < n {
+                if em.insns[k].cold == want {
+                    mapped = new_idx[k]
+                    break
+                }
+                k += 1
+            }
+            em.exc_regions[r].start_ins = mapped
+        }
+        em.insns = move reordered
+    }
+
+    // 2. Thread unconditional jumps through chained unconditional jumps
+    // within the same exception region.
+    let n2 = em.insns.len()
+    for i in 0..n2 {
+        if !em.insns[i].has_target || !is_uncond_jump(em.insns[i].op) {
+            continue
+        }
+        let eid = em.insns[i].exc_id
+        for _ in 0..8 {
+            let tpos = em.labels[em.insns[i].target.to_u64()]
+            if tpos < 0 || tpos.to_u64() >= n2 { break }
+            let ti = tpos.to_u64()
+            if ti == i { break }
+            if !em.insns[ti].has_target || !is_uncond_jump(em.insns[ti].op)
+                || em.insns[ti].exc_id != eid {
+                break
+            }
+            em.insns[i].op = em.insns[ti].op
+            em.insns[i].target = em.insns[ti].target
+        }
+    }
+
+    // 3. Eliminate unconditional jumps targeting the next instruction.
+    let dead: Vec<bool> = Vec.with_capacity(n2)
+    let any_dead = false
+    for i in 0..n2 {
+        let is_d = em.insns[i].has_target && is_uncond_jump(em.insns[i].op)
+            && em.labels[em.insns[i].target.to_u64()] == (i + 1).to_i64()
+        dead.push(is_d)
+        if is_d { any_dead = true }
+    }
+    if any_dead {
+        let keep_idx: Vec<u64> = Vec.with_capacity(n2 + 1)
+        let kept: Vec<Ins> = Vec.with_capacity(n2)
+        for i in 0..n2 {
+            keep_idx.push(kept.len())
+            if !dead[i] { kept.push(em.insns[i]) }
+        }
+        keep_idx.push(kept.len())
+        for l in 0..em.labels.len() {
+            let p = em.labels[l]
+            if p >= 0 && p.to_u64() <= n2 {
+                em.labels[l] = keep_idx[p.to_u64()].to_i64()
+            }
+        }
+        for r in 0..em.exc_regions.len() {
+            let s = em.exc_regions[r].start_ins
+            if s <= n2 { em.exc_regions[r].start_ins = keep_idx[s] }
+        }
+        em.insns = move kept
+    }
+}
+
 pub fn emitter_assemble_pooled(w: World, mut t: Thread, mut em: Emitter,
     mut pool: Vec<Val>, use_pool: bool) -> Val needs { Sys } {
+    optimize_cfg(mut em)
     let (stacksize, exc_depths) = compute_stack_and_exc(em)
     let (ins_cu, exts, total_cu) = resolve_layout(mut em)
     let bc_vec = encode_bytecode(em, exts, total_cu)

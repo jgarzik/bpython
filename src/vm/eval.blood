@@ -140,6 +140,21 @@ fn unwind(w: World, mut t: Thread, mut ev: Eval) -> bool needs { Sys } {
         let quiet = ev.quiet
         if !quiet { traceback_here(w, mut t, f, ev.ipc) }
         if t.tracing != 0 && !quiet { trace_exception(w, mut t, f) }
+        if (ld(w, G_MON_ACTIVE) & MON_EXC_MASK) != 0 && !t.mon_reenter {
+            let saved = err_take(mut t)
+            if saved.bits != 0 {
+                let ev_bit: u64 = if quiet { 14 } else { 10 }
+                let ok = try {
+                    mon_exc_event(w, mut t, ev_bit, f, ev.ipc, saved)?
+                    true
+                } catch { PyErr { .. } => false }
+                if ok {
+                    let _ = err_restore(w, mut t, saved)
+                } else {
+                    decref(w, mut t, saved)
+                }
+            }
+        }
         ev.quiet = false
         let lasti = if ev.relasti != 0 { ev.relasti - 1 } else { ev.ipc }
         ev.relasti = 0
@@ -153,12 +168,55 @@ fn unwind(w: World, mut t: Thread, mut ev: Eval) -> bool needs { Sys } {
             decref(w, mut t, v)
         }
         if h != 0 {
+            let target = ld(w, h + H_TARGET)
+            if (ld(w, G_MON_ACTIVE) & MON_EXCEPTION_HANDLED) != 0
+                && !t.mon_reenter {
+                let saved = err_take(mut t)
+                if saved.bits != 0 {
+                    let ok = try {
+                        mon_exc_event(w, mut t, 11, f, target, saved)?
+                        true
+                    } catch { PyErr { .. } => false }
+                    if ok {
+                        let _ = err_restore(w, mut t, saved)
+                    } else {
+                        decref(w, mut t, saved)
+                        let next_ipc = target
+                        if (ld(w, ev.instr + target) & 0xFF) == OP_PUSH_EXC_INFO {
+                            let ch = code_handler(w, ld(w, f + F_CODE), target)
+                            if ch != 0 {
+                                let ct = ld(w, ch + H_TARGET)
+                                if (ld(w, ev.instr + ct) & 0xFF)
+                                    != OP_PUSH_EXC_INFO {
+                                    next_ipc = ct
+                                }
+                            }
+                        }
+                        ev.ipc = next_ipc
+                        continue
+                    }
+                }
+            }
             if (ld(w, h + H_DEPTH_LASTI) & 1) != 0 {
                 push(w, mut ev, imm(lasti.to_i64()))
             }
             push(w, mut ev, err_take(mut t))
-            ev.pc = ld(w, h + H_TARGET)
+            ev.pc = target
             return true
+        }
+        if (ld(w, G_MON_ACTIVE) & MON_PY_UNWIND) != 0 && !t.mon_reenter {
+            let saved = err_take(mut t)
+            if saved.bits != 0 {
+                let ok = try {
+                    mon_exc_event(w, mut t, 12, f, ev.ipc, saved)?
+                    true
+                } catch { PyErr { .. } => false }
+                if ok {
+                    let _ = err_restore(w, mut t, saved)
+                } else {
+                    decref(w, mut t, saved)
+                }
+            }
         }
         if t.tracing != 0 {
             let saved = err_take(mut t)
@@ -240,6 +298,20 @@ pub fn eval_frame_throw(w: World, mut t: Thread, f: u64) -> Val
     let ev = blank_eval()
     load_frame(w, mut ev, f)
     err_chain_context(w, mut t)
+    if (ld(w, G_MON_ACTIVE) & MON_PY_THROW) != 0 && !t.mon_reenter {
+        let saved = err_take(mut t)
+        if saved.bits != 0 {
+            let ok = try {
+                mon_exc_event(w, mut t, 13, ev.f, ev.ipc, saved)?
+                true
+            } catch { PyErr { .. } => false }
+            if ok {
+                let _ = err_restore(w, mut t, saved)
+            } else {
+                decref(w, mut t, saved)
+            }
+        }
+    }
     if t.tracing != 0 {
         let saved = err_take(mut t)
         let ok = try { trace_call(w, mut t, ev.f)?; true } catch {
@@ -361,8 +433,13 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
             }
             if !ok { fail PyErr {} }
         }
+        let op = ins & 0xFF
+        if (ld(w, G_MON_ACTIVE) & MON_STEP_MASK) != 0 && !t.mon_reenter {
+            st(w, ev.f + F_SP, ev.sp)
+            mon_step(w, mut t, ev.f, ev.ipc, op)?
+        }
         let arg = ins >> 8
-        match ins & 0xFF {
+        match op {
             OP_LOAD_FAST => {
                 let v = ldv(w, ev.lp + arg)
                 incref(w, t, v)
@@ -387,6 +464,15 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
             OP_CACHE => {},
             OP_RESUME => {
                 if arg < 2 { eval_breaker(w, mut t)? }
+                if (ld(w, G_MON_ACTIVE) & (MON_PY_START | MON_PY_RESUME)) != 0
+                    && !t.mon_reenter {
+                    st(w, ev.f + F_SP, ev.sp)
+                    if arg == 0 {
+                        mon_py_start(w, mut t, ev.f, ev.ipc)?
+                    } else {
+                        mon_py_resume(w, mut t, ev.f, ev.ipc)?
+                    }
+                }
             },
             OP_COPY => {
                 let v = peek(w, ev, arg)
@@ -406,13 +492,35 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                 decref(w, mut t, receiver)
             },
 
-            OP_JUMP_FORWARD => { ev.pc += arg },
+            OP_JUMP_FORWARD => {
+                let dst = ev.pc + arg
+                if (ld(w, G_MON_ACTIVE) & MON_JUMP) != 0 && !t.mon_reenter {
+                    mon_jump(w, mut t, ev.f, ev.ipc, dst)?
+                }
+                ev.pc = dst
+            },
             OP_JUMP_BACKWARD => {
-                ev.pc -= arg
+                let dst = ev.pc - arg
+                if (ld(w, G_MON_ACTIVE) & MON_JUMP) != 0 && !t.mon_reenter {
+                    mon_jump(w, mut t, ev.f, ev.ipc, dst)?
+                }
+                ev.pc = dst
                 if t.tracing != 0 { sti(w, ev.f + F_TRACE_LINE, -1) }
+                if (ld(w, G_MON_ACTIVE) & MON_LINE) != 0 {
+                    sti(w, ev.f + F_MON_LINE, -1)
+                }
                 eval_breaker(w, mut t)?
             },
-            OP_JUMP_BACKWARD_NO_INTERRUPT => { ev.pc -= arg },
+            OP_JUMP_BACKWARD_NO_INTERRUPT => {
+                let dst = ev.pc - arg
+                if (ld(w, G_MON_ACTIVE) & MON_JUMP) != 0 && !t.mon_reenter {
+                    mon_jump(w, mut t, ev.f, ev.ipc, dst)?
+                }
+                ev.pc = dst
+                if (ld(w, G_MON_ACTIVE) & MON_LINE) != 0 {
+                    sti(w, ev.f + F_MON_LINE, -1)
+                }
+            },
             OP_POP_JUMP_IF_FALSE => {
                 let v = pop(w, mut ev)
                 if v.bits == FALSE.bits {
@@ -420,6 +528,9 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                 } else if v.bits != TRUE.bits {
                     defer decref(w, mut t, v)
                     jump_if(mut ev, !obj_truth(w, mut t, v)?, arg)
+                }
+                if (ld(w, G_MON_ACTIVE) & MON_BRANCH) != 0 && !t.mon_reenter {
+                    mon_branch(w, mut t, ev.f, ev.ipc, ev.pc)?
                 }
             },
             OP_POP_JUMP_IF_TRUE => {
@@ -430,6 +541,9 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                     defer decref(w, mut t, v)
                     jump_if(mut ev, obj_truth(w, mut t, v)?, arg)
                 }
+                if (ld(w, G_MON_ACTIVE) & MON_BRANCH) != 0 && !t.mon_reenter {
+                    mon_branch(w, mut t, ev.f, ev.ipc, ev.pc)?
+                }
             },
             OP_POP_JUMP_IF_NONE => {
                 let v = pop(w, mut ev)
@@ -438,12 +552,18 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                 } else {
                     decref(w, mut t, v)
                 }
+                if (ld(w, G_MON_ACTIVE) & MON_BRANCH) != 0 && !t.mon_reenter {
+                    mon_branch(w, mut t, ev.f, ev.ipc, ev.pc)?
+                }
             },
             OP_POP_JUMP_IF_NOT_NONE => {
                 let v = pop(w, mut ev)
                 if v.bits != NONE.bits {
                     decref(w, mut t, v)
                     ev.pc += arg
+                }
+                if (ld(w, G_MON_ACTIVE) & MON_BRANCH) != 0 && !t.mon_reenter {
+                    mon_branch(w, mut t, ev.f, ev.ipc, ev.pc)?
                 }
             },
             OP_FOR_ITER => op_for_iter(w, mut t, mut ev, arg)?,
@@ -647,6 +767,14 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
             OP_LOAD_BUILD_CLASS => op_load_build_class(w, mut t, mut ev)?,
             OP_RETURN_VALUE => {
                 let v = pop(w, mut ev)
+                if (ld(w, G_MON_ACTIVE) & MON_PY_RETURN) != 0
+                    && !t.mon_reenter {
+                    let ok = try {
+                        mon_py_return(w, mut t, ev.f, ev.ipc, v)?
+                        true
+                    } catch { PyErr { .. } => false }
+                    if !ok { decref(w, mut t, v); fail PyErr {} }
+                }
                 if t.tracing != 0 {
                     let ok = try { trace_return(w, mut t, ev.f, v)?; true }
                         catch { PyErr { .. } => false }
@@ -656,6 +784,14 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
             },
             OP_RETURN_CONST => {
                 let v = newref(w, t, const_at(w, ev, arg))
+                if (ld(w, G_MON_ACTIVE) & MON_PY_RETURN) != 0
+                    && !t.mon_reenter {
+                    let ok = try {
+                        mon_py_return(w, mut t, ev.f, ev.ipc, v)?
+                        true
+                    } catch { PyErr { .. } => false }
+                    if !ok { decref(w, mut t, v); fail PyErr {} }
+                }
                 if t.tracing != 0 {
                     let ok = try { trace_return(w, mut t, ev.f, v)?; true }
                         catch { PyErr { .. } => false }
@@ -673,6 +809,14 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
             },
             OP_YIELD_VALUE => {
                 let v = pop(w, mut ev)
+                if (ld(w, G_MON_ACTIVE) & MON_PY_YIELD) != 0
+                    && !t.mon_reenter {
+                    let ok = try {
+                        mon_py_yield(w, mut t, ev.f, ev.ipc, v)?
+                        true
+                    } catch { PyErr { .. } => false }
+                    if !ok { decref(w, mut t, v); fail PyErr {} }
+                }
                 if t.tracing != 0 {
                     let ok = try { trace_return(w, mut t, ev.f, v)?; true }
                         catch { PyErr { .. } => false }
