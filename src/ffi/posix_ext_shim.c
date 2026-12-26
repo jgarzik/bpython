@@ -1274,3 +1274,9 @@ int32_t bp_listdir(const uint8_t *path, size_t plen, int32_t fd,
     }
     return 0;
 }
+
+int32_t bp_getcwd(uint8_t *out, size_t ocap) {
+    if (out == NULL || ocap == 0) { errno = EINVAL; return -1; }
+    if (getcwd((char *)out, ocap) == NULL) { return -1; }
+    return (int32_t)strlen((char *)out);
+}
