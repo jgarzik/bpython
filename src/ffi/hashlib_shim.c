@@ -21,46 +21,61 @@
 #define BP_HL_SHA3_512  9
 #define BP_HL_SHAKE_128 10
 #define BP_HL_SHAKE_256 11
-#define BP_HL_BLAKE2B   12
-#define BP_HL_BLAKE2S   13
+#define BP_HL_BLAKE2B    12
+#define BP_HL_BLAKE2S    13
+#define BP_HL_RIPEMD160  14
+#define BP_HL_SHA512_224 15
+#define BP_HL_SHA512_256 16
+#define BP_HL_SM3        17
+#define BP_HL_MD5_SHA1   18
 
 static const char *bp_hl_evp_name(int32_t algo) {
     switch (algo) {
-        case BP_HL_MD5:       return "MD5";
-        case BP_HL_SHA1:      return "SHA1";
-        case BP_HL_SHA224:    return "SHA224";
-        case BP_HL_SHA256:    return "SHA256";
-        case BP_HL_SHA384:    return "SHA384";
-        case BP_HL_SHA512:    return "SHA512";
-        case BP_HL_SHA3_224:  return "SHA3-224";
-        case BP_HL_SHA3_256:  return "SHA3-256";
-        case BP_HL_SHA3_384:  return "SHA3-384";
-        case BP_HL_SHA3_512:  return "SHA3-512";
-        case BP_HL_SHAKE_128: return "SHAKE128";
-        case BP_HL_SHAKE_256: return "SHAKE256";
-        case BP_HL_BLAKE2B:   return "BLAKE2B512";
-        case BP_HL_BLAKE2S:   return "BLAKE2S256";
-        default:              return NULL;
+        case BP_HL_MD5:        return "MD5";
+        case BP_HL_SHA1:       return "SHA1";
+        case BP_HL_SHA224:     return "SHA224";
+        case BP_HL_SHA256:     return "SHA256";
+        case BP_HL_SHA384:     return "SHA384";
+        case BP_HL_SHA512:     return "SHA512";
+        case BP_HL_SHA3_224:   return "SHA3-224";
+        case BP_HL_SHA3_256:   return "SHA3-256";
+        case BP_HL_SHA3_384:   return "SHA3-384";
+        case BP_HL_SHA3_512:   return "SHA3-512";
+        case BP_HL_SHAKE_128:  return "SHAKE128";
+        case BP_HL_SHAKE_256:  return "SHAKE256";
+        case BP_HL_BLAKE2B:    return "BLAKE2B512";
+        case BP_HL_BLAKE2S:    return "BLAKE2S256";
+        case BP_HL_RIPEMD160:  return "RIPEMD160";
+        case BP_HL_SHA512_224: return "SHA512-224";
+        case BP_HL_SHA512_256: return "SHA512-256";
+        case BP_HL_SM3:        return "SM3";
+        case BP_HL_MD5_SHA1:   return "MD5-SHA1";
+        default:               return NULL;
     }
 }
 
 static const EVP_MD *bp_hl_evp_md(int32_t algo) {
     switch (algo) {
-        case BP_HL_MD5:       return EVP_md5();
-        case BP_HL_SHA1:      return EVP_sha1();
-        case BP_HL_SHA224:    return EVP_sha224();
-        case BP_HL_SHA256:    return EVP_sha256();
-        case BP_HL_SHA384:    return EVP_sha384();
-        case BP_HL_SHA512:    return EVP_sha512();
-        case BP_HL_SHA3_224:  return EVP_sha3_224();
-        case BP_HL_SHA3_256:  return EVP_sha3_256();
-        case BP_HL_SHA3_384:  return EVP_sha3_384();
-        case BP_HL_SHA3_512:  return EVP_sha3_512();
-        case BP_HL_SHAKE_128: return EVP_shake128();
-        case BP_HL_SHAKE_256: return EVP_shake256();
-        case BP_HL_BLAKE2B:   return EVP_blake2b512();
-        case BP_HL_BLAKE2S:   return EVP_blake2s256();
-        default:              return NULL;
+        case BP_HL_MD5:        return EVP_md5();
+        case BP_HL_SHA1:       return EVP_sha1();
+        case BP_HL_SHA224:     return EVP_sha224();
+        case BP_HL_SHA256:     return EVP_sha256();
+        case BP_HL_SHA384:     return EVP_sha384();
+        case BP_HL_SHA512:     return EVP_sha512();
+        case BP_HL_SHA3_224:   return EVP_sha3_224();
+        case BP_HL_SHA3_256:   return EVP_sha3_256();
+        case BP_HL_SHA3_384:   return EVP_sha3_384();
+        case BP_HL_SHA3_512:   return EVP_sha3_512();
+        case BP_HL_SHAKE_128:  return EVP_shake128();
+        case BP_HL_SHAKE_256:  return EVP_shake256();
+        case BP_HL_BLAKE2B:    return EVP_blake2b512();
+        case BP_HL_BLAKE2S:    return EVP_blake2s256();
+        case BP_HL_RIPEMD160:  return EVP_ripemd160();
+        case BP_HL_SHA512_224: return EVP_sha512_224();
+        case BP_HL_SHA512_256: return EVP_sha512_256();
+        case BP_HL_SM3:        return EVP_sm3();
+        case BP_HL_MD5_SHA1:   return EVP_md5_sha1();
+        default:               return NULL;
     }
 }
 
