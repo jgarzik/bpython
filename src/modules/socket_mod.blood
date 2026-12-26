@@ -1721,14 +1721,13 @@ pub fn sock_accept_m(w: World, mut t: Thread, slf: Val) -> Val
 
 fn sock_connect_core(w: World, mut t: Thread, a: u64, addr_v: Val)
     -> i64 needs { Sys } fails { PyErr } {
-    let _ = sock_require_fd(w, mut t, a)?
+    let raw = sock_require_fd(w, mut t, a)?
     let fam = ld(w, a + SOCK_FAMILY).to_i64()
     let base_type = ld(w, a + SOCK_TYPE).to_i64() & 0xff
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
     let fl = ld(w, a + SOCK_FLAGS)
 
     if fam == AF_UNIX {
-        let raw = sock_require_fd(w, mut t, a)?
         let path_v = io_fspath(w, mut t, addr_v)?
         defer decref(w, mut t, path_v)
         let abytes: Vec<u8> = if is_str(w, path_v) {
@@ -1776,76 +1775,62 @@ fn sock_connect_core(w: World, mut t: Thread, a: u64, addr_v: Val)
         return 0
     }
 
-    if to == 0.0 {
-        let start = try { std.sys.Net.connect_start(sa)? } catch {
-            std.sys.IoError { kind, path } => {
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+    let (host_str, port_u16, scope_u32) = match sa {
+        .V4 { ip, port } => (std.sys.Ipv4Addr.text(ip), port, 0u32),
+        .V6 { ip, port, scope_id } => (std.sys.Ipv6Addr.text(ip), port, scope_id),
+    }
+    let host_bs = std.bytes.of_str(host_str)
+    let to_ms: i32 = if to == 0.0 {
+        0i32
+    } else if to > 0.0 {
+        let ms = std.f64.ceil(to * 1000.0)
+        if ms > 2_000_000_000.0 { 2_000_000_000i32 }
+        else if ms < 1.0 { 1i32 }
+        else { ms.to_i32() }
+    } else {
+        -1i32
+    }
+
+    let in_progress = false
+    loop {
+        if to_ms != 0 { thread_detach(w, mut t) }
+        let cr: Result<i32, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.sock_connect_ip(raw, fam.to_i32(),
+                host_bs.view_of(), port_u16.to_i32(), scope_u32, to_ms)?)
+        } catch { e => Result.Err(e) }
+        if to_ms != 0 { thread_attach(w, mut t) }
+        match cr {
+            Result.Ok(rc) => {
+                if rc == 115 { in_progress = true }
+                break
+            }
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
+                }
+                if code == 110 { fail sock_timeout_err(w, mut t) }
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
             }
         }
-        let (cfd, done) = match start {
-            .Connected { fd } => (move fd, true),
-            .InProgress { fd } => (move fd, false),
-        }
-        let lp = try { std.sys.Net.local_port(cfd)? } catch {
+    }
+    if (fl & SF_BOUND) == 0 {
+        let fd = std.os.from_raw(raw)
+        let lp = try { std.sys.Net.local_port(fd)? } catch {
             std.sys.IoError { .. } => 0u16
         }
-        let _ = sock_replace_fd(w, a, std.os.into_raw(move cfd))
+        let _ = std.os.into_raw(move fd)
         let lsa = if fam == AF_INET { std.sys.SocketAddr.localhost(lp) }
             else { std.sys.SocketAddr.localhost_v6(lp) }
         let py_lsa = sock_addr_to_py(w, mut t, lsa)
         sock_set_addr_slot(w, mut t, a, SOCK_LADDR, py_lsa)
-        let py_sa = sock_addr_to_py(w, mut t, sa)
-        sock_set_addr_slot(w, mut t, a, SOCK_PADDR, py_sa)
-        if done {
-            st(w, a + SOCK_FLAGS, fl | SF_CONNECTED)
-            return 0
-        }
+    }
+    let py_sa = sock_addr_to_py(w, mut t, sa)
+    sock_set_addr_slot(w, mut t, a, SOCK_PADDR, py_sa)
+    if in_progress {
         st(w, a + SOCK_FLAGS, fl | SF_CONNECTING)
         return 115 // EINPROGRESS
     }
-
-    let ts: Option<std.os.Timespec> = if to > 0.0 {
-        let clamped = if to > 1_000_000_000.0 { 1_000_000_000.0 } else { to }
-        let sec = std.f64.floor(clamped).to_i64()
-        let nsec = ((clamped - sec.to_f64()) * 1_000_000_000.0).to_i64()
-        if nsec < 0 { nsec = 0 }
-        if nsec > 999_999_999 { nsec = 999_999_999 }
-        .Some(std.os.Timespec { sec: sec, nsec: nsec })
-    } else { .None }
-    let new_raw: i32 = -1
-    let lp: u16 = 0
-    loop {
-        thread_detach(w, mut t)
-        let cr: Result<std.os.Fd, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.connect(sa, ts)?)
-        } catch { e => Result.Err(e) }
-        thread_attach(w, mut t)
-        match cr {
-            Result.Ok(cfd) => {
-                lp = try { std.sys.Net.local_port(cfd)? } catch {
-                    std.sys.IoError { .. } => 0u16
-                }
-                new_raw = std.os.into_raw(move cfd)
-                break
-            }
-            Result.Err(std.sys.IoError { kind, path }) => {
-                let eno = io_kind_errno(kind)
-                if eno == 4 {
-                    signal_deliver_pending(w, mut t)?
-                    continue
-                }
-                if eno == 110 { fail sock_timeout_err(w, mut t) }
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
-            }
-        }
-    }
-    let _ = sock_replace_fd(w, a, new_raw)
-    let lsa = if fam == AF_INET { std.sys.SocketAddr.localhost(lp) }
-        else { std.sys.SocketAddr.localhost_v6(lp) }
-    let py_lsa = sock_addr_to_py(w, mut t, lsa)
-    sock_set_addr_slot(w, mut t, a, SOCK_LADDR, py_lsa)
-    let py_sa = sock_addr_to_py(w, mut t, sa)
-    sock_set_addr_slot(w, mut t, a, SOCK_PADDR, py_sa)
     st(w, a + SOCK_FLAGS, fl | SF_CONNECTED)
     0
 }

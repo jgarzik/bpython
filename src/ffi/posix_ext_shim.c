@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
 #include <stddef.h>
@@ -3557,4 +3558,113 @@ int32_t bp_sock_getpeername(int32_t fd, uint8_t *addr_buf, size_t cap,
         return (int32_t)n;
     }
     return 0;
+}
+
+/* ---- Real POSIX in-place IP connect(2) preserving bound fd & sockopts -- */
+
+int32_t bp_sock_connect_ip(int32_t fd, int32_t family, const uint8_t *host,
+    size_t hlen, int32_t port, uint32_t scope_id, int32_t timeout_ms) {
+    struct sockaddr_storage ss;
+    socklen_t slen = 0;
+    memset(&ss, 0, sizeof(ss));
+    char hbuf[INET6_ADDRSTRLEN + 1];
+    if (host == NULL || hlen == 0 || hlen >= sizeof(hbuf)) {
+        errno = EINVAL;
+        return -1;
+    }
+    memcpy(hbuf, host, hlen);
+    hbuf[hlen] = '\0';
+    if (family == AF_INET) {
+        struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+        s4->sin_family = AF_INET;
+        s4->sin_port = htons((uint16_t)port);
+        if (inet_pton(AF_INET, hbuf, &s4->sin_addr) != 1) {
+            errno = EINVAL;
+            return -1;
+        }
+        slen = (socklen_t)sizeof(*s4);
+    } else if (family == AF_INET6) {
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons((uint16_t)port);
+        s6->sin6_scope_id = scope_id;
+        if (inet_pton(AF_INET6, hbuf, &s6->sin6_addr) != 1) {
+            errno = EINVAL;
+            return -1;
+        }
+        slen = (socklen_t)sizeof(*s6);
+    } else {
+        errno = EAFNOSUPPORT;
+        return -1;
+    }
+
+    if (timeout_ms == 0) {
+        int fl = fcntl((int)fd, F_GETFL, 0);
+        if (fl >= 0 && !(fl & O_NONBLOCK)) {
+            (void)fcntl((int)fd, F_SETFL, fl | O_NONBLOCK);
+        }
+        if (connect((int)fd, (const struct sockaddr *)&ss, slen) == 0) {
+            return 0;
+        }
+        if (errno == EINPROGRESS) {
+            return 115;
+        }
+        return -1;
+    }
+
+    if (timeout_ms < 0) {
+        return (connect((int)fd, (const struct sockaddr *)&ss, slen) == 0)
+            ? 0 : -1;
+    }
+
+    int orig_fl = fcntl((int)fd, F_GETFL, 0);
+    int changed_fl = 0;
+    if (orig_fl >= 0 && !(orig_fl & O_NONBLOCK)) {
+        if (fcntl((int)fd, F_SETFL, orig_fl | O_NONBLOCK) == 0) {
+            changed_fl = 1;
+        }
+    }
+    int rc = connect((int)fd, (const struct sockaddr *)&ss, slen);
+    if (rc == 0) {
+        if (changed_fl) { (void)fcntl((int)fd, F_SETFL, orig_fl); }
+        return 0;
+    }
+    if (errno == EINPROGRESS) {
+        struct pollfd pfd;
+        pfd.fd = (int)fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, (int)timeout_ms);
+        if (pr == 0) {
+            if (changed_fl) { (void)fcntl((int)fd, F_SETFL, orig_fl); }
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if (pr < 0) {
+            int saved = errno;
+            if (changed_fl) { (void)fcntl((int)fd, F_SETFL, orig_fl); }
+            errno = saved;
+            return -1;
+        }
+        int so_err = 0;
+        socklen_t elen = (socklen_t)sizeof(so_err);
+        if (getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &so_err, &elen) < 0) {
+            int saved = errno;
+            if (changed_fl) { (void)fcntl((int)fd, F_SETFL, orig_fl); }
+            errno = saved;
+            return -1;
+        }
+        if (changed_fl) { (void)fcntl((int)fd, F_SETFL, orig_fl); }
+        if (so_err != 0) {
+            errno = so_err;
+            return -1;
+        }
+        return 0;
+    }
+    {
+        int saved = errno;
+        if (changed_fl) { (void)fcntl((int)fd, F_SETFL, orig_fl); }
+        errno = saved;
+        return -1;
+    }
 }
