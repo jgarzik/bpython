@@ -55,38 +55,41 @@ fn od_bump(w: World, od: u64) {
     st(w, od + OD_STATE, ld(w, od + OD_STATE).wrapping_add(1))
 }
 
-/// Inserts `node` into `OD_FAST_TAB` without checking for duplicates.
-/// Caller holds `obj_lock_leaf(w, od)`. Returns any old table to free after
-/// unlocking (or 0).
-fn od_fast_insert_locked(w: World, mut t: Thread, od: u64, node: u64) -> u64
-    needs { Sys } {
+/// Inserts `node` into `OD_FAST_TAB` without allocating under the leaf lock.
+/// If `OD_FAST_TAB` needs to grow and `pre_cap` is too small, returns
+/// `(0, needed_cap)` without modifying the table so the caller can unlock,
+/// allocate, and retry. Otherwise returns `(old_tab_to_free, 0)`.
+fn od_fast_insert_locked(w: World, od: u64, node: u64, pre_tab: u64,
+    pre_cap: u64) -> (u64, u64) {
     let cap = ld(w, od + OD_FAST_CAP)
     let used = ld(w, od + OD_FAST_USED)
     if cap == 0 || (used + 1) * 3 >= cap * 2 {
         let count = ld(w, od + OD_COUNT)
         let new_cap: u64 = 8
         while new_cap < count * 2 + 4 { new_cap = new_cap << 1 }
-        let new_tab = alloc_words(w, mut t, 1, new_cap)
-        let mask = new_cap - 1
+        if pre_tab == 0 || pre_cap < new_cap {
+            return (0, new_cap)
+        }
+        let mask = pre_cap - 1
         let cur = ld(w, od + OD_HEAD)
         let ins_count: u64 = 0
         while cur != 0 {
             let h = ld(w, cur + ODN_HASH)
             let idx = h & mask
             let perturb = h
-            while ld(w, new_tab + idx) != 0 {
+            while ld(w, pre_tab + idx) != 0 {
                 perturb = perturb >> 5
                 idx = (idx * 5 + 1 + perturb) & mask
             }
-            st(w, new_tab + idx, cur)
+            st(w, pre_tab + idx, cur)
             ins_count += 1
             cur = ld(w, cur + ODN_NEXT)
         }
         let old_tab = ld(w, od + OD_FAST_TAB)
-        st(w, od + OD_FAST_TAB, new_tab)
-        st(w, od + OD_FAST_CAP, new_cap)
+        st(w, od + OD_FAST_TAB, pre_tab)
+        st(w, od + OD_FAST_CAP, pre_cap)
         st(w, od + OD_FAST_USED, ins_count)
-        return old_tab
+        return (old_tab, 0)
     }
     let tab = ld(w, od + OD_FAST_TAB)
     let mask = cap - 1
@@ -103,7 +106,7 @@ fn od_fast_insert_locked(w: World, mut t: Thread, od: u64, node: u64) -> u64
                 st(w, tab + idx, node)
                 st(w, od + OD_FAST_USED, used + 1)
             }
-            return 0
+            return (0, 0)
         }
         if e == ODF_DUMMY && first_dummy == cap { first_dummy = idx }
         perturb = perturb >> 5
@@ -144,11 +147,11 @@ fn od_key_fast_eq(w: World, a: Val, b: Val) -> i64 {
     -1
 }
 
-/// Finds the `ODNode` matching `(key, h)` in `od`, returning 0 if absent.
+/// Finds the `ODNode` matching `(key, h)` in `od`, returning `(node, state)`.
 /// Safe under concurrent mutations: collects candidates with matching hash
 /// under lock and evaluates any Python `__eq__` outside the lock.
-fn od_find_node(w: World, mut t: Thread, od: u64, key: Val, h: u64) -> u64
-    needs { Sys } fails { PyErr } {
+fn od_find_node_state(w: World, mut t: Thread, od: u64, key: Val, h: u64)
+    -> (u64, u64) needs { Sys } fails { PyErr } {
     loop {
         let state_snap: u64 = 0
         let cands_node: Vec<u64> = []
@@ -183,7 +186,7 @@ fn od_find_node(w: World, mut t: Thread, od: u64, key: Val, h: u64) -> u64
         obj_unlock_leaf(w, od, locked)
         if found != 0 || cands_node.len() == 0 {
             for ck in cands_key { decref(w, mut t, ck) }
-            return found
+            return (found, state_snap)
         }
         let matched_node: u64 = 0
         let err_flag = false
@@ -197,38 +200,79 @@ fn od_find_node(w: World, mut t: Thread, od: u64, key: Val, h: u64) -> u64
             decref(w, mut t, cands_key[i])
         }
         if err_flag { fail PyErr {} }
-        if matched_node == 0 { return 0 }
+        if matched_node == 0 { return (0, state_snap) }
         let locked2 = obj_lock_leaf(w, od)
         let still_ok = ld(w, od + OD_STATE) == state_snap
         obj_unlock_leaf(w, od, locked2)
-        if still_ok { return matched_node }
+        if still_ok { return (matched_node, state_snap) }
     }
 }
 
 /// Appends a new `ODNode` for `(key, h)` at the tail if not already present.
 fn od_ensure_node(w: World, mut t: Thread, od: u64, key: Val, h: u64)
     needs { Sys } fails { PyErr } {
-    if od_find_node(w, mut t, od, key, h)? != 0 { return }
-    let node = alloc_words(w, mut t, 1, ODN_WORDS)
-    stv(w, node + ODN_KEY, newref(w, t, key))
-    st(w, node + ODN_HASH, h)
-    st(w, node + ODN_PREV, 0)
-    st(w, node + ODN_NEXT, 0)
-    let locked = obj_lock_leaf(w, od)
-    let tail = ld(w, od + OD_TAIL)
-    if tail == 0 {
-        st(w, od + OD_HEAD, node)
-        st(w, od + OD_TAIL, node)
-    } else {
-        st(w, tail + ODN_NEXT, node)
-        st(w, node + ODN_PREV, tail)
-        st(w, od + OD_TAIL, node)
+    let node: u64 = 0
+    let pre_tab: u64 = 0
+    let pre_cap: u64 = 0
+    loop {
+        let (existing, state_snap) = od_find_node_state(w, mut t, od, key, h)?
+        if existing != 0 {
+            if node != 0 {
+                let k = ldv(w, node + ODN_KEY)
+                free_words(w, mut t, node)
+                decref(w, mut t, k)
+            }
+            if pre_tab != 0 { free_words(w, mut t, pre_tab) }
+            return
+        }
+        if node == 0 {
+            node = alloc_words(w, mut t, 1, ODN_WORDS)
+            stv(w, node + ODN_KEY, newref(w, t, key))
+            st(w, node + ODN_HASH, h)
+            st(w, node + ODN_PREV, 0)
+            st(w, node + ODN_NEXT, 0)
+        }
+        let locked = obj_lock_leaf(w, od)
+        if ld(w, od + OD_STATE) != state_snap {
+            obj_unlock_leaf(w, od, locked)
+            continue
+        }
+        let tail = ld(w, od + OD_TAIL)
+        if tail == 0 {
+            st(w, od + OD_HEAD, node)
+            st(w, od + OD_TAIL, node)
+        } else {
+            st(w, tail + ODN_NEXT, node)
+            st(w, node + ODN_PREV, tail)
+            st(w, od + OD_TAIL, node)
+        }
+        st(w, od + OD_COUNT, ld(w, od + OD_COUNT) + 1)
+        let (old_tab, need_cap) = od_fast_insert_locked(w, od, node, pre_tab,
+            pre_cap)
+        if need_cap != 0 {
+            // Roll back linked-list insertion before unlocking to allocate.
+            st(w, od + OD_COUNT, ld(w, od + OD_COUNT) - 1)
+            if tail == 0 {
+                st(w, od + OD_HEAD, 0)
+                st(w, od + OD_TAIL, 0)
+            } else {
+                st(w, tail + ODN_NEXT, 0)
+                st(w, node + ODN_PREV, 0)
+                st(w, od + OD_TAIL, tail)
+            }
+            obj_unlock_leaf(w, od, locked)
+            if pre_tab != 0 { free_words(w, mut t, pre_tab) }
+            pre_tab = alloc_words(w, mut t, 1, need_cap)
+            pre_cap = need_cap
+            continue
+        }
+        od_bump(w, od)
+        let used_pre = pre_tab != 0 && ld(w, od + OD_FAST_TAB) == pre_tab
+        obj_unlock_leaf(w, od, locked)
+        if !used_pre && pre_tab != 0 { free_words(w, mut t, pre_tab) }
+        if old_tab != 0 { free_words(w, mut t, old_tab) }
+        return
     }
-    st(w, od + OD_COUNT, ld(w, od + OD_COUNT) + 1)
-    od_bump(w, od)
-    let old_tab = od_fast_insert_locked(w, mut t, od, node)
-    obj_unlock_leaf(w, od, locked)
-    if old_tab != 0 { free_words(w, mut t, old_tab) }
 }
 
 /// Unlinks `node` from the linked list and fast table. Caller holds lock.
@@ -284,17 +328,20 @@ fn od_delitem_opt(w: World, mut t: Thread, od: u64, key: Val) -> bool
     let h = obj_hash(w, mut t, key)?.to_u64()
     let existed = dict_del(w, mut t, od, key)?
     if !existed { return false }
-    let node = od_find_node(w, mut t, od, key, h)?
-    if node != 0 {
+    loop {
+        let (node, state_snap) = od_find_node_state(w, mut t, od, key, h)?
+        if node == 0 { return true }
         let locked = obj_lock_leaf(w, od)
-        // Re-verify node is still linked (another thread might have removed it).
-        let still = ld(w, od + OD_HEAD) == node || ld(w, node + ODN_PREV) != 0
-        let old_k = if still { od_unlink_node_locked(w, od, node) } else { NULL }
+        if ld(w, od + OD_STATE) != state_snap {
+            obj_unlock_leaf(w, od, locked)
+            continue
+        }
+        let old_k = od_unlink_node_locked(w, od, node)
         obj_unlock_leaf(w, od, locked)
-        if still { free_words(w, mut t, node) }
+        free_words(w, mut t, node)
         decref(w, mut t, old_k)
+        return true
     }
-    true
 }
 
 /// Updates `od` from an iterable or mapping, matching `dict.update` /
@@ -429,6 +476,8 @@ pub fn od_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
 
 // @slot T_ORDERED_DICT.tp_traverse
 pub fn od_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let tp = obj_type(w, a)
+    if type_is_heap(w, tp) { out.push(tp) }
     let d = ld(w, a - PRE_DICT)
     if d != 0 { out.push(d) }
     let cur = ld(w, a + OD_HEAD)
@@ -657,16 +706,19 @@ pub fn od_move_to_end_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     }
     let last = obj_truth(w, mut t, last_v)?
     let h = obj_hash(w, mut t, key)?.to_u64()
-    let node = od_find_node(w, mut t, slf.bits, key, h)?
-    if node == 0 {
-        fail key_error(w, mut t, key)
-    }
     let od = slf.bits
-    let locked = obj_lock_leaf(w, od)
-    let head = ld(w, od + OD_HEAD)
-    let tail = ld(w, od + OD_TAIL)
-    let still = head == node || ld(w, node + ODN_PREV) != 0
-    if still {
+    loop {
+        let (node, state_snap) = od_find_node_state(w, mut t, od, key, h)?
+        if node == 0 {
+            fail key_error(w, mut t, key)
+        }
+        let locked = obj_lock_leaf(w, od)
+        if ld(w, od + OD_STATE) != state_snap {
+            obj_unlock_leaf(w, od, locked)
+            continue
+        }
+        let head = ld(w, od + OD_HEAD)
+        let tail = ld(w, od + OD_TAIL)
         if last && node != tail {
             let prev = ld(w, node + ODN_PREV)
             let next = ld(w, node + ODN_NEXT)
@@ -689,9 +741,9 @@ pub fn od_move_to_end_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             st(w, od + OD_HEAD, node)
         }
         od_bump(w, od)
+        obj_unlock_leaf(w, od, locked)
+        return NONE
     }
-    obj_unlock_leaf(w, od, locked)
-    NONE
 }
 
 // @meth T_ORDERED_DICT.popitem
@@ -722,26 +774,38 @@ pub fn od_popitem_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     }
     let last = obj_truth(w, mut t, last_v)?
     let od = slf.bits
-    let locked = obj_lock_leaf(w, od)
-    let node = if last { ld(w, od + OD_TAIL) } else { ld(w, od + OD_HEAD) }
-    if node == 0 {
+    loop {
+        let locked = obj_lock_leaf(w, od)
+        let node = if last { ld(w, od + OD_TAIL) } else { ld(w, od + OD_HEAD) }
+        if node == 0 {
+            obj_unlock_leaf(w, od, locked)
+            let m = str_new(w, mut t, "dictionary is empty")
+            defer decref(w, mut t, m)
+            fail key_error(w, mut t, m)
+        }
+        let state_snap = ld(w, od + OD_STATE)
+        let k = newref(w, t, ldv(w, node + ODN_KEY))
         obj_unlock_leaf(w, od, locked)
-        let m = str_new(w, mut t, "dictionary is empty")
-        defer decref(w, mut t, m)
-        fail key_error(w, mut t, m)
+        defer decref(w, mut t, k)
+        let v = dict_get(w, mut t, od, k)?
+        if v.bits == 0 { fail key_error(w, mut t, k) }
+        errdefer decref(w, mut t, v)
+        let locked2 = obj_lock_leaf(w, od)
+        if ld(w, od + OD_STATE) != state_snap {
+            obj_unlock_leaf(w, od, locked2)
+            decref(w, mut t, v)
+            continue
+        }
+        let old_k = od_unlink_node_locked(w, od, node)
+        obj_unlock_leaf(w, od, locked2)
+        free_words(w, mut t, node)
+        decref(w, mut t, old_k)
+        let _ = dict_del(w, mut t, od, k)?
+        let pair = tuple_alloc(w, mut t, 2)
+        tuple_put(w, pair, 0, newref(w, t, k))
+        tuple_put(w, pair, 1, v)
+        return ptr(pair)
     }
-    let k = od_unlink_node_locked(w, od, node)
-    obj_unlock_leaf(w, od, locked)
-    free_words(w, mut t, node)
-    defer decref(w, mut t, k)
-    let v = dict_get(w, mut t, od, k)?
-    if v.bits == 0 { fail key_error(w, mut t, k) }
-    errdefer decref(w, mut t, v)
-    let _ = dict_del(w, mut t, od, k)?
-    let pair = tuple_alloc(w, mut t, 2)
-    tuple_put(w, pair, 0, newref(w, t, k))
-    tuple_put(w, pair, 1, v)
-    ptr(pair)
 }
 
 // @meth T_ORDERED_DICT.pop
@@ -1065,16 +1129,13 @@ pub fn od_iter_next(w: World, mut t: Thread, v: Val) -> Val
     obj_unlock_leaf(w, od, locked)
     st(w, a + ODI_NODE, next)
     let kind = ld(w, a + ODI_KIND)
+    if kind == ODI_K_KEYS { return k }
     let val = try { dict_get(w, mut t, od, k)? } catch {
         PyErr { .. } => { decref(w, mut t, k); fail PyErr {} }
     }
     if val.bits == 0 {
         defer decref(w, mut t, k)
         fail key_error(w, mut t, k)
-    }
-    if kind == ODI_K_KEYS {
-        decref(w, mut t, val)
-        return k
     }
     if kind == ODI_K_VALUES {
         decref(w, mut t, k)
