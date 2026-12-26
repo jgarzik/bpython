@@ -23,6 +23,7 @@
 #include <limits.h>
 #include <locale.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <stdio.h>
 #include <spawn.h>
 #include <sysexits.h>
@@ -2945,6 +2946,12 @@ static int bp_child_setup_core(const int64_t *fds10, const int64_t *opts8,
     if (close_fds) {
         bp_close_all_except(keep, nkeep, errpipe_write);
     }
+    for (size_t i = 0; i < nkeep; i++) {
+        int kfd = (int)keep[i];
+        if (kfd >= 0 && kfd != errpipe_write) {
+            (void)bp_make_inheritable(kfd);
+        }
+    }
     return errpipe_write;
 }
 
@@ -3202,4 +3209,113 @@ int64_t bp_recvmsg(int32_t fd, uint8_t *data, size_t dlen,
     }
     free(cbuf);
     return (int64_t)rc;
+}
+
+/* ---- _posixshmem & _multiprocessing POSIX semaphores ------------------ */
+
+int32_t bp_shm_open(const uint8_t *path, size_t plen, int32_t flags,
+    uint32_t mode) {
+    char sb[512];
+    char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+    if (cp == NULL) { return -1; }
+    int fd = shm_open(cp, (int)flags, (mode_t)mode);
+    int saved = errno;
+    if (cp != sb) { free(cp); }
+    if (fd < 0) { errno = saved; return -1; }
+    return (int32_t)fd;
+}
+
+int32_t bp_shm_unlink(const uint8_t *path, size_t plen) {
+    char sb[512];
+    char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+    if (cp == NULL) { return -1; }
+    int rc = shm_unlink(cp);
+    int saved = errno;
+    if (cp != sb) { free(cp); }
+    if (rc != 0) { errno = saved; return -1; }
+    return 0;
+}
+
+int32_t bp_sem_open_create(const uint8_t *name, size_t nlen, uint32_t initval,
+    uint64_t *out1, size_t cap) {
+    char sb[512];
+    char *cn = bp_dup_cpath(name, nlen, sb, sizeof(sb));
+    if (cn == NULL) { return -1; }
+    sem_t *s = sem_open(cn, O_CREAT | O_EXCL, (mode_t)0600,
+        (unsigned int)initval);
+    int saved = errno;
+    if (cn != sb) { free(cn); }
+    if (s == SEM_FAILED) { errno = saved; return -1; }
+    if (out1 != NULL && cap >= 1) { out1[0] = (uint64_t)(uintptr_t)s; }
+    return 0;
+}
+
+int32_t bp_sem_open_existing(const uint8_t *name, size_t nlen,
+    uint64_t *out1, size_t cap) {
+    char sb[512];
+    char *cn = bp_dup_cpath(name, nlen, sb, sizeof(sb));
+    if (cn == NULL) { return -1; }
+    sem_t *s = sem_open(cn, 0);
+    int saved = errno;
+    if (cn != sb) { free(cn); }
+    if (s == SEM_FAILED) { errno = saved; return -1; }
+    if (out1 != NULL && cap >= 1) { out1[0] = (uint64_t)(uintptr_t)s; }
+    return 0;
+}
+
+int32_t bp_sem_unlink(const uint8_t *name, size_t nlen) {
+    char sb[512];
+    char *cn = bp_dup_cpath(name, nlen, sb, sizeof(sb));
+    if (cn == NULL) { return -1; }
+    int rc = sem_unlink(cn);
+    int saved = errno;
+    if (cn != sb) { free(cn); }
+    if (rc != 0) { errno = saved; return -1; }
+    return 0;
+}
+
+void bp_sem_close(uint64_t handle) {
+    if (handle != 0) {
+        (void)sem_close((sem_t *)(uintptr_t)handle);
+    }
+}
+
+int32_t bp_sem_wait(uint64_t handle) {
+    if (handle == 0) { errno = EINVAL; return -1; }
+    return sem_wait((sem_t *)(uintptr_t)handle) == 0 ? 0 : -1;
+}
+
+int32_t bp_sem_trywait(uint64_t handle) {
+    if (handle == 0) { errno = EINVAL; return -1; }
+    return sem_trywait((sem_t *)(uintptr_t)handle) == 0 ? 0 : -1;
+}
+
+int32_t bp_sem_timedwait(uint64_t handle, int64_t timeout_ns) {
+    if (handle == 0) { errno = EINVAL; return -1; }
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) { return -1; }
+    if (timeout_ns > 0) {
+        int64_t add_s = timeout_ns / 1000000000LL;
+        int64_t add_ns = timeout_ns % 1000000000LL;
+        ts.tv_sec += (time_t)add_s;
+        ts.tv_nsec += (long)add_ns;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+    }
+    return sem_timedwait((sem_t *)(uintptr_t)handle, &ts) == 0 ? 0 : -1;
+}
+
+int32_t bp_sem_post(uint64_t handle) {
+    if (handle == 0) { errno = EINVAL; return -1; }
+    return sem_post((sem_t *)(uintptr_t)handle) == 0 ? 0 : -1;
+}
+
+int32_t bp_sem_getvalue(uint64_t handle, int32_t *out1, size_t cap) {
+    if (handle == 0) { errno = EINVAL; return -1; }
+    int v = 0;
+    if (sem_getvalue((sem_t *)(uintptr_t)handle, &v) != 0) { return -1; }
+    if (out1 != NULL && cap >= 1) { out1[0] = (int32_t)v; }
+    return 0;
 }
