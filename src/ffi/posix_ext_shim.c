@@ -28,9 +28,14 @@
 #include <sysexits.h>
 #include <syslog.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <linux/memfd.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/sendfile.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/xattr.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -905,6 +910,77 @@ static const struct bp_kv g_posix_consts[] = {
 #ifdef EFD_SEMAPHORE
     {"EFD_SEMAPHORE", EFD_SEMAPHORE},
 #endif
+#ifdef MFD_CLOEXEC
+    {"MFD_CLOEXEC", MFD_CLOEXEC},
+#endif
+#ifdef MFD_ALLOW_SEALING
+    {"MFD_ALLOW_SEALING", MFD_ALLOW_SEALING},
+#endif
+#ifdef MFD_HUGETLB
+    {"MFD_HUGETLB", MFD_HUGETLB},
+#endif
+#ifdef MFD_HUGE_SHIFT
+    {"MFD_HUGE_SHIFT", MFD_HUGE_SHIFT},
+#endif
+#ifdef MFD_HUGE_MASK
+    {"MFD_HUGE_MASK", MFD_HUGE_MASK},
+#endif
+#ifdef MFD_HUGE_64KB
+    {"MFD_HUGE_64KB", (int64_t)MFD_HUGE_64KB},
+#endif
+#ifdef MFD_HUGE_512KB
+    {"MFD_HUGE_512KB", (int64_t)MFD_HUGE_512KB},
+#endif
+#ifdef MFD_HUGE_1MB
+    {"MFD_HUGE_1MB", (int64_t)MFD_HUGE_1MB},
+#endif
+#ifdef MFD_HUGE_2MB
+    {"MFD_HUGE_2MB", (int64_t)MFD_HUGE_2MB},
+#endif
+#ifdef MFD_HUGE_8MB
+    {"MFD_HUGE_8MB", (int64_t)MFD_HUGE_8MB},
+#endif
+#ifdef MFD_HUGE_16MB
+    {"MFD_HUGE_16MB", (int64_t)MFD_HUGE_16MB},
+#endif
+#ifdef MFD_HUGE_32MB
+    {"MFD_HUGE_32MB", (int64_t)MFD_HUGE_32MB},
+#endif
+#ifdef MFD_HUGE_256MB
+    {"MFD_HUGE_256MB", (int64_t)MFD_HUGE_256MB},
+#endif
+#ifdef MFD_HUGE_512MB
+    {"MFD_HUGE_512MB", (int64_t)MFD_HUGE_512MB},
+#endif
+#ifdef MFD_HUGE_1GB
+    {"MFD_HUGE_1GB", (int64_t)MFD_HUGE_1GB},
+#endif
+#ifdef MFD_HUGE_2GB
+    {"MFD_HUGE_2GB", (int64_t)MFD_HUGE_2GB},
+#endif
+#ifdef MFD_HUGE_16GB
+    {"MFD_HUGE_16GB", (int64_t)MFD_HUGE_16GB},
+#endif
+    {"PIDFD_NONBLOCK", O_NONBLOCK},
+    {"F_LOCK", F_LOCK}, {"F_TLOCK", F_TLOCK},
+    {"F_ULOCK", F_ULOCK}, {"F_TEST", F_TEST},
+    {"POSIX_SPAWN_OPEN", 0}, {"POSIX_SPAWN_CLOSE", 1}, {"POSIX_SPAWN_DUP2", 2},
+#ifdef SPLICE_F_MOVE
+    {"SPLICE_F_MOVE", SPLICE_F_MOVE},
+#endif
+#ifdef SPLICE_F_NONBLOCK
+    {"SPLICE_F_NONBLOCK", SPLICE_F_NONBLOCK},
+#endif
+#ifdef SPLICE_F_MORE
+    {"SPLICE_F_MORE", SPLICE_F_MORE},
+#endif
+#ifdef XATTR_CREATE
+    {"XATTR_CREATE", XATTR_CREATE},
+#endif
+#ifdef XATTR_REPLACE
+    {"XATTR_REPLACE", XATTR_REPLACE},
+#endif
+    {"XATTR_SIZE_MAX", 65536},
     {"P_WAIT", 0}, {"P_NOWAIT", 1}, {"P_NOWAITO", 1},
 };
 
@@ -2027,4 +2103,596 @@ int32_t bp_waitpid(int32_t pid, int32_t opts, int32_t *out_status, size_t cap) {
     if (rc < 0) { return -1; }
     if (out_status != NULL && cap >= 1) { out_status[0] = (int32_t)st; }
     return (int32_t)rc;
+}
+
+/* ---- Phase 1B POSIX syscalls ------------------------------------------ */
+
+int32_t bp_getresuid(uint32_t *out3, size_t cap) {
+    uid_t r = 0, e = 0, s = 0;
+    if (getresuid(&r, &e, &s) != 0) { return -1; }
+    if (out3 != NULL && cap >= 3) {
+        out3[0] = (uint32_t)r; out3[1] = (uint32_t)e; out3[2] = (uint32_t)s;
+    }
+    return 0;
+}
+
+int32_t bp_getresgid(uint32_t *out3, size_t cap) {
+    gid_t r = 0, e = 0, s = 0;
+    if (getresgid(&r, &e, &s) != 0) { return -1; }
+    if (out3 != NULL && cap >= 3) {
+        out3[0] = (uint32_t)r; out3[1] = (uint32_t)e; out3[2] = (uint32_t)s;
+    }
+    return 0;
+}
+
+int32_t bp_setresuid(uint32_t r, uint32_t e, uint32_t s) {
+    return setresuid((uid_t)r, (uid_t)e, (uid_t)s) == 0 ? 0 : -1;
+}
+
+int32_t bp_setresgid(uint32_t r, uint32_t e, uint32_t s) {
+    return setresgid((gid_t)r, (gid_t)e, (gid_t)s) == 0 ? 0 : -1;
+}
+
+int32_t bp_setreuid(uint32_t r, uint32_t e) {
+    return setreuid((uid_t)r, (uid_t)e) == 0 ? 0 : -1;
+}
+
+int32_t bp_setregid(uint32_t r, uint32_t e) {
+    return setregid((gid_t)r, (gid_t)e) == 0 ? 0 : -1;
+}
+
+int32_t bp_seteuid(uint32_t e) {
+    return seteuid((uid_t)e) == 0 ? 0 : -1;
+}
+
+int32_t bp_setegid(uint32_t e) {
+    return setegid((gid_t)e) == 0 ? 0 : -1;
+}
+
+int32_t bp_getgrouplist(const uint8_t *user, size_t ulen, uint32_t gid,
+    uint32_t *out, size_t cap) {
+    char sb[256];
+    char *cu = bp_dup_cpath(user, ulen, sb, sizeof(sb));
+    if (cu == NULL) { return -1; }
+    int ng = (int)(cap > 65536 ? 65536 : cap);
+    gid_t *gbuf = NULL;
+    if (ng > 0) {
+        gbuf = (gid_t *)malloc((size_t)ng * sizeof(gid_t));
+        if (gbuf == NULL) {
+            if (cu != sb) { free(cu); }
+            errno = ENOMEM;
+            return -1;
+        }
+    }
+    int rc = getgrouplist(cu, (gid_t)gid, gbuf, &ng);
+    if (cu != sb) { free(cu); }
+    if (rc < 0) {
+        free(gbuf);
+        if (ng > (int)cap) {
+            return -(ng + 1); /* caller retries with ng */
+        }
+        errno = EINVAL;
+        return -1;
+    }
+    for (int i = 0; i < ng && (size_t)i < cap; i++) {
+        out[i] = (uint32_t)gbuf[i];
+    }
+    free(gbuf);
+    return (int32_t)ng;
+}
+
+int32_t bp_setpgid(int32_t pid, int32_t pgrp) {
+    return setpgid((pid_t)pid, (pid_t)pgrp) == 0 ? 0 : -1;
+}
+
+int32_t bp_killpg(int32_t pgid, int32_t sig) {
+    return killpg((pid_t)pgid, (int)sig) == 0 ? 0 : -1;
+}
+
+int32_t bp_chroot(const uint8_t *path, size_t plen) {
+    char sb[4096];
+    char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+    if (cp == NULL) { return -1; }
+    int rc = chroot(cp);
+    int saved = errno;
+    if (cp != sb) { free(cp); }
+    if (rc != 0) { errno = saved; return -1; }
+    return 0;
+}
+
+int32_t bp_ctermid(uint8_t *out, size_t cap) {
+    char buf[L_ctermid + 1];
+    memset(buf, 0, sizeof(buf));
+    char *r = ctermid(buf);
+    if (r == NULL) { return 0; }
+    size_t n = strlen(r);
+    if (n > cap) { n = cap; }
+    if (out != NULL && n > 0) { memcpy(out, r, n); }
+    return (int32_t)n;
+}
+
+int32_t bp_getlogin(uint8_t *out, size_t cap) {
+    char buf[256];
+    int rc = getlogin_r(buf, sizeof(buf));
+    if (rc != 0) { errno = rc; return -1; }
+    size_t n = strlen(buf);
+    if (n > cap) { n = cap; }
+    if (out != NULL && n > 0) { memcpy(out, buf, n); }
+    return (int32_t)n;
+}
+
+int32_t bp_system(const uint8_t *cmd, size_t clen) {
+    char sb[4096];
+    char *cc = bp_dup_cpath(cmd, clen, sb, sizeof(sb));
+    if (cc == NULL) { return -1; }
+    int rc = system(cc);
+    int saved = errno;
+    if (cc != sb) { free(cc); }
+    if (rc < 0) { errno = saved; return -1; }
+    return (int32_t)rc;
+}
+
+void bp_closerange(int32_t fd_low, int32_t fd_high) {
+    if (fd_low < 0) { fd_low = 0; }
+    if (fd_low >= fd_high) { return; }
+#ifdef __NR_close_range
+    if (syscall(__NR_close_range, (unsigned int)fd_low,
+            (unsigned int)(fd_high - 1), 0U) == 0) {
+        return;
+    }
+#endif
+    for (int fd = fd_low; fd < fd_high; fd++) {
+        (void)close(fd);
+    }
+}
+
+int32_t bp_posix_lockf(int32_t fd, int32_t cmd, int64_t len) {
+    return lockf((int)fd, (int)cmd, (off_t)len) == 0 ? 0 : -1;
+}
+
+int64_t bp_getrandom(uint8_t *out, size_t cap, uint32_t flags) {
+    ssize_t n = getrandom(out, cap, (unsigned int)flags);
+    return (int64_t)n;
+}
+
+int32_t bp_memfd_create(const uint8_t *name, size_t nlen, uint32_t flags) {
+    char sb[256];
+    char *cn = bp_dup_cpath(name, nlen, sb, sizeof(sb));
+    if (cn == NULL) { return -1; }
+    int fd = memfd_create(cn, (unsigned int)flags);
+    int saved = errno;
+    if (cn != sb) { free(cn); }
+    if (fd < 0) { errno = saved; return -1; }
+    return (int32_t)fd;
+}
+
+int64_t bp_preadv_buf(int32_t fd, uint8_t *buf, size_t len, int32_t has_off,
+    int64_t off, int32_t flags) {
+    struct iovec iov;
+    iov.iov_base = buf;
+    iov.iov_len = len;
+    ssize_t n;
+    if (!has_off) {
+        n = readv((int)fd, &iov, 1);
+    } else if (flags != 0) {
+        n = preadv2((int)fd, &iov, 1, (off_t)off, (int)flags);
+    } else {
+        n = preadv((int)fd, &iov, 1, (off_t)off);
+    }
+    return (int64_t)n;
+}
+
+int64_t bp_pwritev_buf(int32_t fd, const uint8_t *buf, size_t len,
+    int32_t has_off, int64_t off, int32_t flags) {
+    struct iovec iov;
+    iov.iov_base = (void *)(uintptr_t)buf;
+    iov.iov_len = len;
+    ssize_t n;
+    if (!has_off) {
+        n = writev((int)fd, &iov, 1);
+    } else if (flags != 0) {
+        n = pwritev2((int)fd, &iov, 1, (off_t)off, (int)flags);
+    } else {
+        n = pwritev((int)fd, &iov, 1, (off_t)off);
+    }
+    return (int64_t)n;
+}
+
+int32_t bp_posix_fadvise(int32_t fd, int64_t off, int64_t len, int32_t advice) {
+    int rc = posix_fadvise((int)fd, (off_t)off, (off_t)len, (int)advice);
+    if (rc != 0) { errno = rc; return -1; }
+    return 0;
+}
+
+int32_t bp_posix_fallocate(int32_t fd, int64_t off, int64_t len) {
+    int rc = posix_fallocate((int)fd, (off_t)off, (off_t)len);
+    if (rc != 0) { errno = rc; return -1; }
+    return 0;
+}
+
+int64_t bp_copy_file_range(int32_t src, int32_t dst, uint64_t count,
+    int32_t has_off_src, int64_t off_src, int32_t has_off_dst, int64_t off_dst) {
+    off_t os = (off_t)off_src;
+    off_t od = (off_t)off_dst;
+    ssize_t n = copy_file_range((int)src, has_off_src ? &os : NULL,
+        (int)dst, has_off_dst ? &od : NULL, (size_t)count, 0U);
+    return (int64_t)n;
+}
+
+int64_t bp_splice(int32_t src, int32_t dst, uint64_t count,
+    int32_t has_off_src, int64_t off_src, int32_t has_off_dst, int64_t off_dst,
+    uint32_t flags) {
+    off_t os = (off_t)off_src;
+    off_t od = (off_t)off_dst;
+    ssize_t n = splice((int)src, has_off_src ? &os : NULL,
+        (int)dst, has_off_dst ? &od : NULL, (size_t)count, (unsigned int)flags);
+    return (int64_t)n;
+}
+
+int32_t bp_confstr(int32_t name, uint8_t *out, size_t cap) {
+    errno = 0;
+    size_t n = confstr((int)name, (char *)out, cap);
+    if (n == 0) {
+        if (errno != 0) { return -1; }
+        return -2; /* no configuration-defined value -> None */
+    }
+    return (int32_t)n;
+}
+
+int32_t bp_waitid(int32_t idtype, int32_t id, int32_t options,
+    int64_t *out5, size_t cap) {
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    if (waitid((idtype_t)idtype, (id_t)id, &si, (int)options) != 0) {
+        return -1;
+    }
+    if (si.si_pid == 0) {
+        return 1; /* WNOHANG with no child ready -> None */
+    }
+    if (out5 != NULL && cap >= 5) {
+        out5[0] = (int64_t)si.si_pid;
+        out5[1] = (int64_t)si.si_uid;
+        out5[2] = (int64_t)si.si_signo;
+        out5[3] = (int64_t)si.si_status;
+        out5[4] = (int64_t)si.si_code;
+    }
+    return 0;
+}
+
+int32_t bp_wait4(int32_t pid, int32_t options, int32_t *out_st, size_t st_cap,
+    int64_t *out18, size_t r_cap) {
+    int st = 0;
+    struct rusage ru;
+    memset(&ru, 0, sizeof(ru));
+    pid_t rc = wait4((pid_t)pid, &st, (int)options, &ru);
+    if (rc < 0) { return -1; }
+    if (out_st != NULL && st_cap >= 1) { out_st[0] = (int32_t)st; }
+    if (out18 != NULL && r_cap >= 18) {
+        out18[0] = (int64_t)ru.ru_utime.tv_sec;
+        out18[1] = (int64_t)ru.ru_utime.tv_usec;
+        out18[2] = (int64_t)ru.ru_stime.tv_sec;
+        out18[3] = (int64_t)ru.ru_stime.tv_usec;
+        out18[4] = (int64_t)ru.ru_maxrss;
+        out18[5] = (int64_t)ru.ru_ixrss;
+        out18[6] = (int64_t)ru.ru_idrss;
+        out18[7] = (int64_t)ru.ru_isrss;
+        out18[8] = (int64_t)ru.ru_minflt;
+        out18[9] = (int64_t)ru.ru_majflt;
+        out18[10] = (int64_t)ru.ru_nswap;
+        out18[11] = (int64_t)ru.ru_inblock;
+        out18[12] = (int64_t)ru.ru_oublock;
+        out18[13] = (int64_t)ru.ru_msgsnd;
+        out18[14] = (int64_t)ru.ru_msgrcv;
+        out18[15] = (int64_t)ru.ru_nsignals;
+        out18[16] = (int64_t)ru.ru_nvcsw;
+        out18[17] = (int64_t)ru.ru_nivcsw;
+    }
+    return (int32_t)rc;
+}
+
+int64_t bp_listxattr(int32_t is_fd, int32_t fd, const uint8_t *path,
+    size_t plen, int32_t follow, uint8_t *out, size_t cap) {
+    if (is_fd) {
+        return (int64_t)flistxattr((int)fd, (char *)out, cap);
+    }
+    char sb[4096];
+    char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+    if (cp == NULL) { return -1; }
+    ssize_t n = follow ? listxattr(cp, (char *)out, cap)
+                       : llistxattr(cp, (char *)out, cap);
+    int saved = errno;
+    if (cp != sb) { free(cp); }
+    if (n < 0) { errno = saved; return -1; }
+    return (int64_t)n;
+}
+
+int64_t bp_getxattr(int32_t is_fd, int32_t fd, const uint8_t *path,
+    size_t plen, const uint8_t *attr, size_t alen, int32_t follow,
+    uint8_t *out, size_t cap) {
+    char ab[512];
+    char *ca = bp_dup_cpath(attr, alen, ab, sizeof(ab));
+    if (ca == NULL) { return -1; }
+    ssize_t n;
+    int saved;
+    if (is_fd) {
+        n = fgetxattr((int)fd, ca, out, cap);
+        saved = errno;
+    } else {
+        char sb[4096];
+        char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+        if (cp == NULL) {
+            saved = errno;
+            if (ca != ab) { free(ca); }
+            errno = saved;
+            return -1;
+        }
+        n = follow ? getxattr(cp, ca, out, cap) : lgetxattr(cp, ca, out, cap);
+        saved = errno;
+        if (cp != sb) { free(cp); }
+    }
+    if (ca != ab) { free(ca); }
+    if (n < 0) { errno = saved; return -1; }
+    return (int64_t)n;
+}
+
+int32_t bp_setxattr(int32_t is_fd, int32_t fd, const uint8_t *path,
+    size_t plen, const uint8_t *attr, size_t alen, const uint8_t *val,
+    size_t vlen, int32_t flags, int32_t follow) {
+    char ab[512];
+    char *ca = bp_dup_cpath(attr, alen, ab, sizeof(ab));
+    if (ca == NULL) { return -1; }
+    int rc;
+    int saved;
+    if (is_fd) {
+        rc = fsetxattr((int)fd, ca, val, vlen, (int)flags);
+        saved = errno;
+    } else {
+        char sb[4096];
+        char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+        if (cp == NULL) {
+            saved = errno;
+            if (ca != ab) { free(ca); }
+            errno = saved;
+            return -1;
+        }
+        rc = follow ? setxattr(cp, ca, val, vlen, (int)flags)
+                    : lsetxattr(cp, ca, val, vlen, (int)flags);
+        saved = errno;
+        if (cp != sb) { free(cp); }
+    }
+    if (ca != ab) { free(ca); }
+    if (rc != 0) { errno = saved; return -1; }
+    return 0;
+}
+
+int32_t bp_removexattr(int32_t is_fd, int32_t fd, const uint8_t *path,
+    size_t plen, const uint8_t *attr, size_t alen, int32_t follow) {
+    char ab[512];
+    char *ca = bp_dup_cpath(attr, alen, ab, sizeof(ab));
+    if (ca == NULL) { return -1; }
+    int rc;
+    int saved;
+    if (is_fd) {
+        rc = fremovexattr((int)fd, ca);
+        saved = errno;
+    } else {
+        char sb[4096];
+        char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+        if (cp == NULL) {
+            saved = errno;
+            if (ca != ab) { free(ca); }
+            errno = saved;
+            return -1;
+        }
+        rc = follow ? removexattr(cp, ca) : lremovexattr(cp, ca);
+        saved = errno;
+        if (cp != sb) { free(cp); }
+    }
+    if (ca != ab) { free(ca); }
+    if (rc != 0) { errno = saved; return -1; }
+    return 0;
+}
+
+/* Full posix_spawn / posix_spawnp wrapper.
+ * fa_ops: 5 int64s per action: (kind: 0=OPEN,1=CLOSE,2=DUP2, a0, a1, a2, a3)
+ * For OPEN: a0=fd, a1=path_off_in_fa_paths, a2=oflag, a3=mode.
+ * For CLOSE: a0=fd.
+ * For DUP2: a0=fd, a1=newfd.
+ * opts: [use_path, has_pgroup, pgroup, resetids, setsid,
+ *        has_sigmask, sigmask, has_sigdef, sigdef,
+ *        has_sched, has_pol, sched_pol, sched_prio] (13 int64s).
+ */
+int32_t bp_posix_spawn_full(const uint8_t *path, size_t plen,
+    const uint8_t *argv_p, size_t alen, int32_t argc,
+    const uint8_t *env_p, size_t elen, int32_t envc,
+    const int64_t *fa_ops, size_t fa_len,
+    const uint8_t *fa_paths, size_t fp_len,
+    const int64_t *opts, size_t olen) {
+    if (opts == NULL || olen < 13) { errno = EINVAL; return -1; }
+    char sb[4096];
+    char *cp = bp_dup_cpath(path, plen, sb, sizeof(sb));
+    if (cp == NULL) { return -1; }
+    char **argv = bp_unpack_strv(argv_p, alen, argc);
+    if (argv == NULL) {
+        int saved = errno;
+        if (cp != sb) { free(cp); }
+        errno = saved;
+        return -1;
+    }
+    char **envp = bp_unpack_strv(env_p, elen, envc);
+    if (envp == NULL) {
+        int saved = errno;
+        if (cp != sb) { free(cp); }
+        bp_free_strv(argv);
+        errno = saved;
+        return -1;
+    }
+    posix_spawn_file_actions_t fa;
+    int has_fa = (fa_len >= 5);
+    int rc = 0;
+    if (has_fa) {
+        rc = posix_spawn_file_actions_init(&fa);
+        if (rc != 0) { goto fail_env; }
+        size_t n_act = fa_len / 5;
+        for (size_t i = 0; i < n_act; i++) {
+            int64_t kind = fa_ops[i * 5 + 0];
+            int64_t a0 = fa_ops[i * 5 + 1];
+            int64_t a1 = fa_ops[i * 5 + 2];
+            int64_t a2 = fa_ops[i * 5 + 3];
+            int64_t a3 = fa_ops[i * 5 + 4];
+            if (kind == 0) {
+                size_t off = (size_t)a1;
+                if (fa_paths == NULL || off >= fp_len) {
+                    rc = EINVAL;
+                    break;
+                }
+                const char *fp = (const char *)(fa_paths + off);
+                rc = posix_spawn_file_actions_addopen(&fa, (int)a0, fp,
+                    (int)a2, (mode_t)a3);
+            } else if (kind == 1) {
+                rc = posix_spawn_file_actions_addclose(&fa, (int)a0);
+            } else if (kind == 2) {
+                rc = posix_spawn_file_actions_adddup2(&fa, (int)a0, (int)a1);
+            } else {
+                rc = EINVAL;
+            }
+            if (rc != 0) { break; }
+        }
+        if (rc != 0) {
+            posix_spawn_file_actions_destroy(&fa);
+            goto fail_env;
+        }
+    }
+    posix_spawnattr_t attr;
+    int has_attr = (opts[1] || opts[3] || opts[4] || opts[5] || opts[7] || opts[9]);
+    if (has_attr) {
+        rc = posix_spawnattr_init(&attr);
+        if (rc != 0) {
+            if (has_fa) { posix_spawn_file_actions_destroy(&fa); }
+            goto fail_env;
+        }
+        short flags = 0;
+        if (opts[1]) {
+            flags |= POSIX_SPAWN_SETPGROUP;
+            rc = posix_spawnattr_setpgroup(&attr, (pid_t)opts[2]);
+        }
+        if (rc == 0 && opts[3]) {
+            flags |= POSIX_SPAWN_RESETIDS;
+        }
+#ifdef POSIX_SPAWN_SETSID
+        if (rc == 0 && opts[4]) {
+            flags |= POSIX_SPAWN_SETSID;
+        }
+#endif
+        if (rc == 0 && opts[5]) {
+            sigset_t ss;
+            sigemptyset(&ss);
+            uint64_t mask = (uint64_t)opts[6];
+            for (int s = 1; s < 65; s++) {
+                if ((mask & (1ULL << (unsigned)(s - 1))) != 0) {
+                    sigaddset(&ss, s);
+                }
+            }
+            flags |= POSIX_SPAWN_SETSIGMASK;
+            rc = posix_spawnattr_setsigmask(&attr, &ss);
+        }
+        if (rc == 0 && opts[7]) {
+            sigset_t ss;
+            sigemptyset(&ss);
+            uint64_t mask = (uint64_t)opts[8];
+            for (int s = 1; s < 65; s++) {
+                if ((mask & (1ULL << (unsigned)(s - 1))) != 0) {
+                    sigaddset(&ss, s);
+                }
+            }
+            flags |= POSIX_SPAWN_SETSIGDEF;
+            rc = posix_spawnattr_setsigdefault(&attr, &ss);
+        }
+        if (rc == 0 && opts[9]) {
+            struct sched_param sp;
+            memset(&sp, 0, sizeof(sp));
+            sp.sched_priority = (int)opts[12];
+            if (opts[10]) {
+                flags |= POSIX_SPAWN_SETSCHEDULER;
+                rc = posix_spawnattr_setschedpolicy(&attr, (int)opts[11]);
+            } else {
+                flags |= POSIX_SPAWN_SETSCHEDPARAM;
+            }
+            if (rc == 0) {
+                rc = posix_spawnattr_setschedparam(&attr, &sp);
+            }
+        }
+        if (rc == 0) {
+            rc = posix_spawnattr_setflags(&attr, flags);
+        }
+        if (rc != 0) {
+            posix_spawnattr_destroy(&attr);
+            if (has_fa) { posix_spawn_file_actions_destroy(&fa); }
+            goto fail_env;
+        }
+    }
+    pid_t pid = 0;
+    if (opts[0]) {
+        rc = posix_spawnp(&pid, cp, has_fa ? &fa : NULL,
+            has_attr ? &attr : NULL, argv, envp);
+    } else {
+        rc = posix_spawn(&pid, cp, has_fa ? &fa : NULL,
+            has_attr ? &attr : NULL, argv, envp);
+    }
+    if (has_attr) { posix_spawnattr_destroy(&attr); }
+    if (has_fa) { posix_spawn_file_actions_destroy(&fa); }
+fail_env:
+    if (cp != sb) { free(cp); }
+    bp_free_strv(argv);
+    bp_free_strv(envp);
+    if (rc != 0) {
+        errno = rc;
+        return -1;
+    }
+    return (int32_t)pid;
+}
+
+int32_t bp_sched_getscheduler(int32_t pid) {
+    return (int32_t)sched_getscheduler((pid_t)pid);
+}
+
+int32_t bp_sched_setscheduler(int32_t pid, int32_t policy, int32_t prio) {
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = (int)prio;
+    return (int32_t)sched_setscheduler((pid_t)pid, (int)policy, &sp);
+}
+
+int32_t bp_sched_get_priority_min(int32_t policy) {
+    return (int32_t)sched_get_priority_min((int)policy);
+}
+
+int32_t bp_sched_get_priority_max(int32_t policy) {
+    return (int32_t)sched_get_priority_max((int)policy);
+}
+
+int32_t bp_sched_yield(void) {
+    return (int32_t)sched_yield();
+}
+
+int32_t bp_pipe2(int32_t flags, int32_t *out2, size_t cap) {
+    int fds[2] = {-1, -1};
+    if (pipe2(fds, (int)flags) != 0) { return -1; }
+    if (out2 != NULL && cap >= 2) {
+        out2[0] = (int32_t)fds[0];
+        out2[1] = (int32_t)fds[1];
+    }
+    return 0;
+}
+
+int32_t bp_nice(int32_t inc, int32_t *out1, size_t cap) {
+    errno = 0;
+    int rc = nice((int)inc);
+    if (rc == -1 && errno != 0) { return -1; }
+    if (out1 != NULL && cap >= 1) { out1[0] = (int32_t)rc; }
+    return 0;
+}
+
+void bp_sync(void) {
+    sync();
 }
