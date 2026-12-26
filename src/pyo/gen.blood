@@ -64,6 +64,30 @@ pub fn gen_new(w: World, mut t: Thread, f: u64) -> Val needs { Sys } {
     stv(w, g + GEN_QUALNAME, newref(w, t, ldv(w, func + FN_QUALNAME)))
     stv(w, g + GEN_CODE, newref(w, t, ptr(code)))
     st(w, f + F_GEN, g)
+    if tp == T_COROUTINE {
+        let depth = ld(w, G_CORO_ORIGIN_DEPTH)
+        if depth > 0 {
+            let entries: Vec<Val> = []
+            let cur = ld(w, f + F_BACK)
+            let left = depth
+            while cur != 0 && left > 0 {
+                let cc = ld(w, cur + F_CODE)
+                let row = tuple_alloc(w, mut t, 3)
+                tuple_put(w, row, 0,
+                    newref(w, t, ldv(w, cc + CODE_FILENAME)))
+                tuple_put(w, row, 1, imm(frame_line(w, cur)))
+                tuple_put(w, row, 2, newref(w, t, ldv(w, cc + CODE_NAME)))
+                entries.push(ptr(row))
+                cur = ld(w, cur + F_BACK)
+                left -= 1
+            }
+            let orig = tuple_alloc(w, mut t, entries.len())
+            for i in 0..entries.len() {
+                tuple_put(w, orig, i, entries[i])
+            }
+            stv(w, g + GEN_ORIGIN, ptr(orig))
+        }
+    }
     ptr(g)
 }
 
@@ -392,9 +416,23 @@ pub fn gen_throw(w: World, mut t: Thread, gen: Val, typ: Val, val: Val,
     t.handled = ldv(w, g + GEN_EXC)
     st(w, g + GEN_EXC, 0)
     gen_sync_handled(w, t)
+    // Link the delegating frame onto the thread's call stack so stack
+    // inspection during throw() matches send().
+    let gf = ld(w, g + GEN_FRAME)
+    let saved_frame = t.frame
+    let saved_back: u64 = 0
+    if gf != 0 {
+        saved_back = ld(w, gf + F_BACK)
+        st(w, gf + F_BACK, saved_frame)
+        t.frame = gf
+    }
     let r = try { throw_into_delegate(w, mut t, g, yf, typ, val, tb)? }
     catch {
         PyErr { .. } => NULL
+    }
+    if gf != 0 {
+        t.frame = saved_frame
+        st(w, gf + F_BACK, saved_back)
     }
     stv(w, g + GEN_EXC, t.handled)
     let last = t.exc_stack.len() - 1
@@ -420,6 +458,60 @@ pub fn gen_throw_m(w: World, mut t: Thread, gen: Val, args: Args) -> Val
         arg_or_null(w, args, 2))?
 }
 
+/// Emits the unawaited-coroutine `RuntimeWarning`, delegating to
+/// `warnings._warn_unawaited_coroutine` when present and falling back to a
+/// direct warning (after reporting hook errors as unraisable).
+pub fn coro_warn_unawaited(w: World, mut t: Thread, g: u64) needs { Sys } {
+    let saved = err_take(mut t)
+    let handled = false
+    let wm = try { import_module(w, mut t, "warnings")? } catch {
+        PyErr { .. } => { err_clear(w, mut t); NULL }
+    }
+    if wm.bits != 0 {
+        defer decref(w, mut t, wm)
+        let wk = str_new(w, mut t, "_warn_unawaited_coroutine")
+        let hook = try { obj_getattr(w, mut t, wm, wk)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        decref(w, mut t, wk)
+        if hook.bits != 0 {
+            defer decref(w, mut t, hook)
+            let ok = try {
+                let res = call1(w, mut t, hook, ptr(g))?
+                decref(w, mut t, res)
+                true
+            } catch {
+                PyErr { .. } => {
+                    err_unraisable_obj(w, mut t, "", false, ptr(g))
+                    false
+                }
+            }
+            if ok { handled = true }
+        }
+    }
+    if !handled {
+        let qn = ldv(w, g + GEN_QUALNAME)
+        let name = if qn.bits != 0 && is_str(w, qn) {
+            str_text(w, qn.bits)
+        } else {
+            "<coroutine>"
+        }
+        let _ = try {
+            warn_simple(w, mut t, "coroutine '$name' was never awaited",
+                T_RUNTIME_WARNING)?
+            true
+        } catch {
+            PyErr { .. } => {
+                err_unraisable_obj(w, mut t, "", false, ptr(g))
+                false
+            }
+        }
+    }
+    if saved.bits != 0 {
+        let _ = err_restore(w, mut t, saved)
+    }
+}
+
 /// A generator dropped while suspended is closed first, so its `finally`
 /// blocks and `with` exits run.
 // @slot T_GENERATOR.tp_finalize
@@ -428,6 +520,9 @@ pub fn gen_finalize(w: World, mut t: Thread, g: u64) needs { Sys } {
     let st = gen_state(w, g)
     if st == FS_CREATED {
         gen_drop_frame(w, mut t, g)
+        if obj_type(w, g) == T_COROUTINE {
+            coro_warn_unawaited(w, mut t, g)
+        }
         return
     }
     if st != FS_SUSPENDED { return }

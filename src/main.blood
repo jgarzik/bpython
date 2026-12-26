@@ -302,18 +302,68 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
     (opts, true)
 }
 
-/// Creates `__main__` module with `__file__`, `__cached__`, `__builtins__`,
-/// and runs `code` inside it.
-fn run_main_code(w: World, mut t: Thread, code: Val, file_attr: str)
-    needs { Sys } fails { PyErr } {
+const MAIN_LDR_BUILTIN: u8 = 0
+const MAIN_LDR_SOURCE: u8 = 1
+const MAIN_LDR_SOURCELESS: u8 = 2
+
+fn main_make_loader(w: World, mut t: Thread, kind: u8, file_attr: str) -> Val
+    needs { Sys } {
+    let mods = ld(w, G_SYS_MODULES)
+    if kind == MAIN_LDR_BUILTIN {
+        let mk = str_new(w, mut t, "_frozen_importlib")
+        let bm = dict_get_str(w, t, mods, mk)
+        decref(w, mut t, mk)
+        if bm.bits == 0 { return NONE }
+        defer decref(w, mut t, bm)
+        let ak = str_new(w, mut t, "BuiltinImporter")
+        let bi = try { obj_getattr(w, mut t, bm, ak)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); NONE }
+        }
+        decref(w, mut t, ak)
+        return bi
+    }
+    let mk = str_new(w, mut t, "_frozen_importlib_external")
+    let em = dict_get_str(w, t, mods, mk)
+    decref(w, mut t, mk)
+    if em.bits == 0 { return NONE }
+    defer decref(w, mut t, em)
+    let cls_nm = if kind == MAIN_LDR_SOURCELESS {
+        "SourcelessFileLoader"
+    } else {
+        "SourceFileLoader"
+    }
+    let ck = str_new(w, mut t, cls_nm)
+    let cls = try { obj_getattr(w, mut t, em, ck)? } catch {
+        PyErr { .. } => { err_clear(w, mut t); NULL }
+    }
+    decref(w, mut t, ck)
+    if cls.bits == 0 { return NONE }
+    defer decref(w, mut t, cls)
+    let mn = str_new(w, mut t, "__main__")
+    defer decref(w, mut t, mn)
+    let fp = str_new(w, mut t, file_attr)
+    defer decref(w, mut t, fp)
+    try { call2(w, mut t, cls, mn, fp)? } catch {
+        PyErr { .. } => { err_clear(w, mut t); NONE }
+    }
+}
+
+/// Creates `__main__` module with `__loader__`, `__file__`, `__cached__`,
+/// `__builtins__`, and runs `code` inside it.
+fn run_main_code(w: World, mut t: Thread, code: Val, file_attr: str,
+    set_cached: bool, loader_kind: u8) needs { Sys } fails { PyErr } {
     let m = module_new_text(w, mut t, "__main__")
     let d = module_dict(w, mut t, m.bits)
     dict_put_text(w, mut t, ld(w, G_SYS_MODULES), "__main__", m)
+    let ldr = main_make_loader(w, mut t, loader_kind, file_attr)
+    dict_put_text(w, mut t, d, "__loader__", ldr)
     if file_attr.len() > 0 {
         let file = str_new(w, mut t, file_attr)
         dict_put_text(w, mut t, d, "__file__", file)
     }
-    dict_put_text(w, mut t, d, "__cached__", NONE)
+    if set_cached {
+        dict_put_text(w, mut t, d, "__cached__", NONE)
+    }
     let builtins = dict_get_str(w, t, ld(w, G_SYS_MODULES),
         nm(w, S_BUILTINS))
     dict_set_str(w, mut t, d, nm(w, SD_BUILTINS), builtins)
@@ -445,7 +495,8 @@ fn run_file_path(w: World, mut t: Thread, path: str, optimize: i64,
         }
     }
     defer decref(w, mut t, code)
-    run_main_code(w, mut t, code, path_abs(path))?
+    let lkind = if source { MAIN_LDR_SOURCE } else { MAIN_LDR_SOURCELESS }
+    run_main_code(w, mut t, code, path_abs(path), true, lkind)?
 }
 
 /// Reads all bytes from stdin (fd 0) for `bpython -`.
@@ -476,7 +527,7 @@ fn run_cli_body(w: World, mut t: Thread, opts: CliOpts)
         let code = compile_str(w, mut t, opts.target, "<string>",
             PARSE_EXEC, 0, opt)?
         defer decref(w, mut t, code)
-        run_main_code(w, mut t, code, "")?
+        run_main_code(w, mut t, code, "", false, MAIN_LDR_BUILTIN)?
         return
     }
     if opts.mode == CLI_MOD {
@@ -507,7 +558,7 @@ fn run_cli(w: World, mut t: Thread, opts: CliOpts)
         let code = compile_bytes(w, mut t, raw, "<stdin>",
             PARSE_EXEC, 0, opt)?
         defer decref(w, mut t, code)
-        run_main_code(w, mut t, code, "")?
+        run_main_code(w, mut t, code, "<stdin>", true, MAIN_LDR_BUILTIN)?
         return
     }
     if enter_repl {
@@ -932,10 +983,15 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
                 }
                 decref(w, mut t, sp)
             }
+            let sigint_exit = false
             if code == 0 {
                 try { run_cli(w, mut t, opts)? } catch {
                     PyErr { .. } => {
                         let exc = err_take(mut t)
+                        if exc.bits != 0 && type_is_subtype(w,
+                            obj_type(w, exc.bits), T_KEYBOARD_INTERRUPT) {
+                            sigint_exit = true
+                        }
                         let _ = flush_stream(w, mut t, "stdout")
                         let _ = flush_stream(w, mut t, "stderr")
                         code = exit_status(w, mut t, exc)
@@ -957,6 +1013,9 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
             st_rel(w, G_SPAWN_STOP, 1)
             w.spawn_sem.release(1)
             w.subp_sem.release(1)
+            if sigint_exit {
+                FcntlHost.raise_default_signal(2i32)
+            }
             std.sys.Process.exit(code)
             let _ = std.tasks.Task.join(move sup)
             let _ = std.tasks.Task.join(move subp_sup)
