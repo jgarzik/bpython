@@ -138,6 +138,7 @@ DEFAULT_SUITES = [
     "test.test_random",
     "test.test_range",
     "test.test_re",
+    "test.test_readline",
     "test.test_reprlib",
     "test.test_robotparser",
     "test.test_sax",
