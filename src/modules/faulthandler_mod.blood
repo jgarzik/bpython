@@ -1,0 +1,383 @@
+/// Native `faulthandler` module (CPython 3.12 `Modules/faulthandler.c`).
+///
+/// Provides `enable`, `disable`, `is_enabled`, `dump_traceback`,
+/// `dump_traceback_later`, `cancel_dump_traceback_later`, `register`, and
+/// `unregister`, sharing the process signal pump and `G_THREAD_REG` thread
+/// table for zero-overhead watchdog checks and safe traceback dumping.
+namespace bpython
+
+const FH_WD_REPEAT: u64 = 1
+const FH_WD_EXIT: u64 = 2
+const FH_WD_ALL_THREADS: u64 = 4
+
+// ---- helpers -----------------------------------------------------------
+
+/// Enables faulthandler on stderr for `-X faulthandler`, `-X dev`, or
+/// `PYTHONFAULTHANDLER` startup flags.
+pub fn fh_enable_startup(w: World) {
+    st(w, G_FH_FD, 2)
+    st(w, G_FH_ALL_THREADS, 1)
+    st_rel(w, G_FH_ENABLED, 1)
+}
+
+fn fh_write_str(fd: i32, s: str) needs { Sys } {
+    let raw = std.bytes.of_str(s)
+    let view = raw.view_of()
+    let off: u64 = 0
+    while off < view.len() {
+        let n = try { FcntlHost.write(fd, view[off..view.len()])? } catch {
+            std.os.Errno { .. } => return,
+        }
+        if n <= 0 { return }
+        off += n.to_u64()
+    }
+}
+
+fn fh_hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let i: u64 = 16
+    while i > 0 {
+        i -= 1
+        let nib = (v >> (i * 4)) & 0xF
+        let ch: view str = digits[nib..(nib + 1)]
+        out = "$out$ch"
+    }
+    out
+}
+
+fn fh_resolve_fd(w: World, mut t: Thread, file_v: Val) -> i32
+    needs { Sys } fails { PyErr } {
+    let target = if file_v.bits == 0 || file_v.bits == NONE.bits {
+        let se = sys_get(w, mut t, S_STDERR)
+        if se.bits == 0 || se.bits == NONE.bits {
+            decref(w, mut t, se)
+            fail runtime_error(w, mut t, "sys.stderr is None")
+        }
+        se
+    } else {
+        newref(w, t, file_v)
+    }
+    defer decref(w, mut t, target)
+    if is_int(w, target) {
+        let fd = mod_as_i32(w, mut t, target)?
+        if fd < 0 { fail value_error(w, mut t, "file is not a valid file descriptor") }
+        return fd
+    }
+    let fn_v = call_method0(w, mut t, target, S_FILENO)?
+    defer decref(w, mut t, fn_v)
+    if !is_int(w, fn_v) {
+        fail type_error(w, mut t, "fileno() returned a non-integer")
+    }
+    let fd = mod_as_i32(w, mut t, fn_v)?
+    if fd < 0 { fail value_error(w, mut t, "file is not a valid file descriptor") }
+    // Flush Python-level buffers before writing directly to the fd.
+    let fl_m = try { lookup_attr_id(w, mut t, target, S_FLUSH)? } catch {
+        PyErr { .. } => { err_clear(w, mut t); NULL }
+    }
+    if fl_m.bits != 0 {
+        defer decref(w, mut t, fl_m)
+        let r = try { call0(w, mut t, fl_m)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        decref(w, mut t, r)
+    }
+    fd
+}
+
+fn fh_ascii_escape(w: World, s_addr: u64) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    let slen = str_len(w, s_addr)
+    for i in 0..slen {
+        let cp = str_char(w, s_addr, i)
+        if cp >= 0x20 && cp <= 0x7E {
+            let b: [u8; 1] = [cp.to_u8()]
+            let piece = std.text.from_utf8_lossy(b)
+            out = "$out$piece"
+        } else if cp < 0x100 {
+            let h1 = ((cp >> 4) & 0xF).to_u64()
+            let h2 = (cp & 0xF).to_u64()
+            let a: view str = hex[h1..(h1 + 1)]
+            let b: view str = hex[h2..(h2 + 1)]
+            out = "${out}\\x$a$b"
+        } else if cp < 0x10000 {
+            let h1 = ((cp >> 12) & 0xF).to_u64()
+            let h2 = ((cp >> 8) & 0xF).to_u64()
+            let h3 = ((cp >> 4) & 0xF).to_u64()
+            let h4 = (cp & 0xF).to_u64()
+            let a: view str = hex[h1..(h1 + 1)]
+            let b: view str = hex[h2..(h2 + 1)]
+            let c: view str = hex[h3..(h3 + 1)]
+            let d: view str = hex[h4..(h4 + 1)]
+            out = "${out}\\u$a$b$c$d"
+        } else {
+            out = "${out}?"
+        }
+    }
+    out
+}
+
+fn fh_dump_frame_chain(w: World, fd: i32, top_frame: u64, tid: u64,
+    is_current: bool) needs { Sys } {
+    let hdr = if is_current {
+        "Current thread 0x${fh_hex_u64(tid)} (most recent call first):\n"
+    } else {
+        "Thread 0x${fh_hex_u64(tid)} (most recent call first):\n"
+    }
+    fh_write_str(fd, hdr)
+    let f = top_frame
+    let depth: u64 = 0
+    while f != 0 && depth < 100 {
+        let code = ld(w, f + F_CODE)
+        if code != 0 {
+            let fname = fh_ascii_escape(w, ld(w, code + CODE_FILENAME))
+            let cname = fh_ascii_escape(w, ld(w, code + CODE_NAME))
+            let line = frame_line(w, f)
+            fh_write_str(fd, "  File \"$fname\", line $line in $cname\n")
+        }
+        f = ld(w, f + F_BACK)
+        depth += 1
+    }
+    if depth == 0 {
+        fh_write_str(fd, "  <no Python frame>\n")
+    }
+}
+
+fn fh_dump_all_to_fd(w: World, mut t: Thread, fd: i32, all_threads: bool)
+    needs { Sys } {
+    fh_dump_frame_chain(w, fd, t.frame, t.tid, true)
+    if !all_threads { return }
+    let others: Vec<(u64, u64)> = []
+    let stw = stw_enter(w, mut t)
+    spin_lock(w, G_THREAD_REG_LOCK)
+    let cur = ld(w, G_THREAD_REG)
+    while cur != 0 {
+        let tid = ld(w, cur + TSTATE_TID)
+        let fr = ld_acq(w, cur + TSTATE_FRAME)
+        if tid != t.tid && fr != 0 && try_incref(w, fr) {
+            others.push((tid, fr))
+        }
+        cur = ld(w, cur + TSTATE_NEXT)
+    }
+    spin_unlock(w, G_THREAD_REG_LOCK)
+    stw_leave(w, stw)
+    for (tid, fr) in others {
+        fh_write_str(fd, "\n")
+        fh_dump_frame_chain(w, fd, fr, tid, false)
+        decref(w, mut t, ptr(fr))
+    }
+}
+
+fn fh_format_timeout(ns: u64) -> str {
+    let total_us = ns / 1000
+    let us = total_us % 1_000_000
+    let total_s = total_us / 1_000_000
+    let secs = total_s % 60
+    let total_m = total_s / 60
+    let mins = total_m % 60
+    let hrs = total_m / 60
+    let ms = if mins < 10 { "0$mins" } else { "$mins" }
+    let ss = if secs < 10 { "0$secs" } else { "$secs" }
+    let us_s = "$us"
+    while us_s.len() < 6 { us_s = "0$us_s" }
+    "$hrs:$ms:$ss.$us_s"
+}
+
+fn fh_ensure_reg_table(w: World, mut t: Thread) -> u64 needs { Sys } {
+    let tbl = ld_acq(w, G_FH_REG_TABLE)
+    if tbl != 0 { return tbl }
+    spin_lock(w, G_SIG_LOCK)
+    let again = ld_acq(w, G_FH_REG_TABLE)
+    if again != 0 {
+        spin_unlock(w, G_SIG_LOCK)
+        return again
+    }
+    let a = alloc_words(w, mut t, 1, 65 * 4)
+    st_rel(w, G_FH_REG_TABLE, a)
+    spin_unlock(w, G_SIG_LOCK)
+    a
+}
+
+// ---- VM hooks (called from signal_deliver_pending) ---------------------
+
+/// Checks whether the `dump_traceback_later` watchdog deadline has expired
+/// and dumps the traceback if so.
+pub fn faulthandler_check_watchdog(w: World, mut t: Thread) needs { Sys } {
+    let dl = ld_acq(w, G_FH_DEADLINE)
+    if dl == 0 { return }
+    let now = std.sys.Clock.now()
+    if now < dl { return }
+    let flags = ld_acq(w, G_FH_WD_FLAGS)
+    let tns = ld_acq(w, G_FH_TIMEOUT_NS)
+    let fd = ldi(w, G_FH_WD_FD).to_i32()
+    if (flags & FH_WD_REPEAT) != 0 && tns > 0 {
+        st_rel(w, G_FH_DEADLINE, now + tns)
+    } else {
+        st_rel(w, G_FH_DEADLINE, 0)
+    }
+    fh_write_str(fd, "Timeout (${fh_format_timeout(tns)})!\n\n")
+    fh_dump_all_to_fd(w, mut t, fd, (flags & FH_WD_ALL_THREADS) != 0)
+    if (flags & FH_WD_EXIT) != 0 {
+        std.sys.Process.exit(1u8)
+    }
+}
+
+/// Returns `true` if `sig` is currently registered with `faulthandler.register()`.
+pub fn faulthandler_is_registered(w: World, sig: i64) -> bool {
+    if sig <= 0 || sig >= 65 { return false }
+    let tbl = ld_acq(w, G_FH_REG_TABLE)
+    if tbl == 0 { return false }
+    ld_acq(w, tbl + sig.to_u64() * 4) != 0
+}
+
+/// Checks if `sig` is registered with `faulthandler.register()`. If so,
+/// dumps the traceback and returns `true` when `chain=False` (suppressing
+/// further handler dispatch) or `false` when `chain=True`.
+pub fn faulthandler_handle_signal(w: World, mut t: Thread, sig: i64) -> bool
+    needs { Sys } {
+    if sig <= 0 || sig >= 65 { return false }
+    let tbl = ld_acq(w, G_FH_REG_TABLE)
+    if tbl == 0 { return false }
+    let base = tbl + sig.to_u64() * 4
+    if ld_acq(w, base) == 0 { return false }
+    let fd = ldi(w, base + 1).to_i32()
+    let chain = ld_acq(w, base + 2) != 0
+    let all_t = ld_acq(w, base + 3) != 0
+    fh_dump_all_to_fd(w, mut t, fd, all_t)
+    !chain
+}
+
+// ---- Python-facing faulthandler API ------------------------------------
+
+// @func faulthandler.enable
+pub fn fh_enable(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_FILE, S_ALL_THREADS]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "enable", names, 0, 2, 0, mut out)?
+    let fd = fh_resolve_fd(w, mut t, out[0])?
+    let all_t = if out[1].bits == 0 { true } else { obj_truth(w, mut t, out[1])? }
+    sti(w, G_FH_FD, fd.to_i64())
+    st(w, G_FH_ALL_THREADS, if all_t { 1 } else { 0 })
+    st_rel(w, G_FH_ENABLED, 1)
+    NONE
+}
+
+// @func0 faulthandler.disable
+pub fn fh_disable(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    st_rel(w, G_FH_ENABLED, 0)
+    NONE
+}
+
+// @func0 faulthandler.is_enabled
+pub fn fh_is_enabled(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    bool_val(ld_acq(w, G_FH_ENABLED) != 0)
+}
+
+// @func faulthandler.dump_traceback
+pub fn fh_dump_traceback(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_FILE, S_ALL_THREADS]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "dump_traceback", names, 0, 2, 0, mut out)?
+    let fd = fh_resolve_fd(w, mut t, out[0])?
+    let all_t = if out[1].bits == 0 { true } else { obj_truth(w, mut t, out[1])? }
+    fh_dump_all_to_fd(w, mut t, fd, all_t)
+    NONE
+}
+
+// @func faulthandler.dump_traceback_later
+pub fn fh_dump_traceback_later(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_TIMEOUT, S_REPEAT, S_FILE, S_EXIT]
+    let out: Vec<Val> = [NULL, NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "dump_traceback_later", names, 0, 4, 1,
+        mut out)?
+    let secs = obj_float_value(w, mut t, out[0])?
+    if !(secs > 0.0) {
+        fail value_error(w, mut t, "timeout must be greater than 0")
+    }
+    let repeat = if out[1].bits == 0 { false } else { obj_truth(w, mut t, out[1])? }
+    let fd = fh_resolve_fd(w, mut t, out[2])?
+    let do_exit = if out[3].bits == 0 { false } else { obj_truth(w, mut t, out[3])? }
+    let tns_f = secs * 1_000_000_000.0
+    if tns_f >= 9.0e18 {
+        fail overflow_error(w, mut t, "timeout value is too large")
+    }
+    let tns = tns_f.to_u64()
+    if tns == 0 { tns = 1 }
+    let flags: u64 = FH_WD_ALL_THREADS
+    if repeat { flags |= FH_WD_REPEAT }
+    if do_exit { flags |= FH_WD_EXIT }
+    st_rel(w, G_FH_DEADLINE, 0)
+    sti(w, G_FH_WD_FD, fd.to_i64())
+    st_rel(w, G_FH_WD_FLAGS, flags)
+    st_rel(w, G_FH_TIMEOUT_NS, tns)
+    st_rel(w, G_FH_DEADLINE, std.sys.Clock.now() + tns)
+    NONE
+}
+
+// @func0 faulthandler.cancel_dump_traceback_later
+pub fn fh_cancel_dump_traceback_later(w: World, mut t: Thread, slf: Val)
+    -> Val needs { Sys } {
+    st_rel(w, G_FH_DEADLINE, 0)
+    NONE
+}
+
+// @func faulthandler.register
+pub fn fh_register(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_SIGNUM, S_FILE, S_ALL_THREADS, S_CHAIN]
+    let out: Vec<Val> = [NULL, NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "register", names, 0, 4, 1, mut out)?
+    let sig = as_ssize(w, mut t, out[0], T_OVERFLOW_ERROR)?
+    if sig <= 0 || sig >= 65 {
+        fail value_error(w, mut t, "signal number out of range")
+    }
+    if sig == 9 || sig == 19 {
+        fail runtime_error(w, mut t, "Signal $sig cannot be registered")
+    }
+    let fd = fh_resolve_fd(w, mut t, out[1])?
+    let all_t = if out[2].bits == 0 { true } else { obj_truth(w, mut t, out[2])? }
+    let chain = if out[3].bits == 0 { false } else { obj_truth(w, mut t, out[3])? }
+    let tbl = fh_ensure_reg_table(w, mut t)
+    if t.tid == 1 { FcntlHost.signal_update_main_tid() }
+    let base = tbl + sig.to_u64() * 4
+    st_rel(w, base, 0)
+    sti(w, base + 1, fd.to_i64())
+    st_rel(w, base + 2, if chain { 1 } else { 0 })
+    st_rel(w, base + 3, if all_t { 1 } else { 0 })
+    let _ = try { FcntlHost.signal_install(sig.to_i32(), 2i32)? } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), NULL, NULL),
+    }
+    st_rel(w, base, 1)
+    NONE
+}
+
+// @func1 faulthandler.unregister
+pub fn fh_unregister(w: World, mut t: Thread, slf: Val, sig_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let sig = as_ssize(w, mut t, sig_v, T_OVERFLOW_ERROR)?
+    if sig <= 0 || sig >= 65 {
+        fail value_error(w, mut t, "signal number out of range")
+    }
+    let tbl = ld_acq(w, G_FH_REG_TABLE)
+    if tbl == 0 { return FALSE }
+    let base = tbl + sig.to_u64() * 4
+    if ld_acq(w, base) == 0 { return FALSE }
+    st_rel(w, base, 0)
+    // Restore OS signal disposition to match Python's signal table.
+    let stbl = sig_ensure_table(w, mut t)
+    spin_lock(w, G_SIG_LOCK)
+    let h = ldv(w, stbl + sig.to_u64())
+    spin_unlock(w, G_SIG_LOCK)
+    let mode: i32 = if h.bits == imm(0).bits { 0 }
+        else if h.bits == imm(1).bits { 1 }
+        else { 2 }
+    let _ = try { FcntlHost.signal_install(sig.to_i32(), mode)? } catch {
+        std.os.Errno { .. } => 0i32,
+    }
+    TRUE
+}

@@ -92,7 +92,7 @@ fn package_from_name(w: World, mut t: Thread, globals: u64) -> str
 /// `__spec__.parent`, then what `__name__` and `__path__` imply.
 fn import_package(w: World, mut t: Thread, globals: Val) -> str
     needs { Sys } fails { PyErr } {
-    if globals.bits == 0 || globals.bits == NONE.bits {
+    if globals.bits == 0 {
         fail name_not_in_globals(w, mut t)
     }
     if !has_flag(w, globals, TPF_DICT) {
@@ -100,23 +100,39 @@ fn import_package(w: World, mut t: Thread, globals: Val) -> str
     }
     let package = dict_get_str(w, t, globals.bits, nm(w, SD_PACKAGE))
     defer decref(w, mut t, package)
+    let spec = dict_get_str(w, t, globals.bits, nm(w, SD_SPEC))
+    defer decref(w, mut t, spec)
     if package.bits != 0 && package.bits != NONE.bits {
         if !has_flag(w, package, TPF_STR) {
             fail type_error(w, mut t, "package must be a string")
         }
-        return str_text(w, package.bits)
+        let pkg_s = str_text(w, package.bits)
+        if spec.bits != 0 && spec.bits != NONE.bits {
+            let sp = try { getattr_id(w, mut t, spec, S_PARENT)? } catch {
+                PyErr { .. } => { err_clear(w, mut t); NULL }
+            }
+            defer decref(w, mut t, sp)
+            if sp.bits != 0 && has_flag(w, sp, TPF_STR)
+                && !str_is(w, sp.bits, pkg_s) {
+                warn_simple(w, mut t,
+                    "__package__ != __spec__.parent",
+                    T_DEPRECATION_WARNING)?
+            }
+        }
+        return pkg_s
     }
-    let spec = dict_get_str(w, t, globals.bits, nm(w, SD_SPEC))
-    defer decref(w, mut t, spec)
-    if spec.bits == 0 || spec.bits == NONE.bits {
-        return package_from_name(w, mut t, globals.bits)?
+    if spec.bits != 0 && spec.bits != NONE.bits {
+        let parent = getattr_id(w, mut t, spec, S_PARENT)?
+        defer decref(w, mut t, parent)
+        if !has_flag(w, parent, TPF_STR) {
+            fail type_error(w, mut t, "__spec__.parent must be a string")
+        }
+        return str_text(w, parent.bits)
     }
-    let parent = getattr_id(w, mut t, spec, S_PARENT)?
-    defer decref(w, mut t, parent)
-    if !has_flag(w, parent, TPF_STR) {
-        fail type_error(w, mut t, "__spec__.parent must be a string")
-    }
-    str_text(w, parent.bits)
+    warn_simple(w, mut t,
+        "can't resolve package from __spec__ or __package__, falling back on __name__ and __path__",
+        T_IMPORT_WARNING)?
+    package_from_name(w, mut t, globals.bits)?
 }
 
 /// The absolute name for `name` imported at `level` dots from the module
@@ -380,7 +396,41 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
         audit5(w, mut t, "import", key, NONE, sp_v, mp_v, ph_v)?
     }
     if gcd != 0 {
-        return call1(w, mut t, ptr(gcd), key)?
+        let timing = (ld(w, G_CLI_FLAGS) & CLIF_IMPORT_TIME) != 0
+        if !timing {
+            return call1(w, mut t, ptr(gcd), key)?
+        }
+        if ld(w, G_IMPORT_TIME_HDR) == 0 {
+            st(w, G_IMPORT_TIME_HDR, 1)
+            std.sys.Stdio.eprintln(
+                "import time: self [us] | cumulative | imported package")
+        }
+        let depth = ld(w, G_IMPORT_TIME_DEPTH)
+        let saved_accum = ld(w, G_IMPORT_TIME_ACCUM)
+        st(w, G_IMPORT_TIME_DEPTH, depth + 1)
+        st(w, G_IMPORT_TIME_ACCUM, 0)
+        let t0 = std.sys.Clock.now()
+        let res = try { call1(w, mut t, ptr(gcd), key)? } catch {
+            PyErr { .. } => {
+                let dt = (std.sys.Clock.now() - t0) / 1000
+                st(w, G_IMPORT_TIME_DEPTH, depth)
+                st(w, G_IMPORT_TIME_ACCUM, saved_accum + dt)
+                fail PyErr {}
+            }
+        }
+        let dt = (std.sys.Clock.now() - t0) / 1000
+        let child_us = ld(w, G_IMPORT_TIME_ACCUM)
+        let self_us = if dt > child_us { dt - child_us } else { 0 }
+        st(w, G_IMPORT_TIME_DEPTH, depth)
+        st(w, G_IMPORT_TIME_ACCUM, saved_accum + dt)
+        let indent = ""
+        for _ in 0..depth { indent = "${indent}  " }
+        let s_self = "$self_us"
+        let s_cum = "$dt"
+        while s_self.len() < 9 { s_self = " $s_self" }
+        while s_cum.len() < 10 { s_cum = " $s_cum" }
+        std.sys.Stdio.eprintln("import time: $s_self | $s_cum | $indent$name")
+        return res
     }
     let parent_name = mod_parent(name)
     if parent_name.len() == 0 {
@@ -394,8 +444,8 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
     import_child(w, mut t, key, name, parent, parent_name)?
 }
 
-fn importlib_load_code(w: World, mut t: Thread, src_path: str) -> Val
-    needs { Sys } fails { PyErr } {
+fn importlib_load_code(w: World, mut t: Thread, src_path: str,
+    disp_name: str) -> Val needs { Sys } fails { PyErr } {
     if ld(w, G_OPTIMIZE) == 0 {
         let pyc = cache_path_of(src_path)
         let pair: (Vec<u8>, bool) = try {
@@ -407,19 +457,26 @@ fn importlib_load_code(w: World, mut t: Thread, src_path: str) -> Val
             let c = try { pyc_load(w, mut t, pdata)? } catch {
                 PyErr { .. } => { err_clear(w, mut t); NULL }
             }
-            if c.bits != 0 { return c }
+            if c.bits != 0 {
+                if disp_name != src_path {
+                    let dfn = str_new(w, mut t, disp_name)
+                    code_fix_filename_rec(w, mut t, c.bits, dfn)
+                    decref(w, mut t, dfn)
+                }
+                return c
+            }
         }
     }
     let raw = try { std.sys.Fs.read(src_path)? } catch {
         std.sys.IoError { .. } => return NULL
     }
-    compile_bytes(w, mut t, raw, src_path, PARSE_EXEC, 0,
+    compile_bytes(w, mut t, raw, disp_name, PARSE_EXEC, 0,
         ld(w, G_OPTIMIZE).to_i64())?
 }
 
 fn importlib_exec_frozen(w: World, mut t: Thread, mod_name: str,
-    src_path: str) -> Val needs { Sys } fails { PyErr } {
-    let code = importlib_load_code(w, mut t, src_path)?
+    src_path: str, disp_name: str) -> Val needs { Sys } fails { PyErr } {
+    let code = importlib_load_code(w, mut t, src_path, disp_name)?
     if code.bits == 0 { return NULL }
     defer decref(w, mut t, code)
     let m = module_new_text(w, mut t, mod_name)
@@ -453,11 +510,12 @@ pub fn importlib_bootstrap_init(w: World, mut t: Thread) needs { Sys } {
         let boot_path = "$stdlib/importlib/_bootstrap.py"
         let ext_path = "$stdlib/importlib/_bootstrap_external.py"
         let m_boot = importlib_exec_frozen(w, mut t, "_frozen_importlib",
-            boot_path)?
+            boot_path, "<frozen importlib._bootstrap>")?
         if m_boot.bits == 0 { return }
         defer decref(w, mut t, m_boot)
         let m_ext = importlib_exec_frozen(w, mut t,
-            "_frozen_importlib_external", ext_path)?
+            "_frozen_importlib_external", ext_path,
+            "<frozen importlib._bootstrap_external>")?
         if m_ext.bits == 0 { return }
         defer decref(w, mut t, m_ext)
 
@@ -489,6 +547,35 @@ pub fn importlib_bootstrap_init(w: World, mut t: Thread) needs { Sys } {
         defer decref(w, mut t, mr_k)
         let mr_fn = obj_getattr(w, mut t, m_boot, mr_k)?
         st(w, G_IMPORTLIB_REPR, mr_fn.bits)
+
+        // Register frozen `zipimport.zipimporter` at the front of
+        // `sys.path_hooks` so `.zip` entries on `sys.path` work with synthetic
+        // `<frozen zipimport>` filenames.
+        let zip_path = "$stdlib/zipimport.py"
+        let m_zip = try {
+            importlib_exec_frozen(w, mut t, "zipimport", zip_path,
+                "<frozen zipimport>")?
+        } catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        if m_zip.bits != 0 {
+            defer decref(w, mut t, m_zip)
+            let zik = str_new(w, mut t, "zipimporter")
+            let zi = try { obj_getattr(w, mut t, m_zip, zik)? } catch {
+                PyErr { .. } => { err_clear(w, mut t); NULL }
+            }
+            decref(w, mut t, zik)
+            if zi.bits != 0 {
+                let ph = dict_get_str(w, t, ld(w, G_SYS_DICT),
+                    nm(w, S_PATH_HOOKS))
+                if ph.bits != 0 && is_exact(w, ph, T_LIST) {
+                    list_splice(w, mut t, ph.bits, 0, 0, [zi])
+                } else {
+                    decref(w, mut t, zi)
+                }
+                decref(w, mut t, ph)
+            }
+        }
         true
     } catch {
         PyErr { .. } => {

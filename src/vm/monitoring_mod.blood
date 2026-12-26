@@ -1,0 +1,906 @@
+/// PEP 669 `sys.monitoring` — low-impact execution monitoring.
+///
+/// All hot-path hooks guard on `ld(w, G_MON_ACTIVE) & mask != 0` so unmonitored
+/// execution pays a single predicted-not-taken load, and even active profilers
+/// skip per-instruction `LINE`/`INSTRUCTION`/`JUMP`/`BRANCH` checks.
+namespace bpython
+
+pub const MON_NUM_TOOLS: u64 = 6
+pub const MON_NUM_EVENTS: u64 = 17
+
+pub const MON_DEBUGGER_ID: i64 = 0
+pub const MON_COVERAGE_ID: i64 = 1
+pub const MON_PROFILER_ID: i64 = 2
+pub const MON_OPTIMIZER_ID: i64 = 5
+
+pub const MON_NO_EVENTS: u64 = 0
+pub const MON_PY_START: u64 = 1 << 0
+pub const MON_PY_RESUME: u64 = 1 << 1
+pub const MON_PY_RETURN: u64 = 1 << 2
+pub const MON_PY_YIELD: u64 = 1 << 3
+pub const MON_CALL: u64 = 1 << 4
+pub const MON_LINE: u64 = 1 << 5
+pub const MON_INSTRUCTION: u64 = 1 << 6
+pub const MON_JUMP: u64 = 1 << 7
+pub const MON_BRANCH: u64 = 1 << 8
+pub const MON_STOP_ITERATION: u64 = 1 << 9
+pub const MON_RAISE: u64 = 1 << 10
+pub const MON_EXCEPTION_HANDLED: u64 = 1 << 11
+pub const MON_PY_UNWIND: u64 = 1 << 12
+pub const MON_PY_THROW: u64 = 1 << 13
+pub const MON_RERAISE: u64 = 1 << 14
+pub const MON_C_RETURN: u64 = 1 << 15
+pub const MON_C_RAISE: u64 = 1 << 16
+
+const MON_ALL_EVENTS: u64 = (1 << 17) - 1
+const MON_LOCAL_EVENTS: u64 = MON_PY_START | MON_PY_RESUME | MON_PY_RETURN
+    | MON_PY_YIELD | MON_CALL | MON_LINE | MON_INSTRUCTION | MON_JUMP
+    | MON_BRANCH | MON_STOP_ITERATION
+const MON_NO_DISABLE_EVENTS: u64 = MON_RAISE | MON_RERAISE
+    | MON_EXCEPTION_HANDLED | MON_PY_UNWIND | MON_PY_THROW
+    | MON_STOP_ITERATION
+pub const MON_STEP_MASK: u64 = MON_LINE | MON_INSTRUCTION
+pub const MON_EXC_MASK: u64 = MON_RAISE | MON_RERAISE | MON_EXCEPTION_HANDLED
+    | MON_PY_UNWIND
+
+const MON_LOC_STRIDE: u64 = 7   // [code_addr, m0, m1, m2, m3, m4, m5]
+const MON_DIS_STRIDE: u64 = 2   // [code_addr, (offset << 12) | (tid << 6) | bit]
+
+fn mon_event_name(bit: u64) -> str {
+    match bit {
+        0 => "PY_START",
+        1 => "PY_RESUME",
+        2 => "PY_RETURN",
+        3 => "PY_YIELD",
+        4 => "CALL",
+        5 => "LINE",
+        6 => "INSTRUCTION",
+        7 => "JUMP",
+        8 => "BRANCH",
+        9 => "STOP_ITERATION",
+        10 => "RAISE",
+        11 => "EXCEPTION_HANDLED",
+        12 => "PY_UNWIND",
+        13 => "PY_THROW",
+        14 => "RERAISE",
+        15 => "C_RETURN",
+        16 => "C_RAISE",
+        _ => "UNKNOWN",
+    }
+}
+
+fn mon_event_bit(mask: u64) -> i64 {
+    if mask == 0 || (mask & (mask - 1)) != 0 || (mask & ~MON_ALL_EVENTS) != 0 {
+        return -1
+    }
+    let b: u64 = 0
+    let v = mask
+    while (v & 1) == 0 {
+        v >>= 1
+        b += 1
+    }
+    b.to_i64()
+}
+
+/// Initializes `sys.monitoring` and installs it on `sys` (not in `sys.modules`).
+pub fn mon_init(w: World, mut t: Thread, sys_dict: u64) needs { Sys } {
+    let tools = alloc_words(w, mut t, PRE_PLAIN, MON_NUM_TOOLS)
+    let events = alloc_words(w, mut t, PRE_PLAIN, MON_NUM_TOOLS)
+    let cbs = alloc_words(w, mut t, PRE_PLAIN, MON_NUM_TOOLS * MON_NUM_EVENTS)
+    st(w, G_MON_TOOLS, tools)
+    st(w, G_MON_EVENTS, events)
+    st(w, G_MON_CBS, cbs)
+    st(w, G_MON_LOCALS, 0)
+    st(w, G_MON_DISABLED, 0)
+    st(w, G_MON_LOCAL_OR, 0)
+    st(w, G_MON_ACTIVE, 0)
+
+    let dis_obj = ptr(type_alloc(w, mut t, T_OBJECT, 0))
+    let mis_obj = ptr(type_alloc(w, mut t, T_OBJECT, 0))
+    stv(w, G_MON_DISABLE, dis_obj)
+    stv(w, G_MON_MISSING, mis_obj)
+
+    let m = module_new_text(w, mut t, "sys.monitoring")
+    let md = module_dict(w, mut t, m.bits)
+    dict_put_text(w, mut t, md, "DEBUGGER_ID", imm(MON_DEBUGGER_ID))
+    dict_put_text(w, mut t, md, "COVERAGE_ID", imm(MON_COVERAGE_ID))
+    dict_put_text(w, mut t, md, "PROFILER_ID", imm(MON_PROFILER_ID))
+    dict_put_text(w, mut t, md, "OPTIMIZER_ID", imm(MON_OPTIMIZER_ID))
+    dict_put_text(w, mut t, md, "DISABLE", newref(w, t, dis_obj))
+    dict_put_text(w, mut t, md, "MISSING", newref(w, t, mis_obj))
+
+    let ev_ns = namespace_new(w, mut t)
+    let ed = namespace_dict(w, ev_ns.bits)
+    dict_put_text(w, mut t, ed, "NO_EVENTS", imm(0))
+    for b in 0..MON_NUM_EVENTS {
+        dict_put_text(w, mut t, ed, mon_event_name(b), imm((1u64 << b).to_i64()))
+    }
+    dict_put_text(w, mut t, md, "events", ev_ns)
+
+    mod_def_func(w, mut t, ptr(md), S_USE_TOOL_ID, N_MON_USE_TOOL_ID, MK_VAR)
+    mod_def_func(w, mut t, ptr(md), S_FREE_TOOL_ID, N_MON_FREE_TOOL_ID, MK_ONE)
+    mod_def_func(w, mut t, ptr(md), S_GET_TOOL, N_MON_GET_TOOL, MK_ONE)
+    mod_def_func(w, mut t, ptr(md), S_GET_EVENTS, N_MON_GET_EVENTS, MK_ONE)
+    mod_def_func(w, mut t, ptr(md), S_SET_EVENTS, N_MON_SET_EVENTS, MK_VAR)
+    mod_def_func(w, mut t, ptr(md), S_GET_LOCAL_EVENTS, N_MON_GET_LOCAL_EVENTS,
+        MK_VAR)
+    mod_def_func(w, mut t, ptr(md), S_SET_LOCAL_EVENTS, N_MON_SET_LOCAL_EVENTS,
+        MK_VAR)
+    mod_def_func(w, mut t, ptr(md), S_REGISTER_CALLBACK,
+        N_MON_REGISTER_CALLBACK, MK_VAR)
+    mod_def_func(w, mut t, ptr(md), S_RESTART_EVENTS, N_MON_RESTART_EVENTS,
+        MK_NOARGS)
+    mod_def_func(w, mut t, ptr(md), S__ALL_EVENTS, N_MON_ALL_EVENTS, MK_NOARGS)
+
+    stv(w, G_MON_MODULE, newref(w, t, m))
+    dict_put_text(w, mut t, sys_dict, "monitoring", m)
+}
+
+// ---- internal table helpers (caller holds G_MON_LOCK) ------------------
+
+fn mon_recompute_active_locked(w: World) {
+    let evs = ld(w, G_MON_EVENTS)
+    let g_or: u64 = 0
+    for i in 0..MON_NUM_TOOLS { g_or |= ld(w, evs + i) }
+    let l_or: u64 = 0
+    let ltbl = ld(w, G_MON_LOCALS)
+    if ltbl != 0 {
+        let cnt = ld(w, ltbl + 1)
+        for i in 0..cnt {
+            let base = ltbl + 2 + i * MON_LOC_STRIDE
+            for k in 0..MON_NUM_TOOLS { l_or |= ld(w, base + 1 + k) }
+        }
+    }
+    st(w, G_MON_LOCAL_OR, l_or)
+    st(w, G_MON_ACTIVE, g_or | l_or)
+}
+
+fn mon_local_find_locked(w: World, code: u64) -> u64 {
+    let ltbl = ld(w, G_MON_LOCALS)
+    if ltbl == 0 { return 0 }
+    let cnt = ld(w, ltbl + 1)
+    for i in 0..cnt {
+        let base = ltbl + 2 + i * MON_LOC_STRIDE
+        if ld(w, base) == code { return base }
+    }
+    0
+}
+
+fn mon_local_mask_locked(w: World, code: u64, tid: u64) -> u64 {
+    let base = mon_local_find_locked(w, code)
+    if base == 0 { return 0 }
+    ld(w, base + 1 + tid)
+}
+
+fn mon_is_disabled_locked(w: World, code: u64, off: u64, tid: u64,
+    bit: u64) -> bool {
+    let dtbl = ld(w, G_MON_DISABLED)
+    if dtbl == 0 { return false }
+    let key = (off << 12) | (tid << 6) | bit
+    let cnt = ld(w, dtbl + 1)
+    for i in 0..cnt {
+        let base = dtbl + 2 + i * MON_DIS_STRIDE
+        if ld(w, base) == code && ld(w, base + 1) == key { return true }
+    }
+    false
+}
+
+fn mon_add_disabled(w: World, mut t: Thread, code: u64, off: u64, tid: u64,
+    bit: u64) needs { Sys } {
+    let key = (off << 12) | (tid << 6) | bit
+    spin_lock(w, G_MON_LOCK)
+    let dtbl = ld(w, G_MON_DISABLED)
+    if dtbl != 0 {
+        let cnt = ld(w, dtbl + 1)
+        for i in 0..cnt {
+            let base = dtbl + 2 + i * MON_DIS_STRIDE
+            if ld(w, base) == code && ld(w, base + 1) == key {
+                spin_unlock(w, G_MON_LOCK)
+                return
+            }
+        }
+        let cap = ld(w, dtbl)
+        if cnt < cap {
+            let base = dtbl + 2 + cnt * MON_DIS_STRIDE
+            st(w, base, code)
+            st(w, base + 1, key)
+            st(w, dtbl + 1, cnt + 1)
+            spin_unlock(w, G_MON_LOCK)
+            return
+        }
+    }
+    let old_cap = if dtbl == 0 { 0 } else { ld(w, dtbl) }
+    spin_unlock(w, G_MON_LOCK)
+
+    let new_cap = if old_cap == 0 { 32 } else { old_cap * 2 }
+    let ntbl = alloc_words(w, mut t, PRE_PLAIN, 2 + new_cap * MON_DIS_STRIDE)
+    st(w, ntbl, new_cap)
+
+    spin_lock(w, G_MON_LOCK)
+    let cur = ld(w, G_MON_DISABLED)
+    let cnt = if cur == 0 { 0 } else { ld(w, cur + 1) }
+    if cnt >= new_cap {
+        spin_unlock(w, G_MON_LOCK)
+        free_words(w, mut t, ntbl)
+        mon_add_disabled(w, mut t, code, off, tid, bit)
+        return
+    }
+    let old_to_free: u64 = 0
+    if cur != 0 {
+        for i in 0..cnt * MON_DIS_STRIDE {
+            st(w, ntbl + 2 + i, ld(w, cur + 2 + i))
+        }
+        old_to_free = cur
+    }
+    let base = ntbl + 2 + cnt * MON_DIS_STRIDE
+    st(w, base, code)
+    st(w, base + 1, key)
+    st(w, ntbl + 1, cnt + 1)
+    st(w, G_MON_DISABLED, ntbl)
+    spin_unlock(w, G_MON_LOCK)
+    if old_to_free != 0 { free_words(w, mut t, old_to_free) }
+}
+
+/// Removes entries for a freed code object so address reuse cannot inherit
+/// stale local event masks or disabled locations.
+pub fn mon_code_dealloc(w: World, code: u64) {
+    spin_lock(w, G_MON_LOCK)
+    let ltbl = ld(w, G_MON_LOCALS)
+    if ltbl != 0 {
+        let cnt = ld(w, ltbl + 1)
+        let i: u64 = 0
+        while i < cnt {
+            let base = ltbl + 2 + i * MON_LOC_STRIDE
+            if ld(w, base) == code {
+                cnt -= 1
+                if i < cnt {
+                    let last = ltbl + 2 + cnt * MON_LOC_STRIDE
+                    for k in 0..MON_LOC_STRIDE {
+                        st(w, base + k, ld(w, last + k))
+                    }
+                }
+                st(w, ltbl + 1, cnt)
+                mon_recompute_active_locked(w)
+                break
+            }
+            i += 1
+        }
+    }
+    let dtbl = ld(w, G_MON_DISABLED)
+    if dtbl != 0 {
+        let cnt = ld(w, dtbl + 1)
+        let i: u64 = 0
+        while i < cnt {
+            let base = dtbl + 2 + i * MON_DIS_STRIDE
+            if ld(w, base) == code {
+                cnt -= 1
+                if i < cnt {
+                    let last = dtbl + 2 + cnt * MON_DIS_STRIDE
+                    st(w, base, ld(w, last))
+                    st(w, base + 1, ld(w, last + 1))
+                }
+                st(w, dtbl + 1, cnt)
+            } else {
+                i += 1
+            }
+        }
+    }
+    spin_unlock(w, G_MON_LOCK)
+}
+
+// ---- validation helpers ------------------------------------------------
+
+fn mon_as_i64(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    let iv = number_index(w, mut t, v)?
+    defer decref(w, mut t, iv)
+    let (val, ok) = int_as_i64(w, iv)
+    if !ok { fail overflow_error(w, mut t, "Python int too large") }
+    val
+}
+
+fn mon_check_tool_id(w: World, mut t: Thread, v: Val) -> u64
+    needs { Sys } fails { PyErr } {
+    let idx = mon_as_i64(w, mut t, v)?
+    if idx < 0 || idx >= MON_NUM_TOOLS.to_i64() {
+        fail value_error(w, mut t, "tool_id out of range: $idx")
+    }
+    idx.to_u64()
+}
+
+fn mon_validate_mask(w: World, mut t: Thread, v: Val, local: bool) -> u64
+    needs { Sys } fails { PyErr } {
+    let raw = mon_as_i64(w, mut t, v)?
+    if raw < 0 {
+        fail value_error(w, mut t, "event_set must be non-negative")
+    }
+    let mask = raw.to_u64()
+    if (mask & ~MON_ALL_EVENTS) != 0 {
+        fail value_error(w, mut t, "invalid event_set")
+    }
+    let c_bits = MON_C_RETURN | MON_C_RAISE
+    if (mask & c_bits) != 0 {
+        if (mask & (MON_CALL | c_bits)) != (MON_CALL | c_bits) {
+            fail value_error(w, mut t,
+                "Cannot set C_RETURN or C_RAISE events independently")
+        }
+        mask &= ~c_bits
+    }
+    if local && (mask & ~MON_LOCAL_EVENTS) != 0 {
+        fail value_error(w, mut t, "Cannot set local events for global event")
+    }
+    mask
+}
+
+// ---- public Python API -------------------------------------------------
+
+// @native meth
+pub fn mon_use_tool_id(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "use_tool_id")?
+    check_args(w, mut t, args, "use_tool_id", 2, 2)?
+    let tid = mon_check_tool_id(w, mut t, arg(w, args, 0))?
+    let name = arg(w, args, 1)
+    if !is_str(w, name) {
+        fail value_error(w, mut t, "tool name must be a string")
+    }
+    spin_lock(w, G_MON_LOCK)
+    let tools = ld(w, G_MON_TOOLS)
+    if ld(w, tools + tid) != 0 {
+        spin_unlock(w, G_MON_LOCK)
+        fail value_error(w, mut t, "tool $tid is already in use")
+    }
+    stv(w, tools + tid, newref(w, t, name))
+    spin_unlock(w, G_MON_LOCK)
+    NONE
+}
+
+// @native meth1
+pub fn mon_free_tool_id(w: World, mut t: Thread, slf: Val, tool_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tid = mon_check_tool_id(w, mut t, tool_v)?
+    let drops: Vec<Val> = []
+    spin_lock(w, G_MON_LOCK)
+    let tools = ld(w, G_MON_TOOLS)
+    let old_name = ldv(w, tools + tid)
+    if old_name.bits != 0 {
+        st(w, tools + tid, 0)
+        drops.push(old_name)
+    }
+    st(w, ld(w, G_MON_EVENTS) + tid, 0)
+    let ltbl = ld(w, G_MON_LOCALS)
+    if ltbl != 0 {
+        let cnt = ld(w, ltbl + 1)
+        for i in 0..cnt {
+            st(w, ltbl + 2 + i * MON_LOC_STRIDE + 1 + tid, 0)
+        }
+    }
+    let cbs = ld(w, G_MON_CBS)
+    for b in 0..MON_NUM_EVENTS {
+        let cb = ldv(w, cbs + tid * MON_NUM_EVENTS + b)
+        if cb.bits != 0 {
+            st(w, cbs + tid * MON_NUM_EVENTS + b, 0)
+            drops.push(cb)
+        }
+    }
+    let dtbl = ld(w, G_MON_DISABLED)
+    if dtbl != 0 {
+        let dcnt = ld(w, dtbl + 1)
+        let widx: u64 = 0
+        for i in 0..dcnt {
+            let src = dtbl + 2 + i * MON_DIS_STRIDE
+            let key = ld(w, src + 1)
+            if ((key >> 6) & 0x3F) != tid {
+                if widx != i {
+                    let dst = dtbl + 2 + widx * MON_DIS_STRIDE
+                    st(w, dst, ld(w, src))
+                    st(w, dst + 1, key)
+                }
+                widx += 1
+            }
+        }
+        st(w, dtbl + 1, widx)
+    }
+    mon_recompute_active_locked(w)
+    spin_unlock(w, G_MON_LOCK)
+    for d in drops { decref(w, mut t, d) }
+    NONE
+}
+
+// @native meth1
+pub fn mon_get_tool(w: World, mut t: Thread, slf: Val, tool_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tid = mon_check_tool_id(w, mut t, tool_v)?
+    spin_lock(w, G_MON_LOCK)
+    let name = ldv(w, ld(w, G_MON_TOOLS) + tid)
+    let out = if name.bits == 0 { NONE } else { newref(w, t, name) }
+    spin_unlock(w, G_MON_LOCK)
+    out
+}
+
+// @native meth1
+pub fn mon_get_events(w: World, mut t: Thread, slf: Val, tool_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let tid = mon_check_tool_id(w, mut t, tool_v)?
+    spin_lock(w, G_MON_LOCK)
+    let mask = ld(w, ld(w, G_MON_EVENTS) + tid)
+    spin_unlock(w, G_MON_LOCK)
+    imm(mask.to_i64())
+}
+
+// @native meth
+pub fn mon_set_events(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "set_events")?
+    check_args(w, mut t, args, "set_events", 2, 2)?
+    let tid = mon_check_tool_id(w, mut t, arg(w, args, 0))?
+    let mask = mon_validate_mask(w, mut t, arg(w, args, 1), false)?
+    spin_lock(w, G_MON_LOCK)
+    if ld(w, ld(w, G_MON_TOOLS) + tid) == 0 {
+        spin_unlock(w, G_MON_LOCK)
+        fail value_error(w, mut t, "tool $tid is not in use")
+    }
+    st(w, ld(w, G_MON_EVENTS) + tid, mask)
+    mon_recompute_active_locked(w)
+    spin_unlock(w, G_MON_LOCK)
+    NONE
+}
+
+// @native meth
+pub fn mon_get_local_events(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "get_local_events")?
+    check_args(w, mut t, args, "get_local_events", 2, 2)?
+    let tid = mon_check_tool_id(w, mut t, arg(w, args, 0))?
+    let code = arg(w, args, 1)
+    if !is_exact(w, code, T_CODE) {
+        fail type_error(w, mut t, "code argument must be a code object")
+    }
+    spin_lock(w, G_MON_LOCK)
+    let mask = mon_local_mask_locked(w, code.bits, tid)
+    spin_unlock(w, G_MON_LOCK)
+    imm(mask.to_i64())
+}
+
+fn mon_set_local_slot(w: World, mut t: Thread, code: u64, tid: u64,
+    mask: u64) needs { Sys } {
+    spin_lock(w, G_MON_LOCK)
+    if ld(w, ld(w, G_MON_TOOLS) + tid) == 0 {
+        spin_unlock(w, G_MON_LOCK)
+        return
+    }
+    let existing = mon_local_find_locked(w, code)
+    if existing != 0 {
+        st(w, existing + 1 + tid, mask)
+        mon_recompute_active_locked(w)
+        spin_unlock(w, G_MON_LOCK)
+        return
+    }
+    if mask == 0 {
+        spin_unlock(w, G_MON_LOCK)
+        return
+    }
+    let ltbl = ld(w, G_MON_LOCALS)
+    if ltbl != 0 {
+        let cnt = ld(w, ltbl + 1)
+        let cap = ld(w, ltbl)
+        if cnt < cap {
+            let base = ltbl + 2 + cnt * MON_LOC_STRIDE
+            st(w, base, code)
+            for k in 0..MON_NUM_TOOLS { st(w, base + 1 + k, 0) }
+            st(w, base + 1 + tid, mask)
+            st(w, ltbl + 1, cnt + 1)
+            mon_recompute_active_locked(w)
+            spin_unlock(w, G_MON_LOCK)
+            return
+        }
+    }
+    let old_cap = if ltbl == 0 { 0 } else { ld(w, ltbl) }
+    spin_unlock(w, G_MON_LOCK)
+
+    let new_cap = if old_cap == 0 { 16 } else { old_cap * 2 }
+    let ntbl = alloc_words(w, mut t, PRE_PLAIN, 2 + new_cap * MON_LOC_STRIDE)
+    st(w, ntbl, new_cap)
+
+    spin_lock(w, G_MON_LOCK)
+    if ld(w, ld(w, G_MON_TOOLS) + tid) == 0 {
+        spin_unlock(w, G_MON_LOCK)
+        free_words(w, mut t, ntbl)
+        return
+    }
+    let again = mon_local_find_locked(w, code)
+    if again != 0 {
+        st(w, again + 1 + tid, mask)
+        mon_recompute_active_locked(w)
+        spin_unlock(w, G_MON_LOCK)
+        free_words(w, mut t, ntbl)
+        return
+    }
+    let cur = ld(w, G_MON_LOCALS)
+    let cnt = if cur == 0 { 0 } else { ld(w, cur + 1) }
+    if cnt >= new_cap {
+        spin_unlock(w, G_MON_LOCK)
+        free_words(w, mut t, ntbl)
+        mon_set_local_slot(w, mut t, code, tid, mask)
+        return
+    }
+    let old_to_free: u64 = 0
+    if cur != 0 {
+        for i in 0..cnt * MON_LOC_STRIDE {
+            st(w, ntbl + 2 + i, ld(w, cur + 2 + i))
+        }
+        old_to_free = cur
+    }
+    let base = ntbl + 2 + cnt * MON_LOC_STRIDE
+    st(w, base, code)
+    for k in 0..MON_NUM_TOOLS { st(w, base + 1 + k, 0) }
+    st(w, base + 1 + tid, mask)
+    st(w, ntbl + 1, cnt + 1)
+    st(w, G_MON_LOCALS, ntbl)
+    mon_recompute_active_locked(w)
+    spin_unlock(w, G_MON_LOCK)
+    if old_to_free != 0 { free_words(w, mut t, old_to_free) }
+}
+
+// @native meth
+pub fn mon_set_local_events(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "set_local_events")?
+    check_args(w, mut t, args, "set_local_events", 3, 3)?
+    let tid = mon_check_tool_id(w, mut t, arg(w, args, 0))?
+    let code = arg(w, args, 1)
+    if !is_exact(w, code, T_CODE) {
+        fail type_error(w, mut t, "code argument must be a code object")
+    }
+    let mask = mon_validate_mask(w, mut t, arg(w, args, 2), true)?
+    spin_lock(w, G_MON_LOCK)
+    let in_use = ld(w, ld(w, G_MON_TOOLS) + tid) != 0
+    spin_unlock(w, G_MON_LOCK)
+    if !in_use {
+        fail value_error(w, mut t, "tool $tid is not in use")
+    }
+    mon_set_local_slot(w, mut t, code.bits, tid, mask)
+    NONE
+}
+
+// @native meth
+pub fn mon_register_callback(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "register_callback")?
+    check_args(w, mut t, args, "register_callback", 3, 3)?
+    let tid = mon_check_tool_id(w, mut t, arg(w, args, 0))?
+    let ev_i = mon_as_i64(w, mut t, arg(w, args, 1))?
+    let bit = if ev_i <= 0 { -1 } else { mon_event_bit(ev_i.to_u64()) }
+    if bit < 0 {
+        fail value_error(w, mut t, "register_callback requires a single event")
+    }
+    let func = arg(w, args, 2)
+    audit1(w, mut t, "sys.monitoring.register_callback", func)?
+    let slot_off = tid * MON_NUM_EVENTS + bit.to_u64()
+    spin_lock(w, G_MON_LOCK)
+    let cbs = ld(w, G_MON_CBS)
+    let old = ldv(w, cbs + slot_off)
+    let nv = if func.bits == NONE.bits { NULL } else { newref(w, t, func) }
+    stv(w, cbs + slot_off, nv)
+    spin_unlock(w, G_MON_LOCK)
+    if old.bits == 0 { NONE } else { old }
+}
+
+// @native meth0
+pub fn mon_restart_events(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    spin_lock(w, G_MON_LOCK)
+    let dtbl = ld(w, G_MON_DISABLED)
+    if dtbl != 0 { st(w, dtbl + 1, 0) }
+    spin_unlock(w, G_MON_LOCK)
+    NONE
+}
+
+// @native meth0
+pub fn mon_all_events(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    let masks: [u64; 6] = [0u64; 6]
+    spin_lock(w, G_MON_LOCK)
+    let evs = ld(w, G_MON_EVENTS)
+    for tid in 0..MON_NUM_TOOLS { masks[tid] = ld(w, evs + tid) }
+    spin_unlock(w, G_MON_LOCK)
+    let d = dict_new(w, mut t)
+    for b in 0..MON_NUM_EVENTS {
+        let bit_mask: u64 = 1 << b
+        let tools_bits: u64 = 0
+        for tid in 0..MON_NUM_TOOLS {
+            if (masks[tid] & bit_mask) != 0 { tools_bits |= 1 << tid }
+        }
+        if tools_bits != 0 {
+            dict_put_text(w, mut t, d.bits, mon_event_name(b),
+                imm(tools_bits.to_i64()))
+        }
+    }
+    d
+}
+
+// ---- fast C-callable helpers for internal modules (_lsprof) ------------
+
+/// Direct tool registration helper for `_lsprof`.
+pub fn mon_use_tool_direct(w: World, mut t: Thread, tid: u64, name: str)
+    needs { Sys } fails { PyErr } {
+    let s = str_new(w, mut t, name)
+    spin_lock(w, G_MON_LOCK)
+    let tools = ld(w, G_MON_TOOLS)
+    if ld(w, tools + tid) != 0 {
+        spin_unlock(w, G_MON_LOCK)
+        decref(w, mut t, s)
+        fail value_error(w, mut t, "tool $tid is already in use")
+    }
+    stv(w, tools + tid, s)
+    spin_unlock(w, G_MON_LOCK)
+}
+
+pub fn mon_free_tool_direct(w: World, mut t: Thread, tid: u64) needs { Sys } {
+    let _ = try { mon_free_tool_id(w, mut t, NULL, imm(tid.to_i64()))? } catch {
+        PyErr { .. } => { err_clear(w, mut t); NONE }
+    }
+}
+
+pub fn mon_set_events_direct(w: World, tid: u64, mask: u64) {
+    spin_lock(w, G_MON_LOCK)
+    if ld(w, ld(w, G_MON_TOOLS) + tid) != 0 {
+        st(w, ld(w, G_MON_EVENTS) + tid, mask & ~(MON_C_RETURN | MON_C_RAISE))
+        mon_recompute_active_locked(w)
+    }
+    spin_unlock(w, G_MON_LOCK)
+}
+
+pub fn mon_register_cb_direct(w: World, mut t: Thread, tid: u64, bit: u64,
+    cb: Val) needs { Sys } {
+    let slot_off = tid * MON_NUM_EVENTS + bit
+    spin_lock(w, G_MON_LOCK)
+    let cbs = ld(w, G_MON_CBS)
+    let old = ldv(w, cbs + slot_off)
+    let nv = if cb.bits == 0 || cb.bits == NONE.bits {
+        NULL
+    } else {
+        newref(w, t, cb)
+    }
+    stv(w, cbs + slot_off, nv)
+    spin_unlock(w, G_MON_LOCK)
+    decref(w, mut t, old)
+}
+
+// ---- event dispatch core -----------------------------------------------
+
+/// Returns the enablement bitmask bit checked for event `ev_bit`.
+/// `C_RETURN` (15) and `C_RAISE` (16) are controlled by the `CALL` (4) bit.
+@inline
+fn mon_enable_mask(ev_bit: u64) -> u64 {
+    if ev_bit == 15 || ev_bit == 16 { MON_CALL } else { 1u64 << ev_bit }
+}
+
+/// Fetches the active callback for `(tid, code, off, ev_bit)`, or NULL.
+fn mon_fetch_cb(w: World, t: Thread, tid: u64, code: u64, off: u64,
+    ev_bit: u64) -> Val {
+    let emask = mon_enable_mask(ev_bit)
+    spin_lock(w, G_MON_LOCK)
+    let gmask = ld(w, ld(w, G_MON_EVENTS) + tid)
+    let active = (gmask & emask) != 0
+    if !active && ld(w, G_MON_LOCAL_OR) != 0 {
+        active = (mon_local_mask_locked(w, code, tid) & emask) != 0
+    }
+    if !active {
+        spin_unlock(w, G_MON_LOCK)
+        return NULL
+    }
+    let cb = ldv(w, ld(w, G_MON_CBS) + tid * MON_NUM_EVENTS + ev_bit)
+    if cb.bits == 0 {
+        spin_unlock(w, G_MON_LOCK)
+        return NULL
+    }
+    if mon_is_disabled_locked(w, code, off, tid, ev_bit) {
+        spin_unlock(w, G_MON_LOCK)
+        return NULL
+    }
+    incref(w, t, cb)
+    spin_unlock(w, G_MON_LOCK)
+    cb
+}
+
+fn mon_handle_result(w: World, mut t: Thread, res: Val, code: u64, off: u64,
+    tid: u64, ev_bit: u64) needs { Sys } fails { PyErr } {
+    let is_dis = res.bits == ld(w, G_MON_DISABLE)
+    decref(w, mut t, res)
+    if !is_dis { return }
+    let bit_mask: u64 = 1 << ev_bit
+    if (bit_mask & MON_NO_DISABLE_EVENTS) != 0 {
+        // Remove the offending callback and raise ValueError.
+        let slot_off = tid * MON_NUM_EVENTS + ev_bit
+        spin_lock(w, G_MON_LOCK)
+        let old = ldv(w, ld(w, G_MON_CBS) + slot_off)
+        st(w, ld(w, G_MON_CBS) + slot_off, 0)
+        spin_unlock(w, G_MON_LOCK)
+        decref(w, mut t, old)
+        let ename = mon_event_name(ev_bit)
+        fail value_error(w, mut t, "Cannot disable $ename events")
+    }
+    mon_add_disabled(w, mut t, code, off, tid, ev_bit)
+}
+
+fn mon_fire2(w: World, mut t: Thread, ev_bit: u64, code: u64, off: u64,
+    a1: Val) needs { Sys } fails { PyErr } {
+    if t.mon_reenter { return }
+    let emask = mon_enable_mask(ev_bit)
+    if (ld(w, G_MON_ACTIVE) & emask) == 0 { return }
+    let code_v = newref(w, t, ptr(code))
+    defer decref(w, mut t, code_v)
+    for tid in 0..MON_NUM_TOOLS {
+        let cb = mon_fetch_cb(w, t, tid, code, off, ev_bit)
+        if cb.bits == 0 { continue }
+        defer decref(w, mut t, cb)
+        t.mon_reenter = true
+        let res = try { call2(w, mut t, cb, code_v, a1)? } catch {
+            PyErr { .. } => {
+                t.mon_reenter = false
+                fail PyErr {}
+            }
+        }
+        t.mon_reenter = false
+        mon_handle_result(w, mut t, res, code, off, tid, ev_bit)?
+    }
+}
+
+fn mon_fire3(w: World, mut t: Thread, ev_bit: u64, code: u64, off: u64,
+    a1: Val, a2: Val) needs { Sys } fails { PyErr } {
+    if t.mon_reenter { return }
+    let emask = mon_enable_mask(ev_bit)
+    if (ld(w, G_MON_ACTIVE) & emask) == 0 { return }
+    let code_v = newref(w, t, ptr(code))
+    defer decref(w, mut t, code_v)
+    for tid in 0..MON_NUM_TOOLS {
+        let cb = mon_fetch_cb(w, t, tid, code, off, ev_bit)
+        if cb.bits == 0 { continue }
+        defer decref(w, mut t, cb)
+        t.mon_reenter = true
+        let res = try { call3(w, mut t, cb, code_v, a1, a2)? } catch {
+            PyErr { .. } => {
+                t.mon_reenter = false
+                fail PyErr {}
+            }
+        }
+        t.mon_reenter = false
+        mon_handle_result(w, mut t, res, code, off, tid, ev_bit)?
+    }
+}
+
+fn mon_fire4(w: World, mut t: Thread, ev_bit: u64, code: u64, off: u64,
+    a1: Val, a2: Val, a3: Val) needs { Sys } fails { PyErr } {
+    if t.mon_reenter { return }
+    let emask = mon_enable_mask(ev_bit)
+    if (ld(w, G_MON_ACTIVE) & emask) == 0 { return }
+    let code_v = newref(w, t, ptr(code))
+    defer decref(w, mut t, code_v)
+    for tid in 0..MON_NUM_TOOLS {
+        let cb = mon_fetch_cb(w, t, tid, code, off, ev_bit)
+        if cb.bits == 0 { continue }
+        defer decref(w, mut t, cb)
+        t.mon_reenter = true
+        let res = try { call4(w, mut t, cb, code_v, a1, a2, a3)? } catch {
+            PyErr { .. } => {
+                t.mon_reenter = false
+                fail PyErr {}
+            }
+        }
+        t.mon_reenter = false
+        mon_handle_result(w, mut t, res, code, off, tid, ev_bit)?
+    }
+}
+
+// ---- VM hook entrypoints -----------------------------------------------
+
+pub fn mon_py_start(w: World, mut t: Thread, f: u64, pc: u64)
+    needs { Sys } fails { PyErr } {
+    let off = pc * 2
+    mon_fire2(w, mut t, 0, ld(w, f + F_CODE), off, imm(off.to_i64()))?
+}
+
+pub fn mon_py_resume(w: World, mut t: Thread, f: u64, pc: u64)
+    needs { Sys } fails { PyErr } {
+    let off = pc * 2
+    mon_fire2(w, mut t, 1, ld(w, f + F_CODE), off, imm(off.to_i64()))?
+}
+
+pub fn mon_py_return(w: World, mut t: Thread, f: u64, pc: u64, retval: Val)
+    needs { Sys } fails { PyErr } {
+    let off = pc * 2
+    mon_fire3(w, mut t, 2, ld(w, f + F_CODE), off, imm(off.to_i64()),
+        retval)?
+}
+
+pub fn mon_py_yield(w: World, mut t: Thread, f: u64, pc: u64, retval: Val)
+    needs { Sys } fails { PyErr } {
+    let off = pc * 2
+    mon_fire3(w, mut t, 3, ld(w, f + F_CODE), off, imm(off.to_i64()),
+        retval)?
+}
+
+pub fn mon_call_event(w: World, mut t: Thread, f: u64, pc: u64, callable: Val,
+    arg0: Val) needs { Sys } fails { PyErr } {
+    let off = pc * 2
+    let a0 = if arg0.bits == 0 { ldv(w, G_MON_MISSING) } else { arg0 }
+    mon_fire4(w, mut t, 4, ld(w, f + F_CODE), off, imm(off.to_i64()),
+        callable, a0)?
+}
+
+pub fn mon_c_return(w: World, mut t: Thread, f: u64, pc: u64, callable: Val,
+    arg0: Val) needs { Sys } fails { PyErr } {
+    let off = pc * 2
+    let a0 = if arg0.bits == 0 { ldv(w, G_MON_MISSING) } else { arg0 }
+    mon_fire4(w, mut t, 15, ld(w, f + F_CODE), off, imm(off.to_i64()),
+        callable, a0)?
+}
+
+pub fn mon_c_raise(w: World, mut t: Thread, f: u64, pc: u64, callable: Val,
+    arg0: Val) needs { Sys } fails { PyErr } {
+    let off = pc * 2
+    let a0 = if arg0.bits == 0 { ldv(w, G_MON_MISSING) } else { arg0 }
+    mon_fire4(w, mut t, 16, ld(w, f + F_CODE), off, imm(off.to_i64()),
+        callable, a0)?
+}
+
+/// Fires `LINE` (if line changed) then `INSTRUCTION` before executing `pc`.
+/// `OP_RESUME` does not fire `LINE` or `INSTRUCTION` (matches CPython 3.12).
+pub fn mon_step(w: World, mut t: Thread, f: u64, pc: u64, op: u64)
+    needs { Sys } fails { PyErr } {
+    if t.mon_reenter || op == OP_RESUME { return }
+    let code = ld(w, f + F_CODE)
+    let off = pc * 2
+    if (ld(w, G_MON_ACTIVE) & MON_LINE) != 0 {
+        let line = code_line(w, code, pc)
+        if line >= 0 && line != ldi(w, f + F_MON_LINE) {
+            sti(w, f + F_MON_LINE, line)
+            mon_fire2(w, mut t, 5, code, off, imm(line))?
+        }
+    }
+    // Re-check active mask after LINE callback (gh-108976).
+    if (ld(w, G_MON_ACTIVE) & MON_INSTRUCTION) != 0 {
+        mon_fire2(w, mut t, 6, code, off, imm(off.to_i64()))?
+    }
+}
+
+pub fn mon_jump(w: World, mut t: Thread, f: u64, src_pc: u64, dst_pc: u64)
+    needs { Sys } fails { PyErr } {
+    let src = src_pc * 2
+    let dst = dst_pc * 2
+    mon_fire3(w, mut t, 7, ld(w, f + F_CODE), src, imm(src.to_i64()),
+        imm(dst.to_i64()))?
+}
+
+pub fn mon_branch(w: World, mut t: Thread, f: u64, src_pc: u64, dst_pc: u64)
+    needs { Sys } fails { PyErr } {
+    let src = src_pc * 2
+    let dst = dst_pc * 2
+    mon_fire3(w, mut t, 8, ld(w, f + F_CODE), src, imm(src.to_i64()),
+        imm(dst.to_i64()))?
+}
+
+pub fn mon_stop_iteration(w: World, mut t: Thread, f: u64, pc: u64, exc: Val)
+    needs { Sys } fails { PyErr } {
+    let off = pc * 2
+    mon_fire3(w, mut t, 9, ld(w, f + F_CODE), off, imm(off.to_i64()), exc)?
+}
+
+pub fn mon_exc_event(w: World, mut t: Thread, ev_bit: u64, f: u64, pc: u64,
+    exc: Val) needs { Sys } fails { PyErr } {
+    let off = pc * 2
+    mon_fire3(w, mut t, ev_bit, ld(w, f + F_CODE), off, imm(off.to_i64()),
+        exc)?
+}
+
+/// True when `callable` is a Python function or bound method wrapping one,
+/// so `C_RETURN` / `C_RAISE` must NOT fire for it.
+@inline
+pub fn mon_is_py_callable(w: World, callable: Val) -> bool {
+    if is_exact(w, callable, T_FUNCTION) { return true }
+    if is_exact(w, callable, T_METHOD) {
+        return is_exact(w, ldv(w, callable.bits + M_FUNC), T_FUNCTION)
+    }
+    false
+}

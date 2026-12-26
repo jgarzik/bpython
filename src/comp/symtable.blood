@@ -195,21 +195,40 @@ pub fn scope_co_flags(blk: ScopeBlock, future_flags: u64) -> u64 {
 
 // ---- builder state -----------------------------------------------------
 
+const TPCTX_NONE: u8 = 0
+const TPCTX_TVAR_BOUND: u8 = 1
+const TPCTX_TYPE_ALIAS: u8 = 2
+const TPCTX_GENERIC_DEF: u8 = 3
+
 struct StBuilder {
     st: SymTable
     cur: u32
     stack: Vec<u32>
     in_loop: u32
     in_except_star: u32
+    comp_iter_expr: u32
+    in_annotation: u32
+    tparam_ctx: u8
+    skip_ann_syms: bool
     except_star_loops: Vec<u32>
     future_done: bool
 }
 
 fn st_err(w: World, mut t: Thread, arena: AstArena, msg: str,
     span: Span) -> PyErr needs { Sys } {
-    let line = ast_source_line(arena.lines, span.lineno)
-    comp_syntax_error(w, mut t, T_SYNTAX_ERROR, msg, arena.filename,
+    let line = if path_exists(arena.filename) {
+        ast_source_line(arena.lines, span.lineno)
+    } else {
+        ""
+    }
+    comp_syntax_error_raw(w, mut t, T_SYNTAX_ERROR, msg, arena.filename,
         span, line)
+}
+
+fn st_tparam_ctx_desc(ctx: u8) -> str {
+    if ctx == TPCTX_TVAR_BOUND { "a TypeVar bound" }
+    else if ctx == TPCTX_TYPE_ALIAS { "a type alias" }
+    else { "the definition of a generic" }
 }
 
 fn st_err2(w: World, mut t: Thread, arena: AstArena, a: str, b: str,
@@ -300,6 +319,7 @@ fn add_sym_raw(mut blk: ScopeBlock, name: str, flags: u32, span: Span) {
 }
 
 fn add_def(mut b: StBuilder, raw_name: str, flags: u32, span: Span) {
+    if b.skip_ann_syms { return }
     let ci = b.cur.to_u64()
     let cname = b.st.blocks[ci].class_name.clone()
     let name = mangle_name(cname, raw_name)
@@ -310,8 +330,16 @@ fn add_def(mut b: StBuilder, raw_name: str, flags: u32, span: Span) {
     add_sym_raw(mut b.st.blocks[ci], name, f, span)
 }
 
+fn check_not_debug_assign(w: World, mut t: Thread, arena: AstArena,
+    name: str, sp: Span) needs { Sys } fails { PyErr } {
+    if name == "__debug__" {
+        fail st_err(w, mut t, arena, "cannot assign to __debug__", sp)
+    }
+}
+
 fn add_param(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
     raw_name: str, span: Span) needs { Sys } fails { PyErr } {
+    check_not_debug_assign(w, mut t, arena, raw_name, span)?
     let ci = b.cur.to_u64()
     let cname = b.st.blocks[ci].class_name.clone()
     let name = mangle_name(cname, raw_name)
@@ -421,26 +449,46 @@ fn visit_args_defaults(w: World, mut t: Thread, arena: AstArena,
     for kd in args.kw_defaults { visit_opt_expr(w, mut t, arena, mut b, kd)? }
 }
 
+fn visit_annotation_expr(w: World, mut t: Thread, arena: AstArena,
+    mut b: StBuilder, eid: u32) needs { Sys } fails { PyErr } {
+    if eid == AST_NONE { return }
+    let future_ann = (b.st.future_flags & CO_FUTURE_ANNOTATIONS) != 0
+    if future_ann { b.in_annotation += 1 }
+    let prev_skip = b.skip_ann_syms
+    if future_ann {
+        b.skip_ann_syms = true
+    }
+    let res = try {
+        visit_expr(w, mut t, arena, mut b, eid)?
+        true
+    } catch {
+        PyErr { .. } => false
+    }
+    b.skip_ann_syms = prev_skip
+    if future_ann { b.in_annotation -= 1 }
+    if !res { fail PyErr {} }
+}
+
 fn visit_args_annots(w: World, mut t: Thread, arena: AstArena,
     mut b: StBuilder, args: AstArguments) needs { Sys } fails { PyErr } {
     for aid in args.posonlyargs {
-        visit_opt_expr(w, mut t, arena, mut b,
+        visit_annotation_expr(w, mut t, arena, mut b,
             arena.args[(aid - 1).to_u64()].annotation)?
     }
     for aid in args.args {
-        visit_opt_expr(w, mut t, arena, mut b,
+        visit_annotation_expr(w, mut t, arena, mut b,
             arena.args[(aid - 1).to_u64()].annotation)?
     }
     if args.vararg != AST_NONE {
-        visit_opt_expr(w, mut t, arena, mut b,
+        visit_annotation_expr(w, mut t, arena, mut b,
             arena.args[(args.vararg - 1).to_u64()].annotation)?
     }
     for aid in args.kwonlyargs {
-        visit_opt_expr(w, mut t, arena, mut b,
+        visit_annotation_expr(w, mut t, arena, mut b,
             arena.args[(aid - 1).to_u64()].annotation)?
     }
     if args.kwarg != AST_NONE {
-        visit_opt_expr(w, mut t, arena, mut b,
+        visit_annotation_expr(w, mut t, arena, mut b,
             arena.args[(args.kwarg - 1).to_u64()].annotation)?
     }
 }
@@ -493,8 +541,17 @@ fn visit_type_params(w: World, mut t: Thread, arena: AstArena,
                     let bid = enter_scope(mut b, SC_TYPEPARAM, NK_TPARAM, tid,
                         name, tp.span.lineno, "", false)
                     b.st.blocks[bid.to_u64()].can_see_class_scope = true
-                    visit_expr(w, mut t, arena, mut b, bound)?
+                    let prev_ctx = b.tparam_ctx
+                    b.tparam_ctx = TPCTX_TVAR_BOUND
+                    let ok = try {
+                        visit_expr(w, mut t, arena, mut b, bound)?
+                        true
+                    } catch {
+                        PyErr { .. } => false
+                    }
+                    b.tparam_ctx = prev_ctx
                     exit_scope(mut b)
+                    if !ok { fail PyErr {} }
                 }
             },
             TypeParamKind.ParamSpec { name } => {
@@ -534,18 +591,38 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
     match st.kind {
         StmtKind.FunctionDef { is_async, name, args, body, decorators,
             returns, type_params, .. } => {
+            check_not_debug_assign(w, mut t, arena, name, sp)?
             add_def(mut b, name, SYM_LOCAL, sp)
-            visit_exprs(w, mut t, arena, mut b, decorators)?
             visit_args_defaults(w, mut t, arena, mut b, args)?
+            visit_exprs(w, mut t, arena, mut b, decorators)?
             let has_tp = type_params.len() > 0
             if has_tp {
+                let parent_is_class = b.st.blocks[b.cur.to_u64()].kind == SC_CLASS
                 let tname = "<generic parameters of $name>"
                 let _ = enter_scope(mut b, SC_TYPEPARAM, NK_TPARAM_LIST, sid,
                     tname, sp.lineno, "", false)
+                if parent_is_class {
+                    add_def(mut b, "__classdict__", SYM_USE, sp)
+                }
+                add_def(mut b, ".defaults", SYM_PARAM, sp)
+                let has_kwd = false
+                for kd in args.kw_defaults {
+                    if kd != AST_NONE { has_kwd = true; break }
+                }
+                if has_kwd {
+                    add_def(mut b, ".kwdefaults", SYM_PARAM, sp)
+                }
                 visit_type_params(w, mut t, arena, mut b, type_params)?
             }
-            visit_args_annots(w, mut t, arena, mut b, args)?
-            visit_opt_expr(w, mut t, arena, mut b, returns)?
+            let saved_tp_ctx = b.tparam_ctx
+            if has_tp { b.tparam_ctx = TPCTX_GENERIC_DEF }
+            let ann_ok = try {
+                visit_args_annots(w, mut t, arena, mut b, args)?
+                visit_annotation_expr(w, mut t, arena, mut b, returns)?
+                true
+            } catch { PyErr { .. } => false }
+            b.tparam_ctx = saved_tp_ctx
+            if !ann_ok { fail PyErr {} }
             let saved_loop = b.in_loop
             let saved_es = b.in_except_star
             b.in_loop = 0
@@ -570,6 +647,7 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
         },
         StmtKind.ClassDef { name, bases, keywords, body, decorators,
             type_params } => {
+            check_not_debug_assign(w, mut t, arena, name, sp)?
             add_def(mut b, name, SYM_LOCAL, sp)
             visit_exprs(w, mut t, arena, mut b, decorators)?
             let has_tp = type_params.len() > 0
@@ -577,12 +655,24 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
                 let tname = "<generic parameters of $name>"
                 let _ = enter_scope(mut b, SC_TYPEPARAM, NK_TPARAM_LIST, sid,
                     tname, sp.lineno, name, true)
+                add_def(mut b, ".type_params", SYM_LOCAL | SYM_USE, sp)
+                add_def(mut b, ".generic_base", SYM_LOCAL | SYM_USE, sp)
                 visit_type_params(w, mut t, arena, mut b, type_params)?
-                add_def(mut b, ".type_params", SYM_LOCAL, sp)
-                add_def(mut b, ".generic_base", SYM_LOCAL, sp)
             }
-            visit_exprs(w, mut t, arena, mut b, bases)?
-            visit_keywords(w, mut t, arena, mut b, keywords)?
+            let prev_ctx = b.tparam_ctx
+            if has_tp { b.tparam_ctx = TPCTX_GENERIC_DEF }
+            let bk_ok = try {
+                visit_exprs(w, mut t, arena, mut b, bases)?
+                visit_keywords(w, mut t, arena, mut b, keywords)?
+                true
+            } catch {
+                PyErr { .. } => false
+            }
+            b.tparam_ctx = prev_ctx
+            if !bk_ok {
+                if has_tp { exit_scope(mut b) }
+                fail PyErr {}
+            }
             let saved_loop = b.in_loop
             let saved_es = b.in_except_star
             b.in_loop = 0
@@ -590,6 +680,7 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
             let _ = enter_scope(mut b, SC_CLASS, NK_STMT, sid, name,
                 sp.lineno, name, true)
             if has_tp {
+                add_def(mut b, "__type_params__", SYM_LOCAL, sp)
                 add_def(mut b, ".type_params", SYM_USE, sp)
             }
             visit_stmts(w, mut t, arena, mut b, body)?
@@ -636,9 +727,18 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
             let vid = enter_scope(mut b, SC_TYPEPARAM, NK_STMT, sid, aname,
                 sp.lineno, "", false)
             b.st.blocks[vid.to_u64()].can_see_class_scope = true
-            visit_expr(w, mut t, arena, mut b, value)?
+            let prev_ctx = b.tparam_ctx
+            b.tparam_ctx = TPCTX_TYPE_ALIAS
+            let ta_ok = try {
+                visit_expr(w, mut t, arena, mut b, value)?
+                true
+            } catch {
+                PyErr { .. } => false
+            }
+            b.tparam_ctx = prev_ctx
             exit_scope(mut b)
             if has_tp { exit_scope(mut b) }
+            if !ta_ok { fail PyErr {} }
         },
         StmtKind.AugAssign { target, value, .. } => {
             visit_expr(w, mut t, arena, mut b, target)?
@@ -649,6 +749,7 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
             let texpr = arena.exprs[(target - 1).to_u64()]
             match texpr.kind {
                 ExprKind.Name { id, .. } => {
+                    check_not_debug_assign(w, mut t, arena, id, texpr.span)?
                     let cname = b.st.blocks[ci].class_name.clone()
                     let m = mangle_name(cname, id)
                     let idx = scope_find_sym(b.st.blocks[ci], m)
@@ -673,18 +774,22 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
                         b.st.blocks[ci].has_annotations = true
                     }
                 },
+                ExprKind.Attribute { attr, .. } => {
+                    check_not_debug_assign(w, mut t, arena, attr, texpr.span)?
+                    visit_expr(w, mut t, arena, mut b, target)?
+                },
                 _ => {
                     visit_expr(w, mut t, arena, mut b, target)?
                 },
             }
-            visit_expr(w, mut t, arena, mut b, annotation)?
+            visit_annotation_expr(w, mut t, arena, mut b, annotation)?
             visit_opt_expr(w, mut t, arena, mut b, value)?
         },
         StmtKind.For { is_async, target, iter, body, orelse, .. } => {
             if is_async { check_async_ctx(w, mut t, arena, mut b,
                 "'async for' outside async function", sp)? }
-            visit_expr(w, mut t, arena, mut b, iter)?
             visit_expr(w, mut t, arena, mut b, target)?
+            visit_expr(w, mut t, arena, mut b, iter)?
             b.in_loop += 1
             visit_stmts(w, mut t, arena, mut b, body)?
             b.in_loop -= 1
@@ -725,6 +830,7 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
         },
         StmtKind.Try { is_star, body, handlers, orelse, finalbody } => {
             visit_stmts(w, mut t, arena, mut b, body)?
+            visit_stmts(w, mut t, arena, mut b, orelse)?
             let nh = handlers.len()
             for hi in 0..nh {
                 let h = handlers[hi]
@@ -738,6 +844,7 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
                 }
                 visit_opt_expr(w, mut t, arena, mut b, h.typ)?
                 if h.has_name {
+                    check_not_debug_assign(w, mut t, arena, h.name, h.span)?
                     add_def(mut b, h.name, SYM_LOCAL | SYM_DEL, h.span)
                 }
                 if is_star {
@@ -751,7 +858,6 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
                     if n_es > 0 { b.except_star_loops.truncate(n_es - 1) }
                 }
             }
-            visit_stmts(w, mut t, arena, mut b, orelse)?
             visit_stmts(w, mut t, arena, mut b, finalbody)?
         },
         StmtKind.Assert { cond, msg } => {
@@ -765,6 +871,7 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
                 } else {
                     import_top_name(a.name)
                 }
+                check_not_debug_assign(w, mut t, arena, bound, a.span)?
                 add_def(mut b, bound, SYM_IMPORT, a.span)
             }
         },
@@ -787,6 +894,7 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
                     } else {
                         a.name.clone()
                     }
+                    check_not_debug_assign(w, mut t, arena, bound, a.span)?
                     add_def(mut b, bound, SYM_IMPORT, a.span)
                 }
             }
@@ -925,6 +1033,7 @@ fn visit_pat(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
             visit_exprs(w, mut t, arena, mut b, keys)?
             for sub in patterns { visit_pat(w, mut t, arena, mut b, sub)? }
             if has_rest && rest != "_" {
+                check_not_debug_assign(w, mut t, arena, rest, p.span)?
                 add_def(mut b, rest, SYM_LOCAL, p.span)
             }
         },
@@ -937,6 +1046,7 @@ fn visit_pat(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
         },
         PatKind.MatchStar { has_name, name } => {
             if has_name && name != "_" {
+                check_not_debug_assign(w, mut t, arena, name, p.span)?
                 add_def(mut b, name, SYM_LOCAL, p.span)
             }
         },
@@ -945,6 +1055,7 @@ fn visit_pat(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
                 visit_pat(w, mut t, arena, mut b, pattern)?
             }
             if has_name && name != "_" {
+                check_not_debug_assign(w, mut t, arena, name, p.span)?
                 add_def(mut b, name, SYM_LOCAL, p.span)
             }
         },
@@ -959,6 +1070,20 @@ fn visit_pat(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
 fn visit_named_expr(w: World, mut t: Thread, arena: AstArena,
     mut b: StBuilder, target: u32, value: u32, sp: Span)
     needs { Sys } fails { PyErr } {
+    if b.in_annotation > 0 {
+        fail st_err(w, mut t, arena,
+            "named expression cannot be used within an annotation", sp)
+    }
+    if b.tparam_ctx != TPCTX_NONE {
+        let desc = st_tparam_ctx_desc(b.tparam_ctx)
+        fail st_err(w, mut t, arena,
+            "named expression cannot be used within $desc", sp)
+    }
+    if b.comp_iter_expr > 0 {
+        fail st_err2(w, mut t, arena,
+            "assignment expression cannot be used in a ",
+            "comprehension iterable expression", sp)
+    }
     let te = arena.exprs[(target - 1).to_u64()]
     let raw = match te.kind {
         ExprKind.Name { id, .. } => id.clone(),
@@ -967,6 +1092,7 @@ fn visit_named_expr(w: World, mut t: Thread, arena: AstArena,
                 "cannot use assignment expressions with this target", sp)
         },
     }
+    check_not_debug_assign(w, mut t, arena, raw, te.span)?
     let ci = b.cur.to_u64()
     if b.st.blocks[ci].kind == SC_COMP {
         // Walk up through any nested comprehension blocks.
@@ -1038,7 +1164,9 @@ fn visit_comp(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
         fail st_err(w, mut t, arena, "empty comprehension", sp)
     }
     // Outermost iterable is evaluated in the enclosing scope!
+    b.comp_iter_expr += 1
     visit_expr(w, mut t, arena, mut b, gens[0].iter)?
+    b.comp_iter_expr -= 1
 
     let cname = match comp_kind {
         COMP_LIST => "<listcomp>",
@@ -1060,7 +1188,9 @@ fn visit_comp(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
             b.st.blocks[cid.to_u64()].is_coroutine = true
         }
         if gi > 0 {
+            b.comp_iter_expr += 1
             visit_expr(w, mut t, arena, mut b, g.iter)?
+            b.comp_iter_expr -= 1
         }
         b.st.blocks[cid.to_u64()].comp_iter_target = true
         visit_expr(w, mut t, arena, mut b, g.target)?
@@ -1116,15 +1246,25 @@ fn visit_expr(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
             visit_args_defaults(w, mut t, arena, mut b, args)?
             let saved_loop = b.in_loop
             let saved_es = b.in_except_star
+            let saved_tp = b.tparam_ctx
+            let saved_ann = b.in_annotation
             b.in_loop = 0
             b.in_except_star = 0
+            b.tparam_ctx = TPCTX_NONE
+            b.in_annotation = 0
             let _ = enter_scope(mut b, SC_FUNCTION, NK_EXPR, eid, "<lambda>",
                 sp.lineno, "", false)
-            visit_args_params(w, mut t, arena, mut b, args)?
-            visit_expr(w, mut t, arena, mut b, body)?
+            let ok = try {
+                visit_args_params(w, mut t, arena, mut b, args)?
+                visit_expr(w, mut t, arena, mut b, body)?
+                true
+            } catch { PyErr { .. } => false }
             exit_scope(mut b)
             b.in_loop = saved_loop
             b.in_except_star = saved_es
+            b.tparam_ctx = saved_tp
+            b.in_annotation = saved_ann
+            if !ok { fail PyErr {} }
         },
         ExprKind.IfExp { cond, body, orelse } => {
             visit_expr(w, mut t, arena, mut b, cond)?
@@ -1147,7 +1287,7 @@ fn visit_expr(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
                 generators, sp)?
         },
         ExprKind.DictComp { key, value, generators } => {
-            visit_comp(w, mut t, arena, mut b, eid, COMP_DICT, key, value,
+            visit_comp(w, mut t, arena, mut b, eid, COMP_DICT, value, key,
                 generators, sp)?
         },
         ExprKind.GeneratorExp { elt, generators } => {
@@ -1155,11 +1295,29 @@ fn visit_expr(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
                 generators, sp)?
         },
         ExprKind.Await { value } => {
+            if b.in_annotation > 0 {
+                fail st_err(w, mut t, arena,
+                    "await expression cannot be used within an annotation", sp)
+            }
+            if b.tparam_ctx != TPCTX_NONE {
+                let desc = st_tparam_ctx_desc(b.tparam_ctx)
+                fail st_err(w, mut t, arena,
+                    "await expression cannot be used within $desc", sp)
+            }
             check_async_ctx(w, mut t, arena, mut b,
                 "'await' outside async function", sp)?
             visit_expr(w, mut t, arena, mut b, value)?
         },
         ExprKind.Yield { value } => {
+            if b.in_annotation > 0 {
+                fail st_err(w, mut t, arena,
+                    "yield expression cannot be used within an annotation", sp)
+            }
+            if b.tparam_ctx != TPCTX_NONE {
+                let desc = st_tparam_ctx_desc(b.tparam_ctx)
+                fail st_err(w, mut t, arena,
+                    "yield expression cannot be used within $desc", sp)
+            }
             let ci = b.cur.to_u64()
             let k = b.st.blocks[ci].kind
             if k == SC_COMP {
@@ -1178,6 +1336,15 @@ fn visit_expr(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
             visit_opt_expr(w, mut t, arena, mut b, value)?
         },
         ExprKind.YieldFrom { value } => {
+            if b.in_annotation > 0 {
+                fail st_err(w, mut t, arena,
+                    "yield expression cannot be used within an annotation", sp)
+            }
+            if b.tparam_ctx != TPCTX_NONE {
+                let desc = st_tparam_ctx_desc(b.tparam_ctx)
+                fail st_err(w, mut t, arena,
+                    "yield expression cannot be used within $desc", sp)
+            }
             let ci = b.cur.to_u64()
             let k = b.st.blocks[ci].kind
             if k == SC_COMP {
@@ -1216,7 +1383,10 @@ fn visit_expr(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
             visit_exprs(w, mut t, arena, mut b, values)?
         },
         ExprKind.Constant { .. } => {},
-        ExprKind.Attribute { value, .. } => {
+        ExprKind.Attribute { value, attr, ctx } => {
+            if ctx == ExprCtx.Store {
+                check_not_debug_assign(w, mut t, arena, attr, sp)?
+            }
             visit_expr(w, mut t, arena, mut b, value)?
         },
         ExprKind.Subscript { value, slice, .. } => {
@@ -1227,6 +1397,16 @@ fn visit_expr(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
             visit_expr(w, mut t, arena, mut b, value)?
         },
         ExprKind.Name { id, ctx } => {
+            if id == "__debug__" {
+                if ctx == ExprCtx.Store {
+                    fail st_err(w, mut t, arena,
+                        "cannot assign to __debug__", sp)
+                }
+                if ctx == ExprCtx.Del {
+                    fail st_err(w, mut t, arena,
+                        "cannot delete __debug__", sp)
+                }
+            }
             let fl = match ctx {
                 ExprCtx.Load => SYM_USE,
                 ExprCtx.Store => SYM_LOCAL,
@@ -1601,6 +1781,10 @@ fn build_localsplus(mut blk: ScopeBlock) {
     // 1. Parameters first (only in function-like blocks).
     if fn_like {
         for pname in blk.varnames {
+            if blk.kind == SC_TYPEPARAM
+                && (pname == ".defaults" || pname == ".kwdefaults") {
+                continue
+            }
             let idx = scope_find_sym(blk, pname)
             let is_cell = idx >= 0
                 && blk.syms[idx.to_u64()].scope == VAR_CELL
@@ -1729,6 +1913,10 @@ pub fn symtable_build(w: World, mut t: Thread, arena: AstArena, flags: u64)
         stack: [],
         in_loop: 0,
         in_except_star: 0,
+        comp_iter_expr: 0,
+        in_annotation: 0,
+        tparam_ctx: TPCTX_NONE,
+        skip_ann_syms: false,
         except_star_loops: [],
         future_done: false,
     }

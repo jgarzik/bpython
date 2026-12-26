@@ -64,6 +64,30 @@ pub fn gen_new(w: World, mut t: Thread, f: u64) -> Val needs { Sys } {
     stv(w, g + GEN_QUALNAME, newref(w, t, ldv(w, func + FN_QUALNAME)))
     stv(w, g + GEN_CODE, newref(w, t, ptr(code)))
     st(w, f + F_GEN, g)
+    if tp == T_COROUTINE {
+        let depth = ld(w, G_CORO_ORIGIN_DEPTH)
+        if depth > 0 {
+            let entries: Vec<Val> = []
+            let cur = ld(w, f + F_BACK)
+            let left = depth
+            while cur != 0 && left > 0 {
+                let cc = ld(w, cur + F_CODE)
+                let row = tuple_alloc(w, mut t, 3)
+                tuple_put(w, row, 0,
+                    newref(w, t, ldv(w, cc + CODE_FILENAME)))
+                tuple_put(w, row, 1, imm(frame_line(w, cur)))
+                tuple_put(w, row, 2, newref(w, t, ldv(w, cc + CODE_NAME)))
+                entries.push(ptr(row))
+                cur = ld(w, cur + F_BACK)
+                left -= 1
+            }
+            let orig = tuple_alloc(w, mut t, entries.len())
+            for i in 0..entries.len() {
+                tuple_put(w, orig, i, entries[i])
+            }
+            stv(w, g + GEN_ORIGIN, ptr(orig))
+        }
+    }
     ptr(g)
 }
 
@@ -123,6 +147,18 @@ fn gen_sync_handled(w: World, t: Thread) {
 fn gen_run(w: World, mut t: Thread, g: u64, throwing: bool) -> Val
     needs { Sys } fails { PyErr } {
     let f = ld(w, g + GEN_FRAME)
+    if !throwing && t.handled.bits == 0 && ld(w, g + GEN_EXC) == 0 {
+        let r = try { eval_frame(w, mut t, f)? } catch {
+            PyErr { .. } => NULL
+        }
+        if t.handled.bits != 0 {
+            stv(w, g + GEN_EXC, t.handled)
+            t.handled = NULL
+            gen_sync_handled(w, t)
+        }
+        if r.bits == 0 { fail PyErr {} }
+        return r
+    }
     t.exc_stack.push(t.handled)
     t.handled = ldv(w, g + GEN_EXC)
     st(w, g + GEN_EXC, 0)
@@ -193,8 +229,47 @@ fn gen_resume_stop(w: World, mut t: Thread, gen: Val, arg: Val,
     fail raise_stop(w, mut t, r)
 }
 
-// @slot T_GENERATOR.tp_iternext
-pub fn gen_iternext(w: World, mut t: Thread, gen: Val) -> Val
+@cold
+fn gen_iternext_raw_finish(w: World, mut t: Thread, gen: Val, r: Val) -> Val
+    needs { Sys } {
+    gen_drop_frame(w, mut t, gen.bits)
+    decref(w, mut t, gen)
+    if r.bits == 0 { return NULL }
+    if r.bits == NONE.bits { return NULL }
+    let _ = raise_stop(w, mut t, r)
+    decref(w, mut t, r)
+    NULL
+}
+
+/// Low-overhead generator next: returns the yielded value, or `NULL` on
+/// exhaustion (`t.exc.bits == 0`) or error (`t.exc.bits != 0`).
+pub fn gen_iternext_raw(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } {
+    let g = gen.bits
+    let f = ld(w, g + GEN_FRAME)
+    if f != 0 && ld(w, f + F_STATE) == FS_SUSPENDED
+        && t.handled.bits == 0 && ld(w, g + GEN_EXC) == 0 && t.tracing == 0 {
+        let sp = ld(w, f + F_SP)
+        stv(w, sp, NONE)
+        st(w, f + F_SP, sp + 1)
+        incref(w, t, gen)
+        let r = eval_frame_gen(w, mut t, f)
+        if t.handled.bits != 0 {
+            stv(w, g + GEN_EXC, t.handled)
+            t.handled = NULL
+            gen_sync_handled(w, t)
+        }
+        if r.bits != 0 && ld(w, f + F_STATE) == FS_SUSPENDED {
+            decref(w, mut t, gen)
+            return r
+        }
+        return gen_iternext_raw_finish(w, mut t, gen, r)
+    }
+    try { gen_iternext_slow(w, mut t, gen)? } catch { PyErr { .. } => NULL }
+}
+
+@cold
+fn gen_iternext_slow(w: World, mut t: Thread, gen: Val) -> Val
     needs { Sys } fails { PyErr } {
     if gen_state(w, gen.bits) == FS_DONE { return NULL }
     let (r, yielded) = gen_resume(w, mut t, gen, NULL, false, false)?
@@ -202,6 +277,14 @@ pub fn gen_iternext(w: World, mut t: Thread, gen: Val) -> Val
     if r.bits == NONE.bits { return NULL }
     defer decref(w, mut t, r)
     fail raise_stop(w, mut t, r)
+}
+
+// @slot T_GENERATOR.tp_iternext
+pub fn gen_iternext(w: World, mut t: Thread, gen: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let r = gen_iternext_raw(w, mut t, gen)
+    if r.bits == 0 && t.exc.bits != 0 { fail PyErr {} }
+    r
 }
 
 // @slot T_GENERATOR.tp_iter
@@ -303,6 +386,10 @@ pub fn gen_close(w: World, mut t: Thread, gen: Val) -> Val
 }
 
 /// Puts the exception `throw(typ, val, tb)` describes in flight.
+/// Fails immediately on invalid argument types; if instantiating a valid
+/// exception class raises or returns a non-BaseException, leaves the
+/// resulting error in flight and returns normally so `gen_throw` still
+/// throws it into (or closes) the generator, matching CPython.
 fn throw_set(w: World, mut t: Thread, typ: Val, val: Val, tb: Val)
     needs { Sys } fails { PyErr } {
     if tb.bits != 0 && tb.bits != NONE.bits && !is_exact(w, tb, T_TRACEBACK) {
@@ -310,22 +397,29 @@ fn throw_set(w: World, mut t: Thread, typ: Val, val: Val, tb: Val)
             "throw() third argument must be a traceback object")
     }
     let exc = if is_exc_class(w, typ) {
-        let inst = if val.bits != 0 && is_exc_instance(w, val)
-            && type_is_subtype(w, type_of(w, val), typ.bits) {
-            newref(w, t, val)
-        } else if val.bits == 0 || val.bits == NONE.bits {
-            call0(w, mut t, typ)?
-        } else if is_exact(w, val, T_TUPLE) {
-            call_tuple_dict(w, mut t, typ, val, NULL)?
-        } else {
-            call1(w, mut t, typ, val)?
+        let inst = try {
+            if val.bits != 0 && is_exc_instance(w, val)
+                && type_is_subtype(w, type_of(w, val), typ.bits) {
+                newref(w, t, val)
+            } else if val.bits == 0 || val.bits == NONE.bits {
+                call0(w, mut t, typ)?
+            } else if is_exact(w, val, T_TUPLE) {
+                call_tuple_dict(w, mut t, typ, val, NULL)?
+            } else {
+                call1(w, mut t, typ, val)?
+            }
+        } catch {
+            PyErr { .. } => return
         }
         if !is_exc_instance(w, inst) {
             defer decref(w, mut t, inst)
             let tn = tname(w, inst)
-            let r = repr_text(w, mut t, typ)?
-            fail type_error3(w, mut t, "calling $r should have returned ",
+            let r = try { repr_text(w, mut t, typ)? } catch {
+                PyErr { .. } => return
+            }
+            let _ = type_error3(w, mut t, "calling $r should have returned ",
                 "an instance of BaseException, not ", "$tn")
+            return
         }
         inst
     } else if is_exc_instance(w, typ) {
@@ -340,21 +434,27 @@ fn throw_set(w: World, mut t: Thread, typ: Val, val: Val, tb: Val)
     }
     if tb.bits != 0 && tb.bits != NONE.bits {
         set_slot(w, mut t, exc.bits + EXC_TB, newref(w, t, tb))
+    } else if is_exc_class(w, typ) {
+        clear_slot(w, mut t, exc.bits + EXC_TB)
     }
     let _ = err_restore(w, mut t, exc)
 }
 
 /// Forwards a throw to the iterator `yf` a generator delegates to.
-/// Returns what it yields; fails when it raises or finishes.
+/// Returns `(val, abort)`: `val != NULL` if it yielded, `abort == true` when
+/// `yf` had no `.throw` and `throw_set` rejected invalid arguments (so the
+/// caller propagates the error without closing the delegating generator).
 fn throw_into_delegate(w: World, mut t: Thread, g: u64, yf: Val, typ: Val,
-    val: Val, tb: Val) -> Val needs { Sys } fails { PyErr } {
+    val: Val, tb: Val) -> (Val, bool) needs { Sys } fails { PyErr } {
     if is_gen_or_coro(w, yf) {
-        return gen_throw(w, mut t, yf, typ, val, tb)?
+        return (gen_throw(w, mut t, yf, typ, val, tb)?, false)
     }
     let meth = lookup_attr_id(w, mut t, yf, S_THROW)?
     if meth.bits == 0 {
-        throw_set(w, mut t, typ, val, tb)?
-        fail PyErr {}
+        let valid = try { throw_set(w, mut t, typ, val, tb)?; true } catch {
+            PyErr { .. } => false
+        }
+        return (NULL, !valid)
     }
     defer decref(w, mut t, meth)
     let base = args_push(w, mut t, 3)?
@@ -363,7 +463,7 @@ fn throw_into_delegate(w: World, mut t: Thread, g: u64, yf: Val, typ: Val,
     stv(w, base + 1, val)
     stv(w, base + 2, tb)
     let n: u64 = if tb.bits != 0 { 3 } else if val.bits != 0 { 2 } else { 1 }
-    obj_call(w, mut t, meth, Args { base, n, kw: NULL })?
+    (obj_call(w, mut t, meth, Args { base, n, kw: NULL })?, false)
 }
 
 /// `gen.throw(typ[, val[, tb]])`: raises inside the generator at the
@@ -377,7 +477,6 @@ pub fn gen_throw(w: World, mut t: Thread, gen: Val, typ: Val, val: Val,
         return gen_resume_stop(w, mut t, gen, NULL, true)?
     }
     incref(w, t, yf)
-    defer decref(w, mut t, yf)
     let state = gen_state(w, g)
     gen_set_state(w, g, FS_RUNNING)
     if is_exc_class(w, typ) && type_is_subtype(w, typ.bits, T_GENERATOR_EXIT)
@@ -385,6 +484,7 @@ pub fn gen_throw(w: World, mut t: Thread, gen: Val, typ: Val, val: Val,
         && type_is_subtype(w, type_of(w, typ), T_GENERATOR_EXIT) {
         let closed = close_iter_ok(w, mut t, yf)
         gen_set_state(w, g, state)
+        decref(w, mut t, yf)
         if closed { throw_set(w, mut t, typ, val, tb)? }
         return gen_resume_stop(w, mut t, gen, NULL, true)?
     }
@@ -392,9 +492,24 @@ pub fn gen_throw(w: World, mut t: Thread, gen: Val, typ: Val, val: Val,
     t.handled = ldv(w, g + GEN_EXC)
     st(w, g + GEN_EXC, 0)
     gen_sync_handled(w, t)
-    let r = try { throw_into_delegate(w, mut t, g, yf, typ, val, tb)? }
-    catch {
-        PyErr { .. } => NULL
+    // Link the delegating frame onto the thread's call stack so stack
+    // inspection during throw() matches send().
+    let gf = ld(w, g + GEN_FRAME)
+    let saved_frame = t.frame
+    let saved_back: u64 = 0
+    if gf != 0 {
+        saved_back = ld(w, gf + F_BACK)
+        st(w, gf + F_BACK, saved_frame)
+        t.frame = gf
+    }
+    let (r, abort) = try {
+        throw_into_delegate(w, mut t, g, yf, typ, val, tb)?
+    } catch {
+        PyErr { .. } => (NULL, false)
+    }
+    if gf != 0 {
+        t.frame = saved_frame
+        st(w, gf + F_BACK, saved_back)
     }
     stv(w, g + GEN_EXC, t.handled)
     let last = t.exc_stack.len() - 1
@@ -402,6 +517,8 @@ pub fn gen_throw(w: World, mut t: Thread, gen: Val, typ: Val, val: Val,
     t.exc_stack.truncate(last)
     gen_sync_handled(w, t)
     gen_set_state(w, g, state)
+    decref(w, mut t, yf)
+    if abort { fail PyErr {} }
     if r.bits != 0 { return r }
     gen_resume_stop(w, mut t, gen, NULL, true)?
 }
@@ -420,6 +537,60 @@ pub fn gen_throw_m(w: World, mut t: Thread, gen: Val, args: Args) -> Val
         arg_or_null(w, args, 2))?
 }
 
+/// Emits the unawaited-coroutine `RuntimeWarning`, delegating to
+/// `warnings._warn_unawaited_coroutine` when present and falling back to a
+/// direct warning (after reporting hook errors as unraisable).
+pub fn coro_warn_unawaited(w: World, mut t: Thread, g: u64) needs { Sys } {
+    let saved = err_take(mut t)
+    let handled = false
+    let wm = try { import_module(w, mut t, "warnings")? } catch {
+        PyErr { .. } => { err_clear(w, mut t); NULL }
+    }
+    if wm.bits != 0 {
+        defer decref(w, mut t, wm)
+        let wk = str_new(w, mut t, "_warn_unawaited_coroutine")
+        let hook = try { obj_getattr(w, mut t, wm, wk)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        decref(w, mut t, wk)
+        if hook.bits != 0 {
+            defer decref(w, mut t, hook)
+            let ok = try {
+                let res = call1(w, mut t, hook, ptr(g))?
+                decref(w, mut t, res)
+                true
+            } catch {
+                PyErr { .. } => {
+                    err_unraisable_obj(w, mut t, "", false, ptr(g))
+                    false
+                }
+            }
+            if ok { handled = true }
+        }
+    }
+    if !handled {
+        let qn = ldv(w, g + GEN_QUALNAME)
+        let name = if qn.bits != 0 && is_str(w, qn) {
+            str_text(w, qn.bits)
+        } else {
+            "<coroutine>"
+        }
+        let _ = try {
+            warn_simple(w, mut t, "coroutine '$name' was never awaited",
+                T_RUNTIME_WARNING)?
+            true
+        } catch {
+            PyErr { .. } => {
+                err_unraisable_obj(w, mut t, "", false, ptr(g))
+                false
+            }
+        }
+    }
+    if saved.bits != 0 {
+        let _ = err_restore(w, mut t, saved)
+    }
+}
+
 /// A generator dropped while suspended is closed first, so its `finally`
 /// blocks and `with` exits run.
 // @slot T_GENERATOR.tp_finalize
@@ -428,12 +599,20 @@ pub fn gen_finalize(w: World, mut t: Thread, g: u64) needs { Sys } {
     let st = gen_state(w, g)
     if st == FS_CREATED {
         gen_drop_frame(w, mut t, g)
+        if obj_type(w, g) == T_COROUTINE {
+            coro_warn_unawaited(w, mut t, g)
+        }
         return
     }
     if st != FS_SUSPENDED { return }
     let saved = err_take(mut t)
     let r = gen_close(w, mut t, ptr(g)) ?? NULL
     if r.bits == 0 {
+        if t.exc.bits != 0 && ld(w, t.exc.bits + EXC_TB) == 0 && t.frame != 0 {
+            let pc = ld(w, t.frame + F_PC)
+            let lasti = if pc > 0 { pc - 1 } else { 0 }
+            traceback_here(w, mut t, t.frame, lasti)
+        }
         err_unraisable_obj(w, mut t, "in generator close", false, ptr(g))
     }
     if saved.bits != 0 {

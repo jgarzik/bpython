@@ -1,0 +1,592 @@
+/// Native `_lsprof` module (`cProfile` backend) powered by PEP 669
+/// `sys.monitoring` (`PROFILER_ID`).
+namespace bpython
+
+const LP_TIMER: u64 = 3
+const LP_TIMEUNIT: u64 = 4
+const LP_FLAGS: u64 = 5
+const LP_ENTRIES: u64 = 6
+const LP_STACK: u64 = 7
+const LP_WORDS: u64 = 8
+
+const LPF_ENABLED: u64 = 1
+const LPF_SUBCALLS: u64 = 2
+const LPF_BUILTINS: u64 = 4
+const LPF_IN_TIMER: u64 = 8
+
+// Entry list slots: [code, callcount, reccallcount, total_f64, inline_f64,
+// depth_int, subentries_dict_or_None]
+const LE_CODE: u64 = 0
+const LE_CALLS: u64 = 1
+const LE_RECCALLS: u64 = 2
+const LE_TOTAL: u64 = 3
+const LE_INLINE: u64 = 4
+const LE_DEPTH: u64 = 5
+const LE_SUBS: u64 = 6
+
+// Stack frame list slots: [entry_list, start_f64, sub_f64, subentry_or_None]
+const LF_ENTRY: u64 = 0
+const LF_START: u64 = 1
+const LF_SUBT: u64 = 2
+const LF_SUBENTRY: u64 = 3
+
+// @setup
+pub fn lsprof_setup(w: World) {
+    type_spec(w, T_LSPROF_PROFILER, LP_WORDS, PRE_GC_DICT,
+        TPF_BASETYPE | TPF_HAVE_GC)
+}
+
+fn lp_entry_type(w: World, mut t: Thread) -> u64 needs { Sys } {
+    let cached = ld(w, G_LSPROF_ENTRY_TYPE)
+    if cached != 0 { return cached }
+    let fields: Vec<str> = ["code", "callcount", "reccallcount", "totaltime",
+        "inlinetime", "calls"]
+    let tp = structseq_new_type(w, mut t, "_lsprof.profiler_entry", fields, 6)
+    st(w, G_LSPROF_ENTRY_TYPE, tp.bits)
+    tp.bits
+}
+
+fn lp_subentry_type(w: World, mut t: Thread) -> u64 needs { Sys } {
+    let cached = ld(w, G_LSPROF_SUB_TYPE)
+    if cached != 0 { return cached }
+    let fields: Vec<str> = ["code", "callcount", "reccallcount", "totaltime",
+        "inlinetime"]
+    let tp = structseq_new_type(w, mut t, "_lsprof.profiler_subentry", fields,
+        5)
+    st(w, G_LSPROF_SUB_TYPE, tp.bits)
+    tp.bits
+}
+
+// @modinit _lsprof
+pub fn lsprof_mod_init(w: World, mut t: Thread, d: u64) needs { Sys } {
+    let etp = lp_entry_type(w, mut t)
+    let stp = lp_subentry_type(w, mut t)
+    dict_put_text(w, mut t, d, "Profiler", newref(w, t, ptr(T_LSPROF_PROFILER)))
+    dict_put_text(w, mut t, d, "profiler_entry", newref(w, t, ptr(etp)))
+    dict_put_text(w, mut t, d, "profiler_subentry", newref(w, t, ptr(stp)))
+}
+
+// ---- timing ------------------------------------------------------------
+
+fn lp_mono_seconds() -> f64 needs { Sys } {
+    let out: [i64; 2] = [0i64; 2]
+    let ok = try {
+        let _ = PosixExtHost.clock_gettime(1i32, mut out)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if !ok { return 0.0 }
+    out[0].to_f64() + out[1].to_f64() * 1e-9
+}
+
+fn lp_get_time(w: World, mut t: Thread, p: u64) -> f64 needs { Sys } {
+    let timer = ldv(w, p + LP_TIMER)
+    if timer.bits == 0 {
+        let unit = std.f64.from_bits(ld(w, p + LP_TIMEUNIT))
+        let secs = lp_mono_seconds()
+        return if unit > 0.0 { secs / 1e-9 * unit } else { secs }
+    }
+    let unit = std.f64.from_bits(ld(w, p + LP_TIMEUNIT))
+    let scale = if unit > 0.0 { unit } else { 1.0 }
+    let prev_flags = ld(w, p + LP_FLAGS)
+    st(w, p + LP_FLAGS, prev_flags | LPF_IN_TIMER)
+    let prev_re = t.mon_reenter
+    t.mon_reenter = true
+    let val = try {
+        let tv = call0(w, mut t, timer)?
+        defer decref(w, mut t, tv)
+        let fv = obj_float_value(w, mut t, tv)?
+        fv * scale
+    } catch {
+        PyErr { .. } => {
+            err_unraisable_obj(w, mut t, "in profiler timer", false, timer)
+            0.0
+        }
+    }
+    t.mon_reenter = prev_re
+    st(w, p + LP_FLAGS, ld(w, p + LP_FLAGS) & ~LPF_IN_TIMER)
+    val
+}
+
+// ---- entry and stack helpers -------------------------------------------
+
+fn lp_make_entry(w: World, mut t: Thread, key: Val, with_subs: bool) -> Val
+    needs { Sys } {
+    let lst = list_new(w, mut t)
+    list_push(w, mut t, lst.bits, newref(w, t, key))
+    list_push(w, mut t, lst.bits, imm(0))
+    list_push(w, mut t, lst.bits, imm(0))
+    let z0 = float_new(w, mut t, 0.0)
+    list_push(w, mut t, lst.bits, z0)
+    let z1 = float_new(w, mut t, 0.0)
+    list_push(w, mut t, lst.bits, z1)
+    list_push(w, mut t, lst.bits, imm(0))
+    let subs = if with_subs { dict_new(w, mut t) } else { NONE }
+    list_push(w, mut t, lst.bits, subs)
+    lst
+}
+
+fn lp_get_or_create_entry(w: World, mut t: Thread, d: u64, key: Val,
+    with_subs: bool) -> Val needs { Sys } fails { PyErr } {
+    let found = dict_get(w, mut t, d, key)?
+    if found.bits != 0 { return found }
+    let e = lp_make_entry(w, mut t, key, with_subs)
+    errdefer decref(w, mut t, e)
+    dict_set(w, mut t, d, key, e)?
+    e
+}
+
+fn lp_list_add_i64(w: World, mut t: Thread, lst: u64, idx: u64, delta: i64)
+    -> i64 needs { Sys } {
+    let cur = list_get(w, lst, idx).int()
+    let nv = cur + delta
+    set_slot(w, mut t, list_buf(w, lst) + idx, imm(nv))
+    nv
+}
+
+fn lp_list_add_f64(w: World, mut t: Thread, lst: u64, idx: u64, delta: f64)
+    needs { Sys } {
+    let cur = float_val(w, list_get(w, lst, idx))
+    let nf = float_new(w, mut t, cur + delta)
+    set_slot(w, mut t, list_buf(w, lst) + idx, nf)
+}
+
+fn lp_enter(w: World, mut t: Thread, p: u64, key: Val)
+    needs { Sys } fails { PyErr } {
+    let entries = ld(w, p + LP_ENTRIES)
+    let stack = ld(w, p + LP_STACK)
+    if entries == 0 || stack == 0 { return }
+    let flags = ld(w, p + LP_FLAGS)
+    let subcalls = (flags & LPF_SUBCALLS) != 0
+
+    let entry = lp_get_or_create_entry(w, mut t, entries, key, subcalls)?
+    defer decref(w, mut t, entry)
+
+    let depth = lp_list_add_i64(w, mut t, entry.bits, LE_DEPTH, 1)
+    let _ = lp_list_add_i64(w, mut t, entry.bits, LE_CALLS, 1)
+    if depth > 1 {
+        let _ = lp_list_add_i64(w, mut t, entry.bits, LE_RECCALLS, 1)
+    }
+
+    let subentry = NONE
+    let slen = list_len(w, stack)
+    if subcalls && slen > 0 {
+        let parent_fr = list_get(w, stack, slen - 1).bits
+        let parent_e = list_get(w, parent_fr, LF_ENTRY).bits
+        let psubs = list_get(w, parent_e, LE_SUBS)
+        if psubs.bits != NONE.bits {
+            let se = lp_get_or_create_entry(w, mut t, psubs.bits, key, false)?
+            let sd = lp_list_add_i64(w, mut t, se.bits, LE_DEPTH, 1)
+            let _ = lp_list_add_i64(w, mut t, se.bits, LE_CALLS, 1)
+            if sd > 1 {
+                let _ = lp_list_add_i64(w, mut t, se.bits, LE_RECCALLS, 1)
+            }
+            subentry = se
+        }
+    }
+    defer decref(w, mut t, subentry)
+
+    let now = lp_get_time(w, mut t, p)
+    let fr = list_new(w, mut t)
+    list_push(w, mut t, fr.bits, newref(w, t, entry))
+    let now_v = float_new(w, mut t, now)
+    list_push(w, mut t, fr.bits, now_v)
+    let sub0 = float_new(w, mut t, 0.0)
+    list_push(w, mut t, fr.bits, sub0)
+    list_push(w, mut t, fr.bits, newref(w, t, subentry))
+    list_push(w, mut t, stack, fr)
+}
+
+fn lp_exit_one(w: World, mut t: Thread, p: u64, now: f64) needs { Sys } {
+    let stack = ld(w, p + LP_STACK)
+    if stack == 0 { return }
+    let slen = list_len(w, stack)
+    if slen == 0 { return }
+    let fr = newref(w, t, list_get(w, stack, slen - 1))
+    list_truncate(w, mut t, stack, slen - 1)
+    defer decref(w, mut t, fr)
+
+    let entry = list_get(w, fr.bits, LF_ENTRY).bits
+    let start_t = float_val(w, list_get(w, fr.bits, LF_START))
+    let sub_t = float_val(w, list_get(w, fr.bits, LF_SUBT))
+    let subentry = list_get(w, fr.bits, LF_SUBENTRY)
+
+    let elapsed = now - start_t
+    if elapsed < 0.0 { elapsed = 0.0 }
+    let inline = elapsed - sub_t
+    if inline < 0.0 { inline = 0.0 }
+
+    let depth = lp_list_add_i64(w, mut t, entry, LE_DEPTH, -1)
+    lp_list_add_f64(w, mut t, entry, LE_INLINE, inline)
+    if depth == 0 {
+        lp_list_add_f64(w, mut t, entry, LE_TOTAL, elapsed)
+    }
+
+    if subentry.bits != NONE.bits {
+        let sd = lp_list_add_i64(w, mut t, subentry.bits, LE_DEPTH, -1)
+        lp_list_add_f64(w, mut t, subentry.bits, LE_INLINE, inline)
+        if sd == 0 {
+            lp_list_add_f64(w, mut t, subentry.bits, LE_TOTAL, elapsed)
+        }
+    }
+
+    let nlen = list_len(w, stack)
+    if nlen > 0 {
+        let parent_fr = list_get(w, stack, nlen - 1).bits
+        lp_list_add_f64(w, mut t, parent_fr, LF_SUBT, elapsed)
+    }
+}
+
+fn lp_flush_stack(w: World, mut t: Thread, p: u64) needs { Sys } {
+    let stack = ld(w, p + LP_STACK)
+    if stack == 0 || list_len(w, stack) == 0 { return }
+    let now = lp_get_time(w, mut t, p)
+    while list_len(w, stack) > 0 {
+        lp_exit_one(w, mut t, p, now)
+    }
+}
+
+/// Formats a C callable (builtin function/method, method_descriptor, or
+/// classmethod_descriptor) into its `_lsprof` string key, or returns NULL
+/// for callables that `_lsprof` ignores (Python functions, method-wrappers,
+/// wrapper_descriptors, types).
+fn lp_type_qual(w: World, tp: u64) -> str {
+    let tn = type_name(w, tp)
+    let mv = ldv(w, tp + TP_MODULE)
+    if mv.bits != 0 && is_str(w, mv) && str_len(w, mv.bits) > 0
+        && !str_is(w, mv.bits, "builtins") {
+        return "${str_text(w, mv.bits)}.$tn"
+    }
+    tn
+}
+
+fn lp_c_callable_key(w: World, mut t: Thread, obj: Val) -> Val needs { Sys } {
+    if !obj.is_ptr() { return NULL }
+    let tp = obj_type(w, obj.bits)
+    if tp == T_BUILTIN {
+        let slf = ldv(w, obj.bits + BF_SELF)
+        let nm_s = str_text(w, ld(w, obj.bits + BF_NAME))
+        if slf.bits == 0 || is_exact(w, slf, T_MODULE) {
+            let mv = ldv(w, obj.bits + BF_MODULE)
+            if mv.bits != 0 && is_str(w, mv) && str_len(w, mv.bits) > 0 {
+                return str_new(w, mut t,
+                    "<built-in method ${str_text(w, mv.bits)}.$nm_s>")
+            }
+            return str_new(w, mut t, "<built-in method $nm_s>")
+        }
+        if is_type(w, slf) {
+            return str_new(w, mut t,
+                "<built-in method $nm_s of ${lp_type_qual(w, slf.bits)} type>")
+        }
+        return str_new(w, mut t,
+            "<method '$nm_s' of '${lp_type_qual(w, type_of(w, slf))}' objects>")
+    }
+    if tp == T_METHOD_DESCR || tp == T_CLASSMETHOD_DESCR {
+        let owner = ld(w, obj.bits + MD_TYPE)
+        let nm_s = str_text(w, ld(w, obj.bits + MD_NAME))
+        return str_new(w, mut t,
+            "<method '$nm_s' of '${lp_type_qual(w, owner)}' objects>")
+    }
+    NULL
+}
+
+// ---- Profiler type slots -----------------------------------------------
+
+// @slot T_LSPROF_PROFILER.tp_new
+pub fn lp_new(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, cls.bits, 0)
+    st(w, a + LP_TIMER, 0)
+    st(w, a + LP_TIMEUNIT, 0.0f64.to_bits())
+    st(w, a + LP_FLAGS, LPF_SUBCALLS | LPF_BUILTINS)
+    stv(w, a + LP_ENTRIES, dict_new(w, mut t))
+    stv(w, a + LP_STACK, list_new(w, mut t))
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_LSPROF_PROFILER.tp_init
+pub fn lp_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL, NULL, NULL]
+    let names: Vec<u64> = [S_TIMER, S_TIMEUNIT, S_SUBCALLS, S_BUILTINS]
+    unpack_args(w, mut t, args, "Profiler", names, 0, 4, 0, mut params)?
+    let p = slf.bits
+    if params[0].bits != 0 && params[0].bits != NONE.bits {
+        set_slot(w, mut t, p + LP_TIMER, newref(w, t, params[0]))
+    } else {
+        clear_slot(w, mut t, p + LP_TIMER)
+    }
+    let unit = 0.0
+    if params[1].bits != 0 && params[1].bits != NONE.bits {
+        unit = obj_float_value(w, mut t, params[1])?
+    }
+    st(w, p + LP_TIMEUNIT, unit.to_bits())
+    let subc = if params[2].bits == 0 {
+        true
+    } else {
+        obj_truth(w, mut t, params[2])?
+    }
+    let btin = if params[3].bits == 0 {
+        true
+    } else {
+        obj_truth(w, mut t, params[3])?
+    }
+    let flags = ld(w, p + LP_FLAGS) & ~(LPF_SUBCALLS | LPF_BUILTINS)
+    if subc { flags |= LPF_SUBCALLS }
+    if btin { flags |= LPF_BUILTINS }
+    st(w, p + LP_FLAGS, flags)
+}
+
+fn lp_stop_monitoring(w: World, mut t: Thread, p: u64) needs { Sys } {
+    if (ld(w, p + LP_FLAGS) & LPF_ENABLED) == 0 { return }
+    st(w, p + LP_FLAGS, ld(w, p + LP_FLAGS) & ~LPF_ENABLED)
+    mon_free_tool_direct(w, mut t, MON_PROFILER_ID.to_u64())
+    lp_flush_stack(w, mut t, p)
+}
+
+// @slot T_LSPROF_PROFILER.tp_dealloc
+pub fn lp_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    lp_stop_monitoring(w, mut t, a)
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + LP_TIMER)
+    clear_slot(w, mut t, a + LP_ENTRIES)
+    clear_slot(w, mut t, a + LP_STACK)
+    clear_slot(w, mut t, a - PRE_DICT)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_LSPROF_PROFILER.tp_traverse
+pub fn lp_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let tm = ld(w, a + LP_TIMER)
+    if tm != 0 { out.push(tm) }
+    let en = ld(w, a + LP_ENTRIES)
+    if en != 0 { out.push(en) }
+    let sk = ld(w, a + LP_STACK)
+    if sk != 0 { out.push(sk) }
+    let md = ld(w, a - PRE_DICT)
+    if md != 0 { out.push(md) }
+    let tp = obj_type(w, a)
+    if type_is_heap(w, tp) { out.push(tp) }
+}
+
+// @slot T_LSPROF_PROFILER.tp_clear
+pub fn lp_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    lp_stop_monitoring(w, mut t, a)
+    clear_slot(w, mut t, a + LP_TIMER)
+    clear_slot(w, mut t, a + LP_ENTRIES)
+    clear_slot(w, mut t, a + LP_STACK)
+    clear_slot(w, mut t, a - PRE_DICT)
+}
+
+// ---- Profiler methods --------------------------------------------------
+
+// @meth T_LSPROF_PROFILER.enable
+pub fn lp_enable(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL]
+    let names: Vec<u64> = [S_SUBCALLS, S_BUILTINS]
+    unpack_args(w, mut t, args, "enable", names, 0, 2, 0, mut params)?
+    let p = slf.bits
+    let flags = ld(w, p + LP_FLAGS)
+    if params[0].bits != 0 {
+        if obj_truth(w, mut t, params[0])? {
+            flags |= LPF_SUBCALLS
+        } else {
+            flags &= ~LPF_SUBCALLS
+        }
+    }
+    if params[1].bits != 0 {
+        if obj_truth(w, mut t, params[1])? {
+            flags |= LPF_BUILTINS
+        } else {
+            flags &= ~LPF_BUILTINS
+        }
+    }
+    let tid = MON_PROFILER_ID.to_u64()
+    if (flags & LPF_ENABLED) != 0 {
+        st(w, p + LP_FLAGS, flags)
+        let mask = MON_PY_START | MON_PY_RESUME | MON_PY_THROW
+            | MON_PY_RETURN | MON_PY_YIELD | MON_PY_UNWIND
+        if (flags & LPF_BUILTINS) != 0 {
+            let cb_ccall = obj_getattr(w, mut t, slf, nm(w, S__CCALL_CALLBACK))?
+            defer decref(w, mut t, cb_ccall)
+            let cb_cret = obj_getattr(w, mut t, slf, nm(w, S__CRETURN_CALLBACK))?
+            defer decref(w, mut t, cb_cret)
+            mon_register_cb_direct(w, mut t, tid, 4, cb_ccall)
+            mon_register_cb_direct(w, mut t, tid, 15, cb_cret)
+            mon_register_cb_direct(w, mut t, tid, 16, cb_cret)
+            mask |= MON_CALL
+        } else {
+            mon_register_cb_direct(w, mut t, tid, 4, NULL)
+            mon_register_cb_direct(w, mut t, tid, 15, NULL)
+            mon_register_cb_direct(w, mut t, tid, 16, NULL)
+        }
+        mon_set_events_direct(w, tid, mask)
+        return NONE
+    }
+    try { mon_use_tool_direct(w, mut t, tid, "cProfile")? } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            fail value_error(w, mut t,
+                "Another profiling tool is already active")
+        }
+    }
+    st(w, p + LP_FLAGS, flags | LPF_ENABLED)
+
+    let cb_start = obj_getattr(w, mut t, slf, nm(w, S__PYSTART_CALLBACK))?
+    defer decref(w, mut t, cb_start)
+    let cb_ret = obj_getattr(w, mut t, slf, nm(w, S__PYRETURN_CALLBACK))?
+    defer decref(w, mut t, cb_ret)
+    mon_register_cb_direct(w, mut t, tid, 0, cb_start)
+    mon_register_cb_direct(w, mut t, tid, 1, cb_start)
+    mon_register_cb_direct(w, mut t, tid, 13, cb_start)
+    mon_register_cb_direct(w, mut t, tid, 2, cb_ret)
+    mon_register_cb_direct(w, mut t, tid, 3, cb_ret)
+    mon_register_cb_direct(w, mut t, tid, 12, cb_ret)
+
+    let mask = MON_PY_START | MON_PY_RESUME | MON_PY_THROW
+        | MON_PY_RETURN | MON_PY_YIELD | MON_PY_UNWIND
+    if (flags & LPF_BUILTINS) != 0 {
+        let cb_ccall = obj_getattr(w, mut t, slf, nm(w, S__CCALL_CALLBACK))?
+        defer decref(w, mut t, cb_ccall)
+        let cb_cret = obj_getattr(w, mut t, slf, nm(w, S__CRETURN_CALLBACK))?
+        defer decref(w, mut t, cb_cret)
+        mon_register_cb_direct(w, mut t, tid, 4, cb_ccall)
+        mon_register_cb_direct(w, mut t, tid, 15, cb_cret)
+        mon_register_cb_direct(w, mut t, tid, 16, cb_cret)
+        mask |= MON_CALL
+    }
+    mon_set_events_direct(w, tid, mask)
+    NONE
+}
+
+// @meth0 T_LSPROF_PROFILER.disable
+pub fn lp_disable(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let p = slf.bits
+    if (ld(w, p + LP_FLAGS) & LPF_IN_TIMER) != 0 {
+        fail runtime_error(w, mut t,
+            "Cannot disable profiler in external timer")
+    }
+    lp_stop_monitoring(w, mut t, p)
+    NONE
+}
+
+// @meth0 T_LSPROF_PROFILER.clear
+pub fn lp_clear_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let p = slf.bits
+    if (ld(w, p + LP_FLAGS) & LPF_IN_TIMER) != 0 {
+        fail runtime_error(w, mut t,
+            "Cannot clear profiler in external timer")
+    }
+    let entries = ld(w, p + LP_ENTRIES)
+    if entries != 0 { dict_clear(w, mut t, entries) }
+    let stack = ld(w, p + LP_STACK)
+    if stack != 0 { list_truncate(w, mut t, stack, 0) }
+    NONE
+}
+
+// @meth0 T_LSPROF_PROFILER.getstats
+pub fn lp_getstats(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    let p = slf.bits
+    let entries = ld(w, p + LP_ENTRIES)
+    let out = list_new(w, mut t)
+    if entries == 0 { return out }
+    let etp = lp_entry_type(w, mut t)
+    let stp = lp_subentry_type(w, mut t)
+    let pos: u64 = 0
+    loop {
+        let (de, next) = dict_next(w, entries, pos)
+        if de == 0 { break }
+        pos = next
+        let el = ld(w, de + E_VALUE)
+        let sub_list = NONE
+        let subs_v = list_get(w, el, LE_SUBS)
+        if subs_v.bits != NONE.bits && dict_len(w, subs_v.bits) > 0 {
+            let sl = list_new(w, mut t)
+            let spos: u64 = 0
+            loop {
+                let (sde, snext) = dict_next(w, subs_v.bits, spos)
+                if sde == 0 { break }
+                spos = snext
+                let sel = ld(w, sde + E_VALUE)
+                let sa = structseq_alloc(w, mut t, stp)
+                tuple_put(w, sa, 0, newref(w, t, list_get(w, sel, LE_CODE)))
+                tuple_put(w, sa, 1, newref(w, t, list_get(w, sel, LE_CALLS)))
+                tuple_put(w, sa, 2,
+                    newref(w, t, list_get(w, sel, LE_RECCALLS)))
+                tuple_put(w, sa, 3, newref(w, t, list_get(w, sel, LE_TOTAL)))
+                tuple_put(w, sa, 4, newref(w, t, list_get(w, sel, LE_INLINE)))
+                list_push(w, mut t, sl.bits, ptr(sa))
+            }
+            sub_list = sl
+        }
+        let ea = structseq_alloc(w, mut t, etp)
+        tuple_put(w, ea, 0, newref(w, t, list_get(w, el, LE_CODE)))
+        tuple_put(w, ea, 1, newref(w, t, list_get(w, el, LE_CALLS)))
+        tuple_put(w, ea, 2, newref(w, t, list_get(w, el, LE_RECCALLS)))
+        tuple_put(w, ea, 3, newref(w, t, list_get(w, el, LE_TOTAL)))
+        tuple_put(w, ea, 4, newref(w, t, list_get(w, el, LE_INLINE)))
+        tuple_put(w, ea, 5, sub_list)
+        list_push(w, mut t, out.bits, ptr(ea))
+    }
+    out
+}
+
+// ---- sys.monitoring callbacks exposed on Profiler ----------------------
+
+// @meth T_LSPROF_PROFILER._pystart_callback
+pub fn lp_pystart_cb(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "_pystart_callback")?
+    check_args(w, mut t, args, "_pystart_callback", 2, 2)?
+    let p = slf.bits
+    if (ld(w, p + LP_FLAGS) & LPF_ENABLED) == 0 { return NONE }
+    lp_enter(w, mut t, p, arg(w, args, 0))?
+    NONE
+}
+
+// @meth T_LSPROF_PROFILER._pyreturn_callback
+pub fn lp_pyreturn_cb(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "_pyreturn_callback")?
+    check_args(w, mut t, args, "_pyreturn_callback", 3, 3)?
+    let p = slf.bits
+    if (ld(w, p + LP_FLAGS) & LPF_ENABLED) == 0 { return NONE }
+    let now = lp_get_time(w, mut t, p)
+    lp_exit_one(w, mut t, p, now)
+    NONE
+}
+
+// @meth T_LSPROF_PROFILER._ccall_callback
+pub fn lp_ccall_cb(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "_ccall_callback")?
+    check_args(w, mut t, args, "_ccall_callback", 4, 4)?
+    let p = slf.bits
+    if (ld(w, p + LP_FLAGS) & LPF_ENABLED) == 0 { return NONE }
+    let callable = arg(w, args, 2)
+    let key = lp_c_callable_key(w, mut t, callable)
+    if key.bits == 0 { return NONE }
+    defer decref(w, mut t, key)
+    lp_enter(w, mut t, p, key)?
+    NONE
+}
+
+// @meth T_LSPROF_PROFILER._creturn_callback
+pub fn lp_creturn_cb(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "_creturn_callback")?
+    check_args(w, mut t, args, "_creturn_callback", 4, 4)?
+    let p = slf.bits
+    if (ld(w, p + LP_FLAGS) & LPF_ENABLED) == 0 { return NONE }
+    let callable = arg(w, args, 2)
+    let key = lp_c_callable_key(w, mut t, callable)
+    if key.bits == 0 { return NONE }
+    decref(w, mut t, key)
+    let now = lp_get_time(w, mut t, p)
+    lp_exit_one(w, mut t, p, now)
+    NONE
+}

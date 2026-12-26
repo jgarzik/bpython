@@ -12,8 +12,13 @@ pub const TPF_SOLID: u64 = 1 << 14
 pub fn type_call(w: World, mut t: Thread, tv: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     let tp = tv.bits
-    if tp == T_TYPE && args.n == 1 && args_nkw(w, args) == 0 {
-        return newref(w, t, ptr(type_of(w, arg(w, args, 0))))
+    if tp == T_TYPE {
+        if args.n == 1 && args_nkw(w, args) == 0 {
+            return newref(w, t, ptr(type_of(w, arg(w, args, 0))))
+        }
+        if args.n != 3 {
+            fail type_error(w, mut t, "type() takes 1 or 3 arguments")
+        }
     }
     let new = ld(w, tp + TP_NEW)
     if new == 0 {
@@ -206,9 +211,25 @@ pub fn object_set_class(w: World, mut t: Thread, v: Val, cls: Val)
             "'${type_name(w, old)}'")
     }
     audit_obj_setattr(w, mut t, v, "__class__", cls)?
+    let lk = obj_lock_leaf(w, v.bits)
+    let cur = ld(w, v.bits + OB_TYPE)
+    if cur != old {
+        if !type_is_heap(w, cur)
+            || (type_flags(w, cur) & TPF_IMMUTABLE) != 0
+            || ld(w, cur + TP_BASICSIZE) != ld(w, new + TP_BASICSIZE)
+            || ld(w, cur + TP_PRE) != ld(w, new + TP_PRE)
+            || solid_base(w, cur) != solid_base(w, new)
+            || static_base(w, cur) != static_base(w, new) {
+            obj_unlock_leaf(w, v.bits, lk)
+            fail type_error3(w, mut t, "__class__ assignment: ",
+                "'${type_name(w, new)}' object layout differs from ",
+                "'${type_name(w, cur)}'")
+        }
+    }
     incref(w, t, cls)
     st(w, v.bits + OB_TYPE, new)
-    decref(w, mut t, ptr(old))
+    obj_unlock_leaf(w, v.bits, lk)
+    decref(w, mut t, ptr(cur))
 }
 
 // @meth T_OBJECT.__init_subclass__ class
@@ -420,7 +441,8 @@ fn slots_plan(w: World, mut t: Thread, cls_name: u64, ns: u64, base: u64)
 fn type_new_check(w: World, mut t: Thread, args: Args)
     needs { Sys } fails { PyErr } {
     if args.n != 3 {
-        fail type_error(w, mut t, "type() takes 1 or 3 arguments")
+        fail type_error(w, mut t,
+            "type.__new__() takes exactly 3 arguments (${args.n} given)")
     }
     if !has_flag(w, arg(w, args, 0), TPF_STR) {
         fail bad_arg(w, mut t, "type.__new__", "argument 1", "str",
@@ -548,9 +570,38 @@ fn type_new_set_names(w: World, mut t: Thread, tp: u64)
         pos = next
         let value = ldv(w, e + E_VALUE)
         if !value.is_ptr() { continue }
-        let r = special2(w, mut t, value, SD_SET_NAME, ptr(tp),
-            ldv(w, e + E_KEY))?
-        decref(w, mut t, r)
+        let key = ldv(w, e + E_KEY)
+        let ok = try {
+            let r = special2(w, mut t, value, SD_SET_NAME, ptr(tp), key)?
+            decref(w, mut t, r)
+            true
+        } catch {
+            PyErr { .. } => false
+        }
+        if !ok {
+            let exc = t.exc
+            t.exc = NULL
+            let kname = if has_flag(w, key, TPF_STR) {
+                str_text(w, key.bits)
+            } else {
+                "?"
+            }
+            let note = str_new(w, mut t,
+                "Error calling __set_name__ on '${tname(w, value)}' instance '$kname' in '${type_name(w, tp)}'")
+            let _ = try {
+                let nr = call_method1(w, mut t, exc, S_ADD_NOTE, note)?
+                decref(w, mut t, nr)
+            } catch {
+                PyErr { .. } => {
+                    let ne = t.exc
+                    t.exc = NULL
+                    decref(w, mut t, ne)
+                }
+            }
+            decref(w, mut t, note)
+            t.exc = exc
+            fail PyErr {}
+        }
     }
 }
 
@@ -623,6 +674,17 @@ pub fn type_new(w: World, mut t: Thread, metav: Val, args: Args) -> Val
     let bases = arg(w, args, 1)
     let ns = arg(w, args, 2)
 
+    for i in 0..tuple_len(w, bases.bits) {
+        let b = tuple_get(w, bases.bits, i)
+        if !is_type(w, b) {
+            let me = lookup_attr_id(w, mut t, b, SD_MRO_ENTRIES)?
+            if me.bits != 0 {
+                decref(w, mut t, me)
+                fail type_error(w, mut t,
+                    "type() doesn't support MRO entry resolution; use types.new_class()")
+            }
+        }
+    }
     let meta = winning_metaclass(w, mut t, metav.bits, bases.bits)?
     if meta != metav.bits && ld(w, meta + TP_NEW) != N_TYPE_NEW {
         return call_call(w, mut t, ld(w, meta + TP_NEW), ptr(meta), args)?
@@ -1384,21 +1446,41 @@ pub fn type_get_basicsize(w: World, mut t: Thread, tv: Val) -> Val
     imm((ld(w, tv.bits + TP_BASICSIZE) * 8).to_i64())
 }
 
+// @getter T_TYPE.__itemsize__
+pub fn type_get_itemsize(w: World, mut t: Thread, tv: Val) -> Val
+    needs { Sys } {
+    let tp = tv.bits
+    if type_is_subtype(w, tp, T_BYTES) { return imm(1) }
+    if type_is_subtype(w, tp, T_INT) { return imm(4) }
+    if type_is_subtype(w, tp, T_TUPLE) || type_is_subtype(w, tp, T_MEMORYVIEW)
+        || type_is_subtype(w, tp, T_TYPE) {
+        return imm(8)
+    }
+    imm(0)
+}
+
 // @getter T_TYPE.__flags__
 pub fn type_get_flags(w: World, mut t: Thread, tv: Val) -> Val
     needs { Sys } {
-    let f = type_flags(w, tv.bits)
+    let tp = tv.bits
+    let f = type_flags(w, tp)
     let py: u64 = 0
     if (f & TPF_MANAGED_DICT) != 0 { py |= 1 << 4 }
     if (f & TPF_SEQUENCE) != 0 { py |= 1 << 5 }
     if (f & TPF_MAPPING) != 0 { py |= 1 << 6 }
+    if ld(w, tp + TP_NEW) == 0 { py |= 1 << 7 }
     if (f & TPF_IMMUTABLE) != 0 { py |= 1 << 8 }
-    if (f & TPF_HEAPTYPE) != 0 { py |= 1 << 9 }
+    if (f & TPF_HEAPTYPE) != 0 || tp == T_GENERIC { py |= 1 << 9 }
     if (f & TPF_BASETYPE) != 0 { py |= 1 << 10 }
     if (f & TPF_READY) != 0 { py |= 1 << 12 }
     if (f & TPF_HAVE_GC) != 0 { py |= 1 << 14 }
     if (f & TPF_METHOD_DESCR) != 0 { py |= 1 << 17 }
     if (f & TPF_ABSTRACT) != 0 { py |= 1 << 20 }
+    if tp == T_BOOL || tp == T_BYTEARRAY || tp == T_BYTES || tp == T_DICT
+        || tp == T_FLOAT || tp == T_FROZENSET || tp == T_INT || tp == T_LIST
+        || tp == T_SET || tp == T_STR || tp == T_TUPLE {
+        py |= 1 << 22
+    }
     if (f & TPF_INT) != 0 { py |= 1 << 24 }
     if (f & TPF_LIST) != 0 { py |= 1 << 25 }
     if (f & TPF_TUPLE) != 0 { py |= 1 << 26 }
@@ -1410,9 +1492,40 @@ pub fn type_get_flags(w: World, mut t: Thread, tv: Val) -> Val
     int_from_u64(w, mut t, py)
 }
 
+fn static_type_doc(tp: u64) -> str {
+    if tp == T_OBJECT {
+        return "object()\n--\n\nThe base class of the class hierarchy.\n\nWhen called, it accepts no arguments and returns a new featureless\ninstance that has no instance attributes and cannot be given any.\n"
+    }
+    if tp == T_FUNCTION {
+        return "function(code, globals, name=None, argdefs=None, closure=None)\n--\n\nCreate a function object."
+    }
+    if tp == T_METHOD {
+        return "method(function, instance)\n--\n\nCreate a bound instance method object."
+    }
+    if tp == T_CODE {
+        return "code(argcount, posonlyargcount, kwonlyargcount, nlocals, stacksize, flags, codestring, constants, names, varnames, filename, name, qualname, firstlineno, linetable, exceptiontable, freevars=(), cellvars=(), /)\n--\n\nCreate a code object.  Not for the faint of heart."
+    }
+    if tp == T_MODULE {
+        return "module(name, doc=None)\n--\n\nCreate a module object."
+    }
+    ""
+}
+
 // @getter T_TYPE.__doc__
 pub fn type_get_doc(w: World, mut t: Thread, tv: Val) -> Val
     needs { Sys } fails { PyErr } {
+    if (type_flags(w, tv.bits) & TPF_HEAPTYPE) == 0 {
+        let sdoc = static_type_doc(tv.bits)
+        if sdoc.len() > 0 {
+            let p = sdoc.find("\n--\n\n") ?? sdoc.len()
+            if p < sdoc.len() {
+                let body: view str = sdoc[(p + 5)..]
+                if body.len() == 0 { return NONE }
+                return str_new(w, mut t, body)
+            }
+            return str_new(w, mut t, sdoc)
+        }
+    }
     let d = dict_get_str(w, t, ld(w, tv.bits + TP_DICT), nm(w, SD_DOC))
     if d.bits == 0 { return NONE }
     if is_exact(w, d, T_STR) && (type_flags(w, tv.bits) & TPF_HEAPTYPE) == 0 {
@@ -1435,10 +1548,24 @@ pub fn type_get_doc(w: World, mut t: Thread, tv: Val) -> Val
 // @getter T_TYPE.__text_signature__
 pub fn type_get_text_signature(w: World, mut t: Thread, tv: Val) -> Val
     needs { Sys } {
+    if (type_flags(w, tv.bits) & TPF_HEAPTYPE) == 0 {
+        let sdoc = static_type_doc(tv.bits)
+        if sdoc.len() > 0 {
+            let p = sdoc.find("\n--\n\n") ?? sdoc.len()
+            if p < sdoc.len() {
+                let head: view str = sdoc[..p]
+                let lp = head.find("(") ?? head.len()
+                if lp < head.len() {
+                    return str_new(w, mut t, head[lp..])
+                }
+            }
+            return NONE
+        }
+    }
     let d = dict_get_str(w, t, ld(w, tv.bits + TP_DICT), nm(w, SD_DOC))
     if d.bits == 0 { return NONE }
     defer decref(w, mut t, d)
-    if !is_exact(w, d, T_STR) || (type_flags(w, tv.bits) & TPF_HEAPTYPE) != 0 {
+    if !is_exact(w, d, T_STR) {
         return NONE
     }
     let s = str_text(w, d.bits)
@@ -1569,11 +1696,17 @@ pub fn object_getstate(w: World, mut t: Thread, slf: Val) -> Val
     }
     defer decref(w, mut t, slotnames)
     if slotnames.bits != 0 && slotnames.bits != NONE.bits {
-        let it = obj_iter(w, mut t, slotnames)?
-        defer decref(w, mut t, it)
-        loop {
-            let name = iter_next(w, mut t, it)?
-            if name.bits == 0 { break }
+        if !has_flag(w, slotnames, TPF_LIST) {
+            fail type_error(w, mut t,
+                "${type_name(w, tp)}.__slotnames__ should be a list or None, not ${tname(w, slotnames)}")
+        }
+        let n_slots = list_len(w, slotnames.bits)
+        for i in 0..n_slots {
+            if list_len(w, slotnames.bits) != n_slots {
+                fail runtime_error(w, mut t,
+                    "__slotsname__ changed size during iteration")
+            }
+            let name = newref(w, t, list_get(w, slotnames.bits, i))
             defer decref(w, mut t, name)
             let val = try { obj_getattr(w, mut t, slf, name)? } catch {
                 PyErr { .. } => {
@@ -1600,19 +1733,18 @@ pub fn object_getstate(w: World, mut t: Thread, slf: Val) -> Val
 fn object_reduce_2(w: World, mut t: Thread, slf: Val, proto: i64) -> Val
     needs { Sys } fails { PyErr } {
     let tp = type_of(w, slf)
-    let gna_ex_name = str_new(w, mut t, "__getnewargs_ex__")
-    defer decref(w, mut t, gna_ex_name)
-    let gna_ex = obj_lookup_attr(w, mut t, slf, gna_ex_name)?
+    let gna_ex = lookup_special(w, mut t, slf, SD_GETNEWARGS_EX)?
     defer decref(w, mut t, gna_ex)
     let gna = if gna_ex.bits == 0 {
-        lookup_attr_id(w, mut t, slf, SD_GETNEWARGS)?
+        lookup_special(w, mut t, slf, SD_GETNEWARGS)?
     } else { NULL }
     defer decref(w, mut t, gna)
     let base = static_base(w, tp)
     let is_l = type_is_subtype(w, tp, T_LIST)
     let is_d = type_is_subtype(w, tp, T_DICT)
     if gna_ex.bits == 0 && gna.bits == 0 && !is_l && !is_d
-        && base != T_OBJECT && base != T_STRING_IO && base != T_BYTES_IO
+        && base != T_OBJECT && base != T_GENERIC && base != T_NONE
+        && base != T_STRING_IO && base != T_BYTES_IO
         && (ld(w, base + TP_NEW) != N_OBJECT_NEW
             || ld(w, base + TP_BASICSIZE) > OB_HEAD) {
         fail type_error(w, mut t, "cannot pickle '${tname(w, slf)}' object")
@@ -1626,9 +1758,14 @@ fn object_reduce_2(w: World, mut t: Thread, slf: Val, proto: i64) -> Val
     if gna_ex.bits != 0 {
         let pair = call0(w, mut t, gna_ex)?
         defer decref(w, mut t, pair)
-        if !has_flag(w, pair, TPF_TUPLE) || tuple_len(w, pair.bits) != 2 {
+        if !has_flag(w, pair, TPF_TUPLE) {
             fail type_error(w, mut t,
-                "__getnewargs_ex__ should return a tuple of length 2")
+                "__getnewargs_ex__ should return a tuple, not '${tname(w, pair)}'")
+        }
+        let plen = tuple_len(w, pair.bits)
+        if plen != 2 {
+            fail value_error(w, mut t,
+                "__getnewargs_ex__ should return a tuple of length 2, not $plen")
         }
         let na = tuple_get(w, pair.bits, 0)
         let nkw = tuple_get(w, pair.bits, 1)
@@ -1640,7 +1777,7 @@ fn object_reduce_2(w: World, mut t: Thread, slf: Val, proto: i64) -> Val
             fail type_error(w, mut t,
                 "second item of the tuple returned by __getnewargs_ex__ must be a dict, not '${tname(w, nkw)}'")
         }
-        if proto >= 4 {
+        if dict_len(w, nkw.bits) != 0 {
             let k = str_new(w, mut t, "__newobj_ex__")
             defer decref(w, mut t, k)
             fn_v = obj_getattr(w, mut t, copyreg, k)?
@@ -1650,10 +1787,6 @@ fn object_reduce_2(w: World, mut t: Thread, slf: Val, proto: i64) -> Val
             tuple_put(w, tup, 2, newref(w, t, nkw))
             args = ptr(tup)
         } else {
-            if dict_len(w, nkw.bits) != 0 {
-                fail value_error(w, mut t,
-                    "must use protocol 4 or higher for keyword arguments in __getnewargs_ex__")
-            }
             fn_v = getattr_id(w, mut t, copyreg, SD_NEWOBJ)?
             let n = tuple_len(w, na.bits)
             let tup = tuple_alloc(w, mut t, n + 1)
@@ -1669,7 +1802,8 @@ fn object_reduce_2(w: World, mut t: Thread, slf: Val, proto: i64) -> Val
             let na = call0(w, mut t, gna)?
             defer decref(w, mut t, na)
             if !has_flag(w, na, TPF_TUPLE) {
-                fail type_error(w, mut t, "__getnewargs__ should return a tuple")
+                fail type_error(w, mut t,
+                    "__getnewargs__ should return a tuple, not '${tname(w, na)}'")
             }
             let n = tuple_len(w, na.bits)
             let tup = tuple_alloc(w, mut t, n + 1)
@@ -1727,7 +1861,13 @@ pub fn object_reduce(w: World, mut t: Thread, slf: Val) -> Val
 // @meth1 T_OBJECT.__reduce_ex__
 pub fn object_reduce_ex(w: World, mut t: Thread, slf: Val, proto_v: Val) -> Val
     needs { Sys } fails { PyErr } {
-    let proto = as_ssize(w, mut t, proto_v, T_OVERFLOW_ERROR)?
+    let idx = number_index(w, mut t, proto_v)?
+    defer decref(w, mut t, idx)
+    let (proto, fits) = int_as_i64(w, idx)
+    if !fits || proto < -2147483648 || proto > 2147483647 {
+        fail overflow_error(w, mut t,
+            "Python int too large to convert to C int")
+    }
     let tp = type_of(w, slf)
     let obj_red = type_lookup_id(w, t, T_OBJECT, SD_REDUCE)
     defer decref(w, mut t, obj_red)

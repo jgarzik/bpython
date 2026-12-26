@@ -1,0 +1,921 @@
+/// CJK multibyte codecs (`_multibytecodec` + `_codecs_{cn,jp,kr,tw,hk,iso2022}`).
+///
+/// Backs all 24 CPython 3.12 CJK encodings (`gb2312`, `gbk`, `gb18030`, `hz`,
+/// `cp932`, `shift_jis`, `shift_jis_2004`, `shift_jisx0213`, `euc_jp`,
+/// `euc_jis_2004`, `euc_jisx0213`, `cp949`, `euc_kr`, `johab`, `big5`,
+/// `cp950`, `big5hkscs`, `iso2022_kr`, `iso2022_jp`, `iso2022_jp_1`,
+/// `iso2022_jp_2`, `iso2022_jp_2004`, `iso2022_jp_3`, `iso2022_jp_ext`) via
+/// the strict-C11 engine in `src/ffi/cjk_codecs_shim.c`.
+namespace bpython
+
+// ---- FFI bridge --------------------------------------------------------
+
+shareable extern service CjkRaw {
+    fn lookup(reg: i32, name: [u8]) -> i32 = "bp_cjk_lookup"
+    fn decode_step(cid: i32, mut state: [u64], inp: [u8], final_f: i32,
+        mut out: [u32], mut meta4: [u64]) -> i32 = "bp_cjk_decode_step"
+    fn encode_step(cid: i32, mut state: [u64], inp: [u32], final_f: i32,
+        mut out: [u8], mut meta4: [u64]) -> i32 = "bp_cjk_encode_step"
+    fn reset_encode(cid: i32, mut state: [u64], mut out: [u8]) -> i32
+        = "bp_cjk_reset_encode"
+}
+
+pub shareable service CjkHost default CjkHost.Live {
+    fn lookup(reg: i32, name: [u8]) -> i32
+    fn decode_step(cid: i32, mut state: [u64], inp: [u8], final_f: i32,
+        mut out: [u32], mut meta4: [u64]) -> i32
+    fn encode_step(cid: i32, mut state: [u64], inp: [u32], final_f: i32,
+        mut out: [u8], mut meta4: [u64]) -> i32
+    fn reset_encode(cid: i32, mut state: [u64], mut out: [u8]) -> i32
+}
+
+pub layer CjkHost.Live: CjkHost needs { CjkRaw } {
+    fn lookup(reg: i32, name: [u8]) -> i32 {
+        CjkRaw.lookup(reg, name)
+    }
+    fn decode_step(cid: i32, mut state: [u64], inp: [u8], final_f: i32,
+        mut out: [u32], mut meta4: [u64]) -> i32 {
+        CjkRaw.decode_step(cid, mut state, inp, final_f, mut out, mut meta4)
+    }
+    fn encode_step(cid: i32, mut state: [u64], inp: [u32], final_f: i32,
+        mut out: [u8], mut meta4: [u64]) -> i32 {
+        CjkRaw.encode_step(cid, mut state, inp, final_f, mut out, mut meta4)
+    }
+    fn reset_encode(cid: i32, mut state: [u64], mut out: [u8]) -> i32 {
+        CjkRaw.reset_encode(cid, mut state, mut out)
+    }
+}
+
+// ---- object layouts ----------------------------------------------------
+
+// MultibyteCodec
+const MBC_CID: u64 = 3        // raw u64 codec ID (0..23)
+const MBC_NAME: u64 = 4       // Python str encoding name
+const MBC_WORDS: u64 = 5
+
+// MultibyteIncrementalEncoder
+const MIE_CODEC: u64 = 3      // T_MB_CODEC
+const MIE_ERRORS: u64 = 4     // str
+const MIE_STATE: u64 = 5      // raw u64
+const MIE_WORDS: u64 = 6
+
+// MultibyteIncrementalDecoder
+const MID_CODEC: u64 = 3      // T_MB_CODEC
+const MID_ERRORS: u64 = 4     // str
+const MID_STATE: u64 = 5      // raw u64
+const MID_PENDING: u64 = 6    // T_BYTES pending incomplete bytes
+const MID_WORDS: u64 = 7
+
+// MultibyteStreamReader
+const MSR_CODEC: u64 = 3      // T_MB_CODEC
+const MSR_STREAM: u64 = 4     // stream object
+const MSR_ERRORS: u64 = 5     // str
+const MSR_STATE: u64 = 6      // raw u64
+const MSR_PENDING: u64 = 7    // T_BYTES
+const MSR_WORDS: u64 = 8
+
+// MultibyteStreamWriter
+const MSW_CODEC: u64 = 3      // T_MB_CODEC
+const MSW_STREAM: u64 = 4     // stream object
+const MSW_ERRORS: u64 = 5     // str
+const MSW_STATE: u64 = 6      // raw u64
+const MSW_WORDS: u64 = 7
+
+// @setup
+pub fn cjk_codecs_setup(w: World) {
+    type_spec(w, T_MB_CODEC, MBC_WORDS, PRE_GC, TPF_HAVE_GC | TPF_NO_INSTANCES)
+    type_spec(w, T_MB_INC_ENC, MIE_WORDS, PRE_DICT,
+        TPF_BASETYPE | TPF_HAVE_GC | TPF_MANAGED_DICT | TPF_WEAKREFABLE)
+    type_spec(w, T_MB_INC_DEC, MID_WORDS, PRE_DICT,
+        TPF_BASETYPE | TPF_HAVE_GC | TPF_MANAGED_DICT | TPF_WEAKREFABLE)
+    type_spec(w, T_MB_STREAM_READER, MSR_WORDS, PRE_DICT,
+        TPF_BASETYPE | TPF_HAVE_GC | TPF_MANAGED_DICT | TPF_WEAKREFABLE)
+    type_spec(w, T_MB_STREAM_WRITER, MSW_WORDS, PRE_DICT,
+        TPF_BASETYPE | TPF_HAVE_GC | TPF_MANAGED_DICT | TPF_WEAKREFABLE)
+}
+
+// ---- core encode / decode loops ----------------------------------------
+
+fn mbc_encode_loop(w: World, mut t: Thread, cid: i32, enc_name: str,
+    st_val: u64, s_val: Val, errors: Val, final_f: bool) -> (Val, u64)
+    needs { Sys } fails { PyErr } {
+    let slen = str_len(w, s_val.bits)
+    let cps: Vec<u32> = Vec.with_capacity(slen)
+    for i in 0..slen { cps.push(str_char(w, s_val.bits, i)) }
+    let out = std.bytes.Bytes.with_capacity(slen * 2 + 8)
+    let st_arr: [u64; 1] = [st_val]
+    let chunk: [u8; 4096] = [0; 4096]
+    let meta: [u64; 4] = [0; 4]
+    let pos: u64 = 0
+    let done = false
+    while !done {
+        let rem = cps[pos..slen]
+        let rc = CjkHost.encode_step(cid, mut st_arr, rem,
+            if final_f { 1i32 } else { 0i32 }, mut chunk, mut meta)
+        let consumed = meta[0]
+        let written = meta[1]
+        if written > 0 { out.push_bytes(chunk[0..written]) }
+        pos += consumed
+        if rc == 0 {
+            if pos >= slen { done = true }
+            continue
+        }
+        // Encode error at [pos, pos + meta[2])
+        let err_end = pos + (if meta[2] > 0 { meta[2] } else { 1 })
+        let fix = codec_encode_fix(w, mut t, errors, enc_name, s_val.bits,
+            pos, err_end, "illegal multibyte sequence")?
+        if fix.is_bytes {
+            out.push_bytes(fix.bytes.view_of())
+        } else if fix.chars.len() > 0 {
+            // Re-encode replacement characters with strict error handling.
+            let r_pos: u64 = 0
+            while r_pos < fix.chars.len() {
+                let r_rem = fix.chars[r_pos..fix.chars.len()]
+                let r_rc = CjkHost.encode_step(cid, mut st_arr, r_rem, 0i32,
+                    mut chunk, mut meta)
+                if meta[1] > 0 { out.push_bytes(chunk[0..meta[1]]) }
+                r_pos += meta[0]
+                if r_rc != 0 {
+                    fail raise_unicode_encode_error(w, mut t, enc_name,
+                        s_val.bits, pos, err_end,
+                        "illegal multibyte sequence")
+                }
+                if meta[0] == 0 { break }
+            }
+        }
+        pos = fix.pos
+        if pos >= slen {
+            // Flush final reset sequence if needed.
+            if final_f {
+                let empty_cp: [u32; 0] = []
+                let _ = CjkHost.encode_step(cid, mut st_arr, empty_cp, 1i32,
+                    mut chunk, mut meta)
+                if meta[1] > 0 { out.push_bytes(chunk[0..meta[1]]) }
+            }
+            done = true
+        }
+    }
+    (bytes_new(w, mut t, out.view_of()), st_arr[0])
+}
+
+/// Decodes `data` incrementally. Returns `(decoded_str, new_state, leftover_bytes)`.
+fn mbc_decode_loop(w: World, mut t: Thread, cid: i32, enc_name: str,
+    st_val: u64, data: [u8], errors: Val, final_f: bool)
+    -> (Val, u64, std.bytes.Bytes) needs { Sys } fails { PyErr } {
+    let dlen = data.len()
+    let cps: Vec<u32> = Vec.with_capacity(dlen)
+    let st_arr: [u64; 1] = [st_val]
+    let chunk: [u32; 2048] = [0; 2048]
+    let meta: [u64; 4] = [0; 4]
+    let pos: u64 = 0
+    let leftover = std.bytes.Bytes.new()
+    while pos < dlen {
+        let rem = data[pos..dlen]
+        let rc = CjkHost.decode_step(cid, mut st_arr, rem,
+            if final_f { 1i32 } else { 0i32 }, mut chunk, mut meta)
+        let consumed = meta[0]
+        let written = meta[1]
+        for i in 0..written { cps.push(chunk[i]) }
+        pos += consumed
+        if rc == 0 { continue }
+        if rc == 1 {
+            // Incomplete sequence at end of non-final chunk.
+            if pos < dlen { leftover.push_bytes(data[pos..dlen]) }
+            break
+        }
+        let err_len = if meta[2] > 0 { meta[2] } else { 1 }
+        let reason = if meta[3] == 1 {
+            "incomplete multibyte sequence"
+        } else {
+            "illegal multibyte sequence"
+        }
+        let fix = codec_decode_fix(w, mut t, errors, enc_name, data, pos,
+            pos + err_len, reason)?
+        for c in fix.chars { cps.push(c) }
+        pos = fix.pos
+    }
+    (str_from_chars(w, mut t, cps), st_arr[0], move leftover)
+}
+
+fn mbc_extract_bytes(w: World, mut t: Thread, v: Val) -> std.bytes.Bytes
+    needs { Sys } fails { PyErr } {
+    let out = std.bytes.Bytes.new()
+    if is_bytes(w, v) {
+        bytes_out_all(w, v.bits, mut out)
+        return out
+    }
+    let bv = buffer_get(w, mut t, v, PYBUF_SIMPLE)?
+    defer buffer_release(w, mut t, mut bv)
+    if bv.len > 0 {
+        buffer_copy_bytes(w, bv, 'C', mut out)
+    }
+    out
+}
+
+fn mbc_validate_errors(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 || v.bits == NONE.bits {
+        return str_new(w, mut t, "strict")
+    }
+    if !has_flag(w, v, TPF_STR) {
+        fail type_error(w, mut t,
+            "errors must be a string, not ${tname(w, v)}")
+    }
+    newref(w, t, v)
+}
+
+fn mbc_lookup_codec_attr(w: World, mut t: Thread, cls: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let ck = str_new(w, mut t, "codec")
+    let c = try { obj_getattr(w, mut t, cls, ck)? } catch {
+        PyErr { .. } => {
+            decref(w, mut t, ck)
+            fail runtime_error(w, mut t, "codec is unexpected type")
+        }
+    }
+    decref(w, mut t, ck)
+    if !is_exact(w, c, T_MB_CODEC) {
+        decref(w, mut t, c)
+        fail runtime_error(w, mut t, "codec is unexpected type")
+    }
+    c
+}
+
+// ---- MultibyteCodec ----------------------------------------------------
+
+fn mbc_new(w: World, mut t: Thread, cid: i32, name: str) -> Val
+    needs { Sys } {
+    let a = type_alloc(w, mut t, T_MB_CODEC, 0)
+    st(w, a + MBC_CID, cid.to_u64())
+    stv(w, a + MBC_NAME, str_new(w, mut t, name))
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_MB_CODEC.tp_dealloc
+pub fn mbc_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + MBC_NAME)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_MB_CODEC.tp_traverse
+pub fn mbc_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + MBC_NAME))
+}
+
+// @slot T_MB_CODEC.tp_clear
+pub fn mbc_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + MBC_NAME)
+}
+
+// @meth T_MB_CODEC.encode
+pub fn mbc_encode(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_INPUT, S_ERRORS]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "encode", names, 0, 2, 1, mut out)?
+    let inp = out[0]
+    if !has_flag(w, inp, TPF_STR) {
+        fail type_error(w, mut t, "encode() argument 1 must be str, not ${tname(w, inp)}")
+    }
+    let errs = mbc_validate_errors(w, mut t, out[1])?
+    defer decref(w, mut t, errs)
+    let cid = ld(w, slf.bits + MBC_CID).to_i32()
+    let enc_name = str_text(w, ld(w, slf.bits + MBC_NAME))
+    let (bs, _) = mbc_encode_loop(w, mut t, cid, enc_name, 0u64, inp, errs,
+        true)?
+    let n = int_from_u64(w, mut t, str_len(w, inp.bits))
+    let res = tuple_alloc(w, mut t, 2)
+    tuple_put(w, res, 0, bs)
+    tuple_put(w, res, 1, n)
+    ptr(res)
+}
+
+// @meth T_MB_CODEC.decode
+pub fn mbc_decode(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_INPUT, S_ERRORS]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "decode", names, 0, 2, 1, mut out)?
+    let raw = mbc_extract_bytes(w, mut t, out[0])?
+    let errs = mbc_validate_errors(w, mut t, out[1])?
+    defer decref(w, mut t, errs)
+    let cid = ld(w, slf.bits + MBC_CID).to_i32()
+    let enc_name = str_text(w, ld(w, slf.bits + MBC_NAME))
+    let (s, _, _) = mbc_decode_loop(w, mut t, cid, enc_name, 0u64,
+        raw.view_of(), errs, true)?
+    let n = int_from_u64(w, mut t, raw.len())
+    let res = tuple_alloc(w, mut t, 2)
+    tuple_put(w, res, 0, s)
+    tuple_put(w, res, 1, n)
+    ptr(res)
+}
+
+// ---- MultibyteIncrementalEncoder ---------------------------------------
+
+// @slot T_MB_INC_ENC.tp_new
+pub fn mie_new(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let c = mbc_lookup_codec_attr(w, mut t, cls)?
+    let a = type_alloc(w, mut t, cls.bits, 0)
+    stv(w, a + MIE_CODEC, c)
+    stv(w, a + MIE_ERRORS, str_new(w, mut t, "strict"))
+    st(w, a + MIE_STATE, 0)
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_MB_INC_ENC.tp_init
+pub fn mie_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_ERRORS]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "__init__", names, 0, 1, 0, mut out)?
+    let errs = mbc_validate_errors(w, mut t, out[0])?
+    set_slot(w, mut t, slf.bits + MIE_ERRORS, errs)
+    st(w, slf.bits + MIE_STATE, 0)
+}
+
+// @slot T_MB_INC_ENC.tp_dealloc
+pub fn mie_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    clear_slot(w, mut t, a + MIE_CODEC)
+    clear_slot(w, mut t, a + MIE_ERRORS)
+    clear_slot(w, mut t, a - PRE_DICT)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_MB_INC_ENC.tp_traverse
+pub fn mie_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + MIE_CODEC))
+    out.push(ld(w, a + MIE_ERRORS))
+    let md = ld(w, a - PRE_DICT)
+    if md != 0 { out.push(md) }
+}
+
+// @slot T_MB_INC_ENC.tp_clear
+pub fn mie_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + MIE_CODEC)
+    clear_slot(w, mut t, a + MIE_ERRORS)
+    clear_slot(w, mut t, a - PRE_DICT)
+}
+
+// @getter T_MB_INC_ENC.errors
+pub fn mie_get_errors(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    newref(w, t, ldv(w, slf.bits + MIE_ERRORS))
+}
+
+// @setter T_MB_INC_ENC.errors
+pub fn mie_set_errors(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 { fail type_error(w, mut t, "cannot delete errors attribute") }
+    let errs = mbc_validate_errors(w, mut t, v)?
+    set_slot(w, mut t, slf.bits + MIE_ERRORS, errs)
+}
+
+// @meth T_MB_INC_ENC.encode
+pub fn mie_encode(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_INPUT, S_FINAL]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "encode", names, 0, 2, 1, mut out)?
+    let inp = out[0]
+    if !has_flag(w, inp, TPF_STR) {
+        fail type_error(w, mut t, "encode() argument 1 must be str, not ${tname(w, inp)}")
+    }
+    let fin = if out[1].bits == 0 { false } else { obj_truth(w, mut t, out[1])? }
+    let codec = ld(w, slf.bits + MIE_CODEC)
+    let cid = ld(w, codec + MBC_CID).to_i32()
+    let enc_name = str_text(w, ld(w, codec + MBC_NAME))
+    let errs = newref(w, t, ldv(w, slf.bits + MIE_ERRORS))
+    defer decref(w, mut t, errs)
+    let (bs, nst) = mbc_encode_loop(w, mut t, cid, enc_name,
+        ld(w, slf.bits + MIE_STATE), inp, errs, fin)?
+    st(w, slf.bits + MIE_STATE, nst)
+    bs
+}
+
+// @meth0 T_MB_INC_ENC.reset
+pub fn mie_reset(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    st(w, slf.bits + MIE_STATE, 0)
+    NONE
+}
+
+// @meth0 T_MB_INC_ENC.getstate
+pub fn mie_getstate(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    int_from_u64(w, mut t, ld(w, slf.bits + MIE_STATE))
+}
+
+// @meth1 T_MB_INC_ENC.setstate
+pub fn mie_setstate(w: World, mut t: Thread, slf: Val, state_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let iv = number_index(w, mut t, state_v)?
+    defer decref(w, mut t, iv)
+    let (uv, fits) = int_as_u64(w, iv)
+    if !fits { fail value_error(w, mut t, "invalid state") }
+    st(w, slf.bits + MIE_STATE, uv)
+    NONE
+}
+
+// ---- MultibyteIncrementalDecoder ---------------------------------------
+
+// @slot T_MB_INC_DEC.tp_new
+pub fn mid_new(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let c = mbc_lookup_codec_attr(w, mut t, cls)?
+    let a = type_alloc(w, mut t, cls.bits, 0)
+    stv(w, a + MID_CODEC, c)
+    stv(w, a + MID_ERRORS, str_new(w, mut t, "strict"))
+    st(w, a + MID_STATE, 0)
+    let empty: [u8; 0] = []
+    stv(w, a + MID_PENDING, bytes_new(w, mut t, empty))
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_MB_INC_DEC.tp_init
+pub fn mid_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_ERRORS]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "__init__", names, 0, 1, 0, mut out)?
+    let errs = mbc_validate_errors(w, mut t, out[0])?
+    set_slot(w, mut t, slf.bits + MID_ERRORS, errs)
+    st(w, slf.bits + MID_STATE, 0)
+    let empty: [u8; 0] = []
+    let eb = bytes_new(w, mut t, empty)
+    set_slot(w, mut t, slf.bits + MID_PENDING, eb)
+}
+
+// @slot T_MB_INC_DEC.tp_dealloc
+pub fn mid_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    clear_slot(w, mut t, a + MID_CODEC)
+    clear_slot(w, mut t, a + MID_ERRORS)
+    clear_slot(w, mut t, a + MID_PENDING)
+    clear_slot(w, mut t, a - PRE_DICT)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_MB_INC_DEC.tp_traverse
+pub fn mid_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + MID_CODEC))
+    out.push(ld(w, a + MID_ERRORS))
+    out.push(ld(w, a + MID_PENDING))
+    let md = ld(w, a - PRE_DICT)
+    if md != 0 { out.push(md) }
+}
+
+// @slot T_MB_INC_DEC.tp_clear
+pub fn mid_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + MID_CODEC)
+    clear_slot(w, mut t, a + MID_ERRORS)
+    clear_slot(w, mut t, a + MID_PENDING)
+    clear_slot(w, mut t, a - PRE_DICT)
+}
+
+// @getter T_MB_INC_DEC.errors
+pub fn mid_get_errors(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    newref(w, t, ldv(w, slf.bits + MID_ERRORS))
+}
+
+// @setter T_MB_INC_DEC.errors
+pub fn mid_set_errors(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 { fail type_error(w, mut t, "cannot delete errors attribute") }
+    let errs = mbc_validate_errors(w, mut t, v)?
+    set_slot(w, mut t, slf.bits + MID_ERRORS, errs)
+}
+
+// @meth T_MB_INC_DEC.decode
+pub fn mid_decode(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_INPUT, S_FINAL]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "decode", names, 0, 2, 1, mut out)?
+    let raw_in = mbc_extract_bytes(w, mut t, out[0])?
+    let fin = if out[1].bits == 0 { false } else { obj_truth(w, mut t, out[1])? }
+    let combined = std.bytes.Bytes.new()
+    let pend = ld(w, slf.bits + MID_PENDING)
+    if pend != 0 && bytes_len(w, pend) > 0 {
+        bytes_out_all(w, pend, mut combined)
+    }
+    combined.push_bytes(raw_in.view_of())
+    let codec = ld(w, slf.bits + MID_CODEC)
+    let cid = ld(w, codec + MBC_CID).to_i32()
+    let enc_name = str_text(w, ld(w, codec + MBC_NAME))
+    let errs = newref(w, t, ldv(w, slf.bits + MID_ERRORS))
+    defer decref(w, mut t, errs)
+    let (s, nst, leftover) = mbc_decode_loop(w, mut t, cid, enc_name,
+        ld(w, slf.bits + MID_STATE), combined.view_of(), errs, fin)?
+    st(w, slf.bits + MID_STATE, nst)
+    let lb = bytes_new(w, mut t, leftover.view_of())
+    set_slot(w, mut t, slf.bits + MID_PENDING, lb)
+    s
+}
+
+// @meth0 T_MB_INC_DEC.reset
+pub fn mid_reset(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    st(w, slf.bits + MID_STATE, 0)
+    let empty: [u8; 0] = []
+    let eb = bytes_new(w, mut t, empty)
+    set_slot(w, mut t, slf.bits + MID_PENDING, eb)
+    NONE
+}
+
+// @meth0 T_MB_INC_DEC.getstate
+pub fn mid_getstate(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    let res = tuple_alloc(w, mut t, 2)
+    tuple_put(w, res, 0, newref(w, t, ldv(w, slf.bits + MID_PENDING)))
+    tuple_put(w, res, 1, int_from_u64(w, mut t, ld(w, slf.bits + MID_STATE)))
+    ptr(res)
+}
+
+// @meth1 T_MB_INC_DEC.setstate
+pub fn mid_setstate(w: World, mut t: Thread, slf: Val, state_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !is_exact(w, state_v, T_TUPLE) || tuple_len(w, state_v.bits) != 2 {
+        fail type_error(w, mut t, "state must be a 2-tuple (bytes, int)")
+    }
+    let buf_v = tuple_get(w, state_v.bits, 0)
+    let st_v = tuple_get(w, state_v.bits, 1)
+    if !is_bytes(w, buf_v) {
+        fail type_error(w, mut t, "first element of state must be bytes")
+    }
+    let iv = number_index(w, mut t, st_v)?
+    defer decref(w, mut t, iv)
+    let (uv, fits) = int_as_u64(w, iv)
+    if !fits { fail value_error(w, mut t, "invalid state") }
+    set_slot(w, mut t, slf.bits + MID_PENDING, newref(w, t, buf_v))
+    st(w, slf.bits + MID_STATE, uv)
+    NONE
+}
+
+// ---- MultibyteStreamReader ---------------------------------------------
+
+// @slot T_MB_STREAM_READER.tp_new
+pub fn msr_new(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let c = mbc_lookup_codec_attr(w, mut t, cls)?
+    let a = type_alloc(w, mut t, cls.bits, 0)
+    stv(w, a + MSR_CODEC, c)
+    stv(w, a + MSR_STREAM, NONE)
+    stv(w, a + MSR_ERRORS, str_new(w, mut t, "strict"))
+    st(w, a + MSR_STATE, 0)
+    let empty: [u8; 0] = []
+    stv(w, a + MSR_PENDING, bytes_new(w, mut t, empty))
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_MB_STREAM_READER.tp_init
+pub fn msr_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_STREAM, S_ERRORS]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "__init__", names, 0, 2, 1, mut out)?
+    let errs = mbc_validate_errors(w, mut t, out[1])?
+    set_slot(w, mut t, slf.bits + MSR_STREAM, newref(w, t, out[0]))
+    set_slot(w, mut t, slf.bits + MSR_ERRORS, errs)
+    st(w, slf.bits + MSR_STATE, 0)
+    let empty: [u8; 0] = []
+    let eb = bytes_new(w, mut t, empty)
+    set_slot(w, mut t, slf.bits + MSR_PENDING, eb)
+}
+
+// @slot T_MB_STREAM_READER.tp_dealloc
+pub fn msr_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    clear_slot(w, mut t, a + MSR_CODEC)
+    clear_slot(w, mut t, a + MSR_STREAM)
+    clear_slot(w, mut t, a + MSR_ERRORS)
+    clear_slot(w, mut t, a + MSR_PENDING)
+    clear_slot(w, mut t, a - PRE_DICT)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_MB_STREAM_READER.tp_traverse
+pub fn msr_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + MSR_CODEC))
+    out.push(ld(w, a + MSR_STREAM))
+    out.push(ld(w, a + MSR_ERRORS))
+    out.push(ld(w, a + MSR_PENDING))
+    let md = ld(w, a - PRE_DICT)
+    if md != 0 { out.push(md) }
+}
+
+// @slot T_MB_STREAM_READER.tp_clear
+pub fn msr_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + MSR_CODEC)
+    clear_slot(w, mut t, a + MSR_STREAM)
+    clear_slot(w, mut t, a + MSR_ERRORS)
+    clear_slot(w, mut t, a + MSR_PENDING)
+    clear_slot(w, mut t, a - PRE_DICT)
+}
+
+// @getter T_MB_STREAM_READER.stream
+pub fn msr_get_stream(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    newref(w, t, ldv(w, slf.bits + MSR_STREAM))
+}
+
+// @getter T_MB_STREAM_READER.errors
+pub fn msr_get_errors(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    newref(w, t, ldv(w, slf.bits + MSR_ERRORS))
+}
+
+// @setter T_MB_STREAM_READER.errors
+pub fn msr_set_errors(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 { fail type_error(w, mut t, "cannot delete errors attribute") }
+    let errs = mbc_validate_errors(w, mut t, v)?
+    set_slot(w, mut t, slf.bits + MSR_ERRORS, errs)
+}
+
+fn msr_read_chunk(w: World, mut t: Thread, slf: Val, size: i64,
+    is_readline: bool) -> Val needs { Sys } fails { PyErr } {
+    let stream = newref(w, t, ldv(w, slf.bits + MSR_STREAM))
+    defer decref(w, mut t, stream)
+    let raw_v = if is_readline {
+        if size < 0 {
+            call_method0(w, mut t, stream, S_READLINE)?
+        } else {
+            let sz_v = int_from_i64(w, mut t, size)
+            defer decref(w, mut t, sz_v)
+            call_method1(w, mut t, stream, S_READLINE, sz_v)?
+        }
+    } else {
+        if size < 0 {
+            call_method0(w, mut t, stream, S_READ)?
+        } else {
+            let sz_v = int_from_i64(w, mut t, size)
+            defer decref(w, mut t, sz_v)
+            call_method1(w, mut t, stream, S_READ, sz_v)?
+        }
+    }
+    defer decref(w, mut t, raw_v)
+    let raw_in = mbc_extract_bytes(w, mut t, raw_v)?
+    let fin = raw_in.len() == 0
+    let combined = std.bytes.Bytes.new()
+    let pend = ld(w, slf.bits + MSR_PENDING)
+    if pend != 0 && bytes_len(w, pend) > 0 {
+        bytes_out_all(w, pend, mut combined)
+    }
+    combined.push_bytes(raw_in.view_of())
+    let codec = ld(w, slf.bits + MSR_CODEC)
+    let cid = ld(w, codec + MBC_CID).to_i32()
+    let enc_name = str_text(w, ld(w, codec + MBC_NAME))
+    let errs = newref(w, t, ldv(w, slf.bits + MSR_ERRORS))
+    defer decref(w, mut t, errs)
+    let (s, nst, leftover) = mbc_decode_loop(w, mut t, cid, enc_name,
+        ld(w, slf.bits + MSR_STATE), combined.view_of(), errs, fin)?
+    st(w, slf.bits + MSR_STATE, nst)
+    let lb = bytes_new(w, mut t, leftover.view_of())
+    set_slot(w, mut t, slf.bits + MSR_PENDING, lb)
+    s
+}
+
+// @meth T_MB_STREAM_READER.read
+pub fn msr_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_SIZE]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "read", names, 0, 1, 0, mut out)?
+    let sz: i64 = if out[0].bits == 0 || out[0].bits == NONE.bits { -1 } else {
+        as_ssize(w, mut t, out[0], T_OVERFLOW_ERROR)?
+    }
+    msr_read_chunk(w, mut t, slf, sz, false)?
+}
+
+// @meth T_MB_STREAM_READER.readline
+pub fn msr_readline(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_SIZE]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "readline", names, 0, 1, 0, mut out)?
+    let sz: i64 = if out[0].bits == 0 || out[0].bits == NONE.bits { -1 } else {
+        as_ssize(w, mut t, out[0], T_OVERFLOW_ERROR)?
+    }
+    msr_read_chunk(w, mut t, slf, sz, true)?
+}
+
+// @meth T_MB_STREAM_READER.readlines
+pub fn msr_readlines(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_SIZEHINT]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "readlines", names, 0, 1, 0, mut out)?
+    let s = msr_read_chunk(w, mut t, slf, -1, false)?
+    defer decref(w, mut t, s)
+    call_method1(w, mut t, s, S_SPLITLINES, TRUE)?
+}
+
+// @meth0 T_MB_STREAM_READER.reset
+pub fn msr_reset(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    st(w, slf.bits + MSR_STATE, 0)
+    let empty: [u8; 0] = []
+    let eb = bytes_new(w, mut t, empty)
+    set_slot(w, mut t, slf.bits + MSR_PENDING, eb)
+    NONE
+}
+
+// ---- MultibyteStreamWriter ---------------------------------------------
+
+// @slot T_MB_STREAM_WRITER.tp_new
+pub fn msw_new(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let c = mbc_lookup_codec_attr(w, mut t, cls)?
+    let a = type_alloc(w, mut t, cls.bits, 0)
+    stv(w, a + MSW_CODEC, c)
+    stv(w, a + MSW_STREAM, NONE)
+    stv(w, a + MSW_ERRORS, str_new(w, mut t, "strict"))
+    st(w, a + MSW_STATE, 0)
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_MB_STREAM_WRITER.tp_init
+pub fn msw_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_STREAM, S_ERRORS]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "__init__", names, 0, 2, 1, mut out)?
+    let errs = mbc_validate_errors(w, mut t, out[1])?
+    set_slot(w, mut t, slf.bits + MSW_STREAM, newref(w, t, out[0]))
+    set_slot(w, mut t, slf.bits + MSW_ERRORS, errs)
+    st(w, slf.bits + MSW_STATE, 0)
+}
+
+// @slot T_MB_STREAM_WRITER.tp_dealloc
+pub fn msw_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    clear_slot(w, mut t, a + MSW_CODEC)
+    clear_slot(w, mut t, a + MSW_STREAM)
+    clear_slot(w, mut t, a + MSW_ERRORS)
+    clear_slot(w, mut t, a - PRE_DICT)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_MB_STREAM_WRITER.tp_traverse
+pub fn msw_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + MSW_CODEC))
+    out.push(ld(w, a + MSW_STREAM))
+    out.push(ld(w, a + MSW_ERRORS))
+    let md = ld(w, a - PRE_DICT)
+    if md != 0 { out.push(md) }
+}
+
+// @slot T_MB_STREAM_WRITER.tp_clear
+pub fn msw_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + MSW_CODEC)
+    clear_slot(w, mut t, a + MSW_STREAM)
+    clear_slot(w, mut t, a + MSW_ERRORS)
+    clear_slot(w, mut t, a - PRE_DICT)
+}
+
+// @getter T_MB_STREAM_WRITER.stream
+pub fn msw_get_stream(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    newref(w, t, ldv(w, slf.bits + MSW_STREAM))
+}
+
+// @getter T_MB_STREAM_WRITER.errors
+pub fn msw_get_errors(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    newref(w, t, ldv(w, slf.bits + MSW_ERRORS))
+}
+
+// @setter T_MB_STREAM_WRITER.errors
+pub fn msw_set_errors(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 { fail type_error(w, mut t, "cannot delete errors attribute") }
+    let errs = mbc_validate_errors(w, mut t, v)?
+    set_slot(w, mut t, slf.bits + MSW_ERRORS, errs)
+}
+
+// @meth1 T_MB_STREAM_WRITER.write
+pub fn msw_write(w: World, mut t: Thread, slf: Val, data: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !has_flag(w, data, TPF_STR) {
+        fail type_error(w, mut t, "write() argument must be str, not ${tname(w, data)}")
+    }
+    let codec = ld(w, slf.bits + MSW_CODEC)
+    let cid = ld(w, codec + MBC_CID).to_i32()
+    let enc_name = str_text(w, ld(w, codec + MBC_NAME))
+    let errs = newref(w, t, ldv(w, slf.bits + MSW_ERRORS))
+    defer decref(w, mut t, errs)
+    let (bs, nst) = mbc_encode_loop(w, mut t, cid, enc_name,
+        ld(w, slf.bits + MSW_STATE), data, errs, false)?
+    defer decref(w, mut t, bs)
+    st(w, slf.bits + MSW_STATE, nst)
+    let stream = newref(w, t, ldv(w, slf.bits + MSW_STREAM))
+    defer decref(w, mut t, stream)
+    let r = call_method1(w, mut t, stream, S_WRITE, bs)?
+    decref(w, mut t, r)
+    NONE
+}
+
+// @meth1 T_MB_STREAM_WRITER.writelines
+pub fn msw_writelines(w: World, mut t: Thread, slf: Val, lines: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let it = obj_iter(w, mut t, lines)?
+    defer decref(w, mut t, it)
+    loop {
+        let item = iter_next(w, mut t, it)?
+        if item.bits == 0 { break }
+        defer decref(w, mut t, item)
+        let r = msw_write(w, mut t, slf, item)?
+        decref(w, mut t, r)
+    }
+    NONE
+}
+
+// @meth0 T_MB_STREAM_WRITER.reset
+pub fn msw_reset(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let codec = ld(w, slf.bits + MSW_CODEC)
+    let cid = ld(w, codec + MBC_CID).to_i32()
+    let st_arr: [u64; 1] = [ld(w, slf.bits + MSW_STATE)]
+    let out: [u8; 8] = [0; 8]
+    let n = CjkHost.reset_encode(cid, mut st_arr, mut out)
+    st(w, slf.bits + MSW_STATE, st_arr[0])
+    if n > 0 {
+        let bs = bytes_new(w, mut t, out[0..n.to_u64()])
+        defer decref(w, mut t, bs)
+        let stream = newref(w, t, ldv(w, slf.bits + MSW_STREAM))
+        defer decref(w, mut t, stream)
+        let r = call_method1(w, mut t, stream, S_WRITE, bs)?
+        decref(w, mut t, r)
+    }
+    NONE
+}
+
+// ---- module inits ------------------------------------------------------
+
+// @modinit _multibytecodec
+pub fn multibytecodec_modinit(w: World, mut t: Thread, d: u64) needs { Sys } {
+    dict_put_text(w, mut t, d, "MultibyteCodec",
+        newref(w, t, ptr(T_MB_CODEC)))
+    dict_put_text(w, mut t, d, "MultibyteIncrementalEncoder",
+        newref(w, t, ptr(T_MB_INC_ENC)))
+    dict_put_text(w, mut t, d, "MultibyteIncrementalDecoder",
+        newref(w, t, ptr(T_MB_INC_DEC)))
+    dict_put_text(w, mut t, d, "MultibyteStreamReader",
+        newref(w, t, ptr(T_MB_STREAM_READER)))
+    dict_put_text(w, mut t, d, "MultibyteStreamWriter",
+        newref(w, t, ptr(T_MB_STREAM_WRITER)))
+}
+
+fn cjk_getcodec_reg(w: World, mut t: Thread, reg: i32, name_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !has_flag(w, name_v, TPF_STR) {
+        fail type_error(w, mut t,
+            "getcodec() argument must be str, not ${tname(w, name_v)}")
+    }
+    let nm_s = str_text(w, name_v.bits)
+    let cid = CjkHost.lookup(reg, std.bytes.of_str(nm_s).view_of())
+    if cid < 0 {
+        fail raise_msg(w, mut t, T_LOOKUP_ERROR, "no such codec is supported.")
+    }
+    mbc_new(w, mut t, cid, nm_s)
+}
+
+// @func1 _codecs_cn.getcodec
+pub fn codecs_cn_getcodec(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    cjk_getcodec_reg(w, mut t, 0i32, name_v)?
+}
+
+// @func1 _codecs_jp.getcodec
+pub fn codecs_jp_getcodec(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    cjk_getcodec_reg(w, mut t, 1i32, name_v)?
+}
+
+// @func1 _codecs_kr.getcodec
+pub fn codecs_kr_getcodec(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    cjk_getcodec_reg(w, mut t, 2i32, name_v)?
+}
+
+// @func1 _codecs_tw.getcodec
+pub fn codecs_tw_getcodec(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    cjk_getcodec_reg(w, mut t, 3i32, name_v)?
+}
+
+// @func1 _codecs_hk.getcodec
+pub fn codecs_hk_getcodec(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    cjk_getcodec_reg(w, mut t, 4i32, name_v)?
+}
+
+// @func1 _codecs_iso2022.getcodec
+pub fn codecs_iso2022_getcodec(w: World, mut t: Thread, slf: Val, name_v: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    cjk_getcodec_reg(w, mut t, 5i32, name_v)?
+}

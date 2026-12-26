@@ -16,6 +16,8 @@ struct CliOpts {
     mode: u8
     target: str
     py_argv: Vec<str>
+    py_argv_raw_start: u64
+    py_argv_raw_py0: u64
     warnopts: Vec<str>
     xoptions: Vec<str>
     optimize: u64
@@ -35,6 +37,12 @@ struct CliOpts {
     dev_mode: bool
     utf8_mode: i8
     warn_default_encoding: bool
+    no_debug_ranges: bool
+    import_time: bool
+    faulthandler: bool
+    tracemalloc_set: bool
+    tracemalloc_nframe: u64
+    tracemalloc_err: bool
     check_hash_pycs: u64
 }
 
@@ -45,12 +53,52 @@ fn usage() -> u8 needs { Sys } {
     0
 }
 
+fn cli_parse_tm_u16(s: str) -> i64 {
+    if s.len() == 0 { return -1 }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return -1 }
+        v = v.wrapping_mul(10).wrapping_add((b - '0').to_u64())
+        if v > 65535u64 { return -1 }
+    }
+    v.to_i64()
+}
+
 fn cli_apply_xopt(mut opts: CliOpts, opt: str) {
     opts.xoptions.push(opt.clone())
-    if opt == "dev" { opts.dev_mode = true }
-    else if opt == "utf8" || opt == "utf8=1" { opts.utf8_mode = 1 }
-    else if opt == "utf8=0" { opts.utf8_mode = 0 }
-    else if opt == "warn_default_encoding" { opts.warn_default_encoding = true }
+    if opt == "dev" {
+        opts.dev_mode = true
+        opts.faulthandler = true
+    } else if opt == "faulthandler" {
+        opts.faulthandler = true
+    } else if opt == "utf8" || opt == "utf8=1" {
+        opts.utf8_mode = 1
+    } else if opt == "utf8=0" {
+        opts.utf8_mode = 0
+    } else if opt == "warn_default_encoding" {
+        opts.warn_default_encoding = true
+    } else if opt == "no_debug_ranges" {
+        opts.no_debug_ranges = true
+    } else if opt == "importtime" {
+        opts.import_time = true
+    } else if opt == "tracemalloc" {
+        if !opts.tracemalloc_set {
+            opts.tracemalloc_set = true
+            opts.tracemalloc_nframe = 1
+        }
+    } else if opt.starts_with("tracemalloc=") {
+        if !opts.tracemalloc_set {
+            opts.tracemalloc_set = true
+            let sub: view str = opt[12..]
+            let nf = cli_parse_tm_u16("$sub")
+            if nf >= 0 {
+                opts.tracemalloc_nframe = nf.to_u64()
+            } else {
+                opts.tracemalloc_err = true
+            }
+        }
+    }
 }
 
 /// Parses CPython-compatible CLI flags (`-c`, `-m`, `-V`/`--version`,
@@ -62,6 +110,8 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
         mode: CLI_FILE,
         target: "",
         py_argv: [],
+        py_argv_raw_start: 0,
+        py_argv_raw_py0: 0,
         warnopts: [],
         xoptions: [],
         optimize: 0,
@@ -81,6 +131,12 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
         dev_mode: false,
         utf8_mode: -1,
         warn_default_encoding: false,
+        no_debug_ranges: false,
+        import_time: false,
+        faulthandler: false,
+        tracemalloc_set: false,
+        tracemalloc_nframe: 0,
+        tracemalloc_err: false,
         check_hash_pycs: 0,
     }
     let i: u64 = 0
@@ -96,6 +152,8 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
             opts.target = "<stdin>"
             opts.py_argv.push("-")
             i += 1
+            opts.py_argv_raw_start = i + 1
+            opts.py_argv_raw_py0 = 1
             while i < n {
                 opts.py_argv.push(args[i].clone())
                 i += 1
@@ -246,6 +304,8 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
                         return (opts, false)
                     }
                     opts.py_argv.push("-c")
+                    opts.py_argv_raw_start = i + 1
+                    opts.py_argv_raw_py0 = 1
                     while i < n {
                         opts.py_argv.push(args[i].clone())
                         i += 1
@@ -267,6 +327,8 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
                             "Argument expected for the -m option")
                         return (opts, false)
                     }
+                    opts.py_argv_raw_start = i + 1
+                    opts.py_argv_raw_py0 = 1
                     while i < n {
                         opts.py_argv.push(args[i].clone())
                         i += 1
@@ -292,6 +354,8 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
     }
     opts.mode = CLI_FILE
     opts.target = args[i].clone()
+    opts.py_argv_raw_start = i + 1
+    opts.py_argv_raw_py0 = 0
     while i < n {
         opts.py_argv.push(args[i].clone())
         i += 1
@@ -299,18 +363,68 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
     (opts, true)
 }
 
-/// Creates `__main__` module with `__file__`, `__cached__`, `__builtins__`,
-/// and runs `code` inside it.
-fn run_main_code(w: World, mut t: Thread, code: Val, file_attr: str)
-    needs { Sys } fails { PyErr } {
+const MAIN_LDR_BUILTIN: u8 = 0
+const MAIN_LDR_SOURCE: u8 = 1
+const MAIN_LDR_SOURCELESS: u8 = 2
+
+fn main_make_loader(w: World, mut t: Thread, kind: u8, file_attr: str) -> Val
+    needs { Sys } {
+    let mods = ld(w, G_SYS_MODULES)
+    if kind == MAIN_LDR_BUILTIN {
+        let mk = str_new(w, mut t, "_frozen_importlib")
+        let bm = dict_get_str(w, t, mods, mk)
+        decref(w, mut t, mk)
+        if bm.bits == 0 { return NONE }
+        defer decref(w, mut t, bm)
+        let ak = str_new(w, mut t, "BuiltinImporter")
+        let bi = try { obj_getattr(w, mut t, bm, ak)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); NONE }
+        }
+        decref(w, mut t, ak)
+        return bi
+    }
+    let mk = str_new(w, mut t, "_frozen_importlib_external")
+    let em = dict_get_str(w, t, mods, mk)
+    decref(w, mut t, mk)
+    if em.bits == 0 { return NONE }
+    defer decref(w, mut t, em)
+    let cls_nm = if kind == MAIN_LDR_SOURCELESS {
+        "SourcelessFileLoader"
+    } else {
+        "SourceFileLoader"
+    }
+    let ck = str_new(w, mut t, cls_nm)
+    let cls = try { obj_getattr(w, mut t, em, ck)? } catch {
+        PyErr { .. } => { err_clear(w, mut t); NULL }
+    }
+    decref(w, mut t, ck)
+    if cls.bits == 0 { return NONE }
+    defer decref(w, mut t, cls)
+    let mn = str_new(w, mut t, "__main__")
+    defer decref(w, mut t, mn)
+    let fp = str_new(w, mut t, file_attr)
+    defer decref(w, mut t, fp)
+    try { call2(w, mut t, cls, mn, fp)? } catch {
+        PyErr { .. } => { err_clear(w, mut t); NONE }
+    }
+}
+
+/// Creates `__main__` module with `__loader__`, `__file__`, `__cached__`,
+/// `__builtins__`, and runs `code` inside it.
+fn run_main_code(w: World, mut t: Thread, code: Val, file_attr: str,
+    set_cached: bool, loader_kind: u8) needs { Sys } fails { PyErr } {
     let m = module_new_text(w, mut t, "__main__")
     let d = module_dict(w, mut t, m.bits)
     dict_put_text(w, mut t, ld(w, G_SYS_MODULES), "__main__", m)
+    let ldr = main_make_loader(w, mut t, loader_kind, file_attr)
+    dict_put_text(w, mut t, d, "__loader__", ldr)
     if file_attr.len() > 0 {
         let file = str_new(w, mut t, file_attr)
         dict_put_text(w, mut t, d, "__file__", file)
     }
-    dict_put_text(w, mut t, d, "__cached__", NONE)
+    if set_cached {
+        dict_put_text(w, mut t, d, "__cached__", NONE)
+    }
     let builtins = dict_get_str(w, t, ld(w, G_SYS_MODULES),
         nm(w, S_BUILTINS))
     dict_set_str(w, mut t, d, nm(w, SD_BUILTINS), builtins)
@@ -442,7 +556,8 @@ fn run_file_path(w: World, mut t: Thread, path: str, optimize: i64,
         }
     }
     defer decref(w, mut t, code)
-    run_main_code(w, mut t, code, path_abs(path))?
+    let lkind = if source { MAIN_LDR_SOURCE } else { MAIN_LDR_SOURCELESS }
+    run_main_code(w, mut t, code, path_abs(path), true, lkind)?
 }
 
 /// Reads all bytes from stdin (fd 0) for `bpython -`.
@@ -473,7 +588,7 @@ fn run_cli_body(w: World, mut t: Thread, opts: CliOpts)
         let code = compile_str(w, mut t, opts.target, "<string>",
             PARSE_EXEC, 0, opt)?
         defer decref(w, mut t, code)
-        run_main_code(w, mut t, code, "")?
+        run_main_code(w, mut t, code, "", false, MAIN_LDR_BUILTIN)?
         return
     }
     if opts.mode == CLI_MOD {
@@ -504,7 +619,7 @@ fn run_cli(w: World, mut t: Thread, opts: CliOpts)
         let code = compile_bytes(w, mut t, raw, "<stdin>",
             PARSE_EXEC, 0, opt)?
         defer decref(w, mut t, code)
-        run_main_code(w, mut t, code, "")?
+        run_main_code(w, mut t, code, "<stdin>", true, MAIN_LDR_BUILTIN)?
         return
     }
     if enter_repl {
@@ -687,6 +802,71 @@ fn threading_join_threads(w: World, mut t: Thread) needs { Sys } {
     decref(w, mut t, mod_v)
 }
 
+fn is_core_shutdown_mod(name: str) -> bool {
+    name == "builtins" || name == "sys" || name == "_io" || name == "io"
+        || name == "_warnings" || name == "warnings" || name == "posix"
+        || name == "os" || name == "codecs" || name == "_codecs"
+        || name == "_imp" || name == "_thread" || name == "_signal"
+        || name == "signal" || name == "marshal" || name == "abc"
+        || name == "_abc" || name == "stat" || name == "_stat"
+        || name == "posixpath" || name == "genericpath" || name == "site"
+        || name == "_sitebuiltins" || name == "traceback"
+        || name == "linecache" || name == "_weakref"
+        || name.starts_with("encodings")
+        || name.starts_with("_frozen_importlib")
+}
+
+/// Releases `__main__` and non-core modules from `sys.modules` and collects
+/// cycles so module-level `__del__` finalizers run while builtins and stdio
+/// are still intact (PEP 442 shutdown semantics).
+fn finalize_modules_shutdown(w: World, mut t: Thread) needs { Sys } {
+    st(w, G_SHUTTING_DOWN, 1)
+    let sys_d = ld(w, G_SYS_DICT)
+    let clear_sys: [str; 4] = [
+        "last_exc", "last_value", "last_type", "last_traceback",
+    ]
+    for cname in clear_sys {
+        let k = str_new(w, mut t, cname)
+        let _ = try { dict_del(w, mut t, sys_d, k)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); false }
+        }
+        decref(w, mut t, k)
+    }
+    let mods = ld(w, G_SYS_MODULES)
+    // Stage 1: release `__main__` while imports & stdlib remain live (non-cyclic
+    // `__del__` finalizers run immediately on decref).
+    let mk_main = str_new(w, mut t, "__main__")
+    let _ = try { dict_del(w, mut t, mods, mk_main)? } catch {
+        PyErr { .. } => { err_clear(w, mut t); false }
+    }
+    decref(w, mut t, mk_main)
+    // Stage 2: disable imports (`sys.meta_path = None`), then collect cyclic
+    // `__main__` objects and finalize remaining non-core modules.
+    dict_put_text(w, mut t, sys_d, "meta_path", NONE)
+    let _ = gc_collect_gen(w, mut t, 2)
+    err_clear(w, mut t)
+    let drop_keys: Vec<Val> = []
+    let p: u64 = 0
+    loop {
+        let (e, np) = dict_next(w, mods, p)
+        if e == 0 { break }
+        let kv = ldv(w, e + E_KEY)
+        if is_str(w, kv) && !is_core_shutdown_mod(str_text(w, kv.bits)) {
+            drop_keys.push(newref(w, t, kv))
+        }
+        p = np
+    }
+    for dk in drop_keys {
+        let _ = try { dict_del(w, mut t, mods, dk)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); false }
+        }
+        decref(w, mut t, dk)
+    }
+    let _ = gc_collect_gen(w, mut t, 2)
+    err_clear(w, mut t)
+    gc_report_shutdown_garbage(w, mut t)
+}
+
 /// Parses `PYTHONHASHSEED` (or draws 8 OS random bytes when unset/"random").
 /// Returns `(seed, randomized, ok)`.
 fn resolve_hash_seed(env: std.sys.EnvMap, ignore_env: bool) -> (u64, bool, bool)
@@ -722,6 +902,178 @@ fn resolve_hash_seed(env: std.sys.EnvMap, ignore_env: bool) -> (u64, bool, bool)
     (z, true, true)
 }
 
+/// Reads raw NUL-delimited `argv` bytes from `/proc/self/cmdline`.
+fn read_raw_cmdline() -> Vec<Vec<u8>> needs { Sys } {
+    let raw: Vec<u8> = []
+    let p = std.path.OsPath.from_str("/proc/self/cmdline")
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.open_mode_os(p, std.sys.OpenHow.Read, 0u32)?)
+    } catch { e => Result.Err(e) }
+    match fd_res {
+        Result.Err(_) => return [],
+        Result.Ok(fd) => {
+            let raw_fd = std.os.into_raw(move fd)
+            let chunk_v: Vec<u8> = Vec.with_capacity(4096)
+            for _ in 0..4096 { chunk_v.push(0) }
+            let bb = std.bytes.Bytes.from_vec(move chunk_v)
+            loop {
+                let got: i64 = try {
+                    FcntlHost.read(raw_fd, mut bb.slice_mut(0, 4096))?
+                } catch {
+                    std.os.Errno { code } => if code == 4 { -2 } else { 0 }
+                }
+                if got == -2 { continue }
+                if got <= 0 { break }
+                let view: [u8] = bb.view_of()
+                for i in 0..got.to_u64() { raw.push(view[i]) }
+            }
+            let _ = try std.sys.Fs.close(move std.os.from_raw(raw_fd))
+        }
+    }
+    let out: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = []
+    for b in raw {
+        if b == 0 {
+            out.push(move cur)
+            cur = []
+        } else {
+            cur.push(b)
+        }
+    }
+    if cur.len() > 0 { out.push(move cur) }
+    out
+}
+
+/// Finds the raw byte slice of the `-c` command in `raw_argv[1..]`, or empty.
+fn find_raw_c_arg(raw_argv: [Vec<u8>]) -> Vec<u8> {
+    let i: u64 = 1
+    while i < raw_argv.len() {
+        let a: [u8] = raw_argv[i]
+        if a.len() == 2 && a[0] == '-' && a[1] == '-' { return [] }
+        if a.len() >= 2 && a[0] == '-' && a[1] == '-' {
+            let s = std.text.from_utf8_lossy(a)
+            if s == "--check-hash-based-pycs" {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if a.len() >= 2 && a[0] == '-' {
+            let j: u64 = 1
+            let skip_next = false
+            while j < a.len() {
+                let c = a[j]
+                if c == 'c' {
+                    if j + 1 < a.len() {
+                        let out: Vec<u8> = []
+                        for k in (j + 1)..a.len() { out.push(a[k]) }
+                        return out
+                    }
+                    if i + 1 < raw_argv.len() {
+                        let out: Vec<u8> = []
+                        for b in raw_argv[i + 1] { out.push(b) }
+                        return out
+                    }
+                    return []
+                }
+                if c == 'm' { return [] }
+                if c == 'W' || c == 'X' {
+                    if j + 1 == a.len() { skip_next = true }
+                    break
+                }
+                j += 1
+            }
+            i += if skip_next { 2 } else { 1 }
+            continue
+        }
+        return []
+    }
+    []
+}
+
+/// Checks for `<exe>._pth` next to the invoked executable path (preserving
+/// symlinks from `argv[0]`). Returns `(found, import_site, entries)`.
+fn load_underpth(raw_argv: [Vec<u8>]) -> (bool, bool, Vec<str>) needs { Sys } {
+    let exe_path = ""
+    if raw_argv.len() > 0 {
+        let a0 = std.text.from_utf8_lossy(raw_argv[0])
+        let has_slash = false
+        for i in 0..a0.len() {
+            if a0.byte(i) == '/' { has_slash = true; break }
+        }
+        if has_slash {
+            exe_path = path_abs(a0)
+        }
+    }
+    if exe_path.len() == 0 {
+        exe_path = std.sys.Process.self_path() ?? ""
+    }
+    if exe_path.len() == 0 { return (false, false, []) }
+    let pth_path = "${exe_path}._pth"
+    let raw = try { std.sys.Fs.read(pth_path)? } catch {
+        std.sys.IoError { .. } => return (false, false, []),
+    }
+    let dir = path_dirname(pth_path)
+    let text = std.text.from_utf8_lossy(raw)
+    let do_site = false
+    let entries: Vec<str> = []
+    for raw_line in text.split("\n") {
+        let line: view str = raw_line
+        if line.len() > 0 && line.byte(line.len() - 1) == '\r' {
+            line = line[0..line.len() - 1]
+        }
+        if line.len() == 0 || line.byte(0) == '#' { continue }
+        if line == "import site" {
+            do_site = true
+            continue
+        }
+        if line == "." {
+            entries.push(dir.clone())
+        } else if line.byte(0) == '/' {
+            entries.push("$line")
+        } else {
+            entries.push("$dir/$line")
+        }
+    }
+    (true, do_site, entries)
+}
+
+/// PEP 538 C locale coercion. Returns `true` when the effective locale remains
+/// ASCII (no coercion performed) and UTF-8 mode was not forced on.
+fn apply_locale_coercion(env: std.sys.EnvMap, utf8_mode: i8) -> bool
+    needs { Sys } {
+    let lc_all = env.get("LC_ALL") ?? ""
+    let lc_ctype = env.get("LC_CTYPE") ?? ""
+    let lang = env.get("LANG") ?? ""
+    let eff = if lc_all.len() > 0 { lc_all }
+        else if lc_ctype.len() > 0 { lc_ctype }
+        else { lang }
+    let is_c = eff.len() == 0 || eff == "C" || eff == "POSIX"
+    if !is_c { return false }
+    let coerce = env.get("PYTHONCOERCECLOCALE") ?? ""
+    if coerce == "0" {
+        return utf8_mode != 1
+    }
+    if lc_all.len() > 0 {
+        if coerce == "warn" {
+            std.sys.Stdio.eprintln(
+                "Python runtime initialized with LC_CTYPE=C (a locale with default ASCII encoding), which may cause Unicode compatibility problems. Using C.UTF-8, C.utf8, or UTF-8 (if available) as alternative Unicode-compatible locales is recommended.")
+        }
+        return utf8_mode != 1
+    }
+    let _ = try {
+        FcntlHost.setenv(std.bytes.of_str("LC_CTYPE").view_of(),
+            std.bytes.of_str("C.UTF-8").view_of())?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if coerce == "warn" {
+        std.sys.Stdio.eprintln(
+            "Python detected LC_CTYPE=C: LC_CTYPE coerced to C.UTF-8 (set another locale or PYTHONCOERCECLOCALE=0 to disable this locale coercion behavior).")
+    }
+    false
+}
+
 pub fn main() -> u8 needs { Sys, std.sys.Env } {
     let args = std.os.args()
     let (opts, ok) = parse_cli(args)
@@ -733,7 +1085,53 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
     if opts.mode == CLI_HELP {
         return usage()
     }
+    let pre_env = std.sys.Env.snapshot()
+    let eff_utf8 = opts.utf8_mode
+    if eff_utf8 < 0 && !opts.ignore_env {
+        let eu8 = pre_env.get("PYTHONUTF8") ?? ""
+        if eu8 == "1" { eff_utf8 = 1 }
+        else if eu8 == "0" { eff_utf8 = 0 }
+    }
+    let fs_ascii = apply_locale_coercion(pre_env, eff_utf8)
+    let raw_argv = read_raw_cmdline()
+    if opts.mode == CLI_CMD {
+        let raw_c = find_raw_c_arg(raw_argv)
+        if fs_ascii {
+            for b in raw_c {
+                if b >= 0x80 {
+                    std.sys.Stdio.eprintln(
+                        "Unable to decode the command from the command line:\nUnicodeDecodeError: 'ascii' codec can't decode byte in position 0: ordinal not in range(128)")
+                    return 1
+                }
+            }
+        } else if raw_c.len() > 0 {
+            let ok_u8 = try {
+                let _ = std.text.from_utf8(raw_c.clone())?
+                true
+            } catch { std.Malformed { .. } => false }
+            if !ok_u8 {
+                std.sys.Stdio.eprintln(
+                    "Unable to decode the command from the command line:\nUnicodeDecodeError: 'utf-8' codec can't decode byte: invalid start byte")
+                return 1
+            }
+        }
+    }
+    let (has_pth, pth_site, pth_entries) = load_underpth(raw_argv)
+    if has_pth {
+        opts.no_site = !pth_site
+        opts.safe_path = true
+    }
     let env = std.sys.Env.snapshot()
+    if !opts.ignore_env {
+        let pm = env.get("PYTHONMALLOC") ?? ""
+        if pm.len() > 0 && pm != "default" && pm != "debug" && pm != "malloc"
+            && pm != "malloc_debug" && pm != "pymalloc"
+            && pm != "pymalloc_debug" {
+            std.sys.Stdio.eprintln(
+                "PYTHONMALLOC: invalid allocator: $pm")
+            return 1
+        }
+    }
     let (hash_seed, hash_rand, seed_ok) = resolve_hash_seed(env, opts.ignore_env)
     if !seed_ok {
         std.sys.Stdio.eprintln(
@@ -759,7 +1157,13 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
     if !opts.ignore_env {
         if (w.env.get("PYTHONSAFEPATH") ?? "").len() > 0 { opts.safe_path = true }
         if (w.env.get("PYTHONINSPECT") ?? "").len() > 0 { opts.env_inspect = true }
-        if (w.env.get("PYTHONDEVMODE") ?? "").len() > 0 { opts.dev_mode = true }
+        if (w.env.get("PYTHONDEVMODE") ?? "").len() > 0 {
+            opts.dev_mode = true
+            opts.faulthandler = true
+        }
+        if (w.env.get("PYTHONFAULTHANDLER") ?? "").len() > 0 {
+            opts.faulthandler = true
+        }
         if opts.utf8_mode < 0 {
             let eu8 = w.env.get("PYTHONUTF8") ?? ""
             if eu8 == "1" { opts.utf8_mode = 1 }
@@ -768,6 +1172,27 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
         if (w.env.get("PYTHONWARNDEFAULTENCODING") ?? "").len() > 0 {
             opts.warn_default_encoding = true
         }
+        if (w.env.get("PYTHONPROFILEIMPORTTIME") ?? "").len() > 0 {
+            opts.import_time = true
+        }
+        if !opts.tracemalloc_set {
+            let ptm = w.env.get("PYTHONTRACEMALLOC") ?? ""
+            if ptm.len() > 0 {
+                let nf = cli_parse_tm_u16(ptm)
+                if nf >= 0 {
+                    opts.tracemalloc_nframe = nf.to_u64()
+                } else {
+                    std.sys.Stdio.eprintln(
+                        "PYTHONTRACEMALLOC: invalid number of frames")
+                    return 1
+                }
+            }
+        }
+    }
+    if opts.tracemalloc_err {
+        std.sys.Stdio.eprintln(
+            "ValueError: the number of frames must be in range [1; 65535]")
+        return 1
     }
     let cli_flags: u64 = 0
     if opts.no_site { cli_flags |= CLIF_NO_SITE }
@@ -781,6 +1206,9 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
     if opts.dev_mode { cli_flags |= CLIF_DEV_MODE }
     if opts.utf8_mode == 1 { cli_flags |= CLIF_UTF8_MODE }
     if opts.warn_default_encoding { cli_flags |= CLIF_WARN_DEF_ENC }
+    if opts.no_debug_ranges { cli_flags |= CLIF_NO_DEBUG_RANGES }
+    if opts.import_time { cli_flags |= CLIF_IMPORT_TIME }
+    if fs_ascii { cli_flags |= CLIF_FS_ASCII }
     cli_flags |= (opts.bytes_warning & 0xF) << CLIF_BYTES_WARN_SHIFT
     cli_flags |= (opts.verbose & 0xF) << CLIF_VERBOSE_SHIFT
     cli_flags |= (opts.debug & 0xF) << CLIF_DEBUG_SHIFT
@@ -813,6 +1241,39 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
         path_dirname(path_abs(opts.target))
     }
     sys_init_opts(w, mut t, opts.py_argv, eff_warnopts, "\x02")
+    if opts.py_argv_raw_start > 0 && raw_argv.len() == args.len() + 1 {
+        let argv_v = dict_get_str(w, t, ld(w, G_SYS_DICT), nm(w, S_ARGV))
+        if argv_v.bits != 0 && has_flag(w, argv_v, TPF_LIST) {
+            let cid = if fs_ascii { CODEC_ASCII } else { CODEC_UTF8 }
+            let n_py = list_len(w, argv_v.bits)
+            let k = opts.py_argv_raw_py0
+            while k < n_py {
+                let ri = opts.py_argv_raw_start + (k - opts.py_argv_raw_py0)
+                if ri < raw_argv.len() {
+                    let dec = try {
+                        codec_decode_id(w, mut t, cid, raw_argv[ri],
+                            nm(w, S_SURROGATEESCAPE))?
+                    } catch {
+                        PyErr { .. } => { err_clear(w, mut t); NULL }
+                    }
+                    if dec.bits != 0 {
+                        set_slot(w, mut t, ld(w, argv_v.bits + LIST_BUF) + k,
+                            dec)
+                    }
+                }
+                k += 1
+            }
+            decref(w, mut t, argv_v)
+        }
+    }
+    if has_pth {
+        let pth_list = list_new(w, mut t)
+        for pe in pth_entries {
+            let sv = str_new(w, mut t, pe)
+            list_push(w, mut t, pth_list.bits, sv)
+        }
+        dict_put_text(w, mut t, ld(w, G_SYS_DICT), "path", pth_list)
+    }
     sys_set_xoptions(w, mut t, opts.xoptions)
     sys_init_stdio(w, mut t, eff_unbuf)
     importlib_bootstrap_init(w, mut t)
@@ -828,6 +1289,15 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
             let subp_sup = fork { subp_supervisor(w) }
             let sig_task = fork { signal_pump(w) }
             let code: u8 = 0
+            if eff_warnopts.len() > 0 {
+                let _ = try {
+                    let wm = import_module(w, mut t, "warnings")?
+                    decref(w, mut t, wm)
+                    true
+                } catch {
+                    PyErr { .. } => { err_clear(w, mut t); false }
+                }
+            }
             if !opts.no_site {
                 let _ = try {
                     let sm = import_module(w, mut t, "site")?
@@ -856,10 +1326,21 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
                 }
                 decref(w, mut t, sp)
             }
+            let sigint_exit = false
+            if code == 0 && opts.faulthandler {
+                fh_enable_startup(w)
+            }
+            if code == 0 && opts.tracemalloc_nframe > 0 {
+                tm_start_nframe(w, mut t, opts.tracemalloc_nframe)
+            }
             if code == 0 {
                 try { run_cli(w, mut t, opts)? } catch {
                     PyErr { .. } => {
                         let exc = err_take(mut t)
+                        if exc.bits != 0 && type_is_subtype(w,
+                            obj_type(w, exc.bits), T_KEYBOARD_INTERRUPT) {
+                            sigint_exit = true
+                        }
                         let _ = flush_stream(w, mut t, "stdout")
                         let _ = flush_stream(w, mut t, "stderr")
                         code = exit_status(w, mut t, exc)
@@ -867,9 +1348,11 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
                 }
             }
             // CPython shutdown order: join non-daemon threads FIRST, then
-            // run atexit handlers, then clean thread locals & flush stdio.
+            // run atexit handlers, finalize user modules & GC cycles, then
+            // clean thread locals & flush stdio.
             threading_join_threads(w, mut t)
             atexit_run_all(w, mut t)
+            finalize_modules_shutdown(w, mut t)
             thread_cleanup_locals(w, mut t)
             let ok_out = flush_stream(w, mut t, "stdout")
             let ok_err = flush_stream(w, mut t, "stderr")
@@ -879,6 +1362,9 @@ pub fn main() -> u8 needs { Sys, std.sys.Env } {
             st_rel(w, G_SPAWN_STOP, 1)
             w.spawn_sem.release(1)
             w.subp_sem.release(1)
+            if sigint_exit {
+                FcntlHost.raise_default_signal(2i32)
+            }
             std.sys.Process.exit(code)
             let _ = std.tasks.Task.join(move sup)
             let _ = std.tasks.Task.join(move subp_sup)

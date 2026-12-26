@@ -10,14 +10,35 @@ fn unpack_bound_method(w: World, mut t: Thread, slot: u64) needs { Sys } {
     decref(w, mut t, m)
 }
 
-/// CALL: the stack holds a method-or-NULL word, the callable or the
-/// instance, then `argc` arguments, the last of which are the values for
-/// the pending keyword names.
-pub fn op_call(w: World, mut t: Thread, mut ev: Eval, argc: u64)
+@cold
+fn op_call_monitored(w: World, mut t: Thread, mut ev: Eval, argc: u64, kw: Val)
     needs { Sys } fails { PyErr } {
-    let kw = ev.kwnames
-    ev.kwnames = NULL
     let slot = ev.sp - argc - 2
+    let mon_obj = NULL
+    let mon_arg0 = NULL
+    let mon_is_c = false
+    let pre_meth = ld(w, slot) != 0
+    let raw_obj = if pre_meth { ldv(w, slot) } else { ldv(w, slot + 1) }
+    let nkw0 = if kw.bits == 0 { 0 } else { tuple_len(w, kw.bits) }
+    let raw_a0 = if pre_meth {
+        ldv(w, slot + 1)
+    } else if argc > nkw0 {
+        ldv(w, slot + 2)
+    } else {
+        NULL
+    }
+    mon_call_event(w, mut t, ev.f, ev.ipc, raw_obj, raw_a0)?
+    if !mon_is_py_callable(w, raw_obj) {
+        mon_is_c = true
+        mon_obj = newref(w, t, raw_obj)
+        mon_arg0 = if raw_a0.bits == 0 {
+            NULL
+        } else {
+            newref(w, t, raw_a0)
+        }
+    }
+    defer decref(w, mut t, mon_obj)
+    defer decref(w, mut t, mon_arg0)
     if ld(w, slot) == 0 && is_exact(w, ldv(w, slot + 1), T_METHOD) {
         unpack_bound_method(w, mut t, slot)
     }
@@ -27,19 +48,6 @@ pub fn op_call(w: World, mut t: Thread, mut ev: Eval, argc: u64)
     let total = if is_meth { argc + 1 } else { argc }
 
     if is_exact(w, callable, T_FUNCTION) {
-        if kw.bits == 0 {
-            let code = ld(w, callable.bits + FN_CODE)
-            let cflags = ld(w, code + CODE_FLAGS)
-            let argcount = ld(w, code + CODE_ARGCOUNT)
-            if total == argcount && argcount <= ld(w, code + CODE_NLOCALSPLUS)
-                && ld(w, code + CODE_KWONLY) == 0
-                && (cflags & (CO_VARARGS | CO_VARKEYWORDS)) == 0 {
-                let f = frame_alloc_fast(w, mut t, callable, code, base, total)
-                ev.sp = slot
-                enter_call(w, mut t, mut ev, f)?
-                return
-            }
-        }
         let nkw = if kw.bits == 0 { 0 } else { tuple_len(w, kw.bits) }
         let args = Args { base, n: total - nkw, kw }
         let f = frame_for_call(w, mut t, callable, args)?
@@ -49,10 +57,125 @@ pub fn op_call(w: World, mut t: Thread, mut ev: Eval, argc: u64)
     }
     let nkw = if kw.bits == 0 { 0 } else { tuple_len(w, kw.bits) }
     let args = Args { base, n: total - nkw, kw }
+    let r = try { obj_call(w, mut t, callable, args)? } catch {
+        PyErr { .. } => {
+            if mon_is_c {
+                let saved = err_take(mut t)
+                if saved.bits != 0 {
+                    let ok = try {
+                        mon_c_raise(w, mut t, ev.f, ev.ipc, mon_obj,
+                            mon_arg0)?
+                        true
+                    } catch { PyErr { .. } => false }
+                    if ok {
+                        let _ = err_restore(w, mut t, saved)
+                    } else {
+                        decref(w, mut t, saved)
+                    }
+                }
+            }
+            fail PyErr {}
+        }
+    }
+    drop_n(w, mut t, mut ev, argc + 2)
+    push(w, mut ev, r)
+    if mon_is_c {
+        mon_c_return(w, mut t, ev.f, ev.ipc, mon_obj, mon_arg0)?
+    }
+    eval_breaker(w, mut t)?
+}
+
+@cold
+fn op_call_slow(w: World, mut t: Thread, mut ev: Eval, callable: Val,
+    argc: u64, base: u64, total: u64, kw: Val) needs { Sys } fails { PyErr } {
+    let nkw = if kw.bits == 0 { 0 } else { tuple_len(w, kw.bits) }
+    let args = Args { base, n: total - nkw, kw }
+    if is_exact(w, callable, T_FUNCTION) {
+        let f = frame_for_call(w, mut t, callable, args)?
+        drop_n(w, mut t, mut ev, argc + 2)
+        enter_call(w, mut t, mut ev, f)?
+        return
+    }
     let r = obj_call(w, mut t, callable, args)?
     drop_n(w, mut t, mut ev, argc + 2)
     push(w, mut ev, r)
     eval_breaker(w, mut t)?
+}
+
+/// CALL: the stack holds a method-or-NULL word, the callable or the
+/// instance, then `argc` arguments, the last of which are the values for
+/// the pending keyword names.
+pub fn op_call(w: World, mut t: Thread, mut ev: Eval, argc: u64)
+    needs { Sys } fails { PyErr } {
+    let kw = ev.kwnames
+    ev.kwnames = NULL
+    if (ld(w, G_MON_ACTIVE) & MON_CALL) != 0 && !t.mon_reenter {
+        op_call_monitored(w, mut t, mut ev, argc, kw)?
+        return
+    }
+    let slot = ev.sp - argc - 2
+    let m0 = ld(w, slot)
+    let is_meth = m0 != 0
+    let callable = if is_meth { Val { bits: m0 } } else { ldv(w, slot + 1) }
+    if kw.bits == 0 && callable.is_ptr() {
+        let tp = obj_type(w, callable.bits)
+        if tp == T_FUNCTION {
+            let code = ld(w, callable.bits + FN_CODE)
+            let total = if is_meth { argc + 1 } else { argc }
+            if total == ld(w, code + CODE_ARGCOUNT)
+                && total <= ld(w, code + CODE_NLOCALSPLUS)
+                && ld(w, code + CODE_KWONLY) == 0
+                && (ld(w, code + CODE_FLAGS)
+                    & (CO_VARARGS | CO_VARKEYWORDS)) == 0 {
+                let base = if is_meth { slot + 1 } else { slot + 2 }
+                frame_enter_fast(w, mut t, mut ev, callable, code, slot, base,
+                    total)?
+                return
+            }
+        } else if tp == T_BUILTIN {
+            let total = if is_meth { argc + 1 } else { argc }
+            let kind = ld(w, callable.bits + BF_KIND)
+            if kind == MK_ONE && total == 1 {
+                let base = if is_meth { slot + 1 } else { slot + 2 }
+                let a0 = ldv(w, base)
+                let r = call_meth1(w, mut t, ld(w, callable.bits + BF_NATIVE),
+                    ldv(w, callable.bits + BF_SELF), a0)?
+                ev.sp = slot
+                decref(w, mut t, callable)
+                decref(w, mut t, a0)
+                push(w, mut ev, r)
+                return
+            }
+            if kind == MK_NOARGS && total == 0 {
+                let r = call_meth0(w, mut t, ld(w, callable.bits + BF_NATIVE),
+                    ldv(w, callable.bits + BF_SELF))?
+                ev.sp = slot
+                decref(w, mut t, callable)
+                push(w, mut ev, r)
+                return
+            }
+        }
+    }
+    if !is_meth && is_exact(w, callable, T_METHOD) {
+        unpack_bound_method(w, mut t, slot)
+        is_meth = true
+        callable = ldv(w, slot)
+    }
+    let base = if is_meth { slot + 1 } else { slot + 2 }
+    let total = if is_meth { argc + 1 } else { argc }
+    if kw.bits == 0 && is_exact(w, callable, T_FUNCTION) {
+        let code = ld(w, callable.bits + FN_CODE)
+        if total == ld(w, code + CODE_ARGCOUNT)
+            && total <= ld(w, code + CODE_NLOCALSPLUS)
+            && ld(w, code + CODE_KWONLY) == 0
+            && (ld(w, code + CODE_FLAGS)
+                & (CO_VARARGS | CO_VARKEYWORDS)) == 0 {
+            frame_enter_fast(w, mut t, mut ev, callable, code, slot, base,
+                total)?
+            return
+        }
+    }
+    op_call_slow(w, mut t, mut ev, callable, argc, base, total, kw)?
 }
 
 /// The text CPython uses to name a callable in an argument error:
@@ -150,6 +273,42 @@ fn star_args(w: World, mut t: Thread, func: Val, callargs: Val) -> Val
     seq_to_tuple(w, mut t, callargs)?
 }
 
+@cold
+fn op_call_ex_monitored(w: World, mut t: Thread, mut ev: Eval, func: Val,
+    pos: Val, kwargs: Val) needs { Sys } fails { PyErr } {
+    let mon_a0 = if tuple_len(w, pos.bits) > 0 {
+        tuple_get(w, pos.bits, 0)
+    } else {
+        NULL
+    }
+    mon_call_event(w, mut t, ev.f, ev.ipc, func, mon_a0)?
+    let mon_is_c = !mon_is_py_callable(w, func)
+    let r = try { call_tuple_dict(w, mut t, func, pos, kwargs)? } catch {
+        PyErr { .. } => {
+            if mon_is_c {
+                let saved = err_take(mut t)
+                if saved.bits != 0 {
+                    let ok = try {
+                        mon_c_raise(w, mut t, ev.f, ev.ipc, func, mon_a0)?
+                        true
+                    } catch { PyErr { .. } => false }
+                    if ok {
+                        let _ = err_restore(w, mut t, saved)
+                    } else {
+                        decref(w, mut t, saved)
+                    }
+                }
+            }
+            fail PyErr {}
+        }
+    }
+    push(w, mut ev, r)
+    if mon_is_c {
+        mon_c_return(w, mut t, ev.f, ev.ipc, func, mon_a0)?
+    }
+    eval_breaker(w, mut t)?
+}
+
 pub fn op_call_ex(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     needs { Sys } fails { PyErr } {
     let kwargs = if (arg & 1) != 0 { pop(w, mut ev) } else { NULL }
@@ -161,6 +320,10 @@ pub fn op_call_ex(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     defer decref(w, mut t, func)
     let pos = star_args(w, mut t, func, callargs)?
     defer decref(w, mut t, pos)
+    if (ld(w, G_MON_ACTIVE) & MON_CALL) != 0 && !t.mon_reenter {
+        op_call_ex_monitored(w, mut t, mut ev, func, pos, kwargs)?
+        return
+    }
     let r = call_tuple_dict(w, mut t, func, pos, kwargs)?
     push(w, mut ev, r)
     eval_breaker(w, mut t)?

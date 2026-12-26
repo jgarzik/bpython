@@ -25,6 +25,11 @@ const PK_BUF_CB: u64 = 11        // NULL or callable Val
 const PK_INITED: u64 = 12        // 0 or 1
 const PK_WORDS: u64 = 13
 
+// ---- MemoProxy layout --------------------------------------------------
+
+const MP_OWNER: u64 = 3   // Pickler or Unpickler Val
+const MP_WORDS: u64 = 4
+
 // ---- Unpickler layout (implemented in pickle_load.blood) ---------------
 
 const UPK_READ: u64 = 3            // read callable Val
@@ -51,6 +56,10 @@ pub fn pickle_mod_setup(w: World) {
         TPF_BASETYPE | TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_DOTTED)
     type_spec(w, T_UNPICKLER, UPK_WORDS, PRE_GC_DICT,
         TPF_BASETYPE | TPF_MANAGED_DICT | TPF_WEAKREFABLE | TPF_DOTTED)
+    type_spec(w, T_PICKLER_MEMO_PROXY, MP_WORDS, PRE_GC, TPF_DOTTED)
+    coll_unhashable(w, T_PICKLER_MEMO_PROXY)
+    type_spec(w, T_UNPICKLER_MEMO_PROXY, MP_WORDS, PRE_GC, TPF_DOTTED)
+    coll_unhashable(w, T_UNPICKLER_MEMO_PROXY)
     type_spec(w, T_PICKLE_BUFFER, PB_WORDS, PRE_GC,
         TPF_WEAKREFABLE | TPF_DOTTED)
 }
@@ -396,16 +405,79 @@ pub fn pk_bin_g(w: World, mut t: Thread, slf: Val) -> Val
     imm(ld(w, slf.bits + PK_BIN).to_i64())
 }
 
-// @getter T_PICKLER.memo
-pub fn pk_memo_g(w: World, mut t: Thread, slf: Val) -> Val
+// ---- PicklerMemoProxy / UnpicklerMemoProxy -----------------------------
+
+fn pk_memo_dict_ensure(w: World, mut t: Thread, pk: u64) -> Val
     needs { Sys } {
-    let m = ldv(w, slf.bits + PK_MEMO)
+    let m = ldv(w, pk + PK_MEMO)
     if m.bits == 0 {
         let nm = dict_new(w, mut t)
-        set_slot(w, mut t, slf.bits + PK_MEMO, newref(w, t, nm))
+        set_slot(w, mut t, pk + PK_MEMO, newref(w, t, nm))
         return nm
     }
     newref(w, t, m)
+}
+
+fn memo_proxy_new(w: World, mut t: Thread, tp: u64, owner: Val) -> Val
+    needs { Sys } {
+    let a = type_alloc(w, mut t, tp, 0)
+    stv(w, a + MP_OWNER, newref(w, t, owner))
+    ptr(a)
+}
+
+// @slot T_PICKLER_MEMO_PROXY.tp_dealloc
+// @slot T_UNPICKLER_MEMO_PROXY.tp_dealloc
+pub fn memo_proxy_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + MP_OWNER)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_PICKLER_MEMO_PROXY.tp_traverse
+// @slot T_UNPICKLER_MEMO_PROXY.tp_traverse
+pub fn memo_proxy_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + MP_OWNER))
+}
+
+// @slot T_PICKLER_MEMO_PROXY.tp_clear
+// @slot T_UNPICKLER_MEMO_PROXY.tp_clear
+pub fn memo_proxy_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + MP_OWNER)
+}
+
+// @meth0 T_PICKLER_MEMO_PROXY.clear
+pub fn pk_mp_clear(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    let owner = ldv(w, slf.bits + MP_OWNER)
+    if owner.bits != 0 {
+        let m = ldv(w, owner.bits + PK_MEMO)
+        if m.bits != 0 { dict_clear(w, mut t, m.bits) }
+    }
+    NONE
+}
+
+// @meth0 T_PICKLER_MEMO_PROXY.copy
+pub fn pk_mp_copy(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    let owner = ldv(w, slf.bits + MP_OWNER)
+    if owner.bits == 0 { return dict_new(w, mut t) }
+    let m = pk_memo_dict_ensure(w, mut t, owner.bits)
+    defer decref(w, mut t, m)
+    dict_copy(w, mut t, m.bits)
+}
+
+// @meth0 T_PICKLER_MEMO_PROXY.__reduce__
+pub fn pk_mp_reduce(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    let cp = pk_mp_copy(w, mut t, slf)
+    let args = tuple1(w, mut t, cp)
+    decref(w, mut t, cp)
+    let res = tuple2(w, mut t, ptr(T_DICT), args)
+    decref(w, mut t, args)
+    res
+}
+
+// @getter T_PICKLER.memo
+pub fn pk_memo_g(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    memo_proxy_new(w, mut t, T_PICKLER_MEMO_PROXY, slf)
 }
 
 // @setter T_PICKLER.memo
@@ -413,6 +485,11 @@ pub fn pk_memo_s(w: World, mut t: Thread, slf: Val, v: Val)
     needs { Sys } fails { PyErr } {
     if v.bits == 0 {
         fail type_error(w, mut t, "cannot delete memo attribute")
+    }
+    if is_exact(w, v, T_PICKLER_MEMO_PROXY) {
+        let cp = pk_mp_copy(w, mut t, v)
+        set_slot(w, mut t, slf.bits + PK_MEMO, cp)
+        return
     }
     if !has_flag(w, v, TPF_DICT) {
         fail type_error(w, mut t,
@@ -1612,6 +1689,18 @@ fn pk_save_inner(w: World, mut t: Thread, pk: u64, mut out: PkOut, obj: Val,
     }
     if tp == T_FUNCTION || is_global_builtin || tp == T_TYPE
         || is_type(w, obj) {
+        if obj.bits == T_NONE || obj.bits == T_NOTIMPL
+            || obj.bits == T_ELLIPSIS {
+            let sing = if obj.bits == T_NONE { NONE }
+                else if obj.bits == T_NOTIMPL { NOTIMPL }
+                else { ELLIPSIS }
+            let targs = tuple1(w, mut t, sing)
+            defer decref(w, mut t, targs)
+            let rv = tuple2(w, mut t, ptr(T_TYPE), targs)
+            defer decref(w, mut t, rv)
+            pk_save_reduce(w, mut t, pk, mut out, obj, rv, depth)?
+            return
+        }
         pk_save_global(w, mut t, pk, mut out, obj, "")?
         return
     }
