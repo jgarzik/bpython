@@ -391,6 +391,31 @@ int32_t bp_setrlimit(int32_t res, int64_t soft, int64_t hard) {
     return (int32_t)setrlimit((int)res, &rl);
 }
 
+int32_t bp_prlimit(int32_t pid, int32_t res, int32_t has_new,
+                   int64_t soft, int64_t hard,
+                   int64_t *out, size_t out_len) {
+    struct rlimit new_rl;
+    struct rlimit old_rl;
+    const struct rlimit *new_p = NULL;
+    if (has_new) {
+        if (soft < -1 || hard < -1) {
+            errno = EINVAL;
+            return -1;
+        }
+        new_rl.rlim_cur = (soft == -1) ? RLIM_INFINITY : (rlim_t)soft;
+        new_rl.rlim_max = (hard == -1) ? RLIM_INFINITY : (rlim_t)hard;
+        new_p = &new_rl;
+    }
+    if (prlimit((pid_t)pid, (int)res, new_p, &old_rl) != 0) {
+        return -1;
+    }
+    if (out != NULL && out_len >= 2) {
+        out[0] = (old_rl.rlim_cur == RLIM_INFINITY) ? -1LL : (int64_t)old_rl.rlim_cur;
+        out[1] = (old_rl.rlim_max == RLIM_INFINITY) ? -1LL : (int64_t)old_rl.rlim_max;
+    }
+    return 0;
+}
+
 int32_t bp_getrusage(int32_t who, int64_t *out, size_t out_len) {
     struct rusage ru;
     if (getrusage((int)who, &ru) != 0) { return -1; }
