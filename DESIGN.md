@@ -6,16 +6,23 @@ remaining work; this document describes what exists today.
 
 ## Constraints that shape everything
 
-- **Safe Blood core, isolated C11 FFI shims.** The VM, compiler, allocator,
-  garbage collector, and pure-compute modules use safe Blood with no
-  `std.Unsafe`. Thin C11 shims in `src/ffi/` wrap system C libraries
-  (`libssl`/`libcrypto`, `libsqlite3`, `libexpat`, `libz`, `libbz2`,
-  `liblzma`, `libm`, generated CJK multibyte codec tables) and POSIX
-  syscalls not yet exposed by `std.sys` (`fcntl`, `mmap`, `resource`
-  including `prlimit`, `posix` `*at`/stat/uid/gid/sched/pty/eventfd/exec
-  ops, `pwd`/`grp`, `termios`, `syslog`, `locale`, `signal`
-  waits/masks/timers, `time` POSIX clocks/`tzset`, and abstract `AF_UNIX`
-  sockets).
+- **Safe Blood core, isolated C11 FFI shims (direct-link vs `dlopen`).**
+  The VM, compiler, allocator, garbage collector, and pure-compute modules
+  use safe Blood with no `std.Unsafe`. Thin C11 shims in `src/ffi/` are
+  classified into two categories:
+  1. *Direct-linked permissive libraries* (`package.blood` `libs`):
+     `libssl`/`libcrypto`, `libsqlite3`, `libexpat`, `libz`, `libbz2`,
+     `liblzma`, `libncursesw`/`libpanelw`/`libtinfo`, `libm`, generated
+     CJK multibyte codec tables, and POSIX syscalls not yet exposed by
+     `std.sys` (`fcntl`, OS `mmap(2)`, `resource`, `posix` `*at`/fork/
+     `posix_spawn*`/xattr/stat/uid/gid/sched/pty/eventfd/sendfile/exec
+     ops, async-signal-safe `_posixsubprocess`, `pwd`/`grp`, `termios`,
+     `syslog`, `locale`, `signal`, `time`, `_posixshmem`,
+     `_multiprocessing` `SemLock`, and `AF_UNIX`/`SCM_RIGHTS` sockets).
+  2. *Runtime-`dlopen` optional libraries* (`RTLD_LAZY | RTLD_LOCAL`, zero
+     build-time header or link-time dependency): `libgdbm` (`_gdbm`),
+     `libgdbm_compat` (`_dbm`), and `libreadline`/`libedit` (`readline`).
+     If absent on a host, importing the module raises `ModuleNotFoundError`.
 - **Free-threaded.** Several OS threads execute Python bytecode in parallel
   without a GIL. Shared heap storage lives in an atomic word array, and
   mutable objects synchronize with per-object locks.
@@ -171,8 +178,8 @@ isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 
 | Shim | Service host | Purpose |
 |------|--------------|---------|
-| `fcntl_shim.c` | `FcntlHost` | `fcntl`, `ioctl`, `flock`, `mmap`, `resource` (`prlimit`), POSIX fd/process/affinity ops, `signal` timers, waits, and masks |
-| `posix_ext_shim.c` | `PosixExtHost` | `pwd`/`grp`, `termios`, `syslog`, `locale`, `posix` `*at`/statvfs/chown/sched/pty/eventfd/sendfile/exec ops, `time` POSIX clocks/`tzset`, `AF_UNIX`, and `libm` special functions |
+| `fcntl_shim.c` | `FcntlHost` | `fcntl`, `ioctl`, `flock`, `resource` (`prlimit`), POSIX fd/process/affinity ops, `signal` timers, waits, and masks |
+| `posix_ext_shim.c` | `PosixExtHost` | `pwd`/`grp`, `termios`, `syslog`, `locale`, `posix` `*at`/fork/`posix_spawn*`/xattr/statvfs/chown/sched/pty/eventfd/sendfile/exec ops, async-signal-safe `_posixsubprocess`, OS `mmap(2)`, `_posixshmem`, `_multiprocessing` POSIX semaphores, `time` POSIX clocks/`tzset`, `AF_UNIX`/`SCM_RIGHTS`/in-place `connect(2)`, and `libm` special functions |
 | `cjk_codecs_shim.c` | `CjkRaw` | `_multibytecodec` and `_codecs_{cn,hk,iso2022,jp,kr,tw}` state machines over generated `cjk_tables.h` |
 | `zlib_shim.c` | `ZlibHost` | `libz` streaming compression, decompression, and CRC32/Adler-32 |
 | `bz2_shim.c` | `Bz2Host` | `libbz2` streaming compression |
@@ -181,9 +188,12 @@ isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 | `expat_shim.c` | `ExpatHost` | `libexpat` XML parser with pthread callback bridge |
 | `sqlite3_shim.c` | `SqlHost` | `libsqlite3` DB-API 2.0 and callback bridge |
 | `ssl_shim.c` | `SslHost` | OpenSSL 3 `libssl`/`libcrypto` TLS sockets and certs |
+| `curses_shim.c` | `CursesHost` | `libncursesw`/`libpanelw` terminal and panel UI (`_curses`, `_curses_panel`) |
+| `dlopen_dbm_shim.c` | `DbmHost` | Runtime `dlopen` bridge to `libgdbm` (`_gdbm`) and `libgdbm_compat` (`_dbm`) |
+| `dlopen_readline_shim.c` | `ReadlineHost` | Runtime `dlopen` bridge to `libreadline`/`libedit` (`readline` + `input()` PTY hook) |
 
 Every C11 shim compiles cleanly under `-std=c11 -Wall -Wextra -Wpedantic
--Werror`.
+-Werror` (with and without `-funsigned-char`).
 
 ## Types, calls, and errors
 
