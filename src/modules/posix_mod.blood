@@ -416,20 +416,6 @@ pub fn posix_fd_truncate(raw: i32, len: u64) -> Result<(), std.sys.IoError>
     res
 }
 
-fn posix_fd_chmod(raw: i32, mode: u32) -> Result<(), std.sys.IoError>
-    needs { Sys } {
-    if raw < 0 { return Result.Err(std.sys.io_of(std.os.EBADF, "")) }
-    let fd = std.os.from_raw(raw)
-    let res: Result<(), std.sys.IoError> = try {
-        std.sys.set_file_mode(fd, mode)?
-        Result.Ok(())
-    } catch {
-        e => Result.Err(e),
-    }
-    let _ = std.os.into_raw(move fd)
-    res
-}
-
 fn posix_fd_utime(raw: i32, atime: std.sys.FileTime, mtime: std.sys.FileTime)
     -> Result<(), std.sys.IoError> needs { Sys } {
     if raw < 0 { return Result.Err(std.sys.io_of(std.os.EBADF, "")) }
@@ -547,38 +533,63 @@ pub fn posix_listdir(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     unpack_args(w, mut t, args, "listdir", names, 0, 1, 0, mut params)?
     let p_arg = params[0]
     let want_bytes = false
-    let dir_s = "."
+    let fd: i32 = -1
+    let pbs = std.bytes.Bytes.new()
     let err_path = NULL
     defer decref(w, mut t, err_path)
-    if p_arg.bits != 0 && p_arg.bits != NONE.bits {
-        let (os_p, is_b, orig) = posix_path_to_os(w, mut t, p_arg, "listdir")?
-        err_path = orig
+    if p_arg.bits == 0 || p_arg.bits == NONE.bits {
+        pbs.push_byte('.')
+    } else if is_int(w, p_arg) {
+        fd = posix_as_fd(w, mut t, p_arg)?
+        err_path = newref(w, t, p_arg)
+    } else {
+        let (pb, is_b, orig) = posix_path_to_bytes(w, mut t, p_arg, "listdir")?
+        pbs = move pb
         want_bytes = is_b
-        dir_s = posix_os_to_str(w, mut t, os_p, orig)?
+        err_path = orig
+        if pbs.len() == 0 {
+            fail posix_raise_errno(w, mut t, ERRNO_ENOENT, err_path, NULL)
+        }
     }
-    if dir_s.len() == 0 {
-        fail posix_raise_errno(w, mut t, ERRNO_ENOENT, err_path, NULL)
+    let cap: u64 = 16_384
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    buf.resize(cap, 0u8)
+    let need: [u64; 1] = [0u64]
+    loop {
+        let rc: Result<i32, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.listdir(pbs.view_of(), fd,
+                mut buf.slice_mut(0, cap), mut need)?)
+        } catch { e => Result.Err(e) }
+        match rc {
+            Result.Ok(_) => {},
+            Result.Err(std.os.Errno { code }) => {
+                fail posix_raise_errno(w, mut t, code.to_i64(), err_path, NULL)
+            }
+        }
+        if need[0] <= cap { break }
+        cap = need[0] + 4096
+        buf.resize(cap, 0u8)
     }
-    let listing = try { std.sys.Fs.list_lossless(dir_s)? } catch {
-        e => fail posix_raise_io(w, mut t, e, err_path, NULL),
-    }
+    let total = need[0]
     let out = list_new(w, mut t)
     errdefer decref(w, mut t, out)
-    for e in listing.entries {
+    let view = buf.view_of()
+    let eb = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < total {
+        eb.clear()
+        let j = i
+        while j < total && view[j] != 0u8 {
+            eb.push_byte(view[j])
+            j += 1
+        }
         let item = if want_bytes {
-            bytes_new(w, mut t, e.name)
+            bytes_new(w, mut t, eb.view_of())
         } else {
-            str_new(w, mut t, e.name)
+            posix_decode_fs(w, mut t, eb.view_of())?
         }
         list_push(w, mut t, out.bits, item)
-    }
-    for raw in listing.invalid {
-        let item = if want_bytes {
-            bytes_new(w, mut t, raw.view_of())
-        } else {
-            posix_decode_fs(w, mut t, raw.view_of())?
-        }
-        list_push(w, mut t, out.bits, item)
+        i = j + 1
     }
     out
 }
@@ -812,42 +823,48 @@ pub fn posix_chmod(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let params: Vec<Val> = [NULL, NULL, NULL, NULL]
     let names: Vec<u64> = [S_PATH, S_MODE, S_DIR_FD, S_FOLLOW_SYMLINKS]
     unpack_args(w, mut t, args, "chmod", names, 0, 2, 2, mut params)?
-    posix_no_dir_fd(w, mut t, params[2], "chmod")?
+    let dirfd: i32 = if params[2].bits == 0 || params[2].bits == NONE.bits {
+        -100i32
+    } else {
+        mod_as_i32(w, mut t, params[2])?
+    }
     let follow = posix_bool_arg(w, mut t, params[3], true)?
     let mode = (as_ssize(w, mut t, params[1], T_OVERFLOW_ERROR)? & 0o7777)
         .to_u32()
     if is_int(w, params[0]) {
+        if dirfd != -100i32 {
+            fail value_error(w, mut t,
+                "chmod: cannot specify both fd and dir_fd")
+        }
         if !follow {
             fail value_error(w, mut t,
                 "chmod: cannot use fd and follow_symlinks together")
         }
         let raw = posix_as_fd(w, mut t, params[0])?
-        match posix_fd_chmod(raw, mode) {
-            Result.Ok(()) => { return NONE },
-            Result.Err(e) => fail posix_raise_io(w, mut t, e, params[0], NULL),
+        let rc: Result<i32, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.fchmod(raw, mode)?)
+        } catch { e => Result.Err(e) }
+        match rc {
+            Result.Ok(_) => { return NONE },
+            Result.Err(std.os.Errno { code }) => {
+                fail posix_raise_errno(w, mut t, code.to_i64(), params[0], NULL)
+            }
         }
     }
     if !follow {
         fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
             "chmod: follow_symlinks unavailable on this platform")
     }
-    let (os_p, _, orig) = posix_path_to_os(w, mut t, params[0], "chmod")?
+    let (pbs, _, orig) = posix_path_to_bytes(w, mut t, params[0], "chmod")?
     defer decref(w, mut t, orig)
-    let fd = try {
-        std.sys.Fs.open_mode_os(os_p, std.sys.OpenHow.ReadNonBlock, 0)?
-    } catch {
-        e => fail posix_raise_io(w, mut t, e, orig, NULL),
-    }
-    let res: Result<(), std.sys.IoError> = try {
-        std.sys.set_file_mode(fd, mode)?
-        Result.Ok(())
-    } catch {
-        e => Result.Err(e),
-    }
-    std.sys.close_quiet(move fd)
-    match res {
-        Result.Ok(()) => NONE,
-        Result.Err(e) => fail posix_raise_io(w, mut t, e, orig, NULL),
+    let rc: Result<i32, std.os.Errno> = try {
+        Result.Ok(PosixExtHost.fchmodat(dirfd, pbs.view_of(), mode, 1i32)?)
+    } catch { e => Result.Err(e) }
+    match rc {
+        Result.Ok(_) => NONE,
+        Result.Err(std.os.Errno { code }) => {
+            fail posix_raise_errno(w, mut t, code.to_i64(), orig, NULL)
+        }
     }
 }
 
@@ -860,9 +877,14 @@ pub fn posix_fchmod(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let raw = posix_as_fd(w, mut t, params[0])?
     let mode = (as_ssize(w, mut t, params[1], T_OVERFLOW_ERROR)? & 0o7777)
         .to_u32()
-    match posix_fd_chmod(raw, mode) {
-        Result.Ok(()) => NONE,
-        Result.Err(e) => fail posix_raise_io(w, mut t, e, NULL, NULL),
+    let rc: Result<i32, std.os.Errno> = try {
+        Result.Ok(PosixExtHost.fchmod(raw, mode)?)
+    } catch { e => Result.Err(e) }
+    match rc {
+        Result.Ok(_) => NONE,
+        Result.Err(std.os.Errno { code }) => {
+            fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
+        }
     }
 }
 

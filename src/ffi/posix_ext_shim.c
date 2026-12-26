@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -1169,4 +1170,107 @@ int32_t bp_posix_const_get(int32_t idx, uint8_t *name_buf, size_t ncap,
 
 int32_t bp_char_is_signed(void) {
     return (CHAR_MIN < 0) ? 1 : 0;
+}
+
+int32_t bp_fchmodat(int32_t dirfd, const uint8_t *path, size_t plen,
+    uint32_t mode, int32_t follow) {
+    if (plen == 0) { errno = ENOENT; return -1; }
+    for (size_t i = 0; i < plen; i++) {
+        if (path[i] == 0) { errno = EINVAL; return -1; }
+    }
+    char stack_buf[4096];
+    char *cpath = stack_buf;
+    if (plen >= sizeof(stack_buf)) {
+        cpath = (char *)malloc(plen + 1);
+        if (cpath == NULL) { errno = ENOMEM; return -1; }
+    }
+    memcpy(cpath, path, plen);
+    cpath[plen] = '\0';
+    int dfd = (dirfd == -100) ? AT_FDCWD : (int)dirfd;
+    int flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
+    int rc;
+    do {
+        rc = fchmodat(dfd, cpath, (mode_t)mode, flags);
+    } while (rc < 0 && errno == EINTR);
+    int saved = errno;
+    if (cpath != stack_buf) { free(cpath); }
+    errno = saved;
+    return (rc < 0) ? -1 : 0;
+}
+
+int32_t bp_fchmod(int32_t fd, uint32_t mode) {
+    int rc;
+    do {
+        rc = fchmod((int)fd, (mode_t)mode);
+    } while (rc < 0 && errno == EINTR);
+    return (rc < 0) ? -1 : 0;
+}
+
+int32_t bp_listdir(const uint8_t *path, size_t plen, int32_t fd,
+    uint8_t *out, size_t ocap, uint64_t *need_out, size_t ncap) {
+    DIR *d = NULL;
+    if (fd >= 0) {
+        int dfd = dup((int)fd);
+        if (dfd < 0) { return -1; }
+        d = fdopendir(dfd);
+        if (d == NULL) {
+            int saved = errno;
+            close(dfd);
+            errno = saved;
+            return -1;
+        }
+        rewinddir(d);
+    } else {
+        if (plen == 0) { errno = ENOENT; return -1; }
+        for (size_t i = 0; i < plen; i++) {
+            if (path[i] == 0) { errno = EINVAL; return -1; }
+        }
+        char stack_buf[4096];
+        char *cpath = stack_buf;
+        if (plen >= sizeof(stack_buf)) {
+            cpath = (char *)malloc(plen + 1);
+            if (cpath == NULL) { errno = ENOMEM; return -1; }
+        }
+        memcpy(cpath, path, plen);
+        cpath[plen] = '\0';
+        d = opendir(cpath);
+        int saved = errno;
+        if (cpath != stack_buf) { free(cpath); }
+        if (d == NULL) {
+            errno = saved;
+            return -1;
+        }
+    }
+    size_t total = 0;
+    size_t pos = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(d);
+        if (ent == NULL) {
+            if (errno != 0) {
+                int saved = errno;
+                closedir(d);
+                errno = saved;
+                return -1;
+            }
+            break;
+        }
+        const char *nm = ent->d_name;
+        if (nm[0] == '.' && (nm[1] == '\0'
+            || (nm[1] == '.' && nm[2] == '\0'))) {
+            continue;
+        }
+        size_t len = strlen(nm);
+        if (out != NULL && pos + len + 1 <= ocap) {
+            memcpy(out + pos, nm, len);
+            out[pos + len] = '\0';
+            pos += len + 1;
+        }
+        total += len + 1;
+    }
+    closedir(d);
+    if (need_out != NULL && ncap >= 1) {
+        need_out[0] = (uint64_t)total;
+    }
+    return 0;
 }
