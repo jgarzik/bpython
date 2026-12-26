@@ -115,6 +115,7 @@ DEFAULT_SUITES = [
     "test.test_pow",
     "test.test_pprint",
     "test.test_property",
+    "test.test_pstats",
     "test.test_pwd",
     "test.test_pyexpat",
     "test.test_queue",
