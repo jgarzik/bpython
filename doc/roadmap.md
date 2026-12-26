@@ -7,13 +7,15 @@ with a fresh-eyes review of `main..updates` and a full dual-arch CI run.
 ## 1. Conformance burn-down
 
 - Burn down remaining failures in `tools/difftest.py` (currently
-  1,202 / 1,403 passing, 85.7%) and remaining non-OK unmodified CPython
-  `Lib/test/` suites (`test_xml_etree`, `test_struct`, `test_json`,
-  `test_fcntl`, `test_mmap`, `test_functools`, `test_sqlite3`, `test_ssl`;
-  38 / 46 curated suites are 100% OK with 4,640 passing cases).
+  1,281 / 1,403 passing, 91.3%) and the 11 remaining non-OK unmodified
+  CPython `Lib/test/` suites (`test_contextlib`, `test_fcntl`,
+  `test_functools`, `test_json`, `test_mmap`, `test_module`, `test_patma`,
+  `test_positional_only_arg`, `test_sqlite3`, `test_ssl`, `test_typing`;
+  136 / 147 curated suites are 100% OK with 11,947 passing cases and 0
+  crashes/timeouts).
 - Add unit tests for pure-Blood core/module helpers (`Val`, allocator,
-  `decimal_core`, `math_special`, `hashlib_core`) and expand curated
-  `tools/run_cpython_tests.py` coverage.
+  `decimal_core`, `math_special`, `hashlib_core`) and continue expanding
+  curated `tools/run_cpython_tests.py` coverage.
 
 ## 2. Performance (next measurement-driven wave)
 
@@ -21,9 +23,10 @@ Continue profiling with `blood profile bpython.main --release --sample
 --lines` on `tools/bench.py` workloads and record results in
 [doc/experiments.md](experiments.md):
 
-- Specialize arithmetic/comparison fast paths (`BINARY_OP` float/int,
-  `fib_rec`, `float_math`, `gen_itertools`) and optimize `import site`
-  startup latency (currently 6.93 ms vs CPython 9.71 ms).
+- Focus on the remaining sub-1.0x single-threaded workloads (`fib_rec`
+  0.61x, `oop_dispatch` 0.92x, `dict_list` 0.98x; 7-workload compute
+  geomean is currently 1.00x and `mt_4threads` is 1.66x) and reduce
+  `import site` startup latency (8.57 ms vs CPython 9.83 ms).
 - Evaluate release build flags (`--lto thin`, `--opt 3`, PGO) and reduce
   per-object lock contention under heavy multi-threaded workloads.
 
@@ -56,13 +59,15 @@ ships:
 - **Allocator page return:** freed blocks recycle across threads via
   `G_GLOBAL_FREE` and `G_BUMP_FREE`, but committed pages are not unmapped
   back to the OS.
-- **`posix` syscalls:** omits `fork`, `forkpty`, `exec*`, `system`,
-  `posix_spawn*`, `killpg`, `register_at_fork`, `chroot`, `closerange`,
-  `openpty`, `sendfile`/`copy_file_range`/`splice`, `mknod`, and xattrs.
-  (`stat`/`lstat`/`fstat`/`utime` with `dir_fd`, `chown`, `statvfs`,
+- **`posix` syscalls:** omits `fork`, `forkpty`, `system`, `posix_spawn*`,
+  `killpg`, `chroot`, `closerange`, `copy_file_range`/`splice`, and
+  xattrs. (`stat`/`lstat`/`fstat`/`utime`/`unlink`/`rename`/`access`/
+  `mkfifo`/`mknod` with `dir_fd`, fd `scandir`, `chown`, `statvfs`,
   `uname`, `umask`, `nice`, `times`, `getloadavg`, `ttyname`, `tc*`,
   `sync`, `pathconf`/`sysconf`, `get_terminal_size`, `getgroups`,
-  `sched_param`, `pwd`, `grp`, `termios`, and `syslog` are implemented.)
+  `sched_param`, `openpty`, `pidfd_open`, `eventfd*`, `sendfile`,
+  `execv`/`execve`, `register_at_fork`, `resource.prlimit`, `pwd`, `grp`,
+  `termios`, `syslog`, and `_locale` are implemented.)
 - **`_socket`:** omits `AF_ALG`, `AF_CAN`, `SOCK_RAW`, and `SCM_RIGHTS`
   (`sendmsg`/`recvmsg`); Linux abstract `AF_UNIX` names are supported.
 - **`_posixsubprocess`:** runs over `std.sys.spawn_io` rather than raw

@@ -10,10 +10,12 @@ remaining work; this document describes what exists today.
   garbage collector, and pure-compute modules use safe Blood with no
   `std.Unsafe`. Thin C11 shims in `src/ffi/` wrap system C libraries
   (`libssl`/`libcrypto`, `libsqlite3`, `libexpat`, `libz`, `libbz2`,
-  `liblzma`, `libm`) and POSIX syscalls not yet exposed by `std.sys`
-  (`fcntl`, `mmap`, `resource`, `posix` `*at`/stat/uid/gid/sched ops,
-  `pwd`/`grp`, `termios`, `syslog`, `signal` waits/masks/timers, `time`
-  POSIX clocks/tzset, and abstract `AF_UNIX` sockets).
+  `liblzma`, `libm`, generated CJK multibyte codec tables) and POSIX
+  syscalls not yet exposed by `std.sys` (`fcntl`, `mmap`, `resource`
+  including `prlimit`, `posix` `*at`/stat/uid/gid/sched/pty/eventfd/exec
+  ops, `pwd`/`grp`, `termios`, `syslog`, `locale`, `signal`
+  waits/masks/timers, `time` POSIX clocks/`tzset`, and abstract `AF_UNIX`
+  sockets).
 - **Free-threaded.** Several OS threads execute Python bytecode in parallel
   without a GIL. Shared heap storage lives in an atomic word array, and
   mutable objects synchronize with per-object locks.
@@ -145,8 +147,8 @@ plus scanned `S_`/`SD_` name tokens.
 bpython includes a complete Python 3.12 compiler in safe Blood:
 
 - **Lexer (`lex.blood`, `tokenize_mod.blood`):** UTF-8 / PEP 263 encoding
-  cookies, indentation stacks, PEP 701 arbitrary f-strings, and native
-  `_tokenize`.
+  cookies, indentation stacks, PEP 701 arbitrary f-strings,
+  `PyCF_TYPE_COMMENTS`, and native `_tokenize`.
 - **Parser and AST (`parse.blood`, `ast.blood`, `pyast.blood`):** arena-
   allocated AST nodes (`u32` ids), bidirectional conversion to Python
   `_ast` objects, and full Python 3.12 grammar (pattern matching,
@@ -169,8 +171,9 @@ isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 
 | Shim | Service host | Purpose |
 |------|--------------|---------|
-| `fcntl_shim.c` | `FcntlHost` | `fcntl`, `ioctl`, `flock`, `mmap`, `resource`, POSIX fd/process/affinity ops, `signal` timers, waits, and masks |
-| `posix_ext_shim.c` | `PosixExtHost` | `pwd`/`grp`, `termios`, `syslog`, `posix` `*at`/statvfs/chown/sched ops, `time` POSIX clocks/`tzset`, `AF_UNIX`, and `libm` special functions |
+| `fcntl_shim.c` | `FcntlHost` | `fcntl`, `ioctl`, `flock`, `mmap`, `resource` (`prlimit`), POSIX fd/process/affinity ops, `signal` timers, waits, and masks |
+| `posix_ext_shim.c` | `PosixExtHost` | `pwd`/`grp`, `termios`, `syslog`, `locale`, `posix` `*at`/statvfs/chown/sched/pty/eventfd/sendfile/exec ops, `time` POSIX clocks/`tzset`, `AF_UNIX`, and `libm` special functions |
+| `cjk_codecs_shim.c` | `CjkRaw` | `_multibytecodec` and `_codecs_{cn,hk,iso2022,jp,kr,tw}` state machines over generated `cjk_tables.h` |
 | `zlib_shim.c` | `ZlibHost` | `libz` streaming compression, decompression, and CRC32/Adler-32 |
 | `bz2_shim.c` | `Bz2Host` | `libbz2` streaming compression |
 | `lzma_shim.c` | `LzmaHost` | `liblzma` streaming compression |
@@ -224,15 +227,22 @@ per-object locks.
 `eval_frame` (`src/vm/eval.blood`) executes Python-to-Python calls without
 native recursion by switching frames inside the loop. Simple positional
 calls move ownership of arguments directly into a recycled frame block from
-the thread's `frame_pool` (`frame_alloc_fast` / `frame_finish`), avoiding
-heap churn and redundant `incref`/`decref` traffic. Native-to-Python
+the thread's `frame_pool` (`frame_enter_fast` / `frame_finish`), avoiding
+heap churn and redundant `incref`/`decref` traffic. Cold hooks
+(`sys.monitoring`, `sys.settrace`, `_tracemalloc`) and slow paths are
+outlined with `@cold` so the hot dispatch loop stays compact, with inline
+fast paths for immediate-int/float arithmetic, fused compare-jump,
+built-in calls, formatting, and generator `sum()` loops. Native-to-Python
 callbacks start an entry frame (capped at `EVAL_NATIVE_MAX` nested native
 entries to raise `RecursionError` before exhausting the OS stack);
 returning or unwinding past an entry frame returns to native code. On
 failure, `eval_frame` consults the frame's exception table, records
 traceback entries, and checks `G_EVAL_BREAKER` for signals (`EB_SIGNAL`),
 GC (`EB_GC`), STW pauses (`EB_STOP_WORLD`), and single-thread unlatching
-(`EB_UNLATCH`).
+(`EB_UNLATCH`). Native observability and async modules (`_asyncio`,
+`sys.monitoring`, `_lsprof`, `_tracemalloc`, `faulthandler`,
+`_collections.OrderedDict`) integrate directly with frames, GC, and
+allocation hooks.
 
 Generators, coroutines, and async generators own a suspended heap frame
 and swap `Thread.handled` across resume/suspend boundaries.

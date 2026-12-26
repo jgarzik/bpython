@@ -616,3 +616,76 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   tests to **1,202 / 1,403 (85.7%, 0 regressions)** and expands unmodified
   CPython `Lib/test/` passes from 1,331 (9/19 OK) to **4,640 (38/46 OK)**
   with zero lint warnings, zero crashes, and FIFO-fair `_thread` locks.
+
+## Milestone 9: high-ROI conformance burn-down and `@cold` perf recovery
+
+- **Hypothesis:** targeting the highest-ROI conformance items — native
+  modules (`_locale`, `_collections.OrderedDict`, `_multibytecodec` +
+  `_codecs_{cn,hk,iso2022,jp,kr,tw}`, `faulthandler`, `_asyncio`, PEP 669
+  `sys.monitoring`, `_lsprof`, `_tracemalloc`), POSIX `*at`/Linux
+  extensions, `PyCF_TYPE_COMMENTS`, and compiler/runtime parity — will
+  surpass 1,280 / 1,403 difftests (>91%) and 10,000 passing unmodified
+  CPython `Lib/test/` cases, and outlining cold hooks with `@cold` plus
+  targeted VM fast paths will recover single-threaded compute geomean to
+  `>= 1.00x` vs CPython 3.12.
+- **Conformance progression (0 regressions throughout):**
+  - Baseline (`bc8c9df`): **1,202 / 1,403** difftest (85.7%), **4,640**
+    CPython `Lib/test/` cases across 46 suites (38 / 46 OK).
+  - Phase 1–3 (`8298c62`..`96c52f2`): expanded `tools/run_cpython_tests.py`
+    from 46 to **147** unmodified CPython `Lib/test/` suites; drove
+    `test_xml_etree`, `test_struct`, `test_gc`, `test_pathlib`,
+    `test_raise`, `test_argparse`, `test_pstats`, `test_ast`, and 90+
+    other suites to 100% OK; implemented native `_locale`, `OrderedDict`,
+    CJK multibyte codecs (`tools/gen_cjk.py` + `src/ffi/cjk_codecs_shim.c`),
+    `faulthandler`, `_asyncio`, `sys.monitoring`, `_lsprof`,
+    `_tracemalloc`, `PyCF_TYPE_COMMENTS`, `resource.prlimit`, `_socket.dup`,
+    and POSIX `*at`/`dir_fd`/fd `scandir`/`eventfd`/`sendfile`/`openpty`/
+    `execv*` -> **1,281 / 1,403** difftest (**91.3%**, +79 net, 0
+    regressions).
+  - Phase 5 (`701d0c5`..`ea04e95`): fixed all fair findings from a 3-angle
+    fresh-eyes code review of `main..updates` (core/VM/perf/runtime,
+    compiler/CLI/tools/CI, FFI/POSIX/CJK/modules), including MT
+    `object_set_class` and `OrderedDict` shared-iterator races, GB18030
+    2-byte delta tables, and exception-table stack depth ordering in
+    `compile_try_except` / `compile_try_star_except` (eliminating crashes
+    in `test_raise` and `test_argparse`).
+  - Final unmodified CPython `Lib/test/` (`tools/run_cpython_tests.py` at
+    `ea04e95`): **11,947** passing cases across **147** suites (**136 /
+    147** 100% OK, 510 skipped, 47 fail, 101 err, 0 crashes, 0 timeouts).
+- **Profile-guided performance recovery (`python3.12 tools/bench.py
+  --rounds 5`, Linux x86-64, 24 CPUs, Blood 0.0.20, Python 3.12.3, median
+  of 5 runs, no `nice`):**
+  - Adding `sys.monitoring`, `sys.settrace`, and `_tracemalloc` hooks
+    inline in the VM and allocator initially regressed the 7-workload
+    compute geomean from `0.88x` to `0.77x`.
+  - Commit 4A (`13b5a70`, `@cold` outlining of monitoring/tracing/
+    tracemalloc hooks, removing `try/catch` and `defer` from `run()`,
+    `@inline` `eval_breaker` / `@cold` `pending_work`): `0.77x` -> **`0.85x`**.
+  - Commit 4B (`f1542cd`, `@cold` `obj_dealloc`/`drain_trash`, `T_BUILTIN`
+    `MK_ONE`/`MK_NOARGS` fast paths, inlined immediate-int arithmetic and
+    comparisons, zero-temp `str_from_i64_dec`, `bi_sum`/`islice` fast
+    paths): `0.85x` -> **`0.96x`**.
+  - Commit 4C (`19fe242`, `frame_enter_fast`, `@cold` slow paths,
+    `eval_frame_gen` + `gen_iternext_raw`, fused immediate-int compare-jump,
+    `hash_imm` dict fast path): `0.96x` -> **`0.98x`**. An intermediate
+    variant that inlined `OP_CALL`/`OP_LOAD_GLOBAL`/`OP_FOR_ITER` into
+    `run()` bloated the dispatch loop and hurt `str_fmt`/`dict_list`/
+    `int_loop`, and eliding per-opcode `F_LASTI` updates broke 5
+    frame-lineno/warning tests; reverting both kept `run()` compact with
+    exact `F_LASTI` and 0 regressions.
+  - Commit 4D (`5267a98`, `math_sqrt`/`sin`/`cos` immediate fast paths,
+    inlined `float_binop_fast`, `@cold` attr cache misses, single-frame
+    `eval_sum_gen_ints` generator sum loop): `0.98x` -> **`1.04x`**.
+  - Final idle-CPU run after review fixes (`ea04e95`): `startup_py`
+    8.57 ms (`1.15x`), `startup_pyc` 10.01 ms (`1.12x`), `compile_100fn`
+    11.25 ms (`1.15x`), `mt_4threads` 21.91 ms (`1.66x`), `dict_list`
+    16.14 ms (`0.98x`), `str_fmt` 14.11 ms (`1.08x`), `gen_itertools`
+    15.42 ms (`1.05x`), `int_loop` 33.16 ms (`1.41x`), `oop_dispatch`
+    20.91 ms (`0.92x`), `float_math` 20.97 ms (`1.10x`), `fib_rec`
+    28.05 ms (`0.61x`), **7-workload compute geomean `1.00x`**.
+- **Conclusion:** Milestone 9 lifts differential conformance to **1,281 /
+  1,403 (91.3%, +79 net, 0 regressions)** and unmodified CPython
+  `Lib/test/` coverage to **11,947 passing cases across 147 suites
+  (136 / 147 OK, 0 crashes/timeouts)** while recovering single-threaded
+  compute performance from `0.77x` to **`1.00x` geomean** (`1.66x` on
+  `mt_4threads`) via `@cold` hook outlining and compact VM fast paths.
