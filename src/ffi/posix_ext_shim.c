@@ -3375,3 +3375,119 @@ int32_t bp_sysconf(int32_t name, int64_t *out1, size_t cap) {
     if (out1 != NULL && cap >= 1) { out1[0] = (int64_t)v; }
     return 0;
 }
+
+/* ---- OS mmap(2) backing for Python `mmap.mmap` ------------------------- */
+
+int32_t bp_os_mmap(uint64_t length, int32_t prot, int32_t flags, int32_t fd,
+    int64_t offset, uint64_t *addr_out, size_t cap) {
+    int eff_flags = (int)flags;
+    if (fd < 0) {
+        eff_flags |= MAP_ANONYMOUS;
+    }
+    void *p = mmap(NULL, (size_t)length, (int)prot, eff_flags, (int)fd,
+        (off_t)offset);
+    if (p == MAP_FAILED) { return -1; }
+    if (addr_out != NULL && cap >= 1) {
+        addr_out[0] = (uint64_t)(uintptr_t)p;
+    }
+    return 0;
+}
+
+int32_t bp_os_munmap(uint64_t addr, uint64_t length) {
+    if (addr == 0 || length == 0) { return 0; }
+    return (munmap((void *)(uintptr_t)addr, (size_t)length) < 0) ? -1 : 0;
+}
+
+int32_t bp_os_mremap(uint64_t addr, uint64_t old_len, uint64_t new_len,
+    uint64_t *addr_out, size_t cap) {
+    void *p = mremap((void *)(uintptr_t)addr, (size_t)old_len, (size_t)new_len,
+        MREMAP_MAYMOVE);
+    if (p == MAP_FAILED) { return -1; }
+    if (addr_out != NULL && cap >= 1) {
+        addr_out[0] = (uint64_t)(uintptr_t)p;
+    }
+    return 0;
+}
+
+int32_t bp_os_msync(uint64_t addr, uint64_t off, uint64_t length) {
+    uint8_t *p = (uint8_t *)(uintptr_t)addr + (size_t)off;
+    return (msync((void *)p, (size_t)length, MS_SYNC) < 0) ? -1 : 0;
+}
+
+int32_t bp_os_madvise(uint64_t addr, uint64_t off, uint64_t length,
+    int32_t advice) {
+    uint8_t *p = (uint8_t *)(uintptr_t)addr + (size_t)off;
+    return (madvise((void *)p, (size_t)length, (int)advice) < 0) ? -1 : 0;
+}
+
+uint8_t bp_mmap_get_byte(uint64_t addr, uint64_t idx) {
+    const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
+    return p[idx];
+}
+
+void bp_mmap_set_byte(uint64_t addr, uint64_t idx, uint8_t val) {
+    uint8_t *p = (uint8_t *)(uintptr_t)addr;
+    p[idx] = val;
+}
+
+void bp_mmap_read(uint64_t addr, uint64_t off, uint8_t *dst, size_t len) {
+    if (len == 0 || dst == NULL) { return; }
+    const uint8_t *src = (const uint8_t *)(uintptr_t)addr + (size_t)off;
+    memcpy(dst, src, len);
+}
+
+void bp_mmap_write(uint64_t addr, uint64_t off, const uint8_t *src,
+    size_t len) {
+    if (len == 0 || src == NULL) { return; }
+    uint8_t *dst = (uint8_t *)(uintptr_t)addr + (size_t)off;
+    memcpy(dst, src, len);
+}
+
+void bp_mmap_move(uint64_t addr, uint64_t dest, uint64_t src, uint64_t cnt) {
+    if (cnt == 0) { return; }
+    uint8_t *base = (uint8_t *)(uintptr_t)addr;
+    memmove(base + (size_t)dest, base + (size_t)src, (size_t)cnt);
+}
+
+uint64_t bp_mmap_readline_end(uint64_t addr, uint64_t pos, uint64_t total) {
+    if (pos >= total) { return pos; }
+    const uint8_t *base = (const uint8_t *)(uintptr_t)addr;
+    const void *nl = memchr(base + (size_t)pos, '\n', (size_t)(total - pos));
+    if (nl == NULL) { return total; }
+    return (uint64_t)((const uint8_t *)nl - base) + 1u;
+}
+
+int64_t bp_mmap_find(uint64_t addr, uint64_t start, uint64_t stop,
+    const uint8_t *needle, size_t nlen, int32_t rev) {
+    if (nlen == 0) { return (int64_t)(rev ? stop : start); }
+    if (start > stop || nlen > (size_t)(stop - start)) { return -1; }
+    const uint8_t *base = (const uint8_t *)(uintptr_t)addr;
+    uint8_t first = needle[0];
+    if (!rev) {
+        size_t cur = (size_t)start;
+        size_t lim = (size_t)stop - nlen;
+        while (cur <= lim) {
+            const uint8_t *hit = (const uint8_t *)memchr(base + cur,
+                (int)first, lim - cur + 1u);
+            if (hit == NULL) { return -1; }
+            size_t idx = (size_t)(hit - base);
+            if (nlen == 1 || memcmp(hit + 1, needle + 1, nlen - 1u) == 0) {
+                return (int64_t)idx;
+            }
+            cur = idx + 1u;
+        }
+        return -1;
+    } else {
+        size_t idx = (size_t)stop - nlen;
+        for (;;) {
+            if (base[idx] == first
+                && (nlen == 1
+                    || memcmp(base + idx + 1u, needle + 1, nlen - 1u) == 0)) {
+                return (int64_t)idx;
+            }
+            if (idx == (size_t)start) { break; }
+            idx--;
+        }
+        return -1;
+    }
+}
