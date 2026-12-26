@@ -1,0 +1,460 @@
+/// Native `_tracemalloc` module — allocation traceback tracking.
+///
+/// Guarded by a single `ld(w, G_TM_ACTIVE) != 0` check in `alloc_words` /
+/// `free_words`, so unmonitored execution pays near-zero overhead.
+namespace bpython
+
+const TM_EMPTY: u64 = 0
+const TM_TOMB: u64 = 1
+
+// Open-addressed bucket layout (5 words):
+// [0] obj_addr (0=empty, 1=tombstone, >=2=live block address)
+// [1] size_bytes
+// [2] total_nframe
+// [3] nframes
+// [4] frames_blk (raw block of nframes * 2 words: [filename_str, lineno])
+const TM_BUCKET_WORDS: u64 = 5
+// Table header (2 words): [0] cap (power of 2), [1] count (live entries)
+const TM_HDR_WORDS: u64 = 2
+
+@inline
+fn tm_hash(addr: u64, mask: u64) -> u64 {
+    let h = addr.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+    (h ^ (h >> 28)) & mask
+}
+
+fn tm_alloc_table(w: World, mut t: Thread, cap: u64) -> u64 needs { Sys } {
+    let words = TM_HDR_WORDS + cap * TM_BUCKET_WORDS
+    let blk = alloc_words(w, mut t, PRE_PLAIN, words)
+    st(w, blk, cap)
+    st(w, blk + 1, 0)
+    blk
+}
+
+fn tm_insert_locked(w: World, tbl: u64, addr: u64, size: u64,
+    total_nf: u64, nf: u64, fblk: u64) -> (u64, u64, u64) {
+    let cap = ld(w, tbl)
+    let mask = cap - 1
+    let idx = tm_hash(addr, mask)
+    let first_tomb: i64 = -1
+    let steps: u64 = 0
+    while steps < cap {
+        let b = tbl + TM_HDR_WORDS + idx * TM_BUCKET_WORDS
+        let k = ld(w, b)
+        if k == addr {
+            let old_sz = ld(w, b + 1)
+            let old_nf = ld(w, b + 3)
+            let old_fb = ld(w, b + 4)
+            st(w, b + 1, size)
+            st(w, b + 2, total_nf)
+            st(w, b + 3, nf)
+            st(w, b + 4, fblk)
+            return (old_sz, old_nf, old_fb)
+        }
+        if k == TM_TOMB && first_tomb < 0 {
+            first_tomb = idx.to_i64()
+        }
+        if k == TM_EMPTY {
+            let dst_idx = if first_tomb >= 0 {
+                let ts = ld(w, G_TM_TOMBSTONES)
+                if ts > 0 { st(w, G_TM_TOMBSTONES, ts - 1) }
+                first_tomb.to_u64()
+            } else {
+                idx
+            }
+            let db = tbl + TM_HDR_WORDS + dst_idx * TM_BUCKET_WORDS
+            st(w, db, addr)
+            st(w, db + 1, size)
+            st(w, db + 2, total_nf)
+            st(w, db + 3, nf)
+            st(w, db + 4, fblk)
+            st(w, tbl + 1, ld(w, tbl + 1) + 1)
+            return (0, 0, 0)
+        }
+        idx = (idx + 1) & mask
+        steps += 1
+    }
+    (0, 0, 0)
+}
+
+fn tm_grow_locked(w: World, mut t: Thread) needs { Sys } {
+    let old = ld(w, G_TM_TABLE)
+    let old_cap = if old == 0 { 0 } else { ld(w, old) }
+    let new_cap = if old_cap == 0 { 1024 } else { old_cap * 2 }
+    let ntbl = tm_alloc_table(w, mut t, new_cap)
+    st(w, G_TM_TOMBSTONES, 0)
+    if old != 0 {
+        for i in 0..old_cap {
+            let b = old + TM_HDR_WORDS + i * TM_BUCKET_WORDS
+            let k = ld(w, b)
+            if k > TM_TOMB {
+                let _ = tm_insert_locked(w, ntbl, k, ld(w, b + 1),
+                    ld(w, b + 2), ld(w, b + 3), ld(w, b + 4))
+            }
+        }
+        let old_bytes = (TM_HDR_WORDS + old_cap * TM_BUCKET_WORDS) * 8
+        let cur_m = ld(w, G_TM_MEM_BYTES)
+        st(w, G_TM_MEM_BYTES, if cur_m >= old_bytes { cur_m - old_bytes } else { 0 })
+        free_words(w, mut t, old)
+    }
+    let new_bytes = (TM_HDR_WORDS + new_cap * TM_BUCKET_WORDS) * 8
+    st(w, G_TM_MEM_BYTES, ld(w, G_TM_MEM_BYTES) + new_bytes)
+    st(w, G_TM_TABLE, ntbl)
+}
+
+fn tm_free_frames_blk(w: World, mut t: Thread, nf: u64, fblk: u64)
+    needs { Sys } {
+    if fblk == 0 { return }
+    for i in 0..nf {
+        let fn_v = ldv(w, fblk + i * 2)
+        decref(w, mut t, fn_v)
+    }
+    free_words(w, mut t, fblk)
+}
+
+/// Records an allocation of `addr` (`size` bytes) with up to `G_TM_NFRAME`
+/// Python call frames. Caller already checked `G_TM_ACTIVE != 0 && !t.tm_reenter`.
+pub fn tm_record_alloc(w: World, mut t: Thread, addr: u64, size: u64)
+    needs { Sys } {
+    if addr <= TM_TOMB { return }
+    t.tm_reenter = true
+    let limit = ld(w, G_TM_NFRAME)
+    if limit == 0 { limit = 1 }
+
+    // Walk frames (most recent first), counting total depth.
+    let fns: Vec<u64> = []
+    let lns: Vec<i64> = []
+    let total_nf: u64 = 0
+    let cur = t.frame
+    while cur != 0 {
+        total_nf += 1
+        if fns.len() < limit {
+            let co = ld(w, cur + F_CODE)
+            if co != 0 {
+                let fn_v = ldv(w, co + CODE_FILENAME)
+                if fn_v.is_ptr() {
+                    incref(w, t, fn_v)
+                    let ln = frame_line(w, cur)
+                    fns.push(fn_v.bits)
+                    lns.push(if ln < 0 { 0 } else { ln })
+                }
+            }
+        }
+        cur = ld(w, cur + F_BACK)
+    }
+    let nf = fns.len()
+    let fblk: u64 = 0
+    if nf > 0 {
+        fblk = alloc_raw(w, mut t, nf * 2)
+        for i in 0..nf {
+            st(w, fblk + i * 2, fns[i])
+            sti(w, fblk + i * 2 + 1, lns[i])
+        }
+    }
+
+    spin_lock(w, G_TM_LOCK)
+    if ld(w, G_TM_ACTIVE) == 0 {
+        spin_unlock(w, G_TM_LOCK)
+        tm_free_frames_blk(w, mut t, nf, fblk)
+        t.tm_reenter = false
+        return
+    }
+    let tbl = ld(w, G_TM_TABLE)
+    if tbl == 0 {
+        tm_grow_locked(w, mut t)
+        tbl = ld(w, G_TM_TABLE)
+    } else {
+        let cap = ld(w, tbl)
+        let used = ld(w, tbl + 1) + ld(w, G_TM_TOMBSTONES)
+        if (used + 1) * 3 >= cap * 2 {
+            tm_grow_locked(w, mut t)
+            tbl = ld(w, G_TM_TABLE)
+        }
+    }
+    let (old_sz, old_nf, old_fb) = tm_insert_locked(w, tbl, addr, size,
+        total_nf, nf, fblk)
+    let cur_b = ld(w, G_TM_CUR_BYTES)
+    if old_sz > 0 && cur_b >= old_sz { cur_b -= old_sz }
+    cur_b += size
+    st(w, G_TM_CUR_BYTES, cur_b)
+    if cur_b > ld(w, G_TM_PEAK_BYTES) { st(w, G_TM_PEAK_BYTES, cur_b) }
+    let mem_b = ld(w, G_TM_MEM_BYTES) + nf * 16
+    if old_nf > 0 && mem_b >= old_nf * 16 { mem_b -= old_nf * 16 }
+    st(w, G_TM_MEM_BYTES, mem_b)
+    spin_unlock(w, G_TM_LOCK)
+
+    if old_fb != 0 { tm_free_frames_blk(w, mut t, old_nf, old_fb) }
+    t.tm_reenter = false
+}
+
+/// Removes `addr` from the trace table on deallocation.
+pub fn tm_record_free(w: World, mut t: Thread, addr: u64) needs { Sys } {
+    if addr <= TM_TOMB { return }
+    t.tm_reenter = true
+    let old_nf: u64 = 0
+    let old_fb: u64 = 0
+    spin_lock(w, G_TM_LOCK)
+    let tbl = ld(w, G_TM_TABLE)
+    if tbl != 0 {
+        let cap = ld(w, tbl)
+        let mask = cap - 1
+        let idx = tm_hash(addr, mask)
+        let steps: u64 = 0
+        while steps < cap {
+            let b = tbl + TM_HDR_WORDS + idx * TM_BUCKET_WORDS
+            let k = ld(w, b)
+            if k == TM_EMPTY { break }
+            if k == addr {
+                let sz = ld(w, b + 1)
+                old_nf = ld(w, b + 3)
+                old_fb = ld(w, b + 4)
+                st(w, b, TM_TOMB)
+                st(w, b + 1, 0)
+                st(w, b + 2, 0)
+                st(w, b + 3, 0)
+                st(w, b + 4, 0)
+                let cnt = ld(w, tbl + 1)
+                if cnt > 0 { st(w, tbl + 1, cnt - 1) }
+                st(w, G_TM_TOMBSTONES, ld(w, G_TM_TOMBSTONES) + 1)
+                let cur_b = ld(w, G_TM_CUR_BYTES)
+                st(w, G_TM_CUR_BYTES, if cur_b >= sz { cur_b - sz } else { 0 })
+                let mem_b = ld(w, G_TM_MEM_BYTES)
+                let fb_b = old_nf * 16
+                st(w, G_TM_MEM_BYTES,
+                    if mem_b >= fb_b { mem_b - fb_b } else { 0 })
+                break
+            }
+            idx = (idx + 1) & mask
+            steps += 1
+        }
+    }
+    spin_unlock(w, G_TM_LOCK)
+    if old_fb != 0 { tm_free_frames_blk(w, mut t, old_nf, old_fb) }
+    t.tm_reenter = false
+}
+
+fn tm_clear_internal(w: World, mut t: Thread, stop: bool) needs { Sys } {
+    t.tm_reenter = true
+    let old_tbl: u64 = 0
+    spin_lock(w, G_TM_LOCK)
+    if stop { st(w, G_TM_ACTIVE, 0) }
+    old_tbl = ld(w, G_TM_TABLE)
+    st(w, G_TM_TABLE, 0)
+    st(w, G_TM_CUR_BYTES, 0)
+    st(w, G_TM_PEAK_BYTES, 0)
+    st(w, G_TM_MEM_BYTES, 0)
+    st(w, G_TM_TOMBSTONES, 0)
+    spin_unlock(w, G_TM_LOCK)
+    if old_tbl != 0 {
+        let cap = ld(w, old_tbl)
+        for i in 0..cap {
+            let b = old_tbl + TM_HDR_WORDS + i * TM_BUCKET_WORDS
+            if ld(w, b) > TM_TOMB {
+                tm_free_frames_blk(w, mut t, ld(w, b + 3), ld(w, b + 4))
+            }
+        }
+        free_words(w, mut t, old_tbl)
+    }
+    t.tm_reenter = false
+}
+
+/// Starts tracing with `nframe` frames (called from CLI `-X tracemalloc` or Python).
+pub fn tm_start_nframe(w: World, mut t: Thread, nframe: u64) needs { Sys } {
+    tm_clear_internal(w, mut t, true)
+    spin_lock(w, G_TM_LOCK)
+    st(w, G_TM_NFRAME, nframe)
+    st(w, G_TM_ACTIVE, 1)
+    spin_unlock(w, G_TM_LOCK)
+}
+
+// ---- Python API --------------------------------------------------------
+
+// @modinit _tracemalloc
+pub fn tracemalloc_mod_init(w: World, mut t: Thread, d: u64) needs { Sys } {
+    let _ = d
+    if ld(w, G_TM_NFRAME) == 0 { st(w, G_TM_NFRAME, 1) }
+}
+
+// @func _tracemalloc.start
+pub fn tm_start(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "start")?
+    check_args(w, mut t, args, "start", 0, 1)?
+    let nframe: u64 = 1
+    if args.n == 1 {
+        let iv = number_index(w, mut t, arg(w, args, 0))?
+        defer decref(w, mut t, iv)
+        let (v, ok) = int_as_i64(w, iv)
+        if !ok || v < 1 || v > 2_147_483_647 {
+            fail value_error(w, mut t,
+                "the number of frames must be in range [1; 2147483647]")
+        }
+        nframe = v.to_u64()
+    }
+    tm_start_nframe(w, mut t, nframe)
+    NONE
+}
+
+// @func0 _tracemalloc.stop
+pub fn tm_stop(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    tm_clear_internal(w, mut t, true)
+    NONE
+}
+
+// @func0 _tracemalloc.is_tracing
+pub fn tm_is_tracing(w: World, mut t: Thread, slf: Val) -> Val {
+    bool_val(ld(w, G_TM_ACTIVE) != 0)
+}
+
+// @func0 _tracemalloc.clear_traces
+pub fn tm_clear_traces(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    tm_clear_internal(w, mut t, false)
+    NONE
+}
+
+// @func0 _tracemalloc.get_traced_memory
+pub fn tm_get_traced_memory(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    spin_lock(w, G_TM_LOCK)
+    let cur = ld(w, G_TM_CUR_BYTES)
+    let peak = ld(w, G_TM_PEAK_BYTES)
+    spin_unlock(w, G_TM_LOCK)
+    let c_v = int_from_u64(w, mut t, cur)
+    let p_v = int_from_u64(w, mut t, peak)
+    let tup = tuple_alloc(w, mut t, 2)
+    tuple_put(w, tup, 0, c_v)
+    tuple_put(w, tup, 1, p_v)
+    ptr(tup)
+}
+
+// @func0 _tracemalloc.reset_peak
+pub fn tm_reset_peak(w: World, mut t: Thread, slf: Val) -> Val {
+    spin_lock(w, G_TM_LOCK)
+    st(w, G_TM_PEAK_BYTES, ld(w, G_TM_CUR_BYTES))
+    spin_unlock(w, G_TM_LOCK)
+    NONE
+}
+
+// @func0 _tracemalloc.get_traceback_limit
+pub fn tm_get_traceback_limit(w: World, mut t: Thread, slf: Val) -> Val {
+    let nf = ld(w, G_TM_NFRAME)
+    imm(if nf == 0 { 1i64 } else { nf.to_i64() })
+}
+
+// @func0 _tracemalloc.get_tracemalloc_memory
+pub fn tm_get_tracemalloc_memory(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    spin_lock(w, G_TM_LOCK)
+    let m = ld(w, G_TM_MEM_BYTES)
+    spin_unlock(w, G_TM_LOCK)
+    int_from_u64(w, mut t, m)
+}
+
+fn tm_build_frames_tuple(w: World, mut t: Thread, fns: [Val], lns: [i64])
+    -> Val needs { Sys } {
+    let n = fns.len()
+    let tup = tuple_alloc(w, mut t, n)
+    for i in 0..n {
+        let pair = tuple_alloc(w, mut t, 2)
+        tuple_put(w, pair, 0, fns[i])
+        tuple_put(w, pair, 1, imm(lns[i]))
+        tuple_put(w, tup, i, ptr(pair))
+    }
+    ptr(tup)
+}
+
+// @func1 _tracemalloc._get_object_traceback
+pub fn tm_get_object_traceback(w: World, mut t: Thread, slf: Val, obj: Val)
+    -> Val needs { Sys } {
+    if ld(w, G_TM_ACTIVE) == 0 || !obj.is_ptr() { return NONE }
+    let addr = obj.bits
+    let fns: Vec<Val> = []
+    let lns: Vec<i64> = []
+    let found = false
+    spin_lock(w, G_TM_LOCK)
+    let tbl = ld(w, G_TM_TABLE)
+    if tbl != 0 {
+        let cap = ld(w, tbl)
+        let mask = cap - 1
+        let idx = tm_hash(addr, mask)
+        let steps: u64 = 0
+        while steps < cap {
+            let b = tbl + TM_HDR_WORDS + idx * TM_BUCKET_WORDS
+            let k = ld(w, b)
+            if k == TM_EMPTY { break }
+            if k == addr {
+                let nf = ld(w, b + 3)
+                let fblk = ld(w, b + 4)
+                for i in 0..nf {
+                    let fv = ldv(w, fblk + i * 2)
+                    fns.push(newref(w, t, fv))
+                    lns.push(ldi(w, fblk + i * 2 + 1))
+                }
+                found = true
+                break
+            }
+            idx = (idx + 1) & mask
+            steps += 1
+        }
+    }
+    spin_unlock(w, G_TM_LOCK)
+    if !found || fns.len() == 0 { return NONE }
+    tm_build_frames_tuple(w, mut t, fns, lns)
+}
+
+// @func0 _tracemalloc._get_traces
+pub fn tm_get_traces(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    let out = list_new(w, mut t)
+    if ld(w, G_TM_ACTIVE) == 0 { return out }
+    t.tm_reenter = true
+    let sizes: Vec<u64> = []
+    let totals: Vec<u64> = []
+    let counts: Vec<u64> = []
+    let all_fns: Vec<Val> = []
+    let all_lns: Vec<i64> = []
+    spin_lock(w, G_TM_LOCK)
+    let tbl = ld(w, G_TM_TABLE)
+    if tbl != 0 {
+        let cap = ld(w, tbl)
+        for i in 0..cap {
+            let b = tbl + TM_HDR_WORDS + i * TM_BUCKET_WORDS
+            if ld(w, b) > TM_TOMB {
+                let nf = ld(w, b + 3)
+                if nf == 0 { continue }
+                let fblk = ld(w, b + 4)
+                sizes.push(ld(w, b + 1))
+                totals.push(ld(w, b + 2))
+                counts.push(nf)
+                for j in 0..nf {
+                    all_fns.push(newref(w, t, ldv(w, fblk + j * 2)))
+                    all_lns.push(ldi(w, fblk + j * 2 + 1))
+                }
+            }
+        }
+    }
+    spin_unlock(w, G_TM_LOCK)
+
+    let off: u64 = 0
+    for i in 0..sizes.len() {
+        let nf = counts[i]
+        let ft = tuple_alloc(w, mut t, nf)
+        for j in 0..nf {
+            let pair = tuple_alloc(w, mut t, 2)
+            tuple_put(w, pair, 0, all_fns[off + j])
+            tuple_put(w, pair, 1, imm(all_lns[off + j]))
+            tuple_put(w, ft, j, ptr(pair))
+        }
+        off += nf
+        let row = tuple_alloc(w, mut t, 4)
+        tuple_put(w, row, 0, imm(0))
+        let sz_v = int_from_u64(w, mut t, sizes[i])
+        tuple_put(w, row, 1, sz_v)
+        tuple_put(w, row, 2, ptr(ft))
+        let tot_v = int_from_u64(w, mut t, totals[i])
+        tuple_put(w, row, 3, tot_v)
+        list_push(w, mut t, out.bits, ptr(row))
+    }
+    t.tm_reenter = false
+    out
+}
