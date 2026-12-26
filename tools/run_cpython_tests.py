@@ -93,6 +93,7 @@ DEFAULT_SUITES = [
     "test.test_keywordonlyarg",
     "test.test_linecache",
     "test.test_list",
+    "test.test_locale",
     "test.test_lzma",
     "test.test_metaclass",
     "test.test_mimetypes",

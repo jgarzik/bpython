@@ -21,6 +21,7 @@
 #include <time.h>
 #include <dlfcn.h>
 #include <limits.h>
+#include <locale.h>
 #include <sched.h>
 #include <stdio.h>
 #include <sysexits.h>
@@ -34,6 +35,7 @@ extern void bp_env_lock(void);
 extern void bp_env_unlock(void);
 static pthread_mutex_t g_gr_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_syslog_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_locale_mu = PTHREAD_MUTEX_INITIALIZER;
 static char *g_syslog_ident = NULL;
 
 /* ---- helpers for packing NUL-separated strings into caller buffer ---- */
@@ -1279,4 +1281,124 @@ int32_t bp_getcwd(uint8_t *out, size_t ocap) {
     if (out == NULL || ocap == 0) { errno = EINVAL; return -1; }
     if (getcwd((char *)out, ocap) == NULL) { return -1; }
     return (int32_t)strlen((char *)out);
+}
+
+/* ---- _locale ---------------------------------------------------------- */
+
+int32_t bp_locale_consts(int32_t *out, size_t cap) {
+    if (out == NULL || cap < 8) { return -1; }
+    out[0] = (int32_t)LC_CTYPE;
+    out[1] = (int32_t)LC_NUMERIC;
+    out[2] = (int32_t)LC_TIME;
+    out[3] = (int32_t)LC_COLLATE;
+    out[4] = (int32_t)LC_MONETARY;
+    out[5] = (int32_t)LC_MESSAGES;
+    out[6] = (int32_t)LC_ALL;
+    out[7] = (int32_t)CHAR_MAX;
+    return 8;
+}
+
+int32_t bp_setlocale(int32_t cat, int32_t has_val, const uint8_t *val,
+    size_t vlen, uint8_t *out, size_t ocap) {
+    const char *cval = NULL;
+    char stack_buf[256];
+    char *heap_buf = NULL;
+    if (has_val != 0) {
+        for (size_t i = 0; i < vlen; i++) {
+            if (val[i] == 0) { return -2; }
+        }
+        if (vlen < sizeof(stack_buf)) {
+            if (vlen > 0) { memcpy(stack_buf, val, vlen); }
+            stack_buf[vlen] = '\0';
+            cval = stack_buf;
+        } else {
+            heap_buf = (char *)malloc(vlen + 1);
+            if (heap_buf == NULL) { return -1; }
+            memcpy(heap_buf, val, vlen);
+            heap_buf[vlen] = '\0';
+            cval = heap_buf;
+        }
+    }
+    pthread_mutex_lock(&g_locale_mu);
+    const char *res = setlocale((int)cat, cval);
+    int32_t rc = -1;
+    if (res != NULL) {
+        size_t len = strlen(res);
+        if (out != NULL && len <= ocap) {
+            if (len > 0) { memcpy(out, res, len); }
+            rc = (int32_t)len;
+        } else {
+            rc = -3;
+        }
+    }
+    pthread_mutex_unlock(&g_locale_mu);
+    free(heap_buf);
+    return rc;
+}
+
+int32_t bp_localeconv(uint8_t *str_out, size_t scap, int32_t *int_out,
+    size_t icap) {
+    if (str_out == NULL || int_out == NULL || icap < 8) { return -1; }
+    pthread_mutex_lock(&g_locale_mu);
+    const struct lconv *lc = localeconv();
+    size_t pos = 0;
+    int fail = 0;
+    if (lc == NULL) {
+        fail = 1;
+    } else {
+        if (bp_pack_str(str_out, scap, &pos, lc->decimal_point) != 0) { fail = 1; }
+        if (bp_pack_str(str_out, scap, &pos, lc->thousands_sep) != 0) { fail = 1; }
+        if (bp_pack_str(str_out, scap, &pos, lc->grouping) != 0) { fail = 1; }
+        if (bp_pack_str(str_out, scap, &pos, lc->int_curr_symbol) != 0) { fail = 1; }
+        if (bp_pack_str(str_out, scap, &pos, lc->currency_symbol) != 0) { fail = 1; }
+        if (bp_pack_str(str_out, scap, &pos, lc->mon_decimal_point) != 0) { fail = 1; }
+        if (bp_pack_str(str_out, scap, &pos, lc->mon_thousands_sep) != 0) { fail = 1; }
+        if (bp_pack_str(str_out, scap, &pos, lc->mon_grouping) != 0) { fail = 1; }
+        if (bp_pack_str(str_out, scap, &pos, lc->positive_sign) != 0) { fail = 1; }
+        if (bp_pack_str(str_out, scap, &pos, lc->negative_sign) != 0) { fail = 1; }
+        int_out[0] = (int32_t)(unsigned char)lc->int_frac_digits;
+        int_out[1] = (int32_t)(unsigned char)lc->frac_digits;
+        int_out[2] = (int32_t)(unsigned char)lc->p_cs_precedes;
+        int_out[3] = (int32_t)(unsigned char)lc->p_sep_by_space;
+        int_out[4] = (int32_t)(unsigned char)lc->n_cs_precedes;
+        int_out[5] = (int32_t)(unsigned char)lc->n_sep_by_space;
+        int_out[6] = (int32_t)(unsigned char)lc->p_sign_posn;
+        int_out[7] = (int32_t)(unsigned char)lc->n_sign_posn;
+    }
+    pthread_mutex_unlock(&g_locale_mu);
+    return fail ? -1 : (int32_t)pos;
+}
+
+int32_t bp_strcoll(const uint8_t *a, size_t alen, const uint8_t *b,
+    size_t blen) {
+    char *ca = (char *)malloc(alen + 1);
+    char *cb = (char *)malloc(blen + 1);
+    if (ca == NULL || cb == NULL) {
+        free(ca);
+        free(cb);
+        return 0;
+    }
+    if (alen > 0) { memcpy(ca, a, alen); }
+    ca[alen] = '\0';
+    if (blen > 0) { memcpy(cb, b, blen); }
+    cb[blen] = '\0';
+    pthread_mutex_lock(&g_locale_mu);
+    int r = strcoll(ca, cb);
+    pthread_mutex_unlock(&g_locale_mu);
+    free(ca);
+    free(cb);
+    return (int32_t)r;
+}
+
+int32_t bp_strxfrm(const uint8_t *a, size_t alen, uint8_t *out, size_t ocap) {
+    char *ca = (char *)malloc(alen + 1);
+    if (ca == NULL) { return -1; }
+    if (alen > 0) { memcpy(ca, a, alen); }
+    ca[alen] = '\0';
+    pthread_mutex_lock(&g_locale_mu);
+    size_t need = strxfrm((char *)out, ca, ocap);
+    pthread_mutex_unlock(&g_locale_mu);
+    free(ca);
+    if (need > 0x7FFFFFFFu) { return -1; }
+    return (int32_t)need;
 }
