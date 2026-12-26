@@ -1792,13 +1792,24 @@ fn sock_connect_core(w: World, mut t: Thread, a: u64, addr_v: Val)
     }
 
     let in_progress = false
+    let deadline_ns: u64 = if to_ms > 0 {
+        std.sys.Clock.now() + (to_ms.to_u64() * 1_000_000u64)
+    } else { 0 }
     loop {
-        if to_ms != 0 { thread_detach(w, mut t) }
+        let cur_ms = if to_ms > 0 {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns { fail sock_timeout_err(w, mut t) }
+            let rem = ((deadline_ns - now) + 999_999u64) / 1_000_000u64
+            if rem > 2_000_000_000u64 { 2_000_000_000i32 }
+            else if rem < 1u64 { 1i32 }
+            else { rem.to_i32() }
+        } else { to_ms }
+        if cur_ms != 0 { thread_detach(w, mut t) }
         let cr: Result<i32, std.os.Errno> = try {
             Result.Ok(PosixExtHost.sock_connect_ip(raw, fam.to_i32(),
-                host_bs.view_of(), port_u16.to_i32(), scope_u32, to_ms)?)
+                host_bs.view_of(), port_u16.to_i32(), scope_u32, cur_ms)?)
         } catch { e => Result.Err(e) }
-        if to_ms != 0 { thread_attach(w, mut t) }
+        if cur_ms != 0 { thread_attach(w, mut t) }
         match cr {
             Result.Ok(rc) => {
                 if rc == 115 { in_progress = true }
@@ -2351,13 +2362,14 @@ pub fn sock_setsockopt_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "setsockopt", 3, 4)?
     let a = slf.bits
-    let _ = sock_require_fd(w, mut t, a)?
+    let raw = sock_require_fd(w, mut t, a)?
     let level = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
     let opt = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
     let val_v = arg(w, args, 2)
-    let flag_on = if is_int(w, val_v) {
-        as_ssize(w, mut t, val_v, T_OVERFLOW_ERROR)? != 0
-    } else { true }
+    let ival: i64 = if is_int(w, val_v) {
+        as_ssize(w, mut t, val_v, T_OVERFLOW_ERROR)?
+    } else { 1 }
+    let flag_on = ival != 0
     let fl = ld(w, a + SOCK_FLAGS)
     if level == SOL_SOCKET {
         if opt == SO_REUSEADDR {
@@ -2373,6 +2385,14 @@ pub fn sock_setsockopt_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         fl = if flag_on { fl | SF_NODELAY } else { fl & (~SF_NODELAY) }
     }
     st(w, a + SOCK_FLAGS, fl)
+    if is_int(w, val_v) {
+        let _ = try {
+            PosixExtHost.sock_setsockopt_int(raw, level.to_i32(), opt.to_i32(),
+                ival.to_i32())?
+        } catch {
+            std.os.Errno { .. } => 0i32,
+        }
+    }
     NONE
 }
 
@@ -2519,6 +2539,46 @@ pub fn sock_sendmsg_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let flags: i32 = if args.n >= 3 {
         mod_as_i32(w, mut t, arg(w, args, 2))?
     } else { 0i32 }
+    let addr_fam: i32 = 0
+    let addr_bytes: Vec<u8> = []
+    let addr_port: i32 = 0
+    let addr_scope: u32 = 0
+    if args.n >= 4 && arg(w, args, 3).bits != NONE.bits {
+        let fam = ld(w, a + SOCK_FAMILY).to_i64()
+        let av = arg(w, args, 3)
+        if fam == AF_UNIX {
+            let pv = io_fspath(w, mut t, av)?
+            defer decref(w, mut t, pv)
+            if is_str(w, pv) {
+                for b in std.bytes.of_str(str_text(w, pv.bits)) {
+                    addr_bytes.push(b)
+                }
+            } else {
+                let bb = buf_to_bytes_simple(w, mut t, pv)?
+                for b in bb.view_of() { addr_bytes.push(b) }
+            }
+            addr_fam = AF_UNIX.to_i32()
+        } else {
+            let sa = sock_parse_ip_addr(w, mut t, fam, av)?
+            match sa {
+                .V4 { ip, port } => {
+                    for b in std.bytes.of_str(std.sys.Ipv4Addr.text(ip)) {
+                        addr_bytes.push(b)
+                    }
+                    addr_fam = AF_INET.to_i32()
+                    addr_port = port.to_i32()
+                },
+                .V6 { ip, port, scope_id } => {
+                    for b in std.bytes.of_str(std.sys.Ipv6Addr.text(ip)) {
+                        addr_bytes.push(b)
+                    }
+                    addr_fam = AF_INET6.to_i32()
+                    addr_port = port.to_i32()
+                    addr_scope = scope_id
+                },
+            }
+        }
+    }
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
     loop {
         if to > 0.0 { sock_wait_ready(w, mut t, raw, true, to)? }
@@ -2526,7 +2586,8 @@ pub fn sock_sendmsg_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         thread_detach(w, mut t)
         let r: Result<i64, std.os.Errno> = try {
             Result.Ok(PosixExtHost.sendmsg(raw, flat.view_of(), anc_hdr,
-                anc_data.view_of(), flags)?)
+                anc_data.view_of(), flags, addr_fam, addr_bytes.view_of(),
+                addr_port, addr_scope)?)
         } catch { e => Result.Err(e) }
         thread_attach(w, mut t)
         match r {
@@ -2546,7 +2607,9 @@ fn sock_recvmsg_core(w: World, mut t: Thread, a: u64, raw: i32,
     mut buf: [u8], ancbufsize: i32, flags: i32)
     -> (i64, Val, i32) needs { Sys } fails { PyErr } {
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-    let ah_cap: u64 = 192
+    let min_hdrs = if ancbufsize > 0 { (ancbufsize.to_u64() / 16u64 + 4u64) * 3u64 }
+        else { 192u64 }
+    let ah_cap: u64 = if min_hdrs > 192u64 { min_hdrs } else { 192u64 }
     let ad_cap: u64 = if ancbufsize > 0 { ancbufsize.to_u64() } else { 1 }
     let out_flags: Vec<i32> = [0]
     let anc_hdr: Vec<i32> = Vec.with_capacity(ah_cap)
@@ -2613,6 +2676,9 @@ pub fn sock_recvmsg_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     if ancbufsize < 0 {
         fail value_error(w, mut t, "negative ancillary buffer size in recvmsg")
     }
+    if ancbufsize > 0x7FFF_FFFF {
+        fail overflow_error(w, mut t, "ancillary buffer size too large")
+    }
     let flags: i32 = if args.n >= 3 {
         mod_as_i32(w, mut t, arg(w, args, 2))?
     } else { 0i32 }
@@ -2641,6 +2707,9 @@ pub fn sock_recvmsg_into_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     if ancbufsize < 0 {
         fail value_error(w, mut t,
             "negative ancillary buffer size in recvmsg_into")
+    }
+    if ancbufsize > 0x7FFF_FFFF {
+        fail overflow_error(w, mut t, "ancillary buffer size too large")
     }
     let flags: i32 = if args.n >= 3 {
         mod_as_i32(w, mut t, arg(w, args, 2))?

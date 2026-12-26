@@ -1487,6 +1487,7 @@ void bp_ssl_obj_set_ctx(uint64_t soh, uint64_t ch) {
 static void *bp_ssl_hs_worker(void *arg) {
     bp_ssl_obj_t *so = (bp_ssl_obj_t *)arg;
     ERR_clear_error();
+    errno = 0;
     int r = SSL_do_handshake(so->ssl);
     int32_t rc = (r == 1) ? BP_SSL_OK : bp_ssl_classify_err(so, r);
     pthread_mutex_lock(&so->mu);
@@ -1529,6 +1530,7 @@ int32_t bp_ssl_handshake_start(uint64_t soh) {
     if (!need_sni) {
         pthread_mutex_unlock(&so->mu);
         ERR_clear_error();
+        errno = 0;
         int r = SSL_do_handshake(so->ssl);
         so->last_rc = (r == 1) ? BP_SSL_OK : bp_ssl_classify_err(so, r);
         return BSSL_EV_DONE;
@@ -1608,6 +1610,7 @@ int32_t bp_ssl_read(uint64_t soh, uint8_t *dst, size_t cap,
     if (cap == 0) return BP_SSL_OK;
     int chunk = (cap > (size_t)INT_MAX) ? INT_MAX : (int)cap;
     ERR_clear_error();
+    errno = 0;
     int r = SSL_read(so->ssl, dst, chunk);
     if (r > 0) {
         if (out_n) *out_n = (int32_t)r;
@@ -1626,6 +1629,7 @@ int32_t bp_ssl_write(uint64_t soh, const uint8_t *src, size_t len,
     if (len == 0) return BP_SSL_OK;
     int chunk = (len > (size_t)INT_MAX) ? INT_MAX : (int)len;
     ERR_clear_error();
+    errno = 0;
     int r = SSL_write(so->ssl, src, chunk);
     if (r > 0) {
         if (out_n) *out_n = (int32_t)r;
@@ -1639,10 +1643,12 @@ int32_t bp_ssl_shutdown(uint64_t soh) {
     bp_ssl_obj_t *so = (bp_ssl_obj_t *)(uintptr_t)soh;
     if (so->worker_active) return BP_SSL_ERR_SSL;
     ERR_clear_error();
+    errno = 0;
     int r = SSL_shutdown(so->ssl);
     if (r == 1) return BP_SSL_OK;
     if (r == 0) {
         /* Try second step to detect WANT_READ or immediate completion */
+        errno = 0;
         r = SSL_shutdown(so->ssl);
         if (r == 1) return BP_SSL_OK;
     }

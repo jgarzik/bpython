@@ -333,8 +333,8 @@ int32_t bp_curses_simple(int32_t op, int32_t arg1) {
     case 32: return intrflush(stdscr, arg1 ? TRUE : FALSE);
     case 33: return meta(stdscr, arg1 ? TRUE : FALSE);
     case 34: return (int32_t)termattrs();
-    case 35: return (int32_t)erasechar();
-    case 36: return (int32_t)killchar();
+    case 35: return (int32_t)(unsigned char)erasechar();
+    case 36: return (int32_t)(unsigned char)killchar();
     case 37: qiflush(); return OK;
     case 38: noqiflush(); return OK;
     case 39: return mouseinterval(arg1);
@@ -363,12 +363,20 @@ void bp_curses_pre_op(int32_t op, int32_t arg1) {
 
 int32_t bp_curses_init_pair(int32_t pair, int32_t fg, int32_t bg) {
     if (!bp_curses_started) return -2;
+#ifdef NCURSES_EXT_COLORS
+    return init_extended_pair(pair, fg, bg);
+#else
     return init_pair((short)pair, (short)fg, (short)bg);
+#endif
 }
 
 int32_t bp_curses_init_color(int32_t color, int32_t r, int32_t g, int32_t b) {
     if (!bp_curses_started) return -2;
+#ifdef NCURSES_EXT_COLORS
+    return init_extended_color(color, r, g, b);
+#else
     return init_color((short)color, (short)r, (short)g, (short)b);
+#endif
 }
 
 int32_t bp_curses_assume_default_colors(int32_t fg, int32_t bg) {
@@ -379,22 +387,44 @@ int32_t bp_curses_assume_default_colors(int32_t fg, int32_t bg) {
 int32_t bp_curses_pair_content(int32_t pair, int32_t *out2, size_t out2_n) {
     if (!bp_curses_started) return -2;
     if (out2_n < 2) return ERR;
+#ifdef NCURSES_EXT_COLORS
+    int fg = 0, bg = 0;
+    int rc = extended_pair_content(pair, &fg, &bg);
+    out2[0] = (int32_t)fg;
+    out2[1] = (int32_t)bg;
+    return rc;
+#else
     short sfg = 0, sbg = 0;
     int rc = pair_content((short)pair, &sfg, &sbg);
     out2[0] = (int32_t)sfg;
     out2[1] = (int32_t)sbg;
     return rc;
+#endif
 }
 
 int32_t bp_curses_color_content(int32_t color, int32_t *out3, size_t out3_n) {
     if (!bp_curses_started) return -2;
     if (out3_n < 3) return ERR;
+#ifdef NCURSES_EXT_COLORS
+    int r = 0, g = 0, b = 0;
+    int rc = extended_color_content(color, &r, &g, &b);
+    out3[0] = (int32_t)r;
+    out3[1] = (int32_t)g;
+    out3[2] = (int32_t)b;
+    return rc;
+#else
     short sr = 0, sg = 0, sb = 0;
     int rc = color_content((short)color, &sr, &sg, &sb);
     out3[0] = (int32_t)sr;
     out3[1] = (int32_t)sg;
     out3[2] = (int32_t)sb;
     return rc;
+#endif
+}
+
+int64_t bp_curses_termattrs(void) {
+    if (!bp_curses_started) return -2;
+    return (int64_t)(unsigned long)termattrs();
 }
 
 int64_t bp_curses_color_pair(int32_t n) { return (int64_t)COLOR_PAIR(n); }
@@ -605,7 +635,8 @@ int32_t bp_curses_win_op(uint64_t win, int32_t op, int32_t a1, int32_t a2) {
     case 28: return wstandend(w);
     case 29: return touchwin(w);
     case 30: return untouchwin(w);
-    case 31: return touchline(w, a1, a2);
+    case 31: return wtouchln(w, a1, a2, 1);
+    case 43: return wtouchln(w, a1, a2, 0);
     case 32: return redrawwin(w);
     case 33: return wredrawln(w, a1, a2);
     case 34: wsyncup(w); return OK;

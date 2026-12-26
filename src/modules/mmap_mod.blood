@@ -442,6 +442,10 @@ pub fn mmap_bf_getbuffer(w: World, mut t: Thread, a: Val, mut buf: PyBuf,
     let obj = a.addr()
     let (p, n) = mmap_check_open(w, mut t, obj)?
     let readonly = ld(w, obj + MMAP_WRITABLE) == 0
+    if readonly && (flags & PYBUF_WRITABLE) != 0 {
+        fail type_error(w, mut t,
+            "mmap can't modify a readonly memory map.")
+    }
     let ba = ld(w, obj + MMAP_BUF)
     if ba == 0 {
         bytes_check_room(w, mut t, n)?
@@ -454,8 +458,9 @@ pub fn mmap_bf_getbuffer(w: World, mut t: Thread, a: Val, mut buf: PyBuf,
             for i in 0..n { stb(w, view.base, view.off + i, tmp[i]) }
         }
         st(w, obj + MMAP_BUF, ba)
-    } else {
-        // Refresh shadow from OS mapping in case another mapping/process wrote
+    } else if ld_acq(w, obj + MMAP_EXPORTS) == 0 {
+        // Refresh shadow from OS mapping only when no live views exist
+        // (avoids clobbering uncommitted writes in an existing memoryview).
         if n > 0 {
             let tmp: Vec<u8> = Vec.with_capacity(n)
             for _ in 0..n { tmp.push(0u8) }
@@ -468,8 +473,15 @@ pub fn mmap_bf_getbuffer(w: World, mut t: Thread, a: Val, mut buf: PyBuf,
     let _ = mem_add(w, obj + MMAP_EXPORTS, 1)
     bytearray_export(w, ba)
     errdefer {
-        let _ = mem_add(w, obj + MMAP_EXPORTS, 0xFFFF_FFFF_FFFF_FFFF)
+        let prev = mem_add(w, obj + MMAP_EXPORTS, 0xFFFF_FFFF_FFFF_FFFF)
         bytearray_release(w, ba)
+        if prev <= 1 {
+            let cur_ba = ld(w, obj + MMAP_BUF)
+            if cur_ba != 0 {
+                st(w, obj + MMAP_BUF, 0)
+                decref(w, mut t, ptr(cur_ba))
+            }
+        }
     }
     buffer_fill_1d(w, mut t, mut buf, a, view.base, view.off.to_i64(),
         view.len, 1, NULL, readonly, flags)?
@@ -937,8 +949,13 @@ pub fn mmap_resize_m(w: World, mut t: Thread, slf: Val, newsize_v: Val) -> Val
             "mmap can't resize with extant buffers exported.")
     }
     let newsz = as_ssize(w, mut t, newsize_v, T_OVERFLOW_ERROR)?
+    // Re-check exports after as_ssize (user __index__ may have exported a view).
+    if ld_acq(w, a + MMAP_EXPORTS) > 0 {
+        fail raise_msg(w, mut t, T_BUFFER_ERROR,
+            "mmap can't resize with extant buffers exported.")
+    }
     let (p, old_n) = mmap_check_open(w, mut t, a)?
-    if newsz < 0 {
+    if newsz <= 0 {
         fail value_error(w, mut t, "new size out of range")
     }
     let fd = ldi(w, a + MMAP_FD)
@@ -958,8 +975,12 @@ pub fn mmap_resize_m(w: World, mut t: Thread, slf: Val, newsize_v: Val) -> Val
             let _ = PosixExtHost.os_mremap(p, old_n, newsz.to_u64(),
                 mut new_p_out)?
         } catch {
-            std.os.Errno { code } => fail posix_raise_errno(w, mut t,
-                code.to_i64(), NULL, NULL),
+            std.os.Errno { code } => {
+                if fd >= 0 {
+                    let _ = posix_fd_truncate(fd.to_i32(), off + old_n)
+                }
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
+            }
         }
     }
     st(w, a + MMAP_PTR, new_p_out[0])

@@ -2154,7 +2154,7 @@ int32_t bp_setegid(uint32_t e) {
 }
 
 int32_t bp_getgrouplist(const uint8_t *user, size_t ulen, uint32_t gid,
-    uint32_t *out, size_t cap) {
+    uint32_t *out, size_t cap, int32_t *need1, size_t ncap) {
     char sb[256];
     char *cu = bp_dup_cpath(user, ulen, sb, sizeof(sb));
     if (cu == NULL) { return -1; }
@@ -2172,8 +2172,9 @@ int32_t bp_getgrouplist(const uint8_t *user, size_t ulen, uint32_t gid,
     if (cu != sb) { free(cu); }
     if (rc < 0) {
         free(gbuf);
-        if (ng > (int)cap) {
-            return -(ng + 1); /* caller retries with ng */
+        if (ng > (int)cap && need1 != NULL && ncap >= 1) {
+            need1[0] = (int32_t)ng;
+            return 0; /* retry with need1[0] */
         }
         errno = EINVAL;
         return -1;
@@ -2182,6 +2183,7 @@ int32_t bp_getgrouplist(const uint8_t *user, size_t ulen, uint32_t gid,
         out[i] = (uint32_t)gbuf[i];
     }
     free(gbuf);
+    if (need1 != NULL && ncap >= 1) { need1[0] = 0; }
     return (int32_t)ng;
 }
 
@@ -2338,7 +2340,7 @@ int32_t bp_confstr(int32_t name, uint8_t *out, size_t cap) {
     size_t n = confstr((int)name, (char *)out, cap);
     if (n == 0) {
         if (errno != 0) { return -1; }
-        return -2; /* no configuration-defined value -> None */
+        return 0; /* no configuration-defined value -> None */
     }
     return (int32_t)n;
 }
@@ -2637,8 +2639,10 @@ int32_t bp_posix_spawn_full(const uint8_t *path, size_t plen,
     }
     pid_t pid = 0;
     if (opts[0]) {
+        bp_env_lock();
         rc = posix_spawnp(&pid, cp, has_fa ? &fa : NULL,
             has_attr ? &attr : NULL, argv, envp);
+        bp_env_unlock();
     } else {
         rc = posix_spawn(&pid, cp, has_fa ? &fa : NULL,
             has_attr ? &attr : NULL, argv, envp);
@@ -2765,6 +2769,14 @@ static void bp_close_all_except(const int32_t *keep, size_t nkeep, int errfd) {
         int next_k = lim;
         if (ki < nkeep && (int)keep[ki] < next_k) { next_k = (int)keep[ki]; }
         if (!err_done && errfd < next_k) { next_k = errfd; }
+        if (next_k >= lim) {
+            /* All remaining kept fds / errfd are >= lim; close up to lim. */
+            if (prev < lim) {
+                bp_close_open_fds_range(prev, lim);
+                prev = lim;
+            }
+            break;
+        }
         if (next_k >= 3) {
             if (prev < next_k) {
                 bp_close_open_fds_range(prev, next_k);
@@ -2819,11 +2831,13 @@ static int bp_child_setup_core(const int64_t *fds10, const int64_t *opts8,
 
     if (errpipe_write >= 0) {
         if (errpipe_write <= 2) {
-            int moved = fcntl(errpipe_write, F_DUPFD_CLOEXEC, 3);
+            int old_ep = errpipe_write;
+            int moved = fcntl(old_ep, F_DUPFD_CLOEXEC, 3);
             if (moved < 0) {
-                bp_errpipe_write_errno(errpipe_write, errno);
+                bp_errpipe_write_errno(old_ep, errno);
                 return -2;
             }
+            (void)close(old_ep);
             errpipe_write = moved;
         } else {
             (void)fcntl(errpipe_write, F_SETFD, FD_CLOEXEC);
@@ -2849,12 +2863,12 @@ static int bp_child_setup_core(const int64_t *fds10, const int64_t *opts8,
 
     /* Avoid clobbering c2pwrite / errwrite when dup2-ing onto 0 / 1. */
     if (c2pwrite == 0) {
-        int moved = dup(c2pwrite);
+        int moved = fcntl(c2pwrite, F_DUPFD_CLOEXEC, 3);
         if (moved < 0) { bp_errpipe_write_errno(errpipe_write, errno); return -2; }
         c2pwrite = moved;
     }
-    while (errwrite == 0 || errwrite == 1) {
-        int moved = dup(errwrite);
+    if (errwrite == 0 || errwrite == 1) {
+        int moved = fcntl(errwrite, F_DUPFD_CLOEXEC, 3);
         if (moved < 0) { bp_errpipe_write_errno(errpipe_write, errno); return -2; }
         errwrite = moved;
     }
@@ -3103,9 +3117,57 @@ int64_t bp_cmsg_space(int64_t len) {
 
 int64_t bp_sendmsg(int32_t fd, const uint8_t *data, size_t dlen,
     const int32_t *anc_hdr, size_t ah_len,
-    const uint8_t *anc_data, size_t ad_len, int32_t flags) {
+    const uint8_t *anc_data, size_t ad_len, int32_t flags,
+    int32_t addr_fam, const uint8_t *addr_bytes, size_t addr_len,
+    int32_t addr_port, uint32_t addr_scope) {
     struct msghdr msg;
     memset(&msg, 0, sizeof(msg));
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    if (addr_fam == AF_INET && addr_bytes != NULL && addr_len > 0) {
+        char hbuf[INET_ADDRSTRLEN + 1];
+        if (addr_len >= sizeof(hbuf)) { errno = EINVAL; return -1; }
+        memcpy(hbuf, addr_bytes, addr_len);
+        hbuf[addr_len] = '\0';
+        struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+        s4->sin_family = AF_INET;
+        s4->sin_port = htons((uint16_t)addr_port);
+        if (inet_pton(AF_INET, hbuf, &s4->sin_addr) != 1) {
+            errno = EINVAL;
+            return -1;
+        }
+        msg.msg_name = &ss;
+        msg.msg_namelen = (socklen_t)sizeof(*s4);
+    } else if (addr_fam == AF_INET6 && addr_bytes != NULL && addr_len > 0) {
+        char hbuf[INET6_ADDRSTRLEN + 1];
+        if (addr_len >= sizeof(hbuf)) { errno = EINVAL; return -1; }
+        memcpy(hbuf, addr_bytes, addr_len);
+        hbuf[addr_len] = '\0';
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons((uint16_t)addr_port);
+        s6->sin6_scope_id = addr_scope;
+        if (inet_pton(AF_INET6, hbuf, &s6->sin6_addr) != 1) {
+            errno = EINVAL;
+            return -1;
+        }
+        msg.msg_name = &ss;
+        msg.msg_namelen = (socklen_t)sizeof(*s6);
+    } else if (addr_fam == AF_UNIX && addr_bytes != NULL && addr_len > 0) {
+        struct sockaddr_un *su = (struct sockaddr_un *)&ss;
+        su->sun_family = AF_UNIX;
+        if (addr_len > sizeof(su->sun_path)) { errno = EINVAL; return -1; }
+        memcpy(su->sun_path, addr_bytes, addr_len);
+        if (addr_bytes[0] != 0 && addr_len < sizeof(su->sun_path)) {
+            su->sun_path[addr_len] = '\0';
+            msg.msg_namelen = (socklen_t)(offsetof(struct sockaddr_un, sun_path)
+                + addr_len + 1u);
+        } else {
+            msg.msg_namelen = (socklen_t)(offsetof(struct sockaddr_un, sun_path)
+                + addr_len);
+        }
+        msg.msg_name = &ss;
+    }
     struct iovec iov;
     iov.iov_base = (void *)(uintptr_t)data;
     iov.iov_len = dlen;
@@ -3190,19 +3252,33 @@ int64_t bp_recvmsg(int32_t fd, uint8_t *data, size_t dlen,
     int32_t n_anc = 0;
     size_t ad_pos = 0;
     if (cbuf != NULL && msg.msg_controllen > 0) {
+        const uint8_t *cend = cbuf + msg.msg_controllen;
         for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL;
              cm = CMSG_NXTHDR(&msg, cm)) {
             if (cm->cmsg_len < CMSG_LEN(0)) { break; }
+            const uint8_t *cdata = (const uint8_t *)CMSG_DATA(cm);
+            if (cdata > cend) { break; }
             size_t clen = (size_t)(cm->cmsg_len - CMSG_LEN(0));
+            size_t avail = (size_t)(cend - cdata);
+            if (clen > avail) { clen = avail; }
             if ((size_t)(n_anc * 3 + 3) <= ah_cap && ad_pos + clen <= ad_cap) {
                 anc_hdr_out[n_anc * 3 + 0] = (int32_t)cm->cmsg_level;
                 anc_hdr_out[n_anc * 3 + 1] = (int32_t)cm->cmsg_type;
                 anc_hdr_out[n_anc * 3 + 2] = (int32_t)clen;
                 if (clen > 0) {
-                    memcpy(anc_data_out + ad_pos, CMSG_DATA(cm), clen);
+                    memcpy(anc_data_out + ad_pos, cdata, clen);
                 }
                 ad_pos += clen;
                 n_anc++;
+            } else if (cm->cmsg_level == SOL_SOCKET
+                       && cm->cmsg_type == SCM_RIGHTS) {
+                /* Never leak kernel-installed fds if caller buffer overflows. */
+                for (size_t off = 0; off + sizeof(int) <= clen;
+                     off += sizeof(int)) {
+                    int leaked_fd = -1;
+                    memcpy(&leaked_fd, cdata + off, sizeof(int));
+                    if (leaked_fd >= 0) { (void)close(leaked_fd); }
+                }
             }
         }
     }
@@ -3613,8 +3689,25 @@ int32_t bp_sock_connect_ip(int32_t fd, int32_t family, const uint8_t *host,
     }
 
     if (timeout_ms < 0) {
-        return (connect((int)fd, (const struct sockaddr *)&ss, slen) == 0)
-            ? 0 : -1;
+        int rc = connect((int)fd, (const struct sockaddr *)&ss, slen);
+        if (rc == 0) { return 0; }
+        if (errno == EISCONN) { return 0; }
+        if (errno == EINPROGRESS || errno == EALREADY) {
+            struct pollfd pfd;
+            pfd.fd = (int)fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, -1);
+            if (pr < 0) { return -1; }
+            int so_err = 0;
+            socklen_t elen = (socklen_t)sizeof(so_err);
+            if (getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &so_err, &elen) < 0) {
+                return -1;
+            }
+            if (so_err != 0) { errno = so_err; return -1; }
+            return 0;
+        }
+        return -1;
     }
 
     int orig_fl = fcntl((int)fd, F_GETFL, 0);
@@ -3625,11 +3718,11 @@ int32_t bp_sock_connect_ip(int32_t fd, int32_t family, const uint8_t *host,
         }
     }
     int rc = connect((int)fd, (const struct sockaddr *)&ss, slen);
-    if (rc == 0) {
+    if (rc == 0 || (rc < 0 && errno == EISCONN)) {
         if (changed_fl) { (void)fcntl((int)fd, F_SETFL, orig_fl); }
         return 0;
     }
-    if (errno == EINPROGRESS) {
+    if (errno == EINPROGRESS || errno == EALREADY) {
         struct pollfd pfd;
         pfd.fd = (int)fd;
         pfd.events = POLLOUT;
@@ -3667,4 +3760,11 @@ int32_t bp_sock_connect_ip(int32_t fd, int32_t family, const uint8_t *host,
         errno = saved;
         return -1;
     }
+}
+
+int32_t bp_sock_setsockopt_int(int32_t fd, int32_t level, int32_t optname,
+    int32_t val) {
+    int v = (int)val;
+    return setsockopt((int)fd, (int)level, (int)optname, &v,
+        (socklen_t)sizeof(v)) == 0 ? 0 : -1;
 }
