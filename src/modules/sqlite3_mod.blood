@@ -467,9 +467,32 @@ fn sql_bind_one(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val)
     defer decref(w, mut t, v)
     let native = v.bits == NONE.bits || is_int(w, v) || is_float(w, v)
         || is_str(w, v) || buffer_check(w, v)
-    if !native {
+    let exact_native = v.bits == NONE.bits
+        || is_exact(w, v, T_INT) || is_exact(w, v, T_FLOAT)
+        || is_exact(w, v, T_STR) || is_exact(w, v, T_BYTES)
+    if exact_native {
+        let ad = ld_acq(w, G_SQL_ADAPTERS)
+        if ad != 0 && dict_len(w, ad) > 0 {
+            let key = tuple_alloc(w, mut t, 2)
+            tuple_put(w, key, 0, newref(w, t, ptr(type_of(w, v))))
+            tuple_put(w, key, 1, newref(w, t, ptr(T_SQLITE_PREPARE_PROTO)))
+            let kv = ptr(key)
+            let found = try { dict_get(w, mut t, ad, kv)? } catch {
+                PyErr { .. } => { err_clear(w, mut t); NULL }
+            }
+            decref(w, mut t, kv)
+            if found.bits != 0 {
+                let adapted = try { call1(w, mut t, found, v)? } catch {
+                    PyErr { .. } => { decref(w, mut t, found); fail PyErr {} }
+                }
+                decref(w, mut t, found)
+                decref(w, mut t, v)
+                v = adapted
+            }
+        }
+    } else {
         let adapted = sql_adapt_value(w, mut t, v, ptr(T_SQLITE_PREPARE_PROTO),
-            false, NULL)?
+            native, v)?
         decref(w, mut t, v)
         v = adapted
     }
@@ -484,6 +507,7 @@ fn sql_bind_one(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val)
     } else if is_float(w, v) {
         SqlHost.bind_f64(stmt_h, idx, float_val(w, v))
     } else if is_str(w, v) {
+        codec_check_text(w, mut t, v.bits)?
         let bs = std.bytes.of_str(str_text(w, v.bits))
         SqlHost.bind_text(stmt_h, idx, bs.view_of())
     } else if buffer_check(w, v) {
@@ -669,13 +693,17 @@ fn sql_read_row_tuple(w: World, mut t: Thread, ca: u64, stmt_h: u64) -> Val
         if conv.bits != 0 {
             defer decref(w, mut t, conv)
             let blen = SqlHost.col_bytes_len(stmt_h, i)
-            let bv = if blen > 0 {
+            if blen == 0 {
+                tuple_put(w, row, i.to_u64(), NONE)
+                continue
+            }
+            let bv = {
                 let v: Vec<u8> = Vec.with_capacity(blen.to_u64())
                 for _ in 0..blen.to_u64() { v.push(0) }
                 let bb = std.bytes.Bytes.from_vec(move v)
                 SqlHost.col_copy_bytes(stmt_h, i, mut bb.slice_mut(0, blen.to_u64()))
                 bytes_new(w, mut t, bb.view_of())
-            } else { bytes_empty(w) }
+            }
             defer decref(w, mut t, bv)
             let val = call1(w, mut t, conv, bv)?
             tuple_put(w, row, i.to_u64(), val)
@@ -974,7 +1002,13 @@ pub fn sql_conn_cursor(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     unpack_args(w, mut t, args, "cursor", names, 0, 1, 0, mut out)?
     let _ = sql_conn_check(w, mut t, slf.bits)?
     let factory = if out[0].bits != 0 { out[0] } else { ptr(T_SQLITE_CURSOR) }
-    call1(w, mut t, factory, slf)?
+    let cur = call1(w, mut t, factory, slf)?
+    if !type_is_subtype(w, type_of(w, cur), T_SQLITE_CURSOR) {
+        let tn = tname(w, cur)
+        decref(w, mut t, cur)
+        fail type_error(w, mut t, "factory must return a cursor, not $tn")
+    }
+    cur
 }
 
 // @meth T_SQLITE_CONN.execute
@@ -1308,11 +1342,15 @@ pub fn sql_conn_backup(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     let names: Vec<u64> = [S_TARGET, S_PAGES, S_PROGRESS, S_NAME, S_SLEEP]
     let out: Vec<Val> = [NULL, NULL, NULL, NULL, NULL]
-    unpack_args(w, mut t, args, "backup", names, 1, 5, 0, mut out)?
+    unpack_args(w, mut t, args, "backup", names, 0, 1, 1, mut out)?
     let sh = sql_conn_check(w, mut t, slf.bits)?
     let dst = out[0]
     if !type_is_subtype(w, type_of(w, dst), T_SQLITE_CONN) {
         fail type_error(w, mut t, "target must be a sqlite3.Connection")
+    }
+    if dst.bits == slf.bits {
+        fail value_error(w, mut t,
+            "target cannot be the same connection instance")
     }
     let dh = sql_conn_check(w, mut t, dst.bits)?
     let pages_raw: i64 = if out[1].bits != 0 {
@@ -1324,6 +1362,9 @@ pub fn sql_conn_backup(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     } else { -1 }
     let pages: i32 = if pages_raw == 0 { -1i32 } else { pages_raw.to_i32() }
     let prog = out[2]
+    if prog.bits != 0 && prog.bits != NONE.bits && !is_callable(w, prog) {
+        fail type_error(w, mut t, "progress argument must be a callable")
+    }
     let dnm = if out[3].bits != 0 {
         if !is_str(w, out[3]) { fail type_error(w, mut t, "name must be str") }
         str_text(w, out[3].bits)
@@ -1332,8 +1373,9 @@ pub fn sql_conn_backup(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         as_f64(w, mut t, out[4])?
     } else { 0.25 }
 
+    let main_bs = std.bytes.of_str("main")
     let nm_bs = std.bytes.of_str(dnm)
-    let bkh = SqlHost.backup_init(dh, nm_bs.view_of(), sh, nm_bs.view_of())
+    let bkh = SqlHost.backup_init(dh, main_bs.view_of(), sh, nm_bs.view_of())
     if bkh == 0 {
         fail sql_raise_conn_err(w, mut t, dh, SQL_ERROR)
     }
