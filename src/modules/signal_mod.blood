@@ -203,6 +203,7 @@ fn sig_mark_pending_t(w: World, mut t: Thread, sig: i64) needs { Sys } {
     let _ = mem_or(w, G_SIG_PENDING, bit)
     let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
     sig_write_wakeup_t(w, mut t, sig)
+    world_py_lock_release(w, MAIN_LOCK_SEM)
     FcntlHost.signal_wake_main()
 }
 
@@ -222,26 +223,8 @@ fn sig_disposition_kind(w: World, sig: i64) -> u64 {
     else { 2 }
 }
 
-/// Delivers `sig` to the current process (`os.kill(os.getpid(), sig)` or
-/// `signal.raise_signal(sig)`).
-pub fn signal_deliver_self(w: World, mut t: Thread, sig: i64)
-    needs { Sys } fails { PyErr } {
-    if !sig_is_valid(sig) {
-        fail value_error(w, mut t, "signal number out of range")
-    }
-    let kind = sig_disposition_kind(w, sig)
-    if kind == 2 || faulthandler_is_registered(w, sig) {
-        let _ = sig_ensure_table(w, mut t)
-        sig_mark_pending_t(w, mut t, sig)
-        return
-    }
-    if kind == 1 { return } // SIG_IGN
-    // SIG_DFL: unblock, restore default handler, and terminate with real signal.
-    FcntlHost.raise_default_signal(sig.to_i32())
-}
-
 /// Trips Python signal delivery for `_thread.interrupt_main(signum)`.
-/// Unlike `signal_deliver_self`, never terminates the process on SIG_DFL.
+/// Never terminates the process on SIG_DFL.
 pub fn signal_trip_main(w: World, mut t: Thread, sig: i64)
     needs { Sys } fails { PyErr } {
     if !sig_is_valid(sig) {
@@ -326,6 +309,7 @@ pub fn signal_deliver_pending(w: World, mut t: Thread)
 /// `faulthandler.dump_traceback_later` deadlines. Blocks in `poll(eventfd)`
 /// with 0% idle CPU when no deadline is armed.
 fn signal_pump_entry(move data: std.sync.Shared<WorldData>) needs { Sys } {
+    FcntlHost.block_all_signals()
     defer std.sync.Shared.release(move data)
     loop {
         let stop = std.sync.Shared.with(data, { wd =>
@@ -339,6 +323,7 @@ fn signal_pump_entry(move data: std.sync.Shared<WorldData>) needs { Sys } {
                 let m: [std.sync.Atomic<u64>] = wd.mem.view_of()
                 let _ = m[G_SIG_PENDING].fetch_or(shim, .AcqRel)
                 let _ = m[G_EVAL_BREAKER].fetch_or(EB_SIGNAL, .AcqRel)
+                wd.py_locks[MAIN_LOCK_SEM].release(1)
             })
         }
         let dl = std.sync.Shared.with(data, { wd =>
@@ -476,7 +461,33 @@ pub fn signal_getsignal(w: World, mut t: Thread, slf: Val, sig_v: Val) -> Val
 pub fn signal_raise_signal(w: World, mut t: Thread, slf: Val, sig_v: Val)
     -> Val needs { Sys } fails { PyErr } {
     let sig = mod_as_i32(w, mut t, sig_v)?.to_i64()
-    signal_deliver_self(w, mut t, sig)?
+    if !sig_is_valid(sig) {
+        fail value_error(w, mut t, "signal number out of range")
+    }
+    let _ = try { FcntlHost.signal_raise(sig.to_i32())? } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), NULL, NULL),
+    }
+    if is_main_thread(w, t) {
+        signal_deliver_pending(w, mut t)?
+    }
+    NONE
+}
+
+// @func0 _signal.pause
+pub fn signal_pause(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if is_main_thread(w, t) {
+        FcntlHost.signal_update_main_tid()
+    }
+    thread_detach(w, mut t)
+    let _ = try { FcntlHost.signal_pause()? } catch {
+        std.os.Errno { .. } => 0i32,
+    }
+    thread_attach(w, mut t)
+    if is_main_thread(w, t) {
+        signal_deliver_pending(w, mut t)?
+    }
     NONE
 }
 
@@ -899,6 +910,9 @@ pub fn signal_pidfd_send_signal(w: World, mut t: Thread, slf: Val, args: Args)
     let _ = try { FcntlHost.pidfd_send_signal(pidfd, sig, flags)? } catch {
         std.os.Errno { code } => fail posix_raise_errno(w, mut t,
             code.to_i64(), NULL, NULL),
+    }
+    if is_main_thread(w, t) {
+        signal_deliver_pending(w, mut t)?
     }
     NONE
 }

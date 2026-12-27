@@ -237,6 +237,49 @@ int64_t bp_gettid(void) {
 #endif
 }
 
+void bp_block_all_signals(void) {
+    sigset_t set;
+    sigfillset(&set);
+    pthread_sigmask(SIG_SETMASK, &set, NULL);
+}
+
+int32_t bp_signal_pause(void) {
+    return (int32_t)pause();
+}
+
+int32_t bp_signal_raise(int32_t sig) {
+    if (raise((int)sig) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int32_t bp_kill(int32_t pid, int32_t sig) {
+    return (int32_t)kill((pid_t)pid, (int)sig);
+}
+
+int64_t bp_pthread_version(uint8_t *buf, size_t len) {
+#ifdef _CS_GNU_LIBPTHREAD_VERSION
+    if (buf == NULL || len == 0) {
+        return 0;
+    }
+    size_t n = confstr(_CS_GNU_LIBPTHREAD_VERSION, (char *)buf, len);
+    if (n == 0) {
+        return 0;
+    }
+    if (n > len) {
+        n = len;
+    }
+    while (n > 0 && buf[n - 1] == 0) {
+        n -= 1;
+    }
+    return (int64_t)n;
+#else
+    (void)buf; (void)len;
+    return 0;
+#endif
+}
+
 void bp_signal_reset_child(void) {
     atomic_store_explicit(&g_shim_sig_pending, 0, memory_order_release);
     atomic_store_explicit(&g_sig_wakeup_err, 0, memory_order_release);
