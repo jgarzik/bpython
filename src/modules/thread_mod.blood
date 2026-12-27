@@ -5,6 +5,7 @@ namespace bpython
 const THREAD_TIMEOUT_MAX: f64 = 9_223_372_036.0
 const THREAD_NS_PER_SEC: f64 = 1_000_000_000.0
 const THREAD_MIN_STACK: i64 = 32_768
+const THREAD_MIN_OS_STACK: u64 = 262_144
 
 // ---- object layouts ----------------------------------------------------
 
@@ -38,7 +39,8 @@ const JOB_FUNC: u64 = 1
 const JOB_ARGS: u64 = 2
 const JOB_KW: u64 = 3
 const JOB_SIGMASK: u64 = 4
-const JOB_WORDS: u64 = 5
+const JOB_STACK_BYTES: u64 = 5
+const JOB_WORDS: u64 = 6
 
 // @setup
 pub fn thread_mod_setup(w: World) {
@@ -109,8 +111,9 @@ priv fn word_lock_acquire(w: World, mut t: Thread, a: u64, wait_slot: u64,
     if !blocking || timeout_ns == 0 { return false }
 
     let is_main = intr && is_main_thread(w, t)
+    let pump_active = true
     if is_main && (ld_acq(w, G_EVAL_BREAKER) & EB_CHILD_SIG) != 0 {
-        signal_ensure_pump(w, t)
+        pump_active = signal_ensure_pump(w, t)
     }
     let has_deadline = timeout_ns > 0
     let deadline = if has_deadline {
@@ -191,7 +194,7 @@ priv fn word_lock_acquire(w: World, mut t: Thread, a: u64, wait_slot: u64,
                 break
             }
             let step_ns: i64 = if !has_deadline {
-                -1
+                if is_main && !pump_active { 20_000_000i64 } else { -1 }
             } else {
                 let now = std.sys.Clock.now()
                 if now >= deadline {
@@ -199,10 +202,15 @@ priv fn word_lock_acquire(w: World, mut t: Thread, a: u64, wait_slot: u64,
                     break
                 }
                 let rem = deadline - now
-                if rem > 9_223_372_036_000_000_000u64 {
+                let cap = if rem > 9_223_372_036_000_000_000u64 {
                     9_223_372_036_000_000_000i64
                 } else {
                     rem.to_i64()
+                }
+                if is_main && !pump_active && cap > 20_000_000i64 {
+                    20_000_000i64
+                } else {
+                    cap
                 }
             }
             thread_detach(w, mut t)
@@ -214,6 +222,13 @@ priv fn word_lock_acquire(w: World, mut t: Thread, a: u64, wait_slot: u64,
             }
             thread_attach(w, mut t)
             if !got {
+                if is_main && !pump_active {
+                    if has_deadline && std.sys.Clock.now() >= deadline {
+                        timed_out = true
+                        break
+                    }
+                    continue
+                }
                 timed_out = true
                 break
             }
@@ -543,7 +558,7 @@ pub fn rlock_acquire_restore(w: World, mut t: Thread, slf: Val, state: Val)
         T_OVERFLOW_ERROR)?
     let a = slf.bits
     let _ = word_lock_acquire(w, mut t, a, a + RLOCK_SEM, a + RLOCK_HELD,
-        true, -1, true)?
+        true, -1, false)?
     st(w, a + RLOCK_COUNT, count.to_u64())
     st_rel(w, a + RLOCK_OWNER, owner.to_u64())
     NONE
@@ -869,20 +884,38 @@ fn py_reaper_entry(move arg: ReaperArg) needs { Sys } {
             }
         }
         let still: Vec<std.sys.Thread<()>> = []
+        let joined_any = false
         for th in move pending {
             if std.sys.Thread.is_finished(th) {
                 let _ = std.sys.Thread.join(move th)
+                std.sync.Shared.with(data, { wd =>
+                    let _ = mem_add(wd, G_REAP_UNJOINED, 0xFFFF_FFFF_FFFF_FFFF)
+                })
+                joined_any = true
             } else {
                 still.push_linear(move th)
             }
         }
         pending = move still
+        let flush_req = std.sync.Shared.with(data, { wd =>
+            let req = ld_acq(wd, G_REAP_FLUSH_REQ) != 0
+            if req && (joined_any || pending.len() == 0) {
+                wd.reap_done_sem.release(1)
+            }
+            req
+        })
         if closed {
             for th in move pending {
                 let _ = std.sys.Thread.join(move th)
+                std.sync.Shared.with(data, { wd =>
+                    let _ = mem_add(wd, G_REAP_UNJOINED, 0xFFFF_FFFF_FFFF_FFFF)
+                })
             }
             std.sync.Channel.close_drain(move ch, { move th =>
                 let _ = std.sys.Thread.join(move th)
+                std.sync.Shared.with(data, { wd =>
+                    let _ = mem_add(wd, G_REAP_UNJOINED, 0xFFFF_FFFF_FFFF_FFFF)
+                })
             })
             return
         }
@@ -894,14 +927,16 @@ fn py_reaper_entry(move arg: ReaperArg) needs { Sys } {
                 .Ok(th) => pending.push_linear(move th),
                 .Err(_) => { closed = true },
             }
+        } else if flush_req {
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000 })
         } else {
-            let woke = std.sync.Shared.with(data, { wd =>
+            let need_settle = std.sync.Shared.with(data, { wd =>
                 let got = wd.reap_sem.acquire_timeout(1,
                     std.time.Duration { ns: 50_000_000 })
                 while wd.reap_sem.try_acquire(1) {}
-                got
+                got && ld_acq(wd, G_REAP_FLUSH_REQ) == 0
             })
-            if woke {
+            if need_settle {
                 std.sys.Clock.sleep(std.time.Duration { ns: 200_000 })
             }
         }
@@ -950,6 +985,31 @@ fn world_reap_ensure_sink(owner: WorldOwner)
     })
 }
 
+/// Prompts `bp-reaper` to join finished worker OS threads promptly so their
+/// stacks and Blood arenas are reclaimed/reused under finite `RLIMIT_AS`.
+/// `live_offset` is 0 before incrementing `G_THREAD_COUNT` and 1 after.
+fn world_reap_flush_finished(w: World, mut t: Thread, live_offset: u64)
+    needs { Sys } {
+    let live0 = ld_acq(w, G_THREAD_COUNT)
+    let active0 = if live0 >= live_offset { live0 - live_offset } else { 0 }
+    if ld_acq(w, G_REAP_UNJOINED) <= active0 { return }
+    let _ = mem_add(w, G_REAP_FLUSH_REQ, 1)
+    while w.reap_done_sem.try_acquire(1) {}
+    let deadline = std.sys.Clock.now().wrapping_add(100_000_000u64)
+    loop {
+        let live = ld_acq(w, G_THREAD_COUNT)
+        let active = if live >= live_offset { live - live_offset } else { 0 }
+        if ld_acq(w, G_REAP_UNJOINED) <= active { break }
+        if std.sys.Clock.now() >= deadline { break }
+        w.reap_sem.release(1)
+        thread_detach(w, mut t)
+        let _ = w.reap_done_sem.acquire_timeout(1,
+            std.time.Duration { ns: 2_000_000 })
+        thread_attach(w, mut t)
+    }
+    let _ = mem_add(w, G_REAP_FLUSH_REQ, 0xFFFF_FFFF_FFFF_FFFF)
+}
+
 /// Runs a Python thread job on its dedicated OS thread.
 pub fn py_thread_worker(w: World, move owner: WorldOwner, job: u64)
     needs { Sys } {
@@ -958,12 +1018,26 @@ pub fn py_thread_worker(w: World, move owner: WorldOwner, job: u64)
     let pos = ldv(w, job + JOB_ARGS)
     let kw = ldv(w, job + JOB_KW)
     let parent_sigmask = ld(w, job + JOB_SIGMASK)
+    let real_stack = ld(w, job + JOB_STACK_BYTES)
     let saved_sigmask: [u64; 1] = [0]
     let _ = try {
         FcntlHost.pthread_sigmask(2i32, parent_sigmask, mut saved_sigmask)?
     } catch { std.os.Errno { .. } => 0i32 }
     let t = Thread.new_with_owner(tid, move owner)
     defer Thread.release(move t)
+    if real_stack > 0 {
+        let usable = if real_stack > 98_304 {
+            real_stack - 98_304
+        } else {
+            32_768
+        }
+        let em = usable / 3_072
+        t.eval_native_max = if em < 16 { 16 }
+            else if em > EVAL_NATIVE_MAX { EVAL_NATIVE_MAX } else { em }
+        let nm = usable / 1_024
+        t.native_depth_max = if nm < 32 { 32 }
+            else if nm > NATIVE_DEPTH_MAX { NATIVE_DEPTH_MAX } else { nm }
+    }
     t.attached = false
     thread_attach(w, mut t)
     thread_init(w, mut t)
@@ -1048,10 +1122,19 @@ pub fn thread_start_new_thread(w: World, mut t: Thread, slf: Val, args: Args)
         fail raise_msg(w, mut t, T_RUNTIME_ERROR, "can't start new thread")
     }
     let stack_sz = ld(w, G_THREAD_STACK_SIZE)
+    let real_stack = if stack_sz > 0 {
+        if stack_sz < THREAD_MIN_OS_STACK { THREAD_MIN_OS_STACK } else { stack_sz }
+    } else { 0 }
+    if FcntlHost.has_rlimit_as() != 0 {
+        world_reap_flush_finished(w, mut t, 0)
+    }
     let prev_cnt = mem_add(w, G_THREAD_COUNT, 1)
-    if FcntlHost.has_thread_as_headroom(prev_cnt + 1, stack_sz) == 0i32 {
-        let _ = mem_add(w, G_THREAD_COUNT, 0xFFFF_FFFF_FFFF_FFFF)
-        fail raise_msg(w, mut t, T_RUNTIME_ERROR, "can't start new thread")
+    if FcntlHost.has_thread_as_headroom(prev_cnt + 1, real_stack) == 0i32 {
+        world_reap_flush_finished(w, mut t, 1)
+        if FcntlHost.has_thread_as_headroom(prev_cnt + 1, real_stack) == 0i32 {
+            let _ = mem_add(w, G_THREAD_COUNT, 0xFFFF_FFFF_FFFF_FFFF)
+            fail raise_msg(w, mut t, T_RUNTIME_ERROR, "can't start new thread")
+        }
     }
     let sink = match world_reap_ensure_sink(t.world_owner[0]) {
         .Ok(s) => move s,
@@ -1072,13 +1155,15 @@ pub fn thread_start_new_thread(w: World, mut t: Thread, slf: Val, args: Args)
     stv(w, job + JOB_ARGS, newref(w, t, pos))
     stv(w, job + JOB_KW, newref(w, t, kw))
     st(w, job + JOB_SIGMASK, cur_mask[0])
+    st(w, job + JOB_STACK_BYTES, real_stack)
     let opts = std.sys.Thread.Options {
         name: .None,
-        stack_bytes: if stack_sz > 0 { .Some(stack_sz) } else { .None },
+        stack_bytes: if real_stack > 0 { .Some(real_stack) } else { .None },
     }
     let warg = WorkerArg { owner: WorldOwner.share(t.world_owner[0]), job: job }
     match std.sys.Thread.spawn(move warg, opts, py_thread_entry) {
         .Ok(th) => {
+            let _ = mem_add(w, G_REAP_UNJOINED, 1)
             match std.sync.Sink.send(sink, move th) {
                 .Ok(_) => (),
                 .Err(e) => {
@@ -1087,6 +1172,7 @@ pub fn thread_start_new_thread(w: World, mut t: Thread, slf: Val, args: Args)
                         .Closed { item } => move item,
                     }
                     let _ = std.sys.Thread.join(move back)
+                    let _ = mem_add(w, G_REAP_UNJOINED, 0xFFFF_FFFF_FFFF_FFFF)
                 }
             }
             std.sync.Sink.release(move sink)

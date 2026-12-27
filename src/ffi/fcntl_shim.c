@@ -30,6 +30,7 @@ static _Atomic int g_main_tid_set = 0;
 static _Atomic int g_wake_sig_num = 0;
 static _Atomic uint64_t g_shim_sig_pending = 0;
 static _Atomic uint64_t g_shim_sig_seq = 0;
+static _Atomic uint64_t g_main_wake_seq = 0;
 static _Atomic uint32_t g_sig_futex = 0;
 static _Atomic int g_sig_wakeup_fd = -1;
 static _Atomic int g_sig_wakeup_warn = 1;
@@ -234,8 +235,35 @@ void bp_block_all_signals(void) {
     pthread_sigmask(SIG_SETMASK, &set, NULL);
 }
 
-int32_t bp_signal_pause(void) {
-    return (int32_t)pause();
+uint64_t bp_signal_wake_seq(void) {
+    return atomic_load_explicit(&g_main_wake_seq, memory_order_acquire);
+}
+
+int32_t bp_signal_pause(int32_t check_pending, uint64_t seen_wake_seq) {
+    if (!check_pending) {
+        return (int32_t)pause();
+    }
+    sigset_t all, old;
+    sigfillset(&all);
+    sigdelset(&all, SIGSEGV);
+    sigdelset(&all, SIGBUS);
+    sigdelset(&all, SIGFPE);
+    sigdelset(&all, SIGILL);
+    if (pthread_sigmask(SIG_BLOCK, &all, &old) != 0) {
+        return (int32_t)pause();
+    }
+    if (atomic_load_explicit(&g_shim_sig_pending, memory_order_acquire) != 0
+        || atomic_load_explicit(&g_main_wake_seq, memory_order_acquire)
+            != seen_wake_seq) {
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        errno = EINTR;
+        return -1;
+    }
+    int r = sigsuspend(&old);
+    int saved = errno;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    errno = saved;
+    return (int32_t)r;
 }
 
 int32_t bp_signal_raise(int32_t sig) {
@@ -273,12 +301,14 @@ int64_t bp_pthread_version(uint8_t *buf, size_t len) {
 
 void bp_signal_reset_child(void) {
     atomic_store_explicit(&g_shim_sig_pending, 0, memory_order_release);
+    atomic_store_explicit(&g_main_wake_seq, 0, memory_order_release);
     atomic_store_explicit(&g_sig_wakeup_err, 0, memory_order_release);
     atomic_store_explicit(&g_sig_futex, 0u, memory_order_release);
     bp_signal_update_main_tid();
 }
 
 void bp_signal_wake_main(void) {
+    atomic_fetch_add_explicit(&g_main_wake_seq, 1, memory_order_release);
     if (atomic_load_explicit(&g_main_tid_set, memory_order_acquire)) {
         int32_t main_t = atomic_load_explicit(&g_main_os_tid,
             memory_order_acquire);
@@ -358,6 +388,14 @@ static uint64_t bp_read_vmsize_bytes(void) {
     }
     long ps = sysconf(_SC_PAGESIZE);
     return pages * (uint64_t)(ps > 0 ? ps : 4096L);
+}
+
+int32_t bp_has_rlimit_as(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_AS, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) {
+        return 0;
+    }
+    return 1;
 }
 
 int32_t bp_has_thread_as_headroom(uint64_t next_live_threads,

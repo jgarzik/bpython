@@ -24,6 +24,57 @@ pub const TSTATE_WORDS: u64 = 8
 
 const TPEND_TRACE: u64 = 1
 const TPEND_PROFILE: u64 = 2
+const TPEND_DETACHED: u64 = 4
+const TPEND_MASK: u64 = TPEND_TRACE | TPEND_PROFILE
+
+/// Recomputes `EB_TRACE_SYNC` from attached registered threads that have a
+/// pending cross-thread trace/profile update. Caller must hold
+/// `G_THREAD_REG_LOCK`.
+fn thread_update_trace_sync_locked(w: World) {
+    let any = false
+    let scan = ld(w, G_THREAD_REG)
+    while scan != 0 {
+        let f = ld_acq(w, scan + TSTATE_PEND_FLAGS)
+        if (f & TPEND_MASK) != 0 && (f & TPEND_DETACHED) == 0 {
+            any = true
+            break
+        }
+        scan = ld(w, scan + TSTATE_NEXT)
+    }
+    if any {
+        let _ = mem_or(w, G_EVAL_BREAKER, EB_TRACE_SYNC)
+    } else {
+        let _ = mem_and(w, G_EVAL_BREAKER,
+            0xFFFF_FFFF_FFFF_FFFF ^ EB_TRACE_SYNC)
+    }
+}
+
+/// Marks `t` detached in its `TSTATE_PEND_FLAGS` slot so parked threads do
+/// not keep `EB_TRACE_SYNC` armed for active threads.
+pub fn thread_detach_trace_sync(w: World, t: Thread) {
+    let node = t.state_node
+    if node == 0 { return }
+    let prev = mem_or(w, node + TSTATE_PEND_FLAGS, TPEND_DETACHED)
+    if (prev & TPEND_MASK) != 0 {
+        spin_lock(w, G_THREAD_REG_LOCK)
+        thread_update_trace_sync_locked(w)
+        spin_unlock(w, G_THREAD_REG_LOCK)
+    }
+}
+
+/// Clears `TPEND_DETACHED` on `t` after re-attaching and arms `EB_TRACE_SYNC`
+/// if a cross-thread trace/profile update arrived while `t` was detached.
+pub fn thread_attach_trace_sync(w: World, t: Thread) {
+    let node = t.state_node
+    if node == 0 { return }
+    let prev = mem_and(w, node + TSTATE_PEND_FLAGS,
+        0xFFFF_FFFF_FFFF_FFFF ^ TPEND_DETACHED)
+    if (prev & TPEND_MASK) != 0 {
+        spin_lock(w, G_THREAD_REG_LOCK)
+        thread_update_trace_sync_locked(w)
+        spin_unlock(w, G_THREAD_REG_LOCK)
+    }
+}
 
 @inline(always)
 pub fn audit_active(w: World) -> bool {
@@ -74,16 +125,7 @@ pub fn thread_unregister_state(w: World, mut t: Thread) needs { Sys } {
     st(w, node + TSTATE_PEND_FLAGS, 0)
     st(w, node + TSTATE_PEND_TRACE, 0)
     st(w, node + TSTATE_PEND_PROFILE, 0)
-    let any = false
-    let scan = ld(w, G_THREAD_REG)
-    while scan != 0 {
-        if ld(w, scan + TSTATE_PEND_FLAGS) != 0 { any = true; break }
-        scan = ld(w, scan + TSTATE_NEXT)
-    }
-    if !any {
-        let _ = mem_and(w, G_EVAL_BREAKER,
-            0xFFFF_FFFF_FFFF_FFFF ^ EB_TRACE_SYNC)
-    }
+    thread_update_trace_sync_locked(w)
     spin_unlock(w, G_THREAD_REG_LOCK)
     decref(w, mut t, pend_tr)
     decref(w, mut t, pend_pr)
@@ -125,18 +167,9 @@ pub fn thread_clear_pending_trace_profile(w: World, mut t: Thread,
     spin_lock(w, G_THREAD_REG_LOCK)
     let old = ldv(w, node + slot)
     st(w, node + slot, 0)
-    st_rel(w, node + TSTATE_PEND_FLAGS,
-        ld(w, node + TSTATE_PEND_FLAGS) & ~bit)
-    let any = false
-    let scan = ld(w, G_THREAD_REG)
-    while scan != 0 {
-        if ld(w, scan + TSTATE_PEND_FLAGS) != 0 { any = true; break }
-        scan = ld(w, scan + TSTATE_NEXT)
-    }
-    if !any {
-        let _ = mem_and(w, G_EVAL_BREAKER,
-            0xFFFF_FFFF_FFFF_FFFF ^ EB_TRACE_SYNC)
-    }
+    let _ = mem_and(w, node + TSTATE_PEND_FLAGS,
+        0xFFFF_FFFF_FFFF_FFFF ^ bit)
+    thread_update_trace_sync_locked(w)
     spin_unlock(w, G_THREAD_REG_LOCK)
     decref(w, mut t, old)
 }
@@ -148,7 +181,7 @@ pub fn thread_broadcast_trace_profile(w: World, mut t: Thread, func: Val,
     let slot = if is_profile { TSTATE_PEND_PROFILE } else { TSTATE_PEND_TRACE }
     let bit = if is_profile { TPEND_PROFILE } else { TPEND_TRACE }
     let to_drop: Vec<Val> = []
-    let updated = false
+    let updated_attached = false
     spin_lock(w, G_THREAD_REG_LOCK)
     let cur = ld(w, G_THREAD_REG)
     while cur != 0 {
@@ -158,13 +191,14 @@ pub fn thread_broadcast_trace_profile(w: World, mut t: Thread, func: Val,
             let next_v = if func.bits == NONE.bits { NULL }
                 else { newref(w, t, func) }
             stv(w, cur + slot, next_v)
-            st_rel(w, cur + TSTATE_PEND_FLAGS,
-                ld(w, cur + TSTATE_PEND_FLAGS) | bit)
-            updated = true
+            let prev = mem_or(w, cur + TSTATE_PEND_FLAGS, bit)
+            if (prev & TPEND_DETACHED) == 0 {
+                updated_attached = true
+            }
         }
         cur = ld(w, cur + TSTATE_NEXT)
     }
-    if updated {
+    if updated_attached {
         let _ = mem_or(w, G_EVAL_BREAKER, EB_TRACE_SYNC)
     }
     spin_unlock(w, G_THREAD_REG_LOCK)
@@ -177,24 +211,17 @@ pub fn thread_broadcast_trace_profile(w: World, mut t: Thread, func: Val,
 /// its update.
 pub fn thread_sync_trace_profile(w: World, mut t: Thread) needs { Sys } {
     let node = t.state_node
-    if node == 0 || ld_acq(w, node + TSTATE_PEND_FLAGS) == 0 { return }
+    if node == 0 || (ld_acq(w, node + TSTATE_PEND_FLAGS) & TPEND_MASK) == 0 {
+        return
+    }
     spin_lock(w, G_THREAD_REG_LOCK)
-    let flags = ld(w, node + TSTATE_PEND_FLAGS)
+    let flags = mem_and(w, node + TSTATE_PEND_FLAGS,
+        0xFFFF_FFFF_FFFF_FFFF ^ TPEND_MASK) & TPEND_MASK
     let new_tr = ldv(w, node + TSTATE_PEND_TRACE)
     let new_pr = ldv(w, node + TSTATE_PEND_PROFILE)
-    st(w, node + TSTATE_PEND_FLAGS, 0)
     st(w, node + TSTATE_PEND_TRACE, 0)
     st(w, node + TSTATE_PEND_PROFILE, 0)
-    let any = false
-    let cur = ld(w, G_THREAD_REG)
-    while cur != 0 {
-        if ld(w, cur + TSTATE_PEND_FLAGS) != 0 { any = true; break }
-        cur = ld(w, cur + TSTATE_NEXT)
-    }
-    if !any {
-        let _ = mem_and(w, G_EVAL_BREAKER,
-            0xFFFF_FFFF_FFFF_FFFF ^ EB_TRACE_SYNC)
-    }
+    thread_update_trace_sync_locked(w)
     spin_unlock(w, G_THREAD_REG_LOCK)
     if (flags & TPEND_TRACE) != 0 {
         let old = t.trace_func
