@@ -7,21 +7,26 @@ with a fresh-eyes review of `main..updates` and a full dual-arch CI run.
 ## 1. Conformance burn-down
 
 - Burn down remaining failures in `tools/difftest.py` (currently
-  1,320 / 1,408 passing, 93.8%) and the 2 remaining non-OK curated
-  unmodified CPython `Lib/test/` suites (`test_sqlite3`: 0 fail / 6
-  `_testcapi` import errors; `test_ssl`: 27 fail / 7 err; **311 / 313**
-  curated suites are 100% OK with **22,670** passing cases and 0
-  crashes/timeouts, including 100% of `test_zoneinfo`, `test_xml_etree_c`,
-  `test_select`/`test_poll`/`test_epoll`/`test_selectors`,
-  `test_profile`/`test_cprofile`/`test_trace`/`test_tracemalloc`/
-  `test_warnings`, `test_cmd_line_script`/`test_utf8_mode`/
-  `test_c_locale_coercion`/`test_repl`, `test_asyncgen`/`test_future_stmt`/
-  `test_source_encoding`, and all thread/fork/signal/futures/mp suites).
-- Drive larger remaining stdlib suites (`test_datetime`, `test_decimal`,
-  `test_pickle`, `test_tarfile`, `test_logging`, `test_subprocess`,
-  `test_socket`, `test_posix`, `test_io`, `test_inspect`, `test_ssl`,
-  `test_asyncio`, `test_syntax` doctest hints) toward 100% OK and add
-  them to `tools/run_cpython_tests.py`.
+  **1,323 / 1,409** passing, **93.9%**) and drive the remaining unmodified
+  CPython `Lib/test/` suites to 100% OK (**359 / 360** curated suites are
+  now 100% OK with **27,772** passing cases, **0** failures, and 0
+  crashes/timeouts; only `test_sqlite3` has 6 `_testcapi` import errors).
+  Full `test_ssl` (166/166), all 7 CJK codec suites (410/410),
+  `test_venv`/`test_importlib`/`test_frozen`/`test_support`, `test_math`,
+  `test_array`, `test_tarfile`, `test_ordered_dict`, `test_grammar`,
+  `test_isinstance`, `test_print`, and 23 `test_asyncio` submodules
+  (including `test_events`, `test_unix_events`, `test_base_events`) are
+  now 100% OK.
+- Drive the next wave of remaining stdlib suites (`test_datetime`,
+  `test_decimal`, `test_pickle`, `test_logging`, `test_subprocess`,
+  `test_socket`, `test_posix`, `test_io`, `test_inspect`, `test_descr`,
+  remaining `test_asyncio` submodules like `test_tasks`, and `test_syntax`
+  doctest hints) toward 100% OK and add them to `tools/run_cpython_tests.py`.
+- Opt-in local tiers in `tools/run_cpython_tests.py`: `--network` runs
+  live-network suites (e.g. `test_codecmaps_*`, `test_urllibnet`,
+  `test_smtpnet`) and `--bigmem` re-runs `test_bigmem`, `test_largefile`,
+  `test_bigaddrspace`, and `test_zipfile64` with `-u largefile,extralargefile`
+  (never enabled in CI so CI runners stay offline and within RAM limits).
 - Add unit tests for pure-Blood core/module helpers (`Val`, allocator,
   `decimal_core`, `math_special`, `hashlib_core`).
 
@@ -65,10 +70,15 @@ Pinned at Blood `0.0.25` (`package.blood`) with `std.sys.Thread` replacing
   `G_GLOBAL_FREE` and `G_BUMP_FREE`, but committed pages are not unmapped
   back to the OS.
 - **C-API-only / intentionally omitted modules:** `_testcapi`, `ctypes`,
-  `_tkinter`, `_xxsubinterpreters`, and deprecated-in-3.12 legacy modules
-  (`audioop`, `ossaudiodev`, `nis`, `spwd`, `_crypt`). Optional
+  `_tkinter`/`idlelib`, `_xxsubinterpreters`, non-Linux platform modules
+  (`winreg`, `msvcrt`, `_scproxy`, `vms`), and deprecated-in-3.12 legacy
+  modules (`audioop`, `ossaudiodev`, `nis`, `spwd`, `_crypt`). Optional
   GPL-licensed libraries (`_gdbm`, `_dbm`, `readline`) are supported via
-  runtime `dlopen` with zero link-time dependency.
+  runtime `dlopen` with zero link-time dependency. Pure-Python third-party
+  packaging (`venv`, `ensurepip`, `pip` wheel install, `.pyc` generation)
+  is supported; live-network and multi-GB bigmem/largefile CPython suites
+  are in scope via opt-in local flags (`--network`, `--bigmem`) rather
+  than excluded.
 - **`_socket`:** omits `AF_ALG`, `AF_CAN`, and `SOCK_RAW`; `AF_INET`,
   `AF_INET6`, `AF_UNIX` (including Linux abstract names), `sendmsg`/
   `recvmsg`/`recvmsg_into` (`SCM_RIGHTS`), in-place `connect(2)`, and
