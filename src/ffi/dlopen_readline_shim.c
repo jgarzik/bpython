@@ -123,6 +123,7 @@ static char *g_owned_delims = NULL;
 #define BP_REV_PRE_INPUT 3
 #define BP_REV_COMPLETE  4
 #define BP_REV_DISPLAY   5
+#define BP_REV_SIGNAL    6
 
 static pthread_mutex_t g_rl_call_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_rl_ev_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -228,9 +229,13 @@ static int bp_rl_getc(FILE *stream) {
     int fd = (stream != NULL) ? fileno(stream) : STDIN_FILENO;
     for (;;) {
         if (bp_rl_sig_arrived()) {
-            __atomic_store_n(&g_rl_interrupted, 1, __ATOMIC_RELEASE);
-            if (p_rl_done != NULL) { *p_rl_done = 1; }
-            return EOF;
+            bp_rl_pump_event(BP_REV_SIGNAL);
+            if (g_reply_has_str) {
+                __atomic_store_n(&g_rl_interrupted, 1, __ATOMIC_RELEASE);
+                if (p_rl_done != NULL) { *p_rl_done = 1; }
+                return EOF;
+            }
+            continue;
         }
         struct pollfd pfd;
         pfd.fd = fd;
@@ -651,6 +656,11 @@ int32_t bp_rl_readline_continue(int32_t has_str, const uint8_t *s, size_t slen) 
         }
     }
     pthread_mutex_lock(&g_rl_ev_mu);
+    if (g_rl_ev_kind == BP_REV_SIGNAL && !has_str) {
+        __atomic_store_n(&g_rl_start_sig_seq, bp_shim_signal_seq(),
+            __ATOMIC_RELEASE);
+        __atomic_store_n(&g_rl_cancel, 0, __ATOMIC_RELEASE);
+    }
     g_rl_ev_kind = BP_REV_NONE;
     g_rl_reply_ready = 1;
     pthread_cond_broadcast(&g_rl_ev_cv);
