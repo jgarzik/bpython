@@ -204,6 +204,7 @@ DEFAULT_SUITES = [
     "test.test_lib2to3.test_util",
     "test.test_linecache",
     "test.test_list",
+    "test.test_listcomps",
     "test.test_locale",
     "test.test_logging",
     "test.test_longexp",
