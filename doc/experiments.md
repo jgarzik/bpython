@@ -768,3 +768,52 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   (171 / 175 OK, 0 crashes/timeouts)** while keeping the MIT binary
   free of link-time GPL dependencies via runtime `dlopen` and preserving
   `~1.00x` single-threaded compute parity (`1.49x` on `mt_4threads`).
+
+## Milestone 11: Blood v0.0.25 + dedicated `std.sys.Thread` runtime & 100% thread/fork/signal/mp conformance (2026-12-27)
+
+- **Hypothesis:** upgrading to Blood `0.0.25` (locally self-host
+  bootstrapped from source) and replacing `std.tasks.PoolTasks` and
+  `eval_fork_child_pool` with dedicated 1:1 `std.sys.Thread` OS threads,
+  `Shared<World>` entered once per OS thread (zero `Shared.with` on hot
+  `ld`/`st`), a lazy reaper thread, and a zero-fd futex-driven signal-pump
+  thread eliminates the carrier limit, nested-callback fork hangs, and
+  signal/lock-interruption conformance gaps while preserving or improving
+  compute throughput.
+- **What we observed:**
+  - Initial `Shared.with(w.inner, ...)` inside `ld()`/`st()` regressed
+    `int_loop` 5× (`155.10 ms`, 0.27× geomean) because `Shared.with` is a
+    non-inlined cross-module call. Hoisting `Shared.with(owner.inner, ...)`
+    to a single outer call per OS thread (`main` and `py_thread_entry`)
+    and carrying `WorldOwner` on linear `Thread` restored single-instruction
+    `ld`/`st` and sped `int_loop` up **5.7×** to **27.21 ms (1.44× vs
+    CPython)**.
+  - Replacing `eventfd` in `bp_signal_wait_event` with zero-fd Linux
+    `FUTEX_WAIT_PRIVATE`/`FUTEX_WAKE_PRIVATE` kept fd 3 free (fixing
+    `test_fileio` and `test_select_epoll`) and immune to `os.closerange()`.
+  - Blocking all catchable signals on internal helper threads (`bp-signal`,
+    `bp-reaper`), routing `os.kill`/`signal.raise_signal` through real OS
+    `kill(2)`/`raise(3)`, adding `_signal.pause()`, `sys.thread_info`,
+    cross-thread `_settraceallthreads`/`_setprofileallthreads`, PEP 475
+    signal-interruptible main-thread `Lock`/`RLock` (`MAIN_LOCK_SEM`),
+    STW detach on blocking `open`/`openat`/`sendfile`, atomic locked
+    `dict`/`list` snapshots (`dict_view_snapshot`, `list_to_tuple`), and
+    `faulthandler._sigsegv` brought **100%** of thread, fork, signal,
+    `concurrent.futures`, and `multiprocessing` (`fork`, `forkserver`,
+    `spawn`, `main_handling`) suites to pass.
+  - Conformance: **1,316 / 1,406** difftest (**93.6%**, 0 regressions),
+    **18,706** passing cases across **197** unmodified CPython `Lib/test/`
+    suites (**193 / 197** 100% OK, 786 skipped, 30 fail, 13 err, 0
+    crashes/timeouts), plus `test_threading` 206/206 non-`_testcapi` OK.
+- **Performance (`python3.12 tools/bench.py --rounds 7`, Linux x86-64,
+  24 CPUs, Blood 0.0.25, Python 3.12.3, median of 7 runs):**
+  - `startup_py` 8.76 ms (`1.09x`), `startup_pyc` 9.02 ms (`1.40x`),
+    `compile_100fn` 8.68 ms (`1.23x`), `mt_4threads` 21.24 ms (`1.47x`),
+    `dict_list` 14.94 ms (`0.96x`), `str_fmt` 14.21 ms (`0.93x`),
+    `gen_itertools` 13.36 ms (`1.29x`), `int_loop` 27.21 ms (`1.44x`),
+    `oop_dispatch` 18.07 ms (`0.85x`), `float_math` 17.85 ms (`1.15x`),
+    `fib_rec` 24.06 ms (`0.65x`), **7-workload single-threaded compute
+    geomean `1.01x`**.
+- **Conclusion:** Dedicated `std.sys.Thread` + single-entry `Shared<World>`
+  + zero-fd futex `signal_pump` delivers 100% thread/fork/signal/futures/mp
+  conformance and pushes bpython past CPython 3.12 on single-threaded
+  compute geomean (**1.01×**) while keeping `mt_4threads` at **1.47×**.

@@ -829,21 +829,23 @@ pub fn local_setattro(w: World, mut t: Thread, obj: Val, name: Val,
 // ---- dedicated OS thread & lazy reaper lifecycle -----------------------
 
 linear struct WorkerArg {
-    w: World
+    owner: WorldOwner
     job: u64
 }
 
 linear struct ReaperArg {
     ch: std.sync.Channel<std.sys.Thread<()>>
-    data: std.sync.Shared<WorldData>
+    data: std.sync.Shared<World>
 }
 
 /// Entry point of a newly spawned dedicated OS Python thread.
 fn py_thread_entry(move arg: WorkerArg) needs { Sys } {
-    let WorkerArg { w, job } = move arg
-    py_thread_worker(w, job)
-    world_reap_sem_release(w, 1)
-    World.release(move w)
+    let WorkerArg { owner, job } = move arg
+    std.sync.Shared.with(owner.inner, { w =>
+        py_thread_worker(w, WorldOwner.share(owner), job)
+        w.reap_sem.release(1)
+    })
+    WorldOwner.release(move owner)
 }
 
 /// Background reaper thread (lazily started on first `start_new_thread`):
@@ -906,16 +908,16 @@ fn py_reaper_entry(move arg: ReaperArg) needs { Sys } {
 /// Ensures the lazy background reaper thread is running and returns a shared
 /// `Sink` to submit newly spawned worker `Thread<()>` handles without holding
 /// the reaper mutex across `Thread.spawn` or `Sink.send`.
-fn world_reap_ensure_sink(w: World)
+fn world_reap_ensure_sink(owner: WorldOwner)
     -> std.Result<std.sync.Sink<std.sys.Thread<()>>, ()> needs { Sys } {
-    std.sync.Shared.with(w.reap_slot, { m =>
+    std.sync.Shared.with(owner.reap_slot, { m =>
         m.with { mut state =>
             if state.active.len() == 0 {
                 let ch = std.sync.Channel.unbounded<std.sys.Thread<()>>()
                 let sink = std.sync.Channel.sink(ch)
                 let rarg = ReaperArg {
                     ch: move ch,
-                    data: std.sync.Shared.share(w.inner),
+                    data: std.sync.Shared.share(owner.inner),
                 }
                 let ropts = std.sys.Thread.Options {
                     name: .Some("bp-reaper"),
@@ -946,7 +948,8 @@ fn world_reap_ensure_sink(w: World)
 }
 
 /// Runs a Python thread job on its dedicated OS thread.
-pub fn py_thread_worker(w: World, job: u64) needs { Sys } {
+pub fn py_thread_worker(w: World, move owner: WorldOwner, job: u64)
+    needs { Sys } {
     let tid = ld(w, job + JOB_TID)
     let func = ldv(w, job + JOB_FUNC)
     let pos = ldv(w, job + JOB_ARGS)
@@ -956,7 +959,8 @@ pub fn py_thread_worker(w: World, job: u64) needs { Sys } {
     let _ = try {
         FcntlHost.pthread_sigmask(2i32, parent_sigmask, mut saved_sigmask)?
     } catch { std.os.Errno { .. } => 0i32 }
-    let t = Thread.new(tid)
+    let t = Thread.new_with_owner(tid, move owner)
+    defer Thread.release(move t)
     t.attached = false
     thread_attach(w, mut t)
     thread_init(w, mut t)
@@ -1045,7 +1049,10 @@ pub fn thread_start_new_thread(w: World, mut t: Thread, slf: Val, args: Args)
         fail raise_msg(w, mut t, T_RUNTIME_ERROR,
             "can't create new thread at interpreter shutdown")
     }
-    let sink = match world_reap_ensure_sink(w) {
+    if t.world_owner.len() == 0 {
+        fail raise_msg(w, mut t, T_RUNTIME_ERROR, "can't start new thread")
+    }
+    let sink = match world_reap_ensure_sink(t.world_owner[0]) {
         .Ok(s) => move s,
         .Err(_) => fail raise_msg(w, mut t, T_RUNTIME_ERROR,
             "can't start new thread"),
@@ -1068,7 +1075,7 @@ pub fn thread_start_new_thread(w: World, mut t: Thread, slf: Val, args: Args)
         name: .None,
         stack_bytes: if stack_sz > 0 { .Some(stack_sz) } else { .None },
     }
-    let warg = WorkerArg { w: World.share(w), job: job }
+    let warg = WorkerArg { owner: WorldOwner.share(t.world_owner[0]), job: job }
     match std.sys.Thread.spawn(move warg, opts, py_thread_entry) {
         .Ok(th) => {
             match std.sync.Sink.send(sink, move th) {
@@ -1086,8 +1093,8 @@ pub fn thread_start_new_thread(w: World, mut t: Thread, slf: Val, args: Args)
         .Err(err) => {
             std.sync.Sink.release(move sink)
             let std.sys.Thread.SpawnError { arg, .. } = move err
-            let WorkerArg { w: rw, job: rjob } = move arg
-            World.release(move rw)
+            let WorkerArg { owner: ro, job: rjob } = move arg
+            WorldOwner.release(move ro)
             let _ = mem_add(w, G_THREAD_COUNT, 0xFFFF_FFFF_FFFF_FFFF)
             thread_rollback_worker_spawn(w)
             decref(w, mut t, ldv(w, rjob + JOB_FUNC))

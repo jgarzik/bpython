@@ -60,9 +60,15 @@ Consequences:
 - Built-in types and singletons sit at constant addresses, so exact type
   checks compile to immediate comparisons.
 
-Per-thread state (`Thread`) is an ordinary Blood struct owned exclusively
-by its OS thread: pending exception, recursion counters, thread-local
-allocator freelists, held lock stack, and deallocation trash queue.
+Per-thread state (`Thread`, `src/core/thread.blood`) is a linear Blood
+struct owned exclusively by its OS thread: pending exception, recursion
+counters, thread-local allocator freelists, held lock stack, deallocation
+trash queue, and an owned `WorldOwner` (`Shared<World>`, reaper handle
+slot, and signal-pump handle slot) used only on cold thread-spawn,
+signal-pump, and `os.fork()` paths. Each OS thread enters
+`Shared.with(owner.inner, { w => ... })` once at thread entry so every
+hot-path `ld(w, at)` / `st(w, at, x)` operates directly on `w.mem` with
+zero `Shared.with` overhead.
 
 ## Values
 
@@ -98,10 +104,20 @@ global `G_THREADED` flag:
   `fetch_add` (`AcqRel`), and mutable containers synchronize via
   per-object spin-and-park locks in `OB_SHARED`.
 
-`G_THREADED` latches to `1` before `_thread.start_new_thread` enqueues a
-worker (`G_LIVE_WORKERS += 1` under `G_STW_LOCK`) and unlatches back to `0`
-at a main-thread eval-breaker safepoint (`EB_UNLATCH`) once all worker
-threads have finished their final decrefs, allocator flushes, and detach.
+`G_THREADED` latches to `1` before `_thread.start_new_thread` spawns a
+dedicated OS thread via Blood `std.sys.Thread` (`G_LIVE_WORKERS += 1`
+under `G_STW_LOCK`) and unlatches back to `0` at a main-thread
+eval-breaker safepoint (`EB_UNLATCH`) once all worker threads have
+finished their final decrefs, allocator flushes, and detach. A lazily
+started background reaper thread (`bp-reaper`, blocking all signals)
+joins finished linear `Thread<()>` handles promptly via an unbounded
+channel, and a zero-fd futex-driven signal-pump thread (`bp-signal`,
+also blocking all signals) bridges C signal deliveries into
+`G_SIG_PENDING` / `EB_SIGNAL` and interrupts main-thread `Lock`/`RLock`
+waits (PEP 475) via a dedicated `MAIN_LOCK_SEM` semaphore. On `os.fork()`,
+parent reaper and signal-pump handles are detached into `orphaned` vectors
+without touching parent channels or dead pthreads, so forked children
+(including forks inside nested native callbacks) spawn threads freely.
 Refcount underflow traps loudly in both modes.
 
 Deallocation dispatches through `tp_dealloc`. Past `DEALLOC_DEPTH_MAX`,

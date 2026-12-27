@@ -585,6 +585,7 @@ test "codec vectors, table {k}: {len(chunk)} conversions match CPython" {{
     provide {{ Sys }} {{
         let w = test_world()
         let t = test_thread(w)
+        defer Thread.release(move t)
         let blob = tcodec_unhex(CODEC_VECTORS_{k})
         assert tcodec_run(w, mut t, blob, {len(chunk)}) == ""
     }}

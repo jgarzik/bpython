@@ -2,7 +2,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
-#include <poll.h>
+#ifdef __linux__
+#include <linux/futex.h>
+#endif
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -10,7 +12,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
@@ -28,7 +29,7 @@ static _Atomic uintptr_t g_main_tid = 0;
 static _Atomic int g_main_tid_set = 0;
 static _Atomic uint64_t g_shim_sig_pending = 0;
 static _Atomic uint64_t g_shim_sig_seq = 0;
-static _Atomic int g_sig_event_fd = -1;
+static _Atomic uint32_t g_sig_futex = 0;
 static _Atomic int g_sig_wakeup_fd = -1;
 static _Atomic int g_sig_wakeup_warn = 1;
 static _Atomic int g_sig_wakeup_err = 0;
@@ -73,12 +74,11 @@ static void bp_alrm_handler(int sig) {
             }
         }
     }
-    int efd = atomic_load_explicit(&g_sig_event_fd, memory_order_acquire);
-    if (efd >= 0) {
-        uint64_t one = 1;
-        ssize_t ignored = write(efd, &one, sizeof(one));
-        (void)ignored;
-    }
+    atomic_store_explicit(&g_sig_futex, 1u, memory_order_release);
+#if defined(__linux__) && defined(SYS_futex)
+    (void)syscall(SYS_futex, (uint32_t *)&g_sig_futex, FUTEX_WAKE_PRIVATE,
+        1, NULL, NULL, 0);
+#endif
     if (atomic_load_explicit(&g_main_tid_set, memory_order_acquire)) {
         pthread_t main_t = (pthread_t)atomic_load_explicit(&g_main_tid,
             memory_order_acquire);
@@ -164,58 +164,36 @@ void bp_signal_update_main_tid(void) {
     atomic_store_explicit(&g_main_tid_set, 1, memory_order_release);
 }
 
-void bp_signal_ensure_eventfd(void) {
-    if (atomic_load_explicit(&g_sig_event_fd, memory_order_acquire) < 0) {
-        int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (efd >= 0) {
-            int expected = -1;
-            if (!atomic_compare_exchange_strong_explicit(&g_sig_event_fd,
-                    &expected, efd, memory_order_acq_rel,
-                    memory_order_acquire)) {
-                close(efd);
-            }
-        }
-    }
-}
-
 void bp_signal_poke_event(void) {
-    int efd = atomic_load_explicit(&g_sig_event_fd, memory_order_acquire);
-    if (efd >= 0) {
-        uint64_t one = 1;
-        ssize_t ignored = write(efd, &one, sizeof(one));
-        (void)ignored;
-    }
+    atomic_store_explicit(&g_sig_futex, 1u, memory_order_release);
+#if defined(__linux__) && defined(SYS_futex)
+    (void)syscall(SYS_futex, (uint32_t *)&g_sig_futex, FUTEX_WAKE_PRIVATE,
+        1, NULL, NULL, 0);
+#endif
 }
 
 void bp_signal_wait_event(int32_t timeout_ms) {
-    int efd = atomic_load_explicit(&g_sig_event_fd, memory_order_acquire);
-    if (efd < 0) {
-        struct timespec ts;
-        int32_t ms = (timeout_ms < 0 || timeout_ms > 5) ? 5 : timeout_ms;
-        ts.tv_sec = ms / 1000;
-        ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-        nanosleep(&ts, NULL);
+    if (atomic_exchange_explicit(&g_sig_futex, 0u, memory_order_acq_rel) != 0u) {
         return;
     }
-    struct pollfd pfd;
-    pfd.fd = efd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    int r = poll(&pfd, 1, (int)timeout_ms);
-    if (r > 0) {
-        if (pfd.revents & POLLNVAL) {
-            atomic_compare_exchange_strong_explicit(&g_sig_event_fd,
-                &efd, -1, memory_order_acq_rel, memory_order_acquire);
-            struct timespec ts = {0, 5000000L};
-            nanosleep(&ts, NULL);
-            return;
-        }
-        if (pfd.revents & POLLIN) {
-            uint64_t val = 0;
-            ssize_t ignored = read(efd, &val, sizeof(val));
-            (void)ignored;
-        }
+#if defined(__linux__) && defined(SYS_futex)
+    if (timeout_ms < 0) {
+        (void)syscall(SYS_futex, (uint32_t *)&g_sig_futex, FUTEX_WAIT_PRIVATE,
+            0u, NULL, NULL, 0);
+    } else {
+        struct timespec ts;
+        ts.tv_sec = timeout_ms / 1000;
+        ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+        (void)syscall(SYS_futex, (uint32_t *)&g_sig_futex, FUTEX_WAIT_PRIVATE,
+            0u, &ts, NULL, 0);
     }
+#else
+    struct timespec ts;
+    int32_t ms = (timeout_ms < 0 || timeout_ms > 5) ? 5 : timeout_ms;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+#endif
 }
 
 void bp_signal_set_wakeup_fd(int32_t fd, int32_t warn) {
@@ -283,11 +261,7 @@ int64_t bp_pthread_version(uint8_t *buf, size_t len) {
 void bp_signal_reset_child(void) {
     atomic_store_explicit(&g_shim_sig_pending, 0, memory_order_release);
     atomic_store_explicit(&g_sig_wakeup_err, 0, memory_order_release);
-    int old_fd = atomic_exchange_explicit(&g_sig_event_fd, -1,
-        memory_order_acq_rel);
-    if (old_fd >= 0) {
-        close(old_fd);
-    }
+    atomic_store_explicit(&g_sig_futex, 0u, memory_order_release);
     bp_signal_update_main_tid();
 }
 
