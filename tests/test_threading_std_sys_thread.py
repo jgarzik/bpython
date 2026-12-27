@@ -70,7 +70,7 @@ def test_high_concurrency_and_churn():
         nid = _thread.get_native_id()
         with lk:
             nids.add(nid)
-        bar.wait()
+        bar.wait(timeout=15)
 
     old_ss = _thread.stack_size(262144)
     try:
@@ -167,9 +167,9 @@ def test_signal_interruption_and_masking():
     try:
         lk = _thread.allocate_lock()
         lk.acquire()
-        signal.setitimer(signal.ITIMER_REAL, 0.05)
         t0 = time.monotonic()
         try:
+            signal.setitimer(signal.ITIMER_REAL, 0.05, 0.05)
             lk.acquire(timeout=5.0)
             assert False, "expected KeyboardInterrupt"
         except KeyboardInterrupt:
@@ -179,18 +179,18 @@ def test_signal_interruption_and_masking():
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
 
-    # signal.pause() with ITIMER_REAL
+    # signal.pause() with repeating ITIMER_REAL (immune to pre-pause preemption)
     called = [False]
     old = signal.signal(signal.SIGALRM, lambda s, f: called.__setitem__(0, True))
     try:
-        signal.setitimer(signal.ITIMER_REAL, 0.05)
+        signal.setitimer(signal.ITIMER_REAL, 0.05, 0.05)
         signal.pause()
         assert called[0]
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
 
-    # pthread_sigmask + sigpending + sigwait with worker thread
+    # pthread_sigmask + sigwait with worker thread
     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
     try:
         def send_later():

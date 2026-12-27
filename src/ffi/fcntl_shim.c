@@ -25,8 +25,9 @@
 _Static_assert(sizeof(pthread_t) <= sizeof(uintptr_t),
     "pthread_t must fit in uintptr_t");
 
-static _Atomic uintptr_t g_main_tid = 0;
+static _Atomic int32_t g_main_os_tid = 0;
 static _Atomic int g_main_tid_set = 0;
+static _Atomic int g_wake_sig_num = 0;
 static _Atomic uint64_t g_shim_sig_pending = 0;
 static _Atomic uint64_t g_shim_sig_seq = 0;
 static _Atomic uint32_t g_sig_futex = 0;
@@ -44,6 +45,14 @@ static int bp_wake_sig(void) {
     return SIGRTMIN + 2;
 #else
     return SIGURG;
+#endif
+}
+
+static int32_t bp_cur_os_tid(void) {
+#ifdef SYS_gettid
+    return (int32_t)syscall(SYS_gettid);
+#else
+    return (int32_t)getpid();
 #endif
 }
 
@@ -80,10 +89,13 @@ static void bp_alrm_handler(int sig) {
         1, NULL, NULL, 0);
 #endif
     if (atomic_load_explicit(&g_main_tid_set, memory_order_acquire)) {
-        pthread_t main_t = (pthread_t)atomic_load_explicit(&g_main_tid,
+        int32_t main_t = atomic_load_explicit(&g_main_os_tid,
             memory_order_acquire);
-        if (!pthread_equal(pthread_self(), main_t)) {
-            pthread_kill(main_t, bp_wake_sig());
+        int wsig = atomic_load_explicit(&g_wake_sig_num, memory_order_acquire);
+        if (main_t > 0 && wsig > 0 && bp_cur_os_tid() != main_t) {
+#ifdef SYS_tgkill
+            (void)syscall(SYS_tgkill, (int)getpid(), (int)main_t, wsig);
+#endif
         }
     }
     errno = saved_errno;
@@ -143,6 +155,7 @@ void bp_signal_init_main(void) {
         sigaction(SIGINT, &si, NULL);
     }
     int wsig = bp_wake_sig();
+    atomic_store_explicit(&g_wake_sig_num, wsig, memory_order_release);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = bp_wake_handler;
@@ -153,13 +166,13 @@ void bp_signal_init_main(void) {
     sigemptyset(&set);
     sigaddset(&set, wsig);
     pthread_sigmask(SIG_UNBLOCK, &set, NULL);
-    atomic_store_explicit(&g_main_tid, (uintptr_t)pthread_self(),
+    atomic_store_explicit(&g_main_os_tid, bp_cur_os_tid(),
         memory_order_release);
     atomic_store_explicit(&g_main_tid_set, 1, memory_order_release);
 }
 
 void bp_signal_update_main_tid(void) {
-    atomic_store_explicit(&g_main_tid, (uintptr_t)pthread_self(),
+    atomic_store_explicit(&g_main_os_tid, bp_cur_os_tid(),
         memory_order_release);
     atomic_store_explicit(&g_main_tid_set, 1, memory_order_release);
 }
@@ -267,9 +280,14 @@ void bp_signal_reset_child(void) {
 
 void bp_signal_wake_main(void) {
     if (atomic_load_explicit(&g_main_tid_set, memory_order_acquire)) {
-        pthread_t main_t = (pthread_t)atomic_load_explicit(&g_main_tid,
+        int32_t main_t = atomic_load_explicit(&g_main_os_tid,
             memory_order_acquire);
-        pthread_kill(main_t, bp_wake_sig());
+        int wsig = atomic_load_explicit(&g_wake_sig_num, memory_order_acquire);
+        if (main_t > 0 && wsig > 0) {
+#ifdef SYS_tgkill
+            (void)syscall(SYS_tgkill, (int)getpid(), (int)main_t, wsig);
+#endif
+        }
     }
 }
 
