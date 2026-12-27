@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -3979,4 +3980,91 @@ int64_t bp_sock_recvfrom(int32_t fd, uint8_t *buf, size_t len, int32_t flags,
     }
     if (alen_out != NULL && acap >= 1) { alen_out[0] = an; }
     return (int64_t)rc;
+}
+
+/* ---- select.poll() & select.epoll() ----------------------------------- */
+
+int32_t bp_poll_fds(const int32_t *fds, size_t n_fds, const int16_t *events,
+    size_t n_ev, int16_t *revents, size_t n_rev, int32_t timeout_ms) {
+    size_t n = n_fds;
+    if (n_ev < n) { n = n_ev; }
+    if (n_rev < n) { n = n_rev; }
+    if (n == 0) {
+        int rc = poll(NULL, 0, (int)timeout_ms);
+        return (rc < 0) ? -1 : (int32_t)rc;
+    }
+    struct pollfd stack_pfds[64];
+    struct pollfd *pfds = (n <= 64) ? stack_pfds
+        : (struct pollfd *)malloc(n * sizeof(struct pollfd));
+    if (!pfds) {
+        errno = ENOMEM;
+        return -1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        pfds[i].fd = (int)fds[i];
+        pfds[i].events = (short)events[i];
+        pfds[i].revents = 0;
+    }
+    int rc = poll(pfds, (nfds_t)n, (int)timeout_ms);
+    int saved = errno;
+    if (rc >= 0) {
+        for (size_t i = 0; i < n; i++) {
+            revents[i] = (int16_t)pfds[i].revents;
+        }
+    }
+    if (pfds != stack_pfds) { free(pfds); }
+    if (rc < 0) {
+        errno = saved;
+        return -1;
+    }
+    return (int32_t)rc;
+}
+
+int32_t bp_epoll_create1(int32_t flags) {
+    int fl = (int)flags;
+    if ((fl & ~EPOLL_CLOEXEC) != 0) {
+        return (int32_t)epoll_create1(fl);
+    }
+    return (int32_t)epoll_create1(EPOLL_CLOEXEC);
+}
+
+int32_t bp_epoll_ctl(int32_t epfd, int32_t op, int32_t fd, uint32_t events) {
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = events;
+    ev.data.fd = (int)fd;
+    int k_op = (op == 1) ? EPOLL_CTL_ADD
+        : (op == 2) ? EPOLL_CTL_DEL : EPOLL_CTL_MOD;
+    return epoll_ctl((int)epfd, k_op, (int)fd, &ev) == 0 ? 0 : -1;
+}
+
+int32_t bp_epoll_wait(int32_t epfd, int32_t *out_fds, size_t fds_cap,
+    uint32_t *out_events, size_t ev_cap, int32_t timeout_ms) {
+    size_t cap = (fds_cap < ev_cap) ? fds_cap : ev_cap;
+    if (cap == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (cap > (size_t)INT_MAX) { cap = (size_t)INT_MAX; }
+    struct epoll_event stack_evs[64];
+    struct epoll_event *evs = (cap <= 64) ? stack_evs
+        : (struct epoll_event *)malloc(cap * sizeof(struct epoll_event));
+    if (!evs) {
+        errno = ENOMEM;
+        return -1;
+    }
+    int rc = epoll_wait((int)epfd, evs, (int)cap, (int)timeout_ms);
+    int saved = errno;
+    if (rc > 0) {
+        for (int i = 0; i < rc; i++) {
+            out_fds[i] = (int32_t)evs[i].data.fd;
+            out_events[i] = evs[i].events;
+        }
+    }
+    if (evs != stack_evs) { free(evs); }
+    if (rc < 0) {
+        errno = saved;
+        return -1;
+    }
+    return (int32_t)rc;
 }

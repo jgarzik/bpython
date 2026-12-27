@@ -1,5 +1,5 @@
 /// Native `select` module (`Modules/selectmodule.c`): `select()`, `poll()`,
-/// and `epoll()` implemented in pure safe Blood over `std.sys.Poll`.
+/// and `epoll()` backed by native POSIX `poll(2)` and Linux `epoll(7)`.
 namespace bpython
 
 const SEL_POLLIN: i64 = 0x0001
@@ -21,22 +21,26 @@ const SEL_EPOLLONESHOT: i64 = 1 << 30
 const SEL_EPOLLET: i64 = 1 << 31
 const SEL_EPOLL_CLOEXEC: i64 = 0x80000
 
+const SEL_EPOLL_CTL_ADD: i32 = 1
+const SEL_EPOLL_CTL_DEL: i32 = 2
+const SEL_EPOLL_CTL_MOD: i32 = 3
+
 // ---- poll object layout ------------------------------------------------
 
-const POLL_FDS: u64 = 3    // dict: int(fd) -> int(eventmask)
-const POLL_WORDS: u64 = 4
+const POLL_FDS: u64 = 3        // dict: int(fd) -> int(eventmask)
+const POLL_RUNNING: u64 = 4    // atomic 0/1 concurrent poll() guard
+const POLL_WORDS: u64 = 5
 
 // ---- epoll object layout -----------------------------------------------
 
-const EP_FD: u64 = 3       // i64 OS fd (>2 while open, -1 when closed)
-const EP_FDS: u64 = 4      // dict: int(fd) -> int(eventmask)
-const EP_WORDS: u64 = 5
+const EP_FD: u64 = 3           // i64 kernel epoll fd (>= 0 while open, -1 closed)
+const EP_WORDS: u64 = 4
 
 // @setup
 pub fn select_mod_setup(w: World) {
     type_spec(w, T_SELECT_POLL, POLL_WORDS, PRE_GC,
         TPF_NO_INSTANCES | TPF_DOTTED)
-    type_spec(w, T_SELECT_EPOLL, EP_WORDS, PRE_GC, TPF_DOTTED)
+    type_spec(w, T_SELECT_EPOLL, EP_WORDS, PRE_PLAIN, TPF_DOTTED)
 }
 
 // @modinit select
@@ -76,7 +80,7 @@ pub fn select_mod_init(w: World, mut t: Thread, d: u64)
     dict_put_text(w, mut t, d, "epoll", ptr(T_SELECT_EPOLL))
 }
 
-// ---- Shared fd & timeout helpers ---------------------------------------
+// ---- Shared fd, mask & timeout helpers ---------------------------------
 
 /// Extracts an OS file descriptor from an int or an object exposing `.fileno()`.
 pub fn sel_obj_fd(w: World, mut t: Thread, v: Val) -> i32
@@ -114,271 +118,158 @@ pub fn sel_obj_fd(w: World, mut t: Thread, v: Val) -> i32
     fd.to_i32()
 }
 
-fn sel_mask_to_interest(mask: i64) -> (std.sys.Interest, bool) {
-    let it = std.sys.Interest.empty()
-    let any = false
-    if (mask & (SEL_POLLIN | SEL_POLLRDNORM | SEL_POLLRDBAND)) != 0 {
-        it = std.sys.Interest.with(it, .Readable)
-        any = true
-    }
-    if (mask & (SEL_POLLOUT | SEL_POLLWRNORM | SEL_POLLWRBAND)) != 0 {
-        it = std.sys.Interest.with(it, .Writable)
-        any = true
-    }
-    (it, any)
-}
-
-fn sel_clamp_sleep_ns(ns: u64) -> i64 {
-    if ns > 9_000_000_000_000_000_000u64 { 9_000_000_000_000_000_000i64 }
-    else { ns.to_i64() }
-}
-
-fn sel_event_to_mask(ev: std.sys.PollEvent, req: i64) -> i64 {
-    let out: i64 = 0
-    if ev.readable && (req & (SEL_POLLIN | SEL_POLLRDNORM)) != 0 {
-        out |= SEL_POLLIN
-    }
-    if ev.writable && (req & (SEL_POLLOUT | SEL_POLLWRNORM)) != 0 {
-        out |= SEL_POLLOUT
-    }
-    if ev.hangup { out |= SEL_POLLHUP }
-    if ev.error { out |= SEL_POLLERR }
-    out
-}
-
-fn sel_is_ebadf(kind: std.sys.IoKind) -> bool {
-    io_kind_errno(kind) == 9
-}
-
-fn sel_is_eperm(kind: std.sys.IoKind) -> bool {
-    let e = io_kind_errno(kind)
-    e == 1 || e == 13
-}
-
-fn sel_sleep_pep475(w: World, mut t: Thread, ns: u64)
+fn sel_parse_poll_mask(w: World, mut t: Thread, v: Val) -> i64
     needs { Sys } fails { PyErr } {
-    if ns == 0 { return }
-    let start = std.sys.Clock.now()
-    loop {
-        let elapsed = std.sys.Clock.now().wrapping_sub(start)
-        if elapsed >= ns { break }
-        let rem = ns - elapsed
-        let clamped = sel_clamp_sleep_ns(rem)
-        if !is_main_thread(w, t) {
-            thread_detach(w, mut t)
-            world_yield_wait(w, clamped)
-            thread_attach(w, mut t)
-            continue
+    let iv = number_index(w, mut t, v)?
+    defer decref(w, mut t, iv)
+    let (m, fits) = int_as_i64(w, iv)
+    if !fits {
+        if int_compare(w, iv, imm(0)) < 0 {
+            fail value_error(w, mut t, "eventmask cannot be negative")
         }
-        FcntlHost.signal_update_main_tid()
-        thread_detach(w, mut t)
-        let r: Result<i32, std.os.Errno> = try {
-            Result.Ok(FcntlHost.nanosleep(clamped)?)
-        } catch { e => Result.Err(e) }
-        thread_attach(w, mut t)
-        match r {
-            Result.Ok(_) => break,
-            Result.Err(std.os.Errno { code }) => {
-                if code == 4 {
-                    signal_deliver_pending(w, mut t)?
-                    continue
-                }
-                break
-            }
-        }
+        fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
+            "Python int too large to convert to C unsigned short")
     }
+    if m < 0 {
+        fail value_error(w, mut t, "eventmask cannot be negative")
+    }
+    if m > 65535 {
+        fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
+            "Python int too large to convert to C unsigned short")
+    }
+    m
 }
 
-/// Polls `(fd, mask)` pairs with `timeout_ns` (`.None` = infinite).
-/// Returns `(fd, revents)` pairs; regular files (epoll `EPERM`) are treated
-/// as immediately ready for requested read/write bits.
+fn sel_parse_epoll_mask(w: World, mut t: Thread, v: Val) -> u32
+    needs { Sys } fails { PyErr } {
+    let iv = number_index(w, mut t, v)?
+    defer decref(w, mut t, iv)
+    let (m, fits) = int_as_i64(w, iv)
+    if !fits || m < 0 || m > 4294967295 {
+        fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
+            "Python int too large to convert to C unsigned int")
+    }
+    m.to_u32()
+}
+
+fn sel_ns_to_ms_ceil(rem_ns: u64) -> i32 {
+    if rem_ns == 0 { return 0 }
+    let ms = (rem_ns + 999_999u64) / 1_000_000u64
+    if ms > 2_147_483_647u64 { 2_147_483_647i32 } else { ms.to_i32() }
+}
+
+fn sel_errno_error(w: World, mut t: Thread, code: i32) -> PyErr
+    needs { Sys } {
+    io_os_error_errno(w, mut t, code.to_i64(), posix_errno_text(code.to_i64()), NULL)
+}
+
+/// Polls `(fd, mask)` pairs using native `poll(2)` with PEP 475 EINTR retry
+/// and main-thread signal slicing.
 fn sel_run_poll(w: World, mut t: Thread, fds: [i32], masks: [i64],
     timeout_ns: Option<u64>, raise_ebadf: bool) -> Vec<(i32, i64)>
     needs { Sys } fails { PyErr } {
     let n = fds.len()
-    let ready: Vec<(i32, i64)> = []
-    if n == 0 {
-        match timeout_ns {
-            .Some(ns) => sel_sleep_pep475(w, mut t, ns)?,
-            .None => (),
-        }
-        return ready
-    }
-    // Validate all fds BEFORE Poll.open() so epoll_create1() cannot reuse a
-    // closed fd number and turn EBADF into EINVAL (self-registration).
-    let valid_fd: Vec<bool> = Vec.with_capacity(n)
+    let evs: Vec<i16> = Vec.with_capacity(n)
+    let revents: Vec<i16> = Vec.with_capacity(n)
     for i in 0..n {
-        let fd = fds[i]
-        let is_open = try {
-            let _ = FcntlHost.fcntl_int(fd, FCNTL_F_GETFD.to_i32(), 0i64)?
-            true
-        } catch {
-            std.os.Errno { .. } => false,
-        }
-        if !is_open {
-            if raise_ebadf {
-                fail io_os_error_errno(w, mut t, 9,
-                    "Bad file descriptor", NULL)
-            }
-            ready.push((fd, SEL_POLLNVAL))
-            valid_fd.push(false)
-        } else {
-            valid_fd.push(true)
-        }
+        evs.push((masks[i] & 0xFFFF).to_u16().to_i16())
+        revents.push(0i16)
     }
-    let poller = try { std.sys.Poll.open()? } catch {
-        std.sys.IoError { kind, path } => {
-            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+
+    let start = std.sys.Clock.now()
+    let ready_count: i32 = 0
+    loop {
+        if is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
+            || FcntlHost.peek_shim_signals() != 0) {
+            signal_deliver_pending(w, mut t)?
         }
-    }
-    defer { let _ = try std.sys.Poll.close(mut poller) }
-    let registered: u64 = 0
-    for i in 0..n {
-        if !valid_fd[i] { continue }
-        let fd = fds[i]
-        let (interest, has_interest) = sel_mask_to_interest(masks[i])
-        if !has_interest {
-            // No watchable R/W interest bits: validate fd is open without
-            // passing Interest.empty() (which raises EINVAL in Poll.register).
-            let f = std.os.from_raw(fd)
-            let err_no: i64 = try { let _ = std.sys.Fs.stat_fd(f)?; 0 } catch {
-                std.sys.IoError { kind, .. } => io_kind_errno(kind),
-            }
-            let _ = std.os.into_raw(move f)
-            if err_no == 9 {
-                if raise_ebadf {
-                    fail io_os_error_errno(w, mut t, 9,
-                        "Bad file descriptor", NULL)
-                }
-                ready.push((fd, SEL_POLLNVAL))
-            }
-            continue
-        }
-        let tok = std.sys.Token { raw: i }
-        let ok = try {
-            std.sys.Poll.register(mut poller, fd, tok, interest)?
-            true
-        } catch {
-            std.sys.IoError { kind, path } => {
-                if sel_is_eperm(kind) {
-                    // Regular file: always ready for requested R/W bits
-                    let m = masks[i] & (SEL_POLLIN | SEL_POLLOUT)
-                    if m != 0 { ready.push((fd, m)) }
-                    false
-                } else if sel_is_ebadf(kind) || {
-                    let is_bad = try {
-                        let _ = FcntlHost.fcntl_int(fd,
-                            FCNTL_F_GETFD.to_i32(), 0i64)?
-                        false
-                    } catch {
-                        std.os.Errno { code } => code == 9,
-                    }
-                    is_bad
-                } {
-                    if raise_ebadf {
-                        fail io_os_error_errno(w, mut t, 9,
-                            "Bad file descriptor", NULL)
-                    }
-                    ready.push((fd, SEL_POLLNVAL))
-                    false
+        let sliced = false
+        let eff_ms: i32 = match timeout_ns {
+            .None => {
+                if is_main_thread(w, t) {
+                    sliced = true
+                    50i32
                 } else {
-                    fail io_os_error(w, mut t,
-                        std.sys.IoError { kind, path }, NULL)
+                    -1i32
+                }
+            }
+            .Some(total) => {
+                let elapsed = std.sys.Clock.now().wrapping_sub(start)
+                if elapsed >= total {
+                    0i32
+                } else {
+                    let rem = total - elapsed
+                    let ms = sel_ns_to_ms_ceil(rem)
+                    if is_main_thread(w, t) && ms > 50i32 {
+                        sliced = true
+                        50i32
+                    } else {
+                        ms
+                    }
                 }
             }
         }
-        if ok { registered += 1 }
-    }
-    if registered > 0 {
-        let evs: Vec<std.sys.PollEvent> = []
-        let start = std.sys.Clock.now()
-        loop {
-            evs.clear()
-            if is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
-                || FcntlHost.peek_shim_signals() != 0) {
-                signal_deliver_pending(w, mut t)?
+        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
+        thread_detach(w, mut t)
+        let rc: Result<i32, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.poll_fds(fds, evs.view_of(),
+                mut revents, eff_ms)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        thread_attach(w, mut t)
+
+        let interrupted = match rc {
+            Result.Ok(cnt) => {
+                ready_count = cnt
+                false
             }
-            let sliced = false
-            let eff_timeout: Option<u64> = if ready.len() > 0 {
-                .Some(0u64)
-            } else {
-                match timeout_ns {
-                    .None => {
-                        if is_main_thread(w, t) {
-                            sliced = true
-                            .Some(50_000_000u64)
-                        } else { .None }
-                    }
-                    .Some(total) => {
-                        let elapsed = std.sys.Clock.now().wrapping_sub(start)
-                        if elapsed >= total { .Some(0u64) }
-                        else {
-                            let rem = total - elapsed
-                            if is_main_thread(w, t) && rem > 50_000_000u64 {
-                                sliced = true
-                                .Some(50_000_000u64)
-                            } else { .Some(rem) }
-                        }
-                    }
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
+                    true
+                } else {
+                    fail sel_errno_error(w, mut t, code)
                 }
             }
-            if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
-            thread_detach(w, mut t)
-            let err_opt: Option<std.sys.IoError> = try {
-                let _ = std.sys.Poll.wait(mut poller, mut evs, eff_timeout)?
-                .None
-            } catch {
-                e => .Some(e),
-            }
-            thread_attach(w, mut t)
-            let interrupted = match err_opt {
-                .Some(std.sys.IoError { kind, path }) => {
-                    if io_kind_errno(kind) == 4 {
-                        true
-                    } else {
-                        fail io_os_error(w, mut t,
-                            std.sys.IoError { kind, path }, NULL)
+        }
+        if interrupted || (is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
+            || FcntlHost.peek_shim_signals() != 0)) {
+            signal_deliver_pending(w, mut t)?
+            if !interrupted && ready_count > 0 { break }
+            match timeout_ns {
+                .None => continue,
+                .Some(total) => {
+                    if std.sys.Clock.now().wrapping_sub(start) >= total {
+                        ready_count = 0
+                        break
                     }
+                    continue
                 }
-                .None => std.sys.Poller.was_interrupted(poller),
             }
-            if interrupted || (is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
-                || FcntlHost.peek_shim_signals() != 0)) {
-                signal_deliver_pending(w, mut t)?
-                if ready.len() > 0 || evs.len() > 0 { break }
-                match timeout_ns {
-                    .None => continue,
-                    .Some(total) => {
-                        if std.sys.Clock.now().wrapping_sub(start) >= total {
-                            break
-                        }
+        }
+        if sliced && ready_count == 0 {
+            match timeout_ns {
+                .None => continue,
+                .Some(total) => {
+                    if std.sys.Clock.now().wrapping_sub(start) < total {
                         continue
                     }
                 }
             }
-            if sliced && evs.len() == 0 && ready.len() == 0 {
-                match timeout_ns {
-                    .None => continue,
-                    .Some(total) => {
-                        if std.sys.Clock.now().wrapping_sub(start) < total {
-                            continue
-                        }
-                    }
-                }
-            }
-            break
         }
-        for ev in evs {
-            let idx = ev.token.raw
-            if idx < n {
-                let rev = sel_event_to_mask(ev, masks[idx])
-                if rev != 0 { ready.push((fds[idx], rev)) }
+        break
+    }
+
+    let ready: Vec<(i32, i64)> = []
+    if ready_count > 0 {
+        for i in 0..n {
+            let rv = (revents[i].to_u16().to_i64()) & 0xFFFF
+            if rv == 0 { continue }
+            if raise_ebadf && (rv & SEL_POLLNVAL) != 0 {
+                fail io_os_error_errno(w, mut t, 9,
+                    "Bad file descriptor", NULL)
             }
-        }
-    } else if ready.len() == 0 {
-        match timeout_ns {
-            .Some(ns) => sel_sleep_pep475(w, mut t, ns)?,
-            .None => (),
+            ready.push((fds[i], rv))
         }
     }
     ready
@@ -423,6 +314,7 @@ fn sel_parse_timeout_sec(w: World, mut t: Thread, v: Val) -> Option<u64>
         fail value_error(w, mut t, "timeout must be non-negative")
     }
     if f.is_infinite() { return .None }
+    if f > 9_000_000_000.0 { return .None }
     let ns = (f * 1_000_000_000.0).to_u64()
     .Some(ns)
 }
@@ -519,6 +411,7 @@ pub fn select_poll_f(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } {
     let a = type_alloc(w, mut t, T_SELECT_POLL, 0)
     stv(w, a + POLL_FDS, dict_new(w, mut t))
+    st(w, a + POLL_RUNNING, 0)
     gc_track(w, a)
     ptr(a)
 }
@@ -546,7 +439,7 @@ pub fn poll_register_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     check_args(w, mut t, args, "register", 1, 2)?
     let fd = sel_obj_fd(w, mut t, arg(w, args, 0))?
     let mask: i64 = if args.n == 2 {
-        as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+        sel_parse_poll_mask(w, mut t, arg(w, args, 1))?
     } else {
         SEL_POLLIN | SEL_POLLPRI | SEL_POLLOUT
     }
@@ -564,7 +457,7 @@ pub fn poll_modify_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "modify", 2, 2)?
     let fd = sel_obj_fd(w, mut t, arg(w, args, 0))?
-    let mask = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    let mask = sel_parse_poll_mask(w, mut t, arg(w, args, 1))?
     let d = ldv(w, slf.bits + POLL_FDS)
     let k = int_from_i64(w, mut t, fd.to_i64())
     defer decref(w, mut t, k)
@@ -600,13 +493,41 @@ pub fn poll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         .None
     } else {
         let tv = arg(w, args, 0)
-        let ms = if is_int(w, tv) { int_to_f64(w, mut t, tv)? }
-            else if has_flag(w, tv, TPF_FLOAT) { float_val(w, tv) }
-            else { fail type_error(w, mut t, "timeout must be a float or None") }
-        if ms.is_nan() { fail value_error(w, mut t, "timeout cannot be NaN") }
-        if ms < 0.0 || ms.is_infinite() || ms > 9_000_000_000_000.0 { .None }
-        else { .Some((ms * 1_000_000.0).to_u64()) }
+        if is_int(w, tv) {
+            let (ms_i, fits) = int_as_i64(w, tv)
+            if !fits || ms_i > 2_147_483_647 || ms_i < -2_147_483_648 {
+                fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
+                    "timeout is too large")
+            }
+            if ms_i < 0 { .None }
+            else { .Some((ms_i.to_u64()) * 1_000_000u64) }
+        } else if has_flag(w, tv, TPF_FLOAT) {
+            let ms = float_val(w, tv)
+            if ms.is_nan() {
+                fail value_error(w, mut t, "timeout cannot be NaN")
+            }
+            if ms.is_infinite() || ms > 2_147_483_647.0
+                || ms < -2_147_483_648.0 {
+                fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
+                    "timeout is too large")
+            }
+            if ms < 0.0 { .None }
+            else if ms == 0.0 { .Some(0u64) }
+            else {
+                let ns_f = ms * 1_000_000.0
+                let ns_u = ns_f.to_u64()
+                .Some(if ns_u == 0 { 1u64 } else { ns_u })
+            }
+        } else {
+            fail type_error(w, mut t, "timeout must be a float or None")
+        }
     }
+    if !mem_cas(w, slf.bits + POLL_RUNNING, 0, 1) {
+        fail raise_msg(w, mut t, T_RUNTIME_ERROR,
+            "concurrent poll() invocation")
+    }
+    defer st_rel(w, slf.bits + POLL_RUNNING, 0)
+
     let d = ldv(w, slf.bits + POLL_FDS)
     let fds: Vec<i32> = []
     let masks: Vec<i64> = []
@@ -637,13 +558,13 @@ pub fn poll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 
 // ---- select.epoll() ----------------------------------------------------
 
-fn ep_check_open(w: World, mut t: Thread, a: u64) -> i64
+fn ep_check_open(w: World, mut t: Thread, a: u64) -> i32
     needs { Sys } fails { PyErr } {
-    let fd = ld(w, a + EP_FD).to_i64()
+    let fd = ld_acq(w, a + EP_FD).to_i64()
     if fd < 0 {
         fail value_error(w, mut t, "I/O operation on closed epoll object")
     }
-    fd
+    fd.to_i32()
 }
 
 fn ep_close_raw(w: World, a: u64) needs { Sys } {
@@ -686,55 +607,60 @@ pub fn epoll_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
             fail value_error(w, mut t, "negative sizehint")
         }
     }
-    if fl_v.bits != 0 {
+    let flags: i32 = if fl_v.bits != 0 {
         let fl = as_ssize(w, mut t, fl_v, T_OVERFLOW_ERROR)?
-        if fl != 0 && fl != SEL_EPOLL_CLOEXEC {
-            fail io_os_error_errno(w, mut t, 22, "Invalid argument", NULL)
+        if fl < -2147483648 || fl > 2147483647 {
+            fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
+                "Python int too large to convert to C int")
         }
+        fl.to_i32()
+    } else {
+        0i32
     }
-    // Allocate a real OS descriptor (> 2) for fileno() lifecycle parity
-    let os_fd = try { std.sys.Fs.open("/dev/null", .Read)? } catch {
-        std.sys.IoError { kind, path } => {
-            fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
-        }
+    let epfd = try { PosixExtHost.epoll_create1(flags)? } catch {
+        std.os.Errno { code } => fail sel_errno_error(w, mut t, code),
     }
-    let raw = std.os.into_raw(move os_fd)
     let a = type_alloc(w, mut t, tp.bits, 0)
-    st(w, a + EP_FD, raw.to_i64().to_u64())
-    stv(w, a + EP_FDS, dict_new(w, mut t))
-    gc_track(w, a)
+    st(w, a + EP_FD, epfd.to_i64().to_u64())
     ptr(a)
 }
 
-// @slot T_SELECT_EPOLL.tp_traverse
-pub fn epoll_traverse(w: World, a: u64, mut out: Vec<u64>) {
-    zlib_gc_push(w, ldv(w, a + EP_FDS), mut out)
-}
-
-// @slot T_SELECT_EPOLL.tp_clear
-pub fn epoll_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
-    clear_slot(w, mut t, a + EP_FDS)
+// @meth T_SELECT_EPOLL.fromfd class
+pub fn epoll_fromfd_m(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args(w, mut t, args, "fromfd", 1, 1)?
+    let iv = number_index(w, mut t, arg(w, args, 0))?
+    defer decref(w, mut t, iv)
+    let (fd, fits) = int_as_i64(w, iv)
+    if !fits || fd < -2147483648 || fd > 2147483647 {
+        fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
+            "Python int too large to convert to C int")
+    }
+    if fd < 0 {
+        fail value_error(w, mut t, "negative file descriptor")
+    }
+    let a = type_alloc(w, mut t, cls.bits, 0)
+    st(w, a + EP_FD, fd.to_u64())
+    ptr(a)
 }
 
 // @slot T_SELECT_EPOLL.tp_dealloc
 pub fn epoll_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
-    gc_untrack(w, a)
     ep_close_raw(w, a)
-    epoll_clear(w, mut t, a)
     obj_free(w, mut t, a)
 }
 
 // @getter T_SELECT_EPOLL.closed
 pub fn epoll_closed_g(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } {
-    bool_val(ld(w, slf.bits + EP_FD).to_i64() < 0)
+    bool_val(ld_acq(w, slf.bits + EP_FD).to_i64() < 0)
 }
 
 // @meth0 T_SELECT_EPOLL.fileno
 pub fn epoll_fileno_m(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let fd = ep_check_open(w, mut t, slf.bits)?
-    int_from_i64(w, mut t, fd)
+    int_from_i64(w, mut t, fd.to_i64())
 }
 
 // @meth0 T_SELECT_EPOLL.close
@@ -761,7 +687,7 @@ pub fn epoll_exit_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 // @meth T_SELECT_EPOLL.register
 pub fn epoll_register_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
-    let _ = ep_check_open(w, mut t, slf.bits)?
+    let epfd = ep_check_open(w, mut t, slf.bits)?
     if args.n > 2 {
         fail type_error(w, mut t,
             "register() takes at most 2 arguments (${args.n} given)")
@@ -784,29 +710,21 @@ pub fn epoll_register_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         fail type_error(w, mut t, "register() missing required argument 'fd'")
     }
     let fd = sel_obj_fd(w, mut t, fd_v)?
-    let mask: i64 = if mask_v.bits != 0 {
-        as_ssize(w, mut t, mask_v, T_OVERFLOW_ERROR)?
+    let mask: u32 = if mask_v.bits != 0 {
+        sel_parse_epoll_mask(w, mut t, mask_v)?
     } else {
-        SEL_POLLIN | SEL_POLLPRI | SEL_POLLOUT
+        (SEL_POLLIN | SEL_POLLPRI | SEL_POLLOUT).to_u32()
     }
-    let d = ldv(w, slf.bits + EP_FDS)
-    let k = int_from_i64(w, mut t, fd.to_i64())
-    defer decref(w, mut t, k)
-    let existing = dict_get(w, mut t, d.bits, k)?
-    if existing.bits != 0 {
-        decref(w, mut t, existing)
-        fail io_os_error_errno(w, mut t, 17, "File exists", NULL)
+    let _ = try { PosixExtHost.epoll_ctl(epfd, SEL_EPOLL_CTL_ADD, fd, mask)? } catch {
+        std.os.Errno { code } => fail sel_errno_error(w, mut t, code),
     }
-    let mv = int_from_i64(w, mut t, mask)
-    defer decref(w, mut t, mv)
-    dict_set(w, mut t, d.bits, k, mv)?
     NONE
 }
 
 // @meth T_SELECT_EPOLL.modify
 pub fn epoll_modify_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
-    let _ = ep_check_open(w, mut t, slf.bits)?
+    let epfd = ep_check_open(w, mut t, slf.bits)?
     if args.n > 2 {
         fail type_error(w, mut t,
             "modify() takes at most 2 arguments (${args.n} given)")
@@ -829,34 +747,22 @@ pub fn epoll_modify_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         fail type_error(w, mut t, "modify() requires fd and eventmask")
     }
     let fd = sel_obj_fd(w, mut t, fd_v)?
-    let mask = as_ssize(w, mut t, mask_v, T_OVERFLOW_ERROR)?
-    let d = ldv(w, slf.bits + EP_FDS)
-    let k = int_from_i64(w, mut t, fd.to_i64())
-    defer decref(w, mut t, k)
-    let existing = dict_get(w, mut t, d.bits, k)?
-    if existing.bits == 0 {
-        fail io_os_error_errno(w, mut t, 2, "No such file or directory", NULL)
+    let mask = sel_parse_epoll_mask(w, mut t, mask_v)?
+    let _ = try { PosixExtHost.epoll_ctl(epfd, SEL_EPOLL_CTL_MOD, fd, mask)? } catch {
+        std.os.Errno { code } => fail sel_errno_error(w, mut t, code),
     }
-    decref(w, mut t, existing)
-    let mv = int_from_i64(w, mut t, mask)
-    defer decref(w, mut t, mv)
-    dict_set(w, mut t, d.bits, k, mv)?
     NONE
 }
 
 // @meth T_SELECT_EPOLL.unregister
 pub fn epoll_unregister_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
-    let _ = ep_check_open(w, mut t, slf.bits)?
+    let epfd = ep_check_open(w, mut t, slf.bits)?
     let out_args: [Val; 1] = [NULL]
     unpack_args(w, mut t, args, "unregister", [S_FD], 0, 1, 1, mut out_args)?
     let fd = sel_obj_fd(w, mut t, out_args[0])?
-    let d = ldv(w, slf.bits + EP_FDS)
-    let k = int_from_i64(w, mut t, fd.to_i64())
-    defer decref(w, mut t, k)
-    let removed = dict_del(w, mut t, d.bits, k)?
-    if !removed {
-        fail io_os_error_errno(w, mut t, 2, "No such file or directory", NULL)
+    let _ = try { PosixExtHost.epoll_ctl(epfd, SEL_EPOLL_CTL_DEL, fd, 0u32)? } catch {
+        std.os.Errno { code } => fail sel_errno_error(w, mut t, code),
     }
     NONE
 }
@@ -864,7 +770,7 @@ pub fn epoll_unregister_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 // @meth T_SELECT_EPOLL.poll
 pub fn epoll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
-    let _ = ep_check_open(w, mut t, slf.bits)?
+    let epfd = ep_check_open(w, mut t, slf.bits)?
     let out_args: [Val; 2] = [NULL, NULL]
     unpack_args(w, mut t, args, "poll", [S_TIMEOUT, S_MAXEVENTS], 0, 2, 0,
         mut out_args)?
@@ -877,56 +783,122 @@ pub fn epoll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             else if has_flag(w, to_v, TPF_FLOAT) { float_val(w, to_v) }
             else { fail type_error(w, mut t, "timeout must be a float or None") }
         if sec.is_nan() { fail value_error(w, mut t, "timeout cannot be NaN") }
-        if sec < 0.0 || sec.is_infinite() || sec > 9_000_000_000.0 { .None }
-        else { .Some((sec * 1_000_000_000.0).to_u64()) }
+        if sec < 0.0 || sec.is_infinite() || sec > 2_147_483.0 { .None }
+        else if sec == 0.0 { .Some(0u64) }
+        else {
+            let ns_u = (sec * 1_000_000_000.0).to_u64()
+            .Some(if ns_u == 0 { 1u64 } else { ns_u })
+        }
     }
-    let maxevents: i64 = if max_v.bits == 0 { -1 } else {
+    let maxevents: u64 = if max_v.bits == 0 { 1023u64 } else {
         let m = as_ssize(w, mut t, max_v, T_OVERFLOW_ERROR)?
         if m == 0 || m < -1 {
-            fail value_error(w, mut t, "maxevents must be greater than 0, got $m")
+            fail value_error(w, mut t,
+                "maxevents must be greater than 0, got $m")
         }
-        m
+        if m == -1 { 1023u64 }
+        else if m > 1_048_576 { 1_048_576u64 }
+        else { m.to_u64() }
     }
-    let d = ldv(w, slf.bits + EP_FDS)
-    let fds: Vec<i32> = []
-    let masks: Vec<i64> = []
-    let lk = obj_lock(w, mut t, d.bits)
-    let p: u64 = 0
-    loop {
-        let (e, np) = dict_next(w, d.bits, p)
-        if e == 0 { break }
-        let (fd_i, _) = int_as_i64(w, ldv(w, e + E_KEY))
-        let (m_i, _) = int_as_i64(w, ldv(w, e + E_VALUE))
-        // Skip entries disarmed by EPOLLONESHOT (mask == 0)
-        if m_i != 0 {
-            fds.push(fd_i.to_i32())
-            masks.push(m_i)
-        }
-        p = np
-    }
-    obj_unlock(w, mut t, d.bits, lk)
 
-    let events = sel_run_poll(w, mut t, fds.view_of(), masks.view_of(),
-        timeout_ns, false)?
-    let out = list_new(w, mut t)
-    errdefer decref(w, mut t, out)
-    let count: i64 = 0
-    for (efd, rev) in events {
-        if maxevents > 0 && count >= maxevents { break }
-        // Disarm (keep registered with mask 0) EPOLLONESHOT entries once fired
-        for j in 0..fds.len() {
-            if fds[j] == efd && (masks[j] & SEL_EPOLLONESHOT) != 0 {
-                let k = int_from_i64(w, mut t, efd.to_i64())
-                defer decref(w, mut t, k)
-                dict_set(w, mut t, d.bits, k, imm(0))?
-                break
+    let out_fds: Vec<i32> = Vec.with_capacity(maxevents)
+    let out_evs: Vec<u32> = Vec.with_capacity(maxevents)
+    for _ in 0..maxevents {
+        out_fds.push(0i32)
+        out_evs.push(0u32)
+    }
+
+    let start = std.sys.Clock.now()
+    let nfds: i32 = 0
+    loop {
+        if is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
+            || FcntlHost.peek_shim_signals() != 0) {
+            signal_deliver_pending(w, mut t)?
+        }
+        let sliced = false
+        let eff_ms: i32 = match timeout_ns {
+            .None => {
+                if is_main_thread(w, t) {
+                    sliced = true
+                    50i32
+                } else {
+                    -1i32
+                }
+            }
+            .Some(total) => {
+                let elapsed = std.sys.Clock.now().wrapping_sub(start)
+                if elapsed >= total {
+                    0i32
+                } else {
+                    let rem = total - elapsed
+                    let ms = sel_ns_to_ms_ceil(rem)
+                    if is_main_thread(w, t) && ms > 50i32 {
+                        sliced = true
+                        50i32
+                    } else {
+                        ms
+                    }
+                }
             }
         }
+        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
+        thread_detach(w, mut t)
+        let rc: Result<i32, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.epoll_wait(epfd, mut out_fds, mut out_evs,
+                eff_ms)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        thread_attach(w, mut t)
+
+        let interrupted = match rc {
+            Result.Ok(cnt) => {
+                nfds = cnt
+                false
+            }
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
+                    true
+                } else {
+                    fail sel_errno_error(w, mut t, code)
+                }
+            }
+        }
+        if interrupted || (is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
+            || FcntlHost.peek_shim_signals() != 0)) {
+            signal_deliver_pending(w, mut t)?
+            if !interrupted && nfds > 0 { break }
+            match timeout_ns {
+                .None => continue,
+                .Some(total) => {
+                    if std.sys.Clock.now().wrapping_sub(start) >= total {
+                        nfds = 0
+                        break
+                    }
+                    continue
+                }
+            }
+        }
+        if sliced && nfds == 0 {
+            match timeout_ns {
+                .None => continue,
+                .Some(total) => {
+                    if std.sys.Clock.now().wrapping_sub(start) < total {
+                        continue
+                    }
+                }
+            }
+        }
+        break
+    }
+
+    let out = list_new(w, mut t)
+    errdefer decref(w, mut t, out)
+    for i in 0..nfds.to_u64() {
         let tup = tuple_alloc(w, mut t, 2)
-        tuple_put(w, tup, 0, int_from_i64(w, mut t, efd.to_i64()))
-        tuple_put(w, tup, 1, int_from_i64(w, mut t, rev))
+        tuple_put(w, tup, 0, int_from_i64(w, mut t, out_fds[i].to_i64()))
+        tuple_put(w, tup, 1, int_from_i64(w, mut t, out_evs[i].to_u64().to_i64()))
         list_push(w, mut t, out.bits, ptr(tup))
-        count += 1
     }
     out
 }
