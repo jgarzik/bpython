@@ -174,14 +174,6 @@ fn sig_is_valid(sig: i64) -> bool {
     sig >= 1 && sig < SIG_NSIG
 }
 
-fn sig_write_wakeup(w: World, sig: i64) needs { Sys } {
-    let raw = ld_acq(w, G_WAKEUP_FD)
-    if raw == 0 { return }
-    let wfd = (raw.to_i64() - 1).to_i32()
-    let b: Vec<u8> = [(sig & 0xFF).to_u8()]
-    let _ = try { FcntlHost.write(wfd, b)? } catch { std.os.Errno { .. } => 0 }
-}
-
 fn sig_write_wakeup_t(w: World, mut t: Thread, sig: i64) needs { Sys } {
     let raw = ld_acq(w, G_WAKEUP_FD)
     if raw == 0 { return }
@@ -267,14 +259,19 @@ pub fn signal_deliver_pending(w: World, mut t: Thread)
     needs { Sys } fails { PyErr } {
     if !is_main_thread(w, t) { return }
     let _ = mem_and(w, G_EVAL_BREAKER, 0xFFFF_FFFF_FFFF_FFFF ^ EB_SIGNAL)
+    let werr = FcntlHost.take_sig_wakeup_err()
+    if werr != 0i32 {
+        let saved = err_take(mut t)
+        let _ = posix_raise_errno(w, mut t, werr.to_i64(), NULL, NULL)
+        err_unraisable_obj(w, mut t,
+            "when trying to write to the signal wakeup fd", true, NONE)
+        if saved.bits != 0 {
+            let _ = err_restore(w, mut t, saved)
+        }
+    }
     faulthandler_check_watchdog(w, mut t)
     let shim = FcntlHost.take_shim_signals()
     if shim != 0 {
-        for bit in 0..64u64 {
-            if (shim & (1 << bit)) != 0 {
-                sig_write_wakeup_t(w, mut t, (bit + 1).to_i64())
-            }
-        }
         let _ = mem_or(w, G_SIG_PENDING, shim)
     }
     let pending = mem_and(w, G_SIG_PENDING, 0)
@@ -324,29 +321,74 @@ pub fn signal_deliver_pending(w: World, mut t: Thread)
     }
 }
 
-/// Background task bridging OS signal deliveries recorded by `bp_alrm_handler`
-/// into `G_SIG_PENDING` + `EB_SIGNAL` and the optional wakeup fd.
-pub fn signal_pump(w: World) needs { Sys } {
-    st_rel(w, G_SIG_READY, 1)
+/// Event-driven background thread bridging OS signal deliveries recorded by
+/// `bp_alrm_handler` into `G_SIG_PENDING` + `EB_SIGNAL` and waking for
+/// `faulthandler.dump_traceback_later` deadlines. Blocks in `poll(eventfd)`
+/// with 0% idle CPU when no deadline is armed.
+fn signal_pump_entry(move data: std.sync.Shared<WorldData>) needs { Sys } {
+    defer std.sync.Shared.release(move data)
     loop {
-        if ld_acq(w, G_SPAWN_STOP) != 0 { break }
+        let stop = std.sync.Shared.with(data, { wd =>
+            let m: [std.sync.Atomic<u64>] = wd.mem.view_of()
+            m[G_SPAWN_STOP].load(.Acquire)
+        })
+        if stop != 0 { break }
         let shim = FcntlHost.take_shim_signals()
         if shim != 0 {
-            for bit in 0..64u64 {
-                if (shim & (1 << bit)) != 0 {
-                    sig_write_wakeup(w, (bit + 1).to_i64())
+            std.sync.Shared.with(data, { wd =>
+                let m: [std.sync.Atomic<u64>] = wd.mem.view_of()
+                let _ = m[G_SIG_PENDING].fetch_or(shim, .AcqRel)
+                let _ = m[G_EVAL_BREAKER].fetch_or(EB_SIGNAL, .AcqRel)
+            })
+        }
+        let dl = std.sync.Shared.with(data, { wd =>
+            let m: [std.sync.Atomic<u64>] = wd.mem.view_of()
+            m[G_FH_DEADLINE].load(.Acquire)
+        })
+        let timeout_ms: i32 = if dl == 0 {
+            -1i32
+        } else {
+            let now = std.sys.Clock.now()
+            if now >= dl {
+                std.sync.Shared.with(data, { wd =>
+                    let m: [std.sync.Atomic<u64>] = wd.mem.view_of()
+                    let _ = m[G_EVAL_BREAKER].fetch_or(EB_SIGNAL, .AcqRel)
+                })
+                5i32
+            } else {
+                let rem_ms = ((dl - now) / 1_000_000u64) + 1u64
+                if rem_ms > 60_000u64 { 60_000i32 } else { rem_ms.to_i32() }
+            }
+        }
+        FcntlHost.signal_wait_event(timeout_ms)
+    }
+}
+
+/// Ensures the event-driven `signal_pump` thread is running in this process.
+/// Safe to call repeatedly and lazily after `os.fork()`.
+pub fn signal_ensure_pump(w: World) needs { Sys } {
+    FcntlHost.signal_ensure_eventfd()
+    std.sync.Shared.with(w.sig_slot, { m =>
+        m.with { mut state =>
+            if state.active.len() > 0 { return }
+            let opts = std.sys.Thread.Options {
+                name: .Some("bp-signal"),
+                stack_bytes: .Some(262_144u64),
+            }
+            let data = std.sync.Shared.share(w.inner)
+            match std.sys.Thread.spawn(move data, opts, signal_pump_entry) {
+                .Ok(th) => {
+                    state.active.push_linear(move th)
+                    let _ = mem_and(w, G_EVAL_BREAKER,
+                        0xFFFF_FFFF_FFFF_FFFF ^ EB_CHILD_SIG)
+                }
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = move err
+                    std.sync.Shared.release(move arg)
                 }
             }
-            let _ = mem_or(w, G_SIG_PENDING, shim)
-            let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
         }
-        let dl = ld_acq(w, G_FH_DEADLINE)
-        if dl != 0 && std.sys.Clock.now() >= dl {
-            let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
-        }
-        let _ = w.yield_sem.acquire_timeout(1,
-            std.time.Duration { ns: 5_000_000 })
-    }
+    })
 }
 
 // ---- Python-facing _signal functions -----------------------------------
@@ -406,6 +448,9 @@ pub fn signal_fn_signal(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         }
     }
     let tbl = sig_ensure_table(w, mut t)
+    if mode == 2 {
+        signal_ensure_pump(w)
+    }
     spin_lock(w, G_SIG_LOCK)
     let prev = ldv(w, tbl + sig.to_u64())
     stv(w, tbl + sig.to_u64(), stored)
@@ -535,6 +580,7 @@ pub fn signal_setitimer(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         fail sig_raise_itimer_err(w, mut t, 22)
     }
     let old: Vec<f64> = [0.0, 0.0]
+    signal_ensure_pump(w)
     let _ = try { FcntlHost.setitimer(which, secs, interval, mut old)? }
     catch {
         std.os.Errno { code } => fail sig_raise_itimer_err(w, mut t,
@@ -573,6 +619,7 @@ pub fn signal_alarm(w: World, mut t: Thread, slf: Val, secs_v: Val) -> Val
     if s < 0 || s > 0xFFFF_FFFF {
         fail overflow_error(w, mut t, "Python int too large to convert to C unsigned int")
     }
+    if s > 0 { signal_ensure_pump(w) }
     let prev = FcntlHost.alarm(s.to_u32())
     int_from_u64(w, mut t, prev.to_u64())
 }
@@ -622,6 +669,8 @@ pub fn signal_set_wakeup_fd(w: World, mut t: Thread, slf: Val, args: Args)
     let old_fd: i64 = if old_raw == 0 { -1 } else { old_raw.to_i64() - 1 }
     st_rel(w, G_WAKEUP_WARN, if warn { 1 } else { 0 })
     st_rel(w, G_WAKEUP_FD, if fd == -1 { 0 } else { (fd.to_i64() + 1).to_u64() })
+    FcntlHost.signal_set_wakeup_fd(fd, if warn { 1i32 } else { 0i32 })
+    if fd != -1 { signal_ensure_pump(w) }
     int_from_i64(w, mut t, old_fd)
 }
 

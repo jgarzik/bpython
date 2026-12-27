@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -9,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
@@ -26,6 +28,10 @@ static _Atomic uintptr_t g_main_tid = 0;
 static _Atomic int g_main_tid_set = 0;
 static _Atomic uint64_t g_shim_sig_pending = 0;
 static _Atomic uint64_t g_shim_sig_seq = 0;
+static _Atomic int g_sig_event_fd = -1;
+static _Atomic int g_sig_wakeup_fd = -1;
+static _Atomic int g_sig_wakeup_warn = 1;
+static _Atomic int g_sig_wakeup_err = 0;
 static pthread_mutex_t g_env_mu = PTHREAD_MUTEX_INITIALIZER;
 
 void bp_env_lock(void) { pthread_mutex_lock(&g_env_mu); }
@@ -45,12 +51,34 @@ static void bp_wake_handler(int sig) {
 }
 
 static void bp_alrm_handler(int sig) {
+    int saved_errno = errno;
     if (sig < 1 || sig >= 65) {
+        errno = saved_errno;
         return;
     }
     atomic_fetch_or_explicit(&g_shim_sig_pending,
         1ULL << (unsigned)(sig - 1), memory_order_release);
     atomic_fetch_add_explicit(&g_shim_sig_seq, 1, memory_order_release);
+    int wfd = atomic_load_explicit(&g_sig_wakeup_fd, memory_order_acquire);
+    if (wfd >= 0) {
+        uint8_t byte = (uint8_t)(sig & 0xFF);
+        ssize_t wr = write(wfd, &byte, 1);
+        if (wr < 0) {
+            int e = errno;
+            int warn = atomic_load_explicit(&g_sig_wakeup_warn,
+                memory_order_acquire);
+            if (warn || (e != EAGAIN && e != EWOULDBLOCK)) {
+                atomic_store_explicit(&g_sig_wakeup_err, e,
+                    memory_order_release);
+            }
+        }
+    }
+    int efd = atomic_load_explicit(&g_sig_event_fd, memory_order_acquire);
+    if (efd >= 0) {
+        uint64_t one = 1;
+        ssize_t ignored = write(efd, &one, sizeof(one));
+        (void)ignored;
+    }
     if (atomic_load_explicit(&g_main_tid_set, memory_order_acquire)) {
         pthread_t main_t = (pthread_t)atomic_load_explicit(&g_main_tid,
             memory_order_acquire);
@@ -58,6 +86,7 @@ static void bp_alrm_handler(int sig) {
             pthread_kill(main_t, bp_wake_sig());
         }
     }
+    errno = saved_errno;
 }
 
 int32_t bp_signal_install(int32_t sig, int32_t mode) {
@@ -135,8 +164,87 @@ void bp_signal_update_main_tid(void) {
     atomic_store_explicit(&g_main_tid_set, 1, memory_order_release);
 }
 
+void bp_signal_ensure_eventfd(void) {
+    if (atomic_load_explicit(&g_sig_event_fd, memory_order_acquire) < 0) {
+        int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (efd >= 0) {
+            int expected = -1;
+            if (!atomic_compare_exchange_strong_explicit(&g_sig_event_fd,
+                    &expected, efd, memory_order_acq_rel,
+                    memory_order_acquire)) {
+                close(efd);
+            }
+        }
+    }
+}
+
+void bp_signal_poke_event(void) {
+    int efd = atomic_load_explicit(&g_sig_event_fd, memory_order_acquire);
+    if (efd >= 0) {
+        uint64_t one = 1;
+        ssize_t ignored = write(efd, &one, sizeof(one));
+        (void)ignored;
+    }
+}
+
+void bp_signal_wait_event(int32_t timeout_ms) {
+    int efd = atomic_load_explicit(&g_sig_event_fd, memory_order_acquire);
+    if (efd < 0) {
+        struct timespec ts;
+        int32_t ms = (timeout_ms < 0 || timeout_ms > 5) ? 5 : timeout_ms;
+        ts.tv_sec = ms / 1000;
+        ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+        nanosleep(&ts, NULL);
+        return;
+    }
+    struct pollfd pfd;
+    pfd.fd = efd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int r = poll(&pfd, 1, (int)timeout_ms);
+    if (r > 0) {
+        if (pfd.revents & POLLNVAL) {
+            atomic_compare_exchange_strong_explicit(&g_sig_event_fd,
+                &efd, -1, memory_order_acq_rel, memory_order_acquire);
+            struct timespec ts = {0, 5000000L};
+            nanosleep(&ts, NULL);
+            return;
+        }
+        if (pfd.revents & POLLIN) {
+            uint64_t val = 0;
+            ssize_t ignored = read(efd, &val, sizeof(val));
+            (void)ignored;
+        }
+    }
+}
+
+void bp_signal_set_wakeup_fd(int32_t fd, int32_t warn) {
+    atomic_store_explicit(&g_sig_wakeup_warn, warn ? 1 : 0,
+        memory_order_release);
+    atomic_store_explicit(&g_sig_wakeup_fd, (int)fd, memory_order_release);
+}
+
+int32_t bp_take_sig_wakeup_err(void) {
+    return (int32_t)atomic_exchange_explicit(&g_sig_wakeup_err, 0,
+        memory_order_acq_rel);
+}
+
+int64_t bp_gettid(void) {
+#ifdef SYS_gettid
+    return (int64_t)syscall(SYS_gettid);
+#else
+    return (int64_t)(uintptr_t)pthread_self();
+#endif
+}
+
 void bp_signal_reset_child(void) {
     atomic_store_explicit(&g_shim_sig_pending, 0, memory_order_release);
+    atomic_store_explicit(&g_sig_wakeup_err, 0, memory_order_release);
+    int old_fd = atomic_exchange_explicit(&g_sig_event_fd, -1,
+        memory_order_acq_rel);
+    if (old_fd >= 0) {
+        close(old_fd);
+    }
     bp_signal_update_main_tid();
 }
 
@@ -195,26 +303,6 @@ int32_t bp_nanosleep(int64_t ns) {
 
 int64_t bp_lseek(int32_t fd, int64_t offset, int32_t whence) {
     return (int64_t)lseek((int)fd, (off_t)offset, (int)whence);
-}
-
-uint64_t bp_rlimit_thread_cap(uint64_t carrier_limit) {
-    struct rlimit rl;
-    if (getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
-        /* Measured baseline VmSize is ~1.36 GiB (1 GiB World.mem + runtime)
-         * and each Blood PoolTasks carrier reserves ~73.1 MiB VmSize
-         * (64 MiB per-thread arena + 8 MiB stack). */
-        const uint64_t base = 1500ULL * 1024ULL * 1024ULL;
-        const uint64_t per_thread = 76ULL * 1024ULL * 1024ULL;
-        uint64_t as_cap = (rl.rlim_cur > base)
-            ? ((rl.rlim_cur - base) / per_thread) : 1ULL;
-        if (as_cap < 1ULL) {
-            as_cap = 1ULL;
-        }
-        if (as_cap < carrier_limit) {
-            carrier_limit = as_cap;
-        }
-    }
-    return carrier_limit;
 }
 
 int32_t bp_fcntl_int(int32_t fd, int32_t cmd, int64_t arg) {

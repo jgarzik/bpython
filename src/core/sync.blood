@@ -15,8 +15,7 @@ pub fn spin_lock(w: World, slot: u64) {
         if ld_acq(w, slot) == 0 && mem_cas(w, slot, 0, 1) { return }
         spins += 1
         if spins > SPIN_LIMIT {
-            let _ = w.yield_sem.acquire_timeout(1,
-                std.time.Duration { ns: SPIN_YIELD_NS })
+            world_yield_wait(w, SPIN_YIELD_NS)
             spins = 0
         }
     }
@@ -53,8 +52,7 @@ fn obj_lock_slow(w: World, a: u64) {
         } else {
             spins += 1
             if spins > SPIN_LIMIT {
-                let _ = w.yield_sem.acquire_timeout(1,
-                    std.time.Duration { ns: SPIN_YIELD_NS })
+                world_yield_wait(w, SPIN_YIELD_NS)
                 spins = 0
             }
         }
@@ -108,18 +106,29 @@ pub fn thread_detach(w: World, mut t: Thread) {
     let rem = ld(w, G_ACTIVE_THREADS) - 1
     st(w, G_ACTIVE_THREADS, rem)
     if ld(w, G_STW_ACTIVE) != 0 && rem == 1 {
-        w.stw_ack.release(1)
+        world_stw_ack_release(w, 1)
     }
     spin_unlock(w, G_STW_LOCK)
 }
 
 /// Registers a newly spawned worker and latches multi-threaded mode before
-/// the worker job is enqueued to the supervisor.
+/// spawning the OS thread.
 pub fn thread_enter_worker_spawn(w: World) {
     spin_lock(w, G_STW_LOCK)
     st(w, G_LIVE_WORKERS, ld(w, G_LIVE_WORKERS) + 1)
     st_rel(w, G_THREADED, 1)
     let _ = mem_and(w, G_EVAL_BREAKER, 0xFFFF_FFFF_FFFF_FFFF ^ EB_UNLATCH)
+    spin_unlock(w, G_STW_LOCK)
+}
+
+/// Rolls back `thread_enter_worker_spawn` if OS thread creation fails.
+pub fn thread_rollback_worker_spawn(w: World) {
+    spin_lock(w, G_STW_LOCK)
+    let live = ld(w, G_LIVE_WORKERS) - 1
+    st(w, G_LIVE_WORKERS, live)
+    if live == 0 {
+        let _ = mem_or(w, G_EVAL_BREAKER, EB_UNLATCH)
+    }
     spin_unlock(w, G_STW_LOCK)
 }
 
@@ -132,7 +141,7 @@ pub fn thread_exit_worker(w: World, mut t: Thread) {
         let rem = ld(w, G_ACTIVE_THREADS) - 1
         st(w, G_ACTIVE_THREADS, rem)
         if ld(w, G_STW_ACTIVE) != 0 && rem == 1 {
-            w.stw_ack.release(1)
+            world_stw_ack_release(w, 1)
         }
     }
     let live = ld(w, G_LIVE_WORKERS) - 1
@@ -171,7 +180,7 @@ fn thread_attach_inner(w: World, mut t: Thread) {
     }
     st(w, G_STW_PARKED, ld(w, G_STW_PARKED) + 1)
     spin_unlock(w, G_STW_LOCK)
-    w.stw_park.acquire(1)
+    world_stw_park_acquire(w, 1)
     // stw_leave already transferred our G_ACTIVE_THREADS count before waking.
     t.attached = true
 }
@@ -191,10 +200,10 @@ fn stw_park_locked(w: World, mut t: Thread) {
     st(w, G_ACTIVE_THREADS, rem)
     st(w, G_STW_PARKED, ld(w, G_STW_PARKED) + 1)
     if rem == 1 {
-        w.stw_ack.release(1)
+        world_stw_ack_release(w, 1)
     }
     spin_unlock(w, G_STW_LOCK)
-    w.stw_park.acquire(1)
+    world_stw_park_acquire(w, 1)
     // stw_leave already transferred our G_ACTIVE_THREADS count before waking,
     // so the next stw_enter must wait for us to reach a safepoint.
     t.attached = true
@@ -226,7 +235,7 @@ pub fn stw_enter(w: World, mut t: Thread) -> bool {
             }
             spin_unlock(w, G_STW_LOCK)
             if others > 0 {
-                w.stw_ack.acquire(1)
+                world_stw_ack_acquire(w, 1)
             }
             return true
         }
@@ -248,7 +257,7 @@ pub fn stw_leave(w: World, entered: bool) {
     }
     st(w, G_STW_ACTIVE, 0)
     if parked > 0 {
-        w.stw_park.release(parked)
+        world_stw_park_release(w, parked)
     }
     spin_unlock(w, G_STW_LOCK)
 }
@@ -261,7 +270,6 @@ pub fn fork_reset_child_world(w: World, mut t: Thread) needs { Sys } {
     if t.tid != ld(w, G_MAIN_TID) {
         st_rel(w, G_FORKED_FROM_WORKER, 1)
     }
-    st_rel(w, G_IS_FORKED_CHILD, 1)
     st_rel(w, G_THREADED, 0)
     st(w, G_MAIN_TID, t.tid)
     st(w, G_ACTIVE_THREADS, 1)
@@ -270,13 +278,11 @@ pub fn fork_reset_child_world(w: World, mut t: Thread) needs { Sys } {
     st(w, G_STW_ACTIVE, 0)
     st(w, G_STW_PARKED, 0)
     st(w, G_SPAWN_STOP, 0)
-    st(w, G_SPAWN_HEAD, 0)
-    st(w, G_SPAWN_TAIL, 0)
-    st(w, G_IDLE_WORKERS, 0)
-    st(w, G_SPAWNED_WORKERS, 0)
     st(w, G_FORK_GEN, ld(w, G_FORK_GEN) + 1)
     st(w, G_SIG_PENDING, 0)
     st(w, G_FH_DEADLINE, 0)
+    // Detach parent's dead reaper and signal_pump handles without touching them.
+    world_fork_reset_helpers(w)
     // Clear all global leaf spinlocks in case a dead helper task held one.
     st(w, G_INTERN_LOCK, 0)
     st(w, G_WEAKREFS_LOCK, 0)
@@ -299,12 +305,7 @@ pub fn fork_reset_child_world(w: World, mut t: Thread) needs { Sys } {
     st(w, G_MON_LOCK, 0)
     st(w, G_TM_LOCK, 0)
     // Drain inter-thread semaphores so fresh tasks in the child start clean.
-    while w.spawn_sem.try_acquire(1) {}
-    while w.worker_sem.try_acquire(1) {}
-    while w.subp_sem.try_acquire(1) {}
-    while w.stw_park.try_acquire(1) {}
-    while w.stw_ack.try_acquire(1) {}
-    while w.yield_sem.try_acquire(1) {}
+    world_drain_sems(w)
     // Reset lock semaphore pool free list; word_lock_acquire drains on reuse.
     let link = ld(w, G_LOCK_POOL_LINK)
     if link != 0 {
@@ -362,8 +363,8 @@ pub fn py_sem_alloc(w: World) -> u64 {
 /// Resets `w.py_locks[idx]` to 1 permit and returns `idx` to the pool.
 pub fn py_sem_free(w: World, idx: u64) {
     if idx >= PY_LOCK_POOL_SIZE { return }
-    while w.py_locks[idx].try_acquire(1) {}
-    w.py_locks[idx].release(1)
+    world_py_lock_drain(w, idx)
+    world_py_lock_release(w, idx)
     spin_lock(w, G_LOCK_POOL_LOCK)
     let link = ld(w, G_LOCK_POOL_LINK)
     st(w, link + idx, ld(w, G_LOCK_POOL_HEAD))
