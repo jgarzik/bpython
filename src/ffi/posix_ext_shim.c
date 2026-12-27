@@ -985,7 +985,7 @@ static const struct bp_kv g_posix_consts[] = {
     {"XATTR_REPLACE", XATTR_REPLACE},
 #endif
     {"XATTR_SIZE_MAX", 65536},
-    {"P_WAIT", 0}, {"P_NOWAIT", 1}, {"P_NOWAITO", 1},
+    /* P_WAIT / P_NOWAIT / P_NOWAITO are defined by os.py on POSIX (not posix). */
 };
 
 int32_t bp_utimensat(int32_t dirfd, const uint8_t *path, size_t plen,
@@ -2814,26 +2814,37 @@ static void bp_close_open_fds_range(int start_fd, int end_fd) {
     }
 }
 
-static void bp_close_all_except(const int32_t *keep, size_t nkeep, int errfd) {
+static void bp_close_open_fds_from(int start_fd) {
+    if (start_fd < 0) { start_fd = 0; }
+#ifdef __NR_close_range
+    if (syscall(__NR_close_range, (unsigned int)start_fd, ~0U, 0U) == 0) {
+        return;
+    }
+#endif
     long max_fd = sysconf(_SC_OPEN_MAX);
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max != RLIM_INFINITY
+        && (long)rl.rlim_max > max_fd) {
+        max_fd = (long)rl.rlim_max;
+    }
     if (max_fd < 0 || max_fd > 1048576) { max_fd = 1048576; }
-    int lim = (int)max_fd;
-    /* Build sorted keep list including errfd (keep is already sorted, <= nkeep). */
+    for (int fd = start_fd; fd < (int)max_fd; fd++) {
+        (void)close(fd);
+    }
+}
+
+static void bp_close_all_except(const int32_t *keep, size_t nkeep, int errfd) {
+    /* Build sorted keep list including errfd (keep is already sorted, <= nkeep).
+     * Do not clamp to sysconf(_SC_OPEN_MAX): RLIMIT_NOFILE may have been
+     * lowered below already-open fds (issue #21618). */
     int prev = 3;
     size_t ki = 0;
     int err_done = (errfd < 3);
     while (ki < nkeep || !err_done) {
-        int next_k = lim;
+        int next_k = INT_MAX;
         if (ki < nkeep && (int)keep[ki] < next_k) { next_k = (int)keep[ki]; }
         if (!err_done && errfd < next_k) { next_k = errfd; }
-        if (next_k >= lim) {
-            /* All remaining kept fds / errfd are >= lim; close up to lim. */
-            if (prev < lim) {
-                bp_close_open_fds_range(prev, lim);
-                prev = lim;
-            }
-            break;
-        }
+        if (next_k == INT_MAX) { break; }
         if (next_k >= 3) {
             if (prev < next_k) {
                 bp_close_open_fds_range(prev, next_k);
@@ -2843,9 +2854,7 @@ static void bp_close_all_except(const int32_t *keep, size_t nkeep, int errfd) {
         if (ki < nkeep && (int)keep[ki] == next_k) { ki++; }
         if (!err_done && errfd == next_k) { err_done = 1; }
     }
-    if (prev < lim) {
-        bp_close_open_fds_range(prev, lim);
-    }
+    bp_close_open_fds_from(prev);
 }
 
 static int bp_fd_in_keep(int fd, const int32_t *keep, size_t nkeep) {
