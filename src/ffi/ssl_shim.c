@@ -877,6 +877,102 @@ int32_t bp_ssl_ctx_set_ciphers(uint64_t ch, const uint8_t *s, size_t len) {
     return 1;
 }
 
+/* Returns 0 on success, -1 on unknown curve (ValueError), -2 on SSL error. */
+int32_t bp_ssl_ctx_set_ecdh_curve(uint64_t ch, const uint8_t *name,
+    size_t len) {
+    bp_ssl_ctx_t *c = (bp_ssl_ctx_t *)(uintptr_t)ch;
+    if (!c || !name || len == 0) return -1;
+    for (size_t i = 0; i < len; i++) {
+        if (name[i] == 0) return -1;
+    }
+    char *z = (char *)malloc(len + 1);
+    if (!z) return -2;
+    memcpy(z, name, len);
+    z[len] = '\0';
+    int nid = OBJ_sn2nid(z);
+    if (nid == NID_undef) { nid = OBJ_ln2nid(z); }
+    free(z);
+    if (nid == NID_undef) return -1;
+    pthread_mutex_lock(&c->mu);
+    int ok = (int)SSL_CTX_set1_curves(c->ctx, &nid, 1);
+    pthread_mutex_unlock(&c->mu);
+    if (ok != 1) {
+        bp_ssl_capture_err(g_tls_lib, sizeof(g_tls_lib),
+            g_tls_reason, sizeof(g_tls_reason), g_tls_msg, sizeof(g_tls_msg));
+        return -2;
+    }
+    return 0;
+}
+
+/* Returns 0 on success, -1 on OS open error (out_errno[0] set), -2 on SSL error. */
+int32_t bp_ssl_ctx_load_dh_params(uint64_t ch, const uint8_t *path,
+    size_t plen, int32_t *out_errno, size_t ecap) {
+    bp_ssl_ctx_t *c = (bp_ssl_ctx_t *)(uintptr_t)ch;
+    if (!c || !path || plen == 0) {
+        if (out_errno && ecap >= 1) out_errno[0] = ENOENT;
+        return -1;
+    }
+    char *z = (char *)malloc(plen + 1);
+    if (!z) {
+        if (out_errno && ecap >= 1) out_errno[0] = ENOMEM;
+        return -1;
+    }
+    memcpy(z, path, plen);
+    z[plen] = '\0';
+    FILE *fp = fopen(z, "rb");
+    if (!fp) {
+        int eno = errno;
+        free(z);
+        if (out_errno && ecap >= 1) out_errno[0] = eno;
+        return -1;
+    }
+    free(z);
+    ERR_clear_error();
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    BIO *bio = BIO_new_fp(fp, BIO_CLOSE);
+    if (!bio) {
+        fclose(fp);
+        bp_ssl_capture_err(g_tls_lib, sizeof(g_tls_lib),
+            g_tls_reason, sizeof(g_tls_reason), g_tls_msg, sizeof(g_tls_msg));
+        return -2;
+    }
+    EVP_PKEY *dh = PEM_read_bio_Parameters(bio, NULL);
+    BIO_free(bio);
+    if (!dh) {
+        bp_ssl_capture_err(g_tls_lib, sizeof(g_tls_lib),
+            g_tls_reason, sizeof(g_tls_reason), g_tls_msg, sizeof(g_tls_msg));
+        return -2;
+    }
+    pthread_mutex_lock(&c->mu);
+    int ok = SSL_CTX_set0_tmp_dh_pkey(c->ctx, dh);
+    pthread_mutex_unlock(&c->mu);
+    if (ok != 1) {
+        EVP_PKEY_free(dh);
+        bp_ssl_capture_err(g_tls_lib, sizeof(g_tls_lib),
+            g_tls_reason, sizeof(g_tls_reason), g_tls_msg, sizeof(g_tls_msg));
+        return -2;
+    }
+#else
+    DH *dh = PEM_read_DHparams(fp, NULL, NULL, NULL);
+    fclose(fp);
+    if (!dh) {
+        bp_ssl_capture_err(g_tls_lib, sizeof(g_tls_lib),
+            g_tls_reason, sizeof(g_tls_reason), g_tls_msg, sizeof(g_tls_msg));
+        return -2;
+    }
+    pthread_mutex_lock(&c->mu);
+    int ok = (int)SSL_CTX_set_tmp_dh(c->ctx, dh);
+    pthread_mutex_unlock(&c->mu);
+    DH_free(dh);
+    if (ok != 1) {
+        bp_ssl_capture_err(g_tls_lib, sizeof(g_tls_lib),
+            g_tls_reason, sizeof(g_tls_reason), g_tls_msg, sizeof(g_tls_msg));
+        return -2;
+    }
+#endif
+    return 0;
+}
+
 int32_t bp_ssl_ctx_get_ciphers(uint64_t ch, uint8_t *buf, size_t cap) {
     bp_ssl_ctx_t *c = (bp_ssl_ctx_t *)(uintptr_t)ch;
     STACK_OF(SSL_CIPHER) *sk = SSL_CTX_get_ciphers(c->ctx);

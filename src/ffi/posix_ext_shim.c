@@ -3125,6 +3125,59 @@ int64_t bp_cmsg_space(int64_t len) {
     return (int64_t)CMSG_SPACE((size_t)len);
 }
 
+static int bp_build_sockaddr(int32_t addr_fam, const uint8_t *addr_bytes,
+    size_t addr_len, int32_t addr_port, uint32_t addr_scope,
+    struct sockaddr_storage *ss, socklen_t *slen_out) {
+    memset(ss, 0, sizeof(*ss));
+    if (addr_fam == AF_INET && addr_bytes != NULL && addr_len > 0) {
+        char hbuf[INET_ADDRSTRLEN + 1];
+        if (addr_len >= sizeof(hbuf)) { errno = EINVAL; return -1; }
+        memcpy(hbuf, addr_bytes, addr_len);
+        hbuf[addr_len] = '\0';
+        struct sockaddr_in *s4 = (struct sockaddr_in *)ss;
+        s4->sin_family = AF_INET;
+        s4->sin_port = htons((uint16_t)addr_port);
+        if (inet_pton(AF_INET, hbuf, &s4->sin_addr) != 1) {
+            errno = EINVAL;
+            return -1;
+        }
+        *slen_out = (socklen_t)sizeof(*s4);
+        return 1;
+    }
+    if (addr_fam == AF_INET6 && addr_bytes != NULL && addr_len > 0) {
+        char hbuf[INET6_ADDRSTRLEN + 1];
+        if (addr_len >= sizeof(hbuf)) { errno = EINVAL; return -1; }
+        memcpy(hbuf, addr_bytes, addr_len);
+        hbuf[addr_len] = '\0';
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)ss;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons((uint16_t)addr_port);
+        s6->sin6_scope_id = addr_scope;
+        if (inet_pton(AF_INET6, hbuf, &s6->sin6_addr) != 1) {
+            errno = EINVAL;
+            return -1;
+        }
+        *slen_out = (socklen_t)sizeof(*s6);
+        return 1;
+    }
+    if (addr_fam == AF_UNIX && addr_bytes != NULL && addr_len > 0) {
+        struct sockaddr_un *su = (struct sockaddr_un *)ss;
+        su->sun_family = AF_UNIX;
+        if (addr_len > sizeof(su->sun_path)) { errno = EINVAL; return -1; }
+        memcpy(su->sun_path, addr_bytes, addr_len);
+        if (addr_bytes[0] != 0 && addr_len < sizeof(su->sun_path)) {
+            su->sun_path[addr_len] = '\0';
+            *slen_out = (socklen_t)(offsetof(struct sockaddr_un, sun_path)
+                + addr_len + 1u);
+        } else {
+            *slen_out = (socklen_t)(offsetof(struct sockaddr_un, sun_path)
+                + addr_len);
+        }
+        return 1;
+    }
+    return 0;
+}
+
 int64_t bp_sendmsg(int32_t fd, const uint8_t *data, size_t dlen,
     const int32_t *anc_hdr, size_t ah_len,
     const uint8_t *anc_data, size_t ad_len, int32_t flags,
@@ -3133,50 +3186,13 @@ int64_t bp_sendmsg(int32_t fd, const uint8_t *data, size_t dlen,
     struct msghdr msg;
     memset(&msg, 0, sizeof(msg));
     struct sockaddr_storage ss;
-    memset(&ss, 0, sizeof(ss));
-    if (addr_fam == AF_INET && addr_bytes != NULL && addr_len > 0) {
-        char hbuf[INET_ADDRSTRLEN + 1];
-        if (addr_len >= sizeof(hbuf)) { errno = EINVAL; return -1; }
-        memcpy(hbuf, addr_bytes, addr_len);
-        hbuf[addr_len] = '\0';
-        struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
-        s4->sin_family = AF_INET;
-        s4->sin_port = htons((uint16_t)addr_port);
-        if (inet_pton(AF_INET, hbuf, &s4->sin_addr) != 1) {
-            errno = EINVAL;
-            return -1;
-        }
+    socklen_t slen = 0;
+    int has_addr = bp_build_sockaddr(addr_fam, addr_bytes, addr_len,
+        addr_port, addr_scope, &ss, &slen);
+    if (has_addr < 0) { return -1; }
+    if (has_addr > 0) {
         msg.msg_name = &ss;
-        msg.msg_namelen = (socklen_t)sizeof(*s4);
-    } else if (addr_fam == AF_INET6 && addr_bytes != NULL && addr_len > 0) {
-        char hbuf[INET6_ADDRSTRLEN + 1];
-        if (addr_len >= sizeof(hbuf)) { errno = EINVAL; return -1; }
-        memcpy(hbuf, addr_bytes, addr_len);
-        hbuf[addr_len] = '\0';
-        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
-        s6->sin6_family = AF_INET6;
-        s6->sin6_port = htons((uint16_t)addr_port);
-        s6->sin6_scope_id = addr_scope;
-        if (inet_pton(AF_INET6, hbuf, &s6->sin6_addr) != 1) {
-            errno = EINVAL;
-            return -1;
-        }
-        msg.msg_name = &ss;
-        msg.msg_namelen = (socklen_t)sizeof(*s6);
-    } else if (addr_fam == AF_UNIX && addr_bytes != NULL && addr_len > 0) {
-        struct sockaddr_un *su = (struct sockaddr_un *)&ss;
-        su->sun_family = AF_UNIX;
-        if (addr_len > sizeof(su->sun_path)) { errno = EINVAL; return -1; }
-        memcpy(su->sun_path, addr_bytes, addr_len);
-        if (addr_bytes[0] != 0 && addr_len < sizeof(su->sun_path)) {
-            su->sun_path[addr_len] = '\0';
-            msg.msg_namelen = (socklen_t)(offsetof(struct sockaddr_un, sun_path)
-                + addr_len + 1u);
-        } else {
-            msg.msg_namelen = (socklen_t)(offsetof(struct sockaddr_un, sun_path)
-                + addr_len);
-        }
-        msg.msg_name = &ss;
+        msg.msg_namelen = slen;
     }
     struct iovec iov;
     iov.iov_base = (void *)(uintptr_t)data;
@@ -3745,7 +3761,6 @@ int32_t bp_sock_connect_ip(int32_t fd, int32_t family, const uint8_t *host,
     if (timeout_ms < 0) {
         int rc = connect((int)fd, (const struct sockaddr *)&ss, slen);
         if (rc == 0) { return 0; }
-        if (errno == EISCONN) { return 0; }
         if (errno == EINPROGRESS || errno == EALREADY) {
             struct pollfd pfd;
             pfd.fd = (int)fd;
@@ -3772,7 +3787,7 @@ int32_t bp_sock_connect_ip(int32_t fd, int32_t family, const uint8_t *host,
         }
     }
     int rc = connect((int)fd, (const struct sockaddr *)&ss, slen);
-    if (rc == 0 || (rc < 0 && errno == EISCONN)) {
+    if (rc == 0) {
         if (changed_fl) { (void)fcntl((int)fd, F_SETFL, orig_fl); }
         return 0;
     }
@@ -3853,4 +3868,50 @@ int32_t bp_sock_getsockopt_bytes(int32_t fd, int32_t level, int32_t optname,
         return -1;
     }
     return (int32_t)((size_t)len <= blen ? len : blen);
+}
+
+int64_t bp_sock_send(int32_t fd, const uint8_t *buf, size_t len,
+    int32_t flags) {
+    ssize_t rc = send((int)fd, buf, len, (int)flags);
+    return (rc < 0) ? -1 : (int64_t)rc;
+}
+
+int64_t bp_sock_recv(int32_t fd, uint8_t *buf, size_t len, int32_t flags) {
+    ssize_t rc = recv((int)fd, buf, len, (int)flags);
+    return (rc < 0) ? -1 : (int64_t)rc;
+}
+
+int64_t bp_sock_sendto(int32_t fd, const uint8_t *buf, size_t len,
+    int32_t flags, int32_t addr_fam, const uint8_t *addr_bytes,
+    size_t addr_len, int32_t addr_port, uint32_t addr_scope) {
+    struct sockaddr_storage ss;
+    socklen_t slen = 0;
+    int has_addr = bp_build_sockaddr(addr_fam, addr_bytes, addr_len,
+        addr_port, addr_scope, &ss, &slen);
+    if (has_addr <= 0) {
+        if (has_addr == 0) { errno = EINVAL; }
+        return -1;
+    }
+    ssize_t rc = sendto((int)fd, buf, len, (int)flags,
+        (const struct sockaddr *)&ss, slen);
+    return (rc < 0) ? -1 : (int64_t)rc;
+}
+
+int64_t bp_sock_recvfrom(int32_t fd, uint8_t *buf, size_t len, int32_t flags,
+    uint8_t *addr_buf, size_t addr_cap, int32_t *meta4, size_t mcap,
+    int32_t *alen_out, size_t acap) {
+    struct sockaddr_storage ss;
+    socklen_t slen = (socklen_t)sizeof(ss);
+    memset(&ss, 0, sizeof(ss));
+    ssize_t rc = recvfrom((int)fd, buf, len, (int)flags,
+        (struct sockaddr *)&ss, &slen);
+    if (rc < 0) { return -1; }
+    int32_t an = 0;
+    if (slen > 0) {
+        an = bp_sockaddr_to_out(&ss, slen, addr_buf, addr_cap, meta4, mcap);
+    } else if (meta4 != NULL && mcap >= 4) {
+        meta4[0] = 0; meta4[1] = 0; meta4[2] = 0; meta4[3] = 0;
+    }
+    if (alen_out != NULL && acap >= 1) { alen_out[0] = an; }
+    return (int64_t)rc;
 }
