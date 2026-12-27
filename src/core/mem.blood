@@ -8,35 +8,199 @@
 namespace bpython
 
 pub const PY_LOCK_POOL_SIZE: u64 = 2048
+pub const MAIN_LOCK_SEM: u64 = PY_LOCK_POOL_SIZE
+
+pub linear struct ReaperHandle {
+    pub sink: std.sync.Sink<std.sys.Thread<()>>
+    pub reaper: std.sys.Thread<()>
+}
+
+pub linear struct ReaperState {
+    pub active: Vec<ReaperHandle>
+    pub orphaned: Vec<std.sys.Thread<()>>
+    pub orphaned_sinks: Vec<std.sync.Sink<std.sys.Thread<()>>>
+}
+
+pub linear struct SigPumpState {
+    pub active: Vec<std.sys.Thread<()>>
+    pub orphaned: Vec<std.sys.Thread<()>>
+}
 
 pub struct World {
     pub mem: Vec<std.sync.Atomic<u64>>
-    pub spawn_sem: std.sync.Semaphore
-    pub worker_sem: std.sync.Semaphore
-    pub subp_sem: std.sync.Semaphore
     pub stw_park: std.sync.Semaphore
     pub stw_ack: std.sync.Semaphore
     pub yield_sem: std.sync.Semaphore
+    pub reap_sem: std.sync.Semaphore
+    pub reap_done_sem: std.sync.Semaphore
     pub py_locks: Vec<std.sync.Semaphore>
     pub env: std.sys.EnvMap
 }
 
+pub linear struct WorldOwner {
+    pub inner: std.sync.Shared<World>
+    pub reap_slot: std.sync.Shared<std.sync.Mutex<ReaperState>>
+    pub sig_slot: std.sync.Shared<std.sync.Mutex<SigPumpState>>
+}
+
 pub fn World.new_with_env(heap_words: u64, move env: std.sys.EnvMap) -> World {
-    let locks: Vec<std.sync.Semaphore> = Vec.with_capacity(PY_LOCK_POOL_SIZE)
-    for _ in 0..PY_LOCK_POOL_SIZE {
+    let locks: Vec<std.sync.Semaphore> = Vec.with_capacity(PY_LOCK_POOL_SIZE + 1)
+    for _ in 0..(PY_LOCK_POOL_SIZE + 1) {
         locks.push(std.sync.Semaphore.new(1))
     }
     World {
         mem: std.Vec.zeroed_atomic_u64(heap_words),
-        spawn_sem: std.sync.Semaphore.new(0),
-        worker_sem: std.sync.Semaphore.new(0),
-        subp_sem: std.sync.Semaphore.new(0),
         stw_park: std.sync.Semaphore.new(0),
         stw_ack: std.sync.Semaphore.new(0),
         yield_sem: std.sync.Semaphore.new(0),
+        reap_sem: std.sync.Semaphore.new(0),
+        reap_done_sem: std.sync.Semaphore.new(0),
         py_locks: move locks,
         env: move env,
     }
+}
+
+pub fn WorldOwner.new_with_env(heap_words: u64, move env: std.sys.EnvMap)
+    -> WorldOwner {
+    let data = World.new_with_env(heap_words, move env)
+    let rstate = ReaperState {
+        active: [],
+        orphaned: [],
+        orphaned_sinks: [],
+    }
+    let sstate = SigPumpState {
+        active: [],
+        orphaned: [],
+    }
+    WorldOwner {
+        inner: std.sync.Shared.new(move data),
+        reap_slot: std.sync.Shared.new(std.sync.Mutex.new(move rstate)),
+        sig_slot: std.sync.Shared.new(std.sync.Mutex.new(move sstate)),
+    }
+}
+
+pub fn WorldOwner.share(o: WorldOwner) -> WorldOwner {
+    WorldOwner {
+        inner: std.sync.Shared.share(o.inner),
+        reap_slot: std.sync.Shared.share(o.reap_slot),
+        sig_slot: std.sync.Shared.share(o.sig_slot),
+    }
+}
+
+pub fn WorldOwner.release(move o: WorldOwner) {
+    let WorldOwner { inner, reap_slot, sig_slot } = move o
+    std.sync.Shared.release_with(move reap_slot, { move m =>
+        let ReaperState { active, orphaned, orphaned_sinks } =
+            std.sync.Mutex.into_inner(move m)
+        for rh in move active {
+            let ReaperHandle { sink, reaper } = move rh
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+            std.sync.Shared.with(inner, { wd => wd.reap_sem.release(1) })
+            let _ = std.sys.Thread.join(move reaper)
+        }
+        for s in move orphaned_sinks {
+            std.sync.Sink.release(move s)
+        }
+        for th in move orphaned {
+            let _ = std.sys.Thread.join(move th)
+        }
+    })
+    std.sync.Shared.release_with(move sig_slot, { move m =>
+        let SigPumpState { active, orphaned } =
+            std.sync.Mutex.into_inner(move m)
+        if active.len() > 0 {
+            std.sync.Shared.with(inner, { wd =>
+                let mem: [std.sync.Atomic<u64>] = wd.mem.view_of()
+                mem[G_SPAWN_STOP].store(1, .Release)
+            })
+        }
+        for th in move active {
+            let _ = std.sys.Thread.join(move th)
+        }
+        for th in move orphaned {
+            let _ = std.sys.Thread.join(move th)
+        }
+    })
+    std.sync.Shared.release(move inner)
+}
+
+pub fn world_env_get(w: World, key: str) -> str {
+    w.env.get(key) ?? ""
+}
+
+pub fn world_env_entries_bytes(w: World) -> Vec<std.sys.EnvEntryBytes> {
+    w.env.entries_bytes()
+}
+
+pub fn world_yield_wait(w: World, ns: i64) {
+    let _ = w.yield_sem.acquire_timeout(1, std.time.Duration { ns: ns })
+}
+
+pub fn world_stw_ack_release(w: World, n: u64) {
+    w.stw_ack.release(n)
+}
+
+pub fn world_stw_ack_acquire(w: World, n: u64) {
+    w.stw_ack.acquire(n)
+}
+
+pub fn world_stw_park_release(w: World, n: u64) {
+    w.stw_park.release(n)
+}
+
+pub fn world_stw_park_acquire(w: World, n: u64) {
+    w.stw_park.acquire(n)
+}
+
+pub fn world_fork_reset_helpers(o: WorldOwner) {
+    std.sync.Shared.with(o.reap_slot, { m =>
+        m.with { mut state =>
+            while state.active.len() > 0 {
+                try {
+                    let ReaperHandle { sink, reaper } =
+                        state.active.pop_linear()?
+                    state.orphaned_sinks.push_linear(move sink)
+                    state.orphaned.push_linear(move reaper)
+                } catch { std.NotFound => break }
+            }
+        }
+    })
+    std.sync.Shared.with(o.sig_slot, { m =>
+        m.with { mut state =>
+            while state.active.len() > 0 {
+                try {
+                    let th = state.active.pop_linear()?
+                    state.orphaned.push_linear(move th)
+                } catch { std.NotFound => break }
+            }
+        }
+    })
+}
+
+pub fn world_drain_sems(w: World) {
+    while w.stw_park.try_acquire(1) {}
+    while w.stw_ack.try_acquire(1) {}
+    while w.yield_sem.try_acquire(1) {}
+    while w.reap_sem.try_acquire(1) {}
+    while w.reap_done_sem.try_acquire(1) {}
+    while w.py_locks[MAIN_LOCK_SEM].try_acquire(1) {}
+}
+
+pub fn world_py_lock_drain(w: World, idx: u64) {
+    while w.py_locks[idx].try_acquire(1) {}
+}
+
+pub fn world_py_lock_acquire(w: World, idx: u64) {
+    w.py_locks[idx].acquire(1)
+}
+
+pub fn world_py_lock_acquire_timeout(w: World, idx: u64, ns: i64) -> bool {
+    w.py_locks[idx].acquire_timeout(1, std.time.Duration { ns: ns })
+}
+
+pub fn world_py_lock_release(w: World, idx: u64) {
+    w.py_locks[idx].release(1)
 }
 
 /// The services a runtime function may reach. Every member is shareable, so
@@ -63,7 +227,7 @@ pub bundle Sys = {
     CursesHost.Live,
     DbmHost.Live,
     ReadlineHost.Live,
-    std.tasks.PoolTasks,
+    std.sys.Threads.Live,
 }
 
 /// The failure every runtime function raises. The exception object itself

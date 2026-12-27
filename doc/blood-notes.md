@@ -77,7 +77,7 @@ bpython developers run into most often.
 
 ## Tooling
 
-- Pin the compiler in `package.blood` (`toolchain: "0.0.20"`).
+- Pin the compiler in `package.blood` (`toolchain: "0.0.25"`).
 - Gate changes with `blood check`, `blood lint` (configured via
   `blood-lint.json`; warnings exit non-zero), and `blood test`.
 - Profile hot paths with `blood profile ENTRY --lines`, `--fn NAME --asm`,

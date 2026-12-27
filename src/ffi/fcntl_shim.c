@@ -2,6 +2,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#ifdef __linux__
+#include <linux/futex.h>
+#endif
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -22,10 +25,16 @@
 _Static_assert(sizeof(pthread_t) <= sizeof(uintptr_t),
     "pthread_t must fit in uintptr_t");
 
-static _Atomic uintptr_t g_main_tid = 0;
+static _Atomic int32_t g_main_os_tid = 0;
 static _Atomic int g_main_tid_set = 0;
+static _Atomic int g_wake_sig_num = 0;
 static _Atomic uint64_t g_shim_sig_pending = 0;
 static _Atomic uint64_t g_shim_sig_seq = 0;
+static _Atomic uint64_t g_main_wake_seq = 0;
+static _Atomic uint32_t g_sig_futex = 0;
+static _Atomic int g_sig_wakeup_fd = -1;
+static _Atomic int g_sig_wakeup_warn = 1;
+static _Atomic int g_sig_wakeup_err = 0;
 static pthread_mutex_t g_env_mu = PTHREAD_MUTEX_INITIALIZER;
 
 void bp_env_lock(void) { pthread_mutex_lock(&g_env_mu); }
@@ -40,24 +49,57 @@ static int bp_wake_sig(void) {
 #endif
 }
 
+static int32_t bp_cur_os_tid(void) {
+#ifdef SYS_gettid
+    return (int32_t)syscall(SYS_gettid);
+#else
+    return (int32_t)getpid();
+#endif
+}
+
 static void bp_wake_handler(int sig) {
     (void)sig;
 }
 
 static void bp_alrm_handler(int sig) {
+    int saved_errno = errno;
     if (sig < 1 || sig >= 65) {
+        errno = saved_errno;
         return;
     }
     atomic_fetch_or_explicit(&g_shim_sig_pending,
         1ULL << (unsigned)(sig - 1), memory_order_release);
     atomic_fetch_add_explicit(&g_shim_sig_seq, 1, memory_order_release);
-    if (atomic_load_explicit(&g_main_tid_set, memory_order_acquire)) {
-        pthread_t main_t = (pthread_t)atomic_load_explicit(&g_main_tid,
-            memory_order_acquire);
-        if (!pthread_equal(pthread_self(), main_t)) {
-            pthread_kill(main_t, bp_wake_sig());
+    int wfd = atomic_load_explicit(&g_sig_wakeup_fd, memory_order_acquire);
+    if (wfd >= 0) {
+        uint8_t byte = (uint8_t)(sig & 0xFF);
+        ssize_t wr = write(wfd, &byte, 1);
+        if (wr < 0) {
+            int e = errno;
+            int warn = atomic_load_explicit(&g_sig_wakeup_warn,
+                memory_order_acquire);
+            if (warn || (e != EAGAIN && e != EWOULDBLOCK)) {
+                atomic_store_explicit(&g_sig_wakeup_err, e,
+                    memory_order_release);
+            }
         }
     }
+    atomic_store_explicit(&g_sig_futex, 1u, memory_order_release);
+#if defined(__linux__) && defined(SYS_futex)
+    (void)syscall(SYS_futex, (uint32_t *)&g_sig_futex, FUTEX_WAKE_PRIVATE,
+        1, NULL, NULL, 0);
+#endif
+    if (atomic_load_explicit(&g_main_tid_set, memory_order_acquire)) {
+        int32_t main_t = atomic_load_explicit(&g_main_os_tid,
+            memory_order_acquire);
+        int wsig = atomic_load_explicit(&g_wake_sig_num, memory_order_acquire);
+        if (main_t > 0 && wsig > 0 && bp_cur_os_tid() != main_t) {
+#ifdef SYS_tgkill
+            (void)syscall(SYS_tgkill, (int)getpid(), (int)main_t, wsig);
+#endif
+        }
+    }
+    errno = saved_errno;
 }
 
 int32_t bp_signal_install(int32_t sig, int32_t mode) {
@@ -114,6 +156,7 @@ void bp_signal_init_main(void) {
         sigaction(SIGINT, &si, NULL);
     }
     int wsig = bp_wake_sig();
+    atomic_store_explicit(&g_wake_sig_num, wsig, memory_order_release);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = bp_wake_handler;
@@ -124,27 +167,157 @@ void bp_signal_init_main(void) {
     sigemptyset(&set);
     sigaddset(&set, wsig);
     pthread_sigmask(SIG_UNBLOCK, &set, NULL);
-    atomic_store_explicit(&g_main_tid, (uintptr_t)pthread_self(),
+    atomic_store_explicit(&g_main_os_tid, bp_cur_os_tid(),
         memory_order_release);
     atomic_store_explicit(&g_main_tid_set, 1, memory_order_release);
 }
 
 void bp_signal_update_main_tid(void) {
-    atomic_store_explicit(&g_main_tid, (uintptr_t)pthread_self(),
+    atomic_store_explicit(&g_main_os_tid, bp_cur_os_tid(),
         memory_order_release);
     atomic_store_explicit(&g_main_tid_set, 1, memory_order_release);
 }
 
+void bp_signal_poke_event(void) {
+    atomic_store_explicit(&g_sig_futex, 1u, memory_order_release);
+#if defined(__linux__) && defined(SYS_futex)
+    (void)syscall(SYS_futex, (uint32_t *)&g_sig_futex, FUTEX_WAKE_PRIVATE,
+        1, NULL, NULL, 0);
+#endif
+}
+
+void bp_signal_wait_event(int32_t timeout_ms) {
+    if (atomic_exchange_explicit(&g_sig_futex, 0u, memory_order_acq_rel) != 0u) {
+        return;
+    }
+#if defined(__linux__) && defined(SYS_futex)
+    if (timeout_ms < 0) {
+        (void)syscall(SYS_futex, (uint32_t *)&g_sig_futex, FUTEX_WAIT_PRIVATE,
+            0u, NULL, NULL, 0);
+    } else {
+        struct timespec ts;
+        ts.tv_sec = timeout_ms / 1000;
+        ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+        (void)syscall(SYS_futex, (uint32_t *)&g_sig_futex, FUTEX_WAIT_PRIVATE,
+            0u, &ts, NULL, 0);
+    }
+#else
+    struct timespec ts;
+    int32_t ms = (timeout_ms < 0 || timeout_ms > 5) ? 5 : timeout_ms;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+#endif
+}
+
+void bp_signal_set_wakeup_fd(int32_t fd, int32_t warn) {
+    atomic_store_explicit(&g_sig_wakeup_warn, warn ? 1 : 0,
+        memory_order_release);
+    atomic_store_explicit(&g_sig_wakeup_fd, (int)fd, memory_order_release);
+}
+
+int32_t bp_take_sig_wakeup_err(void) {
+    return (int32_t)atomic_exchange_explicit(&g_sig_wakeup_err, 0,
+        memory_order_acq_rel);
+}
+
+int64_t bp_gettid(void) {
+#ifdef SYS_gettid
+    return (int64_t)syscall(SYS_gettid);
+#else
+    return (int64_t)(uintptr_t)pthread_self();
+#endif
+}
+
+void bp_block_all_signals(void) {
+    sigset_t set;
+    sigfillset(&set);
+    pthread_sigmask(SIG_SETMASK, &set, NULL);
+}
+
+uint64_t bp_signal_wake_seq(void) {
+    return atomic_load_explicit(&g_main_wake_seq, memory_order_acquire);
+}
+
+int32_t bp_signal_pause(int32_t check_pending, uint64_t seen_wake_seq) {
+    if (!check_pending) {
+        return (int32_t)pause();
+    }
+    sigset_t all, old;
+    sigfillset(&all);
+    sigdelset(&all, SIGSEGV);
+    sigdelset(&all, SIGBUS);
+    sigdelset(&all, SIGFPE);
+    sigdelset(&all, SIGILL);
+    if (pthread_sigmask(SIG_BLOCK, &all, &old) != 0) {
+        return (int32_t)pause();
+    }
+    if (atomic_load_explicit(&g_shim_sig_pending, memory_order_acquire) != 0
+        || atomic_load_explicit(&g_main_wake_seq, memory_order_acquire)
+            != seen_wake_seq) {
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        errno = EINTR;
+        return -1;
+    }
+    int r = sigsuspend(&old);
+    int saved = errno;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    errno = saved;
+    return (int32_t)r;
+}
+
+int32_t bp_signal_raise(int32_t sig) {
+    if (raise((int)sig) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int32_t bp_kill(int32_t pid, int32_t sig) {
+    return (int32_t)kill((pid_t)pid, (int)sig);
+}
+
+int64_t bp_pthread_version(uint8_t *buf, size_t len) {
+#ifdef _CS_GNU_LIBPTHREAD_VERSION
+    if (buf == NULL || len == 0) {
+        return 0;
+    }
+    size_t n = confstr(_CS_GNU_LIBPTHREAD_VERSION, (char *)buf, len);
+    if (n == 0) {
+        return 0;
+    }
+    if (n > len) {
+        n = len;
+    }
+    while (n > 0 && buf[n - 1] == 0) {
+        n -= 1;
+    }
+    return (int64_t)n;
+#else
+    (void)buf; (void)len;
+    return 0;
+#endif
+}
+
 void bp_signal_reset_child(void) {
     atomic_store_explicit(&g_shim_sig_pending, 0, memory_order_release);
+    atomic_store_explicit(&g_main_wake_seq, 0, memory_order_release);
+    atomic_store_explicit(&g_sig_wakeup_err, 0, memory_order_release);
+    atomic_store_explicit(&g_sig_futex, 0u, memory_order_release);
     bp_signal_update_main_tid();
 }
 
 void bp_signal_wake_main(void) {
+    atomic_fetch_add_explicit(&g_main_wake_seq, 1, memory_order_release);
     if (atomic_load_explicit(&g_main_tid_set, memory_order_acquire)) {
-        pthread_t main_t = (pthread_t)atomic_load_explicit(&g_main_tid,
+        int32_t main_t = atomic_load_explicit(&g_main_os_tid,
             memory_order_acquire);
-        pthread_kill(main_t, bp_wake_sig());
+        int wsig = atomic_load_explicit(&g_wake_sig_num, memory_order_acquire);
+        if (main_t > 0 && wsig > 0) {
+#ifdef SYS_tgkill
+            (void)syscall(SYS_tgkill, (int)getpid(), (int)main_t, wsig);
+#endif
+        }
     }
 }
 
@@ -197,24 +370,68 @@ int64_t bp_lseek(int32_t fd, int64_t offset, int32_t whence) {
     return (int64_t)lseek((int)fd, (off_t)offset, (int)whence);
 }
 
-uint64_t bp_rlimit_thread_cap(uint64_t carrier_limit) {
+static uint64_t bp_read_vmsize_bytes(void) {
+    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    char buf[128];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    uint64_t pages = 0;
+    for (ssize_t i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; i++) {
+        pages = pages * 10ULL + (uint64_t)(buf[i] - '0');
+    }
+    long ps = sysconf(_SC_PAGESIZE);
+    return pages * (uint64_t)(ps > 0 ? ps : 4096L);
+}
+
+int32_t bp_has_rlimit_as(void) {
     struct rlimit rl;
-    if (getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
-        /* Measured baseline VmSize is ~1.36 GiB (1 GiB World.mem + runtime)
-         * and each Blood PoolTasks carrier reserves ~73.1 MiB VmSize
-         * (64 MiB per-thread arena + 8 MiB stack). */
-        const uint64_t base = 1500ULL * 1024ULL * 1024ULL;
-        const uint64_t per_thread = 76ULL * 1024ULL * 1024ULL;
-        uint64_t as_cap = (rl.rlim_cur > base)
-            ? ((rl.rlim_cur - base) / per_thread) : 1ULL;
-        if (as_cap < 1ULL) {
-            as_cap = 1ULL;
-        }
-        if (as_cap < carrier_limit) {
-            carrier_limit = as_cap;
+    if (getrlimit(RLIMIT_AS, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) {
+        return 0;
+    }
+    return 1;
+}
+
+int32_t bp_has_thread_as_headroom(uint64_t next_live_threads,
+                                  uint64_t stack_bytes) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_AS, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) {
+        return 1;
+    }
+    uint64_t lim = (uint64_t)rl.rlim_cur;
+    uint64_t eff_stack = (stack_bytes > 0)
+        ? stack_bytes : (8ULL * 1024ULL * 1024ULL);
+    /* Measured on Blood v0.0.25: ~1,120 MiB baseline (1 GiB World.mem +
+     * main + bp-signal + bp-reaper) and ~66 MiB per Blood OS thread
+     * (64 MiB per-thread arena + guard/overhead) plus stack_bytes. */
+    const uint64_t per_arena = 66ULL * 1024ULL * 1024ULL;
+    if (eff_stack > UINT64_MAX - per_arena) {
+        return 0;
+    }
+    uint64_t per_thread = per_arena + eff_stack;
+    const uint64_t base_and_margin = 1372ULL * 1024ULL * 1024ULL;
+    if (lim <= base_and_margin) {
+        return 0;
+    }
+    if (next_live_threads > (lim - base_and_margin) / per_thread) {
+        return 0;
+    }
+    uint64_t vm = bp_read_vmsize_bytes();
+    const uint64_t live_margin = 128ULL * 1024ULL * 1024ULL;
+    if (vm > 0) {
+        if (per_thread > UINT64_MAX - live_margin
+            || vm > lim
+            || (lim - vm) < per_thread + live_margin) {
+            return 0;
         }
     }
-    return carrier_limit;
+    return 1;
 }
 
 int32_t bp_fcntl_int(int32_t fd, int32_t cmd, int64_t arg) {

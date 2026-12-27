@@ -17,14 +17,71 @@ const TSTATE_FRAME: u64 = 1
 const TSTATE_HANDLED: u64 = 2
 const TSTATE_NEXT: u64 = 3
 const TSTATE_PTHREAD: u64 = 4
-pub const TSTATE_WORDS: u64 = 5
+const TSTATE_PEND_FLAGS: u64 = 5
+const TSTATE_PEND_TRACE: u64 = 6
+const TSTATE_PEND_PROFILE: u64 = 7
+pub const TSTATE_WORDS: u64 = 8
+
+const TPEND_TRACE: u64 = 1
+const TPEND_PROFILE: u64 = 2
+const TPEND_DETACHED: u64 = 4
+const TPEND_MASK: u64 = TPEND_TRACE | TPEND_PROFILE
+
+/// Recomputes `EB_TRACE_SYNC` from attached registered threads that have a
+/// pending cross-thread trace/profile update. Caller must hold
+/// `G_THREAD_REG_LOCK`.
+fn thread_update_trace_sync_locked(w: World) {
+    let any = false
+    let scan = ld(w, G_THREAD_REG)
+    while scan != 0 {
+        let f = ld_acq(w, scan + TSTATE_PEND_FLAGS)
+        if (f & TPEND_MASK) != 0 && (f & TPEND_DETACHED) == 0 {
+            any = true
+            break
+        }
+        scan = ld(w, scan + TSTATE_NEXT)
+    }
+    if any {
+        let _ = mem_or(w, G_EVAL_BREAKER, EB_TRACE_SYNC)
+    } else {
+        let _ = mem_and(w, G_EVAL_BREAKER,
+            0xFFFF_FFFF_FFFF_FFFF ^ EB_TRACE_SYNC)
+    }
+}
+
+/// Marks `t` detached in its `TSTATE_PEND_FLAGS` slot so parked threads do
+/// not keep `EB_TRACE_SYNC` armed for active threads.
+pub fn thread_detach_trace_sync(w: World, t: Thread) {
+    let node = t.state_node
+    if node == 0 { return }
+    let prev = mem_or(w, node + TSTATE_PEND_FLAGS, TPEND_DETACHED)
+    if (prev & TPEND_MASK) != 0 {
+        spin_lock(w, G_THREAD_REG_LOCK)
+        thread_update_trace_sync_locked(w)
+        spin_unlock(w, G_THREAD_REG_LOCK)
+    }
+}
+
+/// Clears `TPEND_DETACHED` on `t` after re-attaching and arms `EB_TRACE_SYNC`
+/// if a cross-thread trace/profile update arrived while `t` was detached.
+pub fn thread_attach_trace_sync(w: World, t: Thread) {
+    let node = t.state_node
+    if node == 0 { return }
+    let prev = mem_and(w, node + TSTATE_PEND_FLAGS,
+        0xFFFF_FFFF_FFFF_FFFF ^ TPEND_DETACHED)
+    if (prev & TPEND_MASK) != 0 {
+        spin_lock(w, G_THREAD_REG_LOCK)
+        thread_update_trace_sync_locked(w)
+        spin_unlock(w, G_THREAD_REG_LOCK)
+    }
+}
 
 @inline(always)
 pub fn audit_active(w: World) -> bool {
     ld_acq(w, G_AUDIT_HOOKS) != 0
 }
 
-/// Registers `t`'s 4-word introspection slot on `G_THREAD_REG`.
+/// Registers `t`'s 8-word introspection slot on `G_THREAD_REG`.
 pub fn thread_register_state(w: World, mut t: Thread) needs { Sys } {
     if t.state_node != 0 { return }
     let node = alloc_raw(w, mut t, TSTATE_WORDS)
@@ -32,6 +89,9 @@ pub fn thread_register_state(w: World, mut t: Thread) needs { Sys } {
     st(w, node + TSTATE_FRAME, t.frame)
     st(w, node + TSTATE_HANDLED, t.handled.bits)
     st(w, node + TSTATE_PTHREAD, FcntlHost.pthread_self())
+    st(w, node + TSTATE_PEND_FLAGS, 0)
+    st(w, node + TSTATE_PEND_TRACE, 0)
+    st(w, node + TSTATE_PEND_PROFILE, 0)
     spin_lock(w, G_THREAD_REG_LOCK)
     st(w, node + TSTATE_NEXT, ld(w, G_THREAD_REG))
     st(w, G_THREAD_REG, node)
@@ -60,7 +120,15 @@ pub fn thread_unregister_state(w: World, mut t: Thread) needs { Sys } {
         prev = cur
         cur = next
     }
+    let pend_tr = ldv(w, node + TSTATE_PEND_TRACE)
+    let pend_pr = ldv(w, node + TSTATE_PEND_PROFILE)
+    st(w, node + TSTATE_PEND_FLAGS, 0)
+    st(w, node + TSTATE_PEND_TRACE, 0)
+    st(w, node + TSTATE_PEND_PROFILE, 0)
+    thread_update_trace_sync_locked(w)
     spin_unlock(w, G_THREAD_REG_LOCK)
+    decref(w, mut t, pend_tr)
+    decref(w, mut t, pend_pr)
     free_words(w, mut t, node)
 }
 
@@ -72,12 +140,118 @@ pub fn thread_fork_reset_state(w: World, mut t: Thread) needs { Sys } {
         st(w, G_THREAD_REG, 0)
         return
     }
+    let pend_tr = ldv(w, node + TSTATE_PEND_TRACE)
+    let pend_pr = ldv(w, node + TSTATE_PEND_PROFILE)
     st(w, node + TSTATE_TID, t.tid)
     st(w, node + TSTATE_FRAME, t.frame)
     st(w, node + TSTATE_HANDLED, t.handled.bits)
     st(w, node + TSTATE_PTHREAD, FcntlHost.pthread_self())
+    st(w, node + TSTATE_PEND_FLAGS, 0)
+    st(w, node + TSTATE_PEND_TRACE, 0)
+    st(w, node + TSTATE_PEND_PROFILE, 0)
     st(w, node + TSTATE_NEXT, 0)
     st(w, G_THREAD_REG, node)
+    decref(w, mut t, pend_tr)
+    decref(w, mut t, pend_pr)
+}
+
+/// Clears any pending cross-thread trace (`is_profile == false`) or profile
+/// (`is_profile == true`) update for `t` when `t` sets its own hook locally.
+pub fn thread_clear_pending_trace_profile(w: World, mut t: Thread,
+    is_profile: bool) needs { Sys } {
+    let node = t.state_node
+    if node == 0 { return }
+    let slot = if is_profile { TSTATE_PEND_PROFILE } else { TSTATE_PEND_TRACE }
+    let bit = if is_profile { TPEND_PROFILE } else { TPEND_TRACE }
+    if (ld_acq(w, node + TSTATE_PEND_FLAGS) & bit) == 0 { return }
+    spin_lock(w, G_THREAD_REG_LOCK)
+    let old = ldv(w, node + slot)
+    st(w, node + slot, 0)
+    let _ = mem_and(w, node + TSTATE_PEND_FLAGS,
+        0xFFFF_FFFF_FFFF_FFFF ^ bit)
+    thread_update_trace_sync_locked(w)
+    spin_unlock(w, G_THREAD_REG_LOCK)
+    decref(w, mut t, old)
+}
+
+/// Broadcasts a trace (`is_profile == false`) or profile (`is_profile == true`)
+/// hook to all other registered live threads via `TSTATE_PEND_*` + `EB_TRACE_SYNC`.
+pub fn thread_broadcast_trace_profile(w: World, mut t: Thread, func: Val,
+    is_profile: bool) needs { Sys } {
+    let slot = if is_profile { TSTATE_PEND_PROFILE } else { TSTATE_PEND_TRACE }
+    let bit = if is_profile { TPEND_PROFILE } else { TPEND_TRACE }
+    let to_drop: Vec<Val> = []
+    let updated_attached = false
+    spin_lock(w, G_THREAD_REG_LOCK)
+    let cur = ld(w, G_THREAD_REG)
+    while cur != 0 {
+        if cur != t.state_node {
+            let old = ldv(w, cur + slot)
+            if old.bits != 0 { to_drop.push(old) }
+            let next_v = if func.bits == NONE.bits { NULL }
+                else { newref(w, t, func) }
+            stv(w, cur + slot, next_v)
+            let prev = mem_or(w, cur + TSTATE_PEND_FLAGS, bit)
+            if (prev & TPEND_DETACHED) == 0 {
+                updated_attached = true
+            }
+        }
+        cur = ld(w, cur + TSTATE_NEXT)
+    }
+    if updated_attached {
+        let _ = mem_or(w, G_EVAL_BREAKER, EB_TRACE_SYNC)
+    }
+    spin_unlock(w, G_THREAD_REG_LOCK)
+    for v in to_drop { decref(w, mut t, v) }
+}
+
+/// Applies any pending cross-thread trace/profile updates targeted at `t`.
+/// Fast path does a single Acquire load with zero lock contention when `t`
+/// has no pending update; clears `EB_TRACE_SYNC` once the last thread consumes
+/// its update.
+pub fn thread_sync_trace_profile(w: World, mut t: Thread) needs { Sys } {
+    let node = t.state_node
+    if node == 0 || (ld_acq(w, node + TSTATE_PEND_FLAGS) & TPEND_MASK) == 0 {
+        return
+    }
+    spin_lock(w, G_THREAD_REG_LOCK)
+    let flags = mem_and(w, node + TSTATE_PEND_FLAGS,
+        0xFFFF_FFFF_FFFF_FFFF ^ TPEND_MASK) & TPEND_MASK
+    let new_tr = ldv(w, node + TSTATE_PEND_TRACE)
+    let new_pr = ldv(w, node + TSTATE_PEND_PROFILE)
+    st(w, node + TSTATE_PEND_TRACE, 0)
+    st(w, node + TSTATE_PEND_PROFILE, 0)
+    thread_update_trace_sync_locked(w)
+    spin_unlock(w, G_THREAD_REG_LOCK)
+    if (flags & TPEND_TRACE) != 0 {
+        let old = t.trace_func
+        if new_tr.bits == 0 {
+            t.trace_func = NULL
+            let fr = t.frame
+            while fr != 0 {
+                clear_slot(w, mut t, fr + F_TRACE)
+                fr = ld(w, fr + F_BACK)
+            }
+        } else {
+            t.trace_func = new_tr
+            let fr = t.frame
+            if fr != 0 {
+                let ln = frame_line(w, fr)
+                if ln >= 0 { sti(w, fr + F_TRACE_LINE, ln) }
+            }
+        }
+        decref(w, mut t, old)
+    } else if new_tr.bits != 0 {
+        decref(w, mut t, new_tr)
+    }
+    if (flags & TPEND_PROFILE) != 0 {
+        let old = t.profile_func
+        t.profile_func = new_pr
+        decref(w, mut t, old)
+    } else if new_pr.bits != 0 {
+        decref(w, mut t, new_pr)
+    }
+    trace_update_flag(w, mut t)
 }
 
 /// Returns the OS `pthread_t` handle registered for logical thread `tid`, or 0.

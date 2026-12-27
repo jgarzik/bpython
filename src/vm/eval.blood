@@ -239,118 +239,6 @@ fn blank_eval() -> Eval {
         names: 0, kwnames: NULL, relasti: 0, quiet: false }
 }
 
-/// Waits until both `thread_supervisor` and `signal_pump` have booted and
-/// reached their parked loops so an immediate `os.fork()` cannot snapshot
-/// `PoolTasks` carrier startup mid-flight.
-pub fn wait_helpers_ready(w: World) needs { Sys } {
-    while ld_acq(w, G_SUP_READY) == 0 || ld_acq(w, G_SIG_READY) == 0 {
-        std.sys.Clock.sleep(std.time.Duration { ns: 100_000 })
-    }
-    std.sys.Clock.sleep(std.time.Duration { ns: 200_000 })
-}
-
-fn eval_is_top_frame(w: World, f: u64) -> bool {
-    let cur = f
-    while cur != 0 {
-        if (ld(w, cur + F_FLAGS) & FF_ENTRY) != 0 {
-            return ld(w, cur + F_BACK) == 0
-        }
-        cur = ld(w, cur + F_BACK)
-    }
-    true
-}
-
-/// Re-enters a fresh `PoolTasks` scope inside a newly forked child so the
-/// child has live `thread_supervisor` and `signal_pump` helper tasks and can
-/// spawn OS threads (`threading.Thread`) cleanly after `os.fork()`.
-@cold
-fn eval_fork_child_pool(w: World, mut t: Thread, mut ev: Eval) -> Val
-    needs { Sys } fails { PyErr } {
-    st_rel(w, G_IS_FORKED_CHILD, 0)
-    st_rel(w, G_SPAWN_STOP, 0)
-    st_rel(w, G_SUP_READY, 0)
-    st_rel(w, G_SIG_READY, 0)
-    st(w, G_IDLE_WORKERS, 0)
-    st(w, G_SPAWNED_WORKERS, 0)
-    while w.spawn_sem.try_acquire(1) {}
-    while w.worker_sem.try_acquire(1) {}
-    while w.yield_sem.try_acquire(1) {}
-    let _ = mem_and(w, G_EVAL_BREAKER, 0xFFFF_FFFF_FFFF_FFFF ^ EB_CHILD_SIG)
-    let is_top = eval_is_top_frame(w, ev.f) && ld(w, G_IN_REPL_OR_INSPECT) == 0
-    let res: Val = NULL
-    let failed = false
-    provide { std.tasks.PoolTasks } {
-        let raw_cap = std.tasks.Tasks.carrier_limit()
-        let carrier_cap = if raw_cap > 8 { raw_cap - 8 } else { 1 }
-        let lim = FcntlHost.rlimit_thread_cap(carrier_cap)
-        st_rel(w, G_THREAD_LIMIT, lim)
-        scope {
-            let sup = fork { thread_supervisor(w) }
-            let sig = fork { signal_pump(w) }
-            wait_helpers_ready(w)
-            let code: u8 = 0
-            let r = try { eval_loop(w, mut t, mut ev)? } catch {
-                PyErr { .. } => {
-                    failed = true
-                    NULL
-                }
-            }
-            if is_top {
-                if ld_acq(w, G_FORKED_FROM_WORKER) != 0 {
-                    if failed {
-                        if t.exc.bits != 0 {
-                            if type_is_subtype(w, obj_type(w, t.exc.bits),
-                                T_SYSTEM_EXIT) {
-                                err_clear(w, mut t)
-                            } else {
-                                err_unraisable_obj(w, mut t,
-                                    "in thread started by", true, NONE)
-                            }
-                        }
-                    } else {
-                        decref(w, mut t, r)
-                    }
-                    PosixExtHost.exit_raw(0i32)
-                }
-                if failed {
-                    let exc = err_take(mut t)
-                    let _ = flush_stream(w, mut t, "stdout")
-                    let _ = flush_stream(w, mut t, "stderr")
-                    code = exit_status(w, mut t, exc)
-                } else {
-                    decref(w, mut t, r)
-                }
-                threading_join_threads(w, mut t)
-                atexit_run_all(w, mut t)
-                finalize_modules_shutdown(w, mut t)
-                thread_cleanup_locals(w, mut t)
-                let ok_out = flush_stream(w, mut t, "stdout")
-                let ok_err = flush_stream(w, mut t, "stderr")
-                if (!ok_out || !ok_err) && code == 0 {
-                    code = 120
-                }
-                std.sys.Process.exit(code)
-            } else {
-                res = r
-                st_rel(w, G_SPAWN_STOP, 1)
-                w.spawn_sem.release(1)
-                w.yield_sem.release(1)
-            }
-            let _ = std.tasks.Task.join(move sup)
-            let _ = std.tasks.Task.join(move sig)
-        }
-    }
-    while w.spawn_sem.try_acquire(1) {}
-    while w.worker_sem.try_acquire(1) {}
-    st(w, G_IDLE_WORKERS, 0)
-    st(w, G_SPAWNED_WORKERS, 0)
-    st_rel(w, G_SPAWN_STOP, 0)
-    st_rel(w, G_IS_FORKED_CHILD, 1)
-    let _ = mem_or(w, G_EVAL_BREAKER, EB_CHILD_SIG | EB_FORK_REENTER)
-    if failed { fail PyErr {} }
-    res
-}
-
 /// Runs the instruction loop, handling each failure, until the entry
 /// frame returns or yields.
 fn eval_loop(w: World, mut t: Thread, mut ev: Eval) -> Val
@@ -360,21 +248,17 @@ fn eval_loop(w: World, mut t: Thread, mut ev: Eval) -> Val
             PyErr { .. } => NULL
         }
         if r.bits != 0 { return r }
-        if t.fork_reenter {
-            t.fork_reenter = false
-            return eval_fork_child_pool(w, mut t, mut ev)?
-        }
         if !unwind(w, mut t, mut ev) { fail PyErr {} }
     }
 }
 
-const EVAL_NATIVE_MAX: u64 = 400
+pub const EVAL_NATIVE_MAX: u64 = 400
 
 /// Runs a frame to its return or next yield. Consumes the caller's
 /// reference to a frame that no generator owns.
 pub fn eval_frame(w: World, mut t: Thread, f: u64) -> Val
     needs { Sys } fails { PyErr } {
-    if t.native_depth >= EVAL_NATIVE_MAX
+    if t.native_depth >= t.eval_native_max
         || t.depth >= ld(w, G_RECURSION_LIMIT) {
         if ld(w, f + F_GEN) == 0 { decref(w, mut t, ptr(f)) }
         fail recursion_error(w, mut t, "")
@@ -408,7 +292,7 @@ pub fn eval_frame(w: World, mut t: Thread, f: u64) -> Val
 /// or `PyErr` propagation overhead. Returns the yielded/returned value, or
 /// `NULL` with `t.exc` set when an unhandled exception escaped.
 pub fn eval_frame_gen(w: World, mut t: Thread, f: u64) -> Val needs { Sys } {
-    if t.native_depth >= EVAL_NATIVE_MAX
+    if t.native_depth >= t.eval_native_max
         || t.depth >= ld(w, G_RECURSION_LIMIT) {
         let _ = recursion_error(w, mut t, "")
         return NULL
@@ -431,13 +315,6 @@ pub fn eval_frame_gen(w: World, mut t: Thread, f: u64) -> Val needs { Sys } {
             res = r
             break
         }
-        if t.fork_reenter {
-            t.fork_reenter = false
-            res = try { eval_fork_child_pool(w, mut t, mut ev)? } catch {
-                PyErr { .. } => NULL
-            }
-            break
-        }
         if !unwind(w, mut t, mut ev) { break }
     }
     t.native_depth -= 1
@@ -454,7 +331,7 @@ pub fn eval_sum_gen_ints(w: World, mut t: Thread, gen: Val, islice_addr: u64,
     if f == 0 || ld(w, f + F_STATE) != FS_SUSPENDED
         || t.handled.bits != 0 || ld(w, g + GEN_EXC) != 0
         || t.tracing != 0 || ld(w, G_MON_ACTIVE) != 0
-        || t.native_depth >= EVAL_NATIVE_MAX
+        || t.native_depth >= t.eval_native_max
         || t.depth >= ld(w, G_RECURSION_LIMIT) {
         return (start_acc, NULL, false)
     }
@@ -546,44 +423,6 @@ pub fn eval_sum_gen_ints(w: World, mut t: Thread, gen: Val, islice_addr: u64,
         }
         let _ = cont
         if !exc_hit { return (acc, stopper, done) }
-        if t.fork_reenter {
-            t.fork_reenter = false
-            let r = try { eval_fork_child_pool(w, mut t, mut ev)? } catch {
-                PyErr { .. } => NULL
-            }
-            if t.handled.bits != 0 {
-                stv(w, g + GEN_EXC, t.handled)
-                t.handled = NULL
-                if t.state_node != 0 { st(w, t.state_node + 2, 0) }
-            }
-            if r.bits == 0 {
-                gen_drop_frame(w, mut t, g)
-                if islice_addr != 0 {
-                    clear_slot(w, mut t, islice_addr + ISL_IT)
-                }
-                fail PyErr {}
-            }
-            if ld(w, f + F_STATE) != FS_SUSPENDED {
-                gen_drop_frame(w, mut t, g)
-                if islice_addr != 0 {
-                    clear_slot(w, mut t, islice_addr + ISL_IT)
-                }
-                decref(w, mut t, r)
-                return (acc, NULL, true)
-            }
-            if islice_addr != 0 {
-                if ld(w, islice_addr + ISL_IT) == g {
-                    let c = ldi(w, islice_addr + ISL_CNT)
-                    let stp = ldi(w, islice_addr + ISL_STOP)
-                    if c < std.i64.MAX { sti(w, islice_addr + ISL_CNT, c + 1) }
-                    let n = ldi(w, islice_addr + ISL_NEXT)
-                    if n < std.i64.MAX && (stp == -1 || n < stp) {
-                        sti(w, islice_addr + ISL_NEXT, n + 1)
-                    }
-                }
-            }
-            return (acc, r, false)
-        }
         if unwind(w, mut t, mut ev) {
             // Caught inside the generator: finish the current step.
             let r = try { eval_loop(w, mut t, mut ev)? } catch {
@@ -645,7 +484,7 @@ pub fn eval_sum_gen_ints(w: World, mut t: Thread, gen: Val, islice_addr: u64,
 /// raised at the point where it stopped.
 pub fn eval_frame_throw(w: World, mut t: Thread, f: u64) -> Val
     needs { Sys } fails { PyErr } {
-    if t.native_depth >= EVAL_NATIVE_MAX {
+    if t.native_depth >= t.eval_native_max {
         fail recursion_error(w, mut t, "")
     }
     t.native_depth += 1
@@ -707,14 +546,7 @@ pub fn eval_code(w: World, mut t: Thread, code: Val, globals: Val,
 pub fn eval_breaker(w: World, mut t: Thread)
     needs { Sys } fails { PyErr } {
     if ld(w, G_EVAL_BREAKER) == 0 { return }
-    pending_work(w, mut t, false)?
-}
-
-@inline
-pub fn eval_breaker_vm(w: World, mut t: Thread)
-    needs { Sys } fails { PyErr } {
-    if ld(w, G_EVAL_BREAKER) == 0 { return }
-    pending_work(w, mut t, true)?
+    pending_work(w, mut t)?
 }
 
 /// Switches to a new frame for a call made by the running frame, whose
@@ -960,7 +792,7 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                 if ld(w, G_MON_ACTIVE) != 0 {
                     eval_hook_resume(w, mut t, ev, arg)?
                 }
-                if arg < 2 { eval_breaker_vm(w, mut t)? }
+                if arg < 2 { eval_breaker(w, mut t)? }
             },
             OP_COPY => {
                 let v = peek(w, ev, arg)
@@ -993,7 +825,7 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                     eval_hook_jump_back(w, mut t, ev, dst)?
                 }
                 ev.pc = dst
-                eval_breaker_vm(w, mut t)?
+                eval_breaker(w, mut t)?
             },
             OP_JUMP_BACKWARD_NO_INTERRUPT => {
                 let dst = ev.pc - arg

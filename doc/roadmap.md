@@ -7,13 +7,18 @@ with a fresh-eyes review of `main..updates` and a full dual-arch CI run.
 ## 1. Conformance burn-down
 
 - Burn down remaining failures in `tools/difftest.py` (currently
-  1,311 / 1,403 passing, 93.4%) and the 4 remaining non-OK curated
+  1,316 / 1,406 passing, 93.6%) and the 4 remaining non-OK curated
   unmodified CPython `Lib/test/` suites (`test_zoneinfo`: 1 static-type
   `gc.is_tracked` fail / 0 err; `test_sqlite3`: 0 fail / 6 `_testcapi`
   import errors — `test_backup`, `test_factory`, and `test_types` are
-  100% OK; `test_xml_etree_c`: 11 fail / 1 err; `test_ssl`: 32 fail /
-  7 err; **171 / 175** curated suites are 100% OK with **17,341** passing
-  cases and 0 crashes/timeouts).
+  100% OK; `test_xml_etree_c`: 2 fail / 0 err; `test_ssl`: 27 fail /
+  7 err; **193 / 197** curated suites are 100% OK with **18,706** passing
+  cases and 0 crashes/timeouts, including 100% of `test_thread`,
+  `test_threading` (206/206 non-`_testcapi`), `test_threading_local`,
+  `test_threadedtempfile`, `test_threadsignals`, `test_fork1`,
+  `test_queue`, `test_sched`, `test_signal`, `test_concurrent_futures`,
+  `test_multiprocessing_fork`, `test_multiprocessing_forkserver`,
+  `test_multiprocessing_spawn`, and `test_multiprocessing_main_handling`).
 - Drive larger remaining stdlib suites (`test_datetime`, `test_decimal`,
   `test_pickle`, `test_tarfile`, `test_selectors`, `test_logging`,
   `test_subprocess`, `test_socket`, `test_posix`) toward 100% OK and add
@@ -28,9 +33,9 @@ Continue profiling with `blood profile bpython.main --release --sample
 [doc/experiments.md](experiments.md):
 
 - Focus on the remaining sub-1.0x single-threaded workloads (`fib_rec`
-  0.64x, `oop_dispatch` 0.80x; 7-workload compute geomean is currently
-  0.99x–1.00x and `mt_4threads` is 1.49x) and reduce `import site`
-  startup latency (8.51 ms vs CPython 8.51 ms).
+  0.65x, `oop_dispatch` 0.85x; 7-workload compute geomean is currently
+  1.01x and `mt_4threads` is 1.47x) and keep `import site` startup ahead
+  of CPython (8.76 ms vs 9.59 ms).
 - Evaluate release build flags (`--lto thin`, `--opt 3`, PGO) and reduce
   per-object lock contention under heavy multi-threaded workloads.
 
@@ -45,18 +50,15 @@ Continue profiling with `blood profile bpython.main --release --sample
   `compile_expr`), and replace closed integer code families with enums.
 - Unify duplicated `str`/`bytes` search and method logic.
 
-## 4. Blood v0.0.23+ toolchain follow-up
+## 4. Blood v0.0.25+ toolchain follow-up
 
-Hold at Blood `0.0.20` (`package.blood`) until `v0.0.23` is tagged (skipping
-`v0.0.21`/`v0.0.22` due to the `TriOuterTrim` miscompile). Once `v0.0.23`
-ships:
+Pinned at Blood `0.0.25` (`package.blood`) with `std.sys.Thread` replacing
+`PoolTasks`:
 
-- Run the toolchain trial recipe, bump `package.blood`, and update CI
-  caching for `~/.cache/blood/v1/ws/`.
 - Run `blood rewrite --pass explicit-visibility` (or scripted sweep) for
   explicit `pub`/`priv` before bare visibility flips to private.
-- Evaluate `std.sys.Thread` as an alternative to `PoolTasks` for `_thread`
-  and enable `blood test --release --tsan` in CI.
+- Enable `blood test --release --tsan` in CI and update CI caching for
+  `~/.cache/blood/v1/ws/`.
 
 ## Known platform and stdlib limits
 
