@@ -397,7 +397,10 @@ LOCAL_NETWORK_SUITES = [
     "test.test_xmlrpc_net",
 ]
 
-# Opt-in local-only multi-GB RAM / sparse disk suites (never run in CI).
+# Opt-in local-only multi-GB RAM / sparse disk suites (re-run with
+# `-u largefile,extralargefile` resources; never run with those flags in CI).
+# Note: test_bigmem and test_largefile also run their fast low-RAM subsets in
+# DEFAULT_SUITES without those resources enabled.
 LOCAL_BIGMEM_SUITES = [
     "test.test_bigaddrspace",
     "test.test_bigmem",
@@ -498,16 +501,19 @@ def main() -> int:
     args = ap.parse_args()
 
     resources = ["cpu"]
+    if args.network:
+        resources.extend(["network", "urlfetch"])
+    if args.bigmem:
+        resources.extend(["largefile", "extralargefile"])
+
     if args.modules:
         suites = [normalize_name(m) for m in args.modules]
     elif args.network or args.bigmem:
         suites = []
         if args.network:
             suites.extend(LOCAL_NETWORK_SUITES)
-            resources.extend(["network", "urlfetch"])
         if args.bigmem:
             suites.extend(LOCAL_BIGMEM_SUITES)
-            resources.extend(["largefile", "extralargefile"])
     else:
         suites = DEFAULT_SUITES
     results: dict[str, dict] = {}

@@ -8,10 +8,19 @@ import sys
 import tempfile
 import zipfile
 
+env = {
+    k: v
+    for k, v in os.environ.items()
+    if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")
+    and not k.startswith("PIP_")
+}
+env["PIP_CONFIG_FILE"] = os.devnull
+
 with tempfile.TemporaryDirectory() as td:
     venv_dir = os.path.join(td, "env")
     r = subprocess.run(
         [sys.executable, "-m", "venv", venv_dir],
+        env=env,
         capture_output=True,
         text=True,
         check=True,
@@ -37,7 +46,12 @@ with tempfile.TemporaryDirectory() as td:
         zf.writestr("demo_pkg-1.2.3.dist-info/RECORD", "")
 
     r_inst = subprocess.run(
-        [vpy, "-m", "pip", "install", "--no-index", "--no-deps", "--quiet", whl_path],
+        [
+            vpy, "-m", "pip", "install",
+            "--no-index", "--no-deps", "--no-cache-dir",
+            "--disable-pip-version-check", "--quiet", whl_path,
+        ],
+        env=env,
         capture_output=True,
         text=True,
         check=True,
@@ -56,6 +70,7 @@ with tempfile.TemporaryDirectory() as td:
     )
     r_chk = subprocess.run(
         [vpy, "-c", check_code, venv_dir],
+        env=env,
         capture_output=True,
         text=True,
         check=True,
