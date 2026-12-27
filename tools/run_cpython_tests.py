@@ -409,7 +409,7 @@ LOCAL_BIGMEM_SUITES = [
 ]
 
 RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s", re.MULTILINE)
-FAIL_RE = re.compile(r"failures=(\d+)")
+FAIL_RE = re.compile(r"(?<!expected )failures=(\d+)")
 ERR_RE = re.compile(r"errors=(\d+)")
 SKIP_RE = re.compile(r"skipped=(\d+)")
 
