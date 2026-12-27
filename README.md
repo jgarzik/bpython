@@ -15,7 +15,7 @@ bytecode directly, provides a native interactive REPL, runs CPython's
 unmodified `stdlib/` modules across multiple OS threads with no GIL,
 bootstraps CPython's own `importlib._bootstrap`, `site`, `venv`, and
 `ensurepip`/`pip` (supporting offline/online pure-Python third-party wheel
-installation), and passes **1,323 / 1,409** differential tests against
+installation), and passes **1,324 / 1,410** differential tests against
 CPython 3.12 (**93.9%**, 0 regressions; **755 / 755** non-test stdlib
 `.py` modules compile under bpython's own compiler; **27,772** passing
 cases across **360** unmodified CPython `Lib/test/` suites via
@@ -62,7 +62,7 @@ and history.
 | Blood lint (`blood lint`) | **0 warnings** (gated in CI) |
 | Blood unit tests (`blood test`) | **451 / 451** passed |
 | Stdlib source compile (`tools/check_stdlib_compile.py`) | **755 / 755** `.py` files |
-| Differential suite (`tools/difftest.py`) | **1,323 / 1,409** passed (93.9%, 0 regressions) |
+| Differential suite (`tools/difftest.py`) | **1,324 / 1,410** passed (93.9%, 0 regressions) |
 | CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **27,772** passing cases across **360** suites (**359 / 360** 100% OK, **0** failures, 0 crashes/timeouts) |
 | 3rd-party packaging (`tests/test_venv_pip_wheel.py`) | `venv` + `ensurepip` + `pip install` wheel + `.pyc` + `importlib.metadata` OK |
 

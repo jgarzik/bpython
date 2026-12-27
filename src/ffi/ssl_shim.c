@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* Return status codes for SSL operations */
 #define BP_SSL_OK          0
@@ -1120,10 +1121,18 @@ int32_t bp_ssl_ctx_set_keylog(uint64_t ch, int32_t has_path,
     if (plen > 0 && path) memcpy(z, path, plen);
     z[plen] = '\0';
     errno = 0;
-    FILE *fp = fopen(z, "a");
+    int kfd = open(z, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
     int saved_eno = errno;
     free(z);
+    if (kfd < 0) {
+        if (out_errno && ecap >= 1) out_errno[0] = saved_eno ? saved_eno : EIO;
+        return -1;
+    }
+    errno = 0;
+    FILE *fp = fdopen(kfd, "a");
     if (!fp) {
+        saved_eno = errno;
+        close(kfd);
         if (out_errno && ecap >= 1) out_errno[0] = saved_eno ? saved_eno : EIO;
         return -1;
     }
@@ -1433,10 +1442,10 @@ int32_t bp_ssl_ctx_get_ciphers(uint64_t ch, uint8_t *buf, size_t cap) {
         sbuf_put_i32(&sb, (int32_t)alg_bits);
         sbuf_put_i32(&sb, (int32_t)SSL_CIPHER_get_id(ci));
         sbuf_put_i32(&sb, (int32_t)aead);
-        sbuf_put_cstr(&sb, sym_nid != NID_undef ? OBJ_nid2sn(sym_nid) : NULL);
-        sbuf_put_cstr(&sb, dig_nid != NID_undef ? OBJ_nid2sn(dig_nid) : NULL);
-        sbuf_put_cstr(&sb, kx_nid  != NID_undef ? OBJ_nid2sn(kx_nid)  : NULL);
-        sbuf_put_cstr(&sb, au_nid  != NID_undef ? OBJ_nid2sn(au_nid)  : NULL);
+        sbuf_put_cstr(&sb, sym_nid != NID_undef ? OBJ_nid2ln(sym_nid) : NULL);
+        sbuf_put_cstr(&sb, dig_nid != NID_undef ? OBJ_nid2ln(dig_nid) : NULL);
+        sbuf_put_cstr(&sb, kx_nid  != NID_undef ? OBJ_nid2ln(kx_nid)  : NULL);
+        sbuf_put_cstr(&sb, au_nid  != NID_undef ? OBJ_nid2ln(au_nid)  : NULL);
     }
     size_t cpy = (sb.len < cap) ? sb.len : cap;
     if (cpy > 0 && buf) memcpy(buf, sb.data, cpy);
