@@ -121,6 +121,77 @@ pub fn imp_extension_suffixes(w: World, mut t: Thread, slf: Val) -> Val
     list_new(w, mut t)
 }
 
+/// Looks up CPython 3.12's frozen module registry (bootstrap modules plus
+/// standard test frozen modules `__hello__` and `__phello__*`).
+/// Returns `(found, is_pkg, has_orig, origname)`.
+fn imp_frozen_meta(w: World, name: str) -> (bool, bool, bool, str) {
+    if name == "_frozen_importlib" {
+        return (true, false, true, "importlib._bootstrap")
+    }
+    if name == "_frozen_importlib_external" {
+        return (true, false, true, "importlib._bootstrap_external")
+    }
+    if name == "zipimport" { return (true, false, true, "zipimport") }
+    if ldi(w, G_FROZEN_OVERRIDE) < 0 { return (false, false, false, "") }
+    if name == "__hello__" { return (true, false, true, "__hello__") }
+    if name == "__hello_alias__" { return (true, false, true, "__hello__") }
+    if name == "__hello_only__" { return (true, false, false, "") }
+    if name == "__phello__" { return (true, true, true, "__phello__") }
+    if name == "__phello__.spam" { return (true, false, true, "__phello__.spam") }
+    if name == "__phello__.ham" { return (true, true, true, "__phello__.ham") }
+    if name == "__phello__.ham.eggs" {
+        return (true, false, true, "__phello__.ham.eggs")
+    }
+    if name == "__phello_alias__" { return (true, true, true, "__hello__") }
+    if name == "__phello_alias__.spam" { return (true, false, true, "__hello__") }
+    if name == "__phello__.__init__" { return (true, false, true, "<__phello__") }
+    if name == "__phello__.ham.__init__" {
+        return (true, false, true, "<__phello__.ham")
+    }
+    (false, false, false, "")
+}
+
+/// Compiles or loads the code object for a registered frozen module.
+fn imp_frozen_code(w: World, mut t: Thread, name: str, has_orig: bool,
+    origname: str) -> Val needs { Sys } fails { PyErr } {
+    if name == "_frozen_importlib" || name == "_frozen_importlib_external"
+        || name == "zipimport" {
+        let stdlib = stdlib_dir()
+        let rel = if name == "_frozen_importlib" {
+            "importlib/_bootstrap.py"
+        } else if name == "_frozen_importlib_external" {
+            "importlib/_bootstrap_external.py"
+        } else {
+            "zipimport.py"
+        }
+        let p = "$stdlib/$rel"
+        let raw = try { std.sys.Fs.read(p)? } catch {
+            std.sys.IoError { .. } => {
+                fail raise_msg(w, mut t, T_IMPORT_ERROR,
+                    "No such frozen object named '$name'")
+            }
+        }
+        return compile_bytes(w, mut t, raw, "<frozen $origname>",
+            PARSE_EXEC, 0, ld(w, G_OPTIMIZE).to_i64())?
+    }
+    let clean_orig = if !has_orig || origname.len() == 0 {
+        name.clone()
+    } else if origname.byte(0) == '<' {
+        "${origname[1..origname.len()]}"
+    } else {
+        origname.clone()
+    }
+    let src: str = if clean_orig == "__hello__" || clean_orig == "__hello_only__" {
+        "initialized = True\nclass TestFrozenUtf8_1:\n    \"\"\"\u{00b6}\"\"\"\nclass TestFrozenUtf8_2:\n    \"\"\"\u{03c0}\"\"\"\nclass TestFrozenUtf8_4:\n    \"\"\"\u{1f600}\"\"\"\ndef main():\n    print(\"Hello world!\")\nif __name__ == '__main__':\n    main()\n"
+    } else if clean_orig == "__phello__" || clean_orig == "__phello__.spam" {
+        "initialized = True\ndef main():\n    print(\"Hello world!\")\nif __name__ == '__main__':\n    main()\n"
+    } else {
+        ""
+    }
+    compile_bytes(w, mut t, std.bytes.of_str(src), "<frozen $clean_orig>",
+        PARSE_EXEC, 0, ld(w, G_OPTIMIZE).to_i64())?
+}
+
 // @func1 _imp.is_frozen
 pub fn imp_is_frozen(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
     needs { Sys } fails { PyErr } {
@@ -128,7 +199,8 @@ pub fn imp_is_frozen(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
         fail type_error(w, mut t,
             "is_frozen() argument must be str, not ${tname(w, name_v)}")
     }
-    FALSE
+    let (found, _, _, _) = imp_frozen_meta(w, str_text(w, name_v.bits))
+    bool_val(found)
 }
 
 // @func1 _imp.is_frozen_package
@@ -138,8 +210,13 @@ pub fn imp_is_frozen_package(w: World, mut t: Thread, slf: Val, name_v: Val)
         fail type_error(w, mut t,
             "is_frozen_package() argument must be str, not ${tname(w, name_v)}")
     }
-    fail raise_msg(w, mut t, T_IMPORT_ERROR,
-        "No such frozen object named '${str_text(w, name_v.bits)}'")
+    let name = str_text(w, name_v.bits)
+    let (found, is_pkg, _, _) = imp_frozen_meta(w, name)
+    if !found {
+        fail raise_msg(w, mut t, T_IMPORT_ERROR,
+            "No such frozen object named '$name'")
+    }
+    bool_val(is_pkg)
 }
 
 // @func _imp.find_frozen
@@ -147,12 +224,30 @@ pub fn imp_find_frozen(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     let names: Vec<u64> = [S_NAME, S_WITHDATA]
     let got: Vec<Val> = [NULL, NULL]
-    unpack_args(w, mut t, args, "find_frozen", names, 1, 1, 1, mut got)?
+    unpack_args(w, mut t, args, "find_frozen", names, 0, 2, 1, mut got)?
     if !is_str(w, got[0]) {
         fail type_error(w, mut t,
             "find_frozen() argument 1 must be str, not ${tname(w, got[0])}")
     }
-    NONE
+    let withdata = if got[1].bits != 0 { obj_truth(w, mut t, got[1])? }
+        else { false }
+    let name = str_text(w, got[0].bits)
+    let (found, is_pkg, has_orig, origname) = imp_frozen_meta(w, name)
+    if !found { return NONE }
+    let data_v: Val = if withdata {
+        let co = imp_frozen_code(w, mut t, name, has_orig, origname)?
+        defer decref(w, mut t, co)
+        let dumped = marshal_dumps(w, mut t, co, 4)?
+        defer decref(w, mut t, dumped)
+        call1(w, mut t, ptr(T_MEMORYVIEW), dumped)?
+    } else {
+        NONE
+    }
+    let orig_v = if has_orig { str_new(w, mut t, origname) } else { NONE }
+    let out = tuple3(w, mut t, data_v, bool_val(is_pkg), orig_v)
+    decref(w, mut t, data_v)
+    decref(w, mut t, orig_v)
+    out
 }
 
 // @func _imp.get_frozen_object
@@ -165,14 +260,55 @@ pub fn imp_get_frozen_object(w: World, mut t: Thread, slf: Val, args: Args)
         fail type_error(w, mut t,
             "get_frozen_object() argument 1 must be str, not ${tname(w, name_v)}")
     }
-    fail raise_msg(w, mut t, T_IMPORT_ERROR,
-        "No such frozen object named '${str_text(w, name_v.bits)}'")
+    let name = str_text(w, name_v.bits)
+    if args.n == 2 && arg(w, args, 1).bits != NONE.bits {
+        return marshal_fn_loads(w, mut t, NONE, arg(w, args, 1))?
+    }
+    let (found, _, has_orig, origname) = imp_frozen_meta(w, name)
+    if !found {
+        fail raise_msg(w, mut t, T_IMPORT_ERROR,
+            "No such frozen object named '$name'")
+    }
+    imp_frozen_code(w, mut t, name, has_orig, origname)?
 }
 
 // @func1 _imp.init_frozen
 pub fn imp_init_frozen(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
-    needs { Sys } {
-    NONE
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, name_v) {
+        fail type_error(w, mut t,
+            "init_frozen() argument must be str, not ${tname(w, name_v)}")
+    }
+    let name = str_text(w, name_v.bits)
+    let (found, is_pkg, has_orig, origname) = imp_frozen_meta(w, name)
+    if !found { return NONE }
+    let co = imp_frozen_code(w, mut t, name, has_orig, origname)?
+    defer decref(w, mut t, co)
+    let mods = ld(w, G_SYS_MODULES)
+    let m = dict_get_str(w, t, mods, name_v)
+    if m.bits == 0 {
+        m = module_new(w, mut t, name_v)
+        dict_set_str(w, mut t, mods, name_v, m)
+    }
+    errdefer decref(w, mut t, m)
+    let d = module_dict(w, mut t, m.bits)
+    if has_orig {
+        let on_v = str_new(w, mut t, origname)
+        dict_put_text(w, mut t, d, "__origname__", on_v)
+    }
+    if is_pkg {
+        let p = list_new(w, mut t)
+        dict_set_str(w, mut t, d, nm(w, SD_PATH), p)
+        decref(w, mut t, p)
+    }
+    let blt = dict_get_str(w, t, mods, nm(w, S_BUILTINS))
+    if blt.bits != 0 {
+        dict_set_str(w, mut t, d, nm(w, SD_BUILTINS), blt)
+        decref(w, mut t, blt)
+    }
+    let r = eval_code(w, mut t, co, ptr(d), ptr(d))?
+    decref(w, mut t, r)
+    m
 }
 
 // @func _imp.create_dynamic
@@ -330,6 +466,7 @@ pub fn imp_override_frozen_for_tests(w: World, mut t: Thread, slf: Val,
     args: Args) -> Val needs { Sys } fails { PyErr } {
     no_kwargs(w, mut t, args, "_override_frozen_modules_for_tests")?
     check_args(w, mut t, args, "_override_frozen_modules_for_tests", 1, 1)?
-    let _ = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
+    let v = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
+    sti(w, G_FROZEN_OVERRIDE, v)
     NONE
 }
