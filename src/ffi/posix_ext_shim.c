@@ -3594,6 +3594,16 @@ void bp_mmap_set_byte(uint64_t addr, uint64_t idx, uint8_t val) {
     p[idx] = val;
 }
 
+uint64_t bp_raw_ld_u64(uint64_t addr) {
+    uint64_t v = 0;
+    memcpy(&v, (const void *)(uintptr_t)addr, sizeof(v));
+    return v;
+}
+
+void bp_raw_st_u64(uint64_t addr, uint64_t val) {
+    memcpy((void *)(uintptr_t)addr, &val, sizeof(val));
+}
+
 void bp_mmap_read(uint64_t addr, uint64_t off, uint8_t *dst, size_t len) {
     if (len == 0 || dst == NULL) { return; }
     const uint8_t *src = (const uint8_t *)(uintptr_t)addr + (size_t)off;
