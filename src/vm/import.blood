@@ -375,6 +375,13 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
             let initing = spec_is_initializing(w, mut t, spec)
             decref(w, mut t, spec)
             if initing {
+                let lu = ld(w, G_IMPORTLIB_LOCK_UNLOCK)
+                if lu != 0 {
+                    errdefer decref(w, mut t, m)
+                    let lr = call1(w, mut t, ptr(lu), key)?
+                    decref(w, mut t, lr)
+                    return m
+                }
                 decref(w, mut t, m)
                 return call1(w, mut t, ptr(gcd), key)?
             }
@@ -475,13 +482,18 @@ fn importlib_load_code(w: World, mut t: Thread, src_path: str,
 }
 
 fn importlib_exec_frozen(w: World, mut t: Thread, mod_name: str,
-    src_path: str, disp_name: str) -> Val needs { Sys } fails { PyErr } {
+    src_path: str, disp_name: str, origname: str) -> Val
+    needs { Sys } fails { PyErr } {
     let code = importlib_load_code(w, mut t, src_path, disp_name)?
     if code.bits == 0 { return NULL }
     defer decref(w, mut t, code)
     let m = module_new_text(w, mut t, mod_name)
     errdefer decref(w, mut t, m)
     let d = module_dict(w, mut t, m.bits)
+    if origname.len() > 0 {
+        let on_v = str_new(w, mut t, origname)
+        dict_put_text(w, mut t, d, "__origname__", on_v)
+    }
     let builtins = dict_get_str(w, t, ld(w, G_SYS_MODULES), nm(w, S_BUILTINS))
     dict_set_str(w, mut t, d, nm(w, SD_BUILTINS), builtins)
     decref(w, mut t, builtins)
@@ -510,12 +522,14 @@ pub fn importlib_bootstrap_init(w: World, mut t: Thread) needs { Sys } {
         let boot_path = "$stdlib/importlib/_bootstrap.py"
         let ext_path = "$stdlib/importlib/_bootstrap_external.py"
         let m_boot = importlib_exec_frozen(w, mut t, "_frozen_importlib",
-            boot_path, "<frozen importlib._bootstrap>")?
+            boot_path, "<frozen importlib._bootstrap>",
+            "importlib._bootstrap")?
         if m_boot.bits == 0 { return }
         defer decref(w, mut t, m_boot)
         let m_ext = importlib_exec_frozen(w, mut t,
             "_frozen_importlib_external", ext_path,
-            "<frozen importlib._bootstrap_external>")?
+            "<frozen importlib._bootstrap_external>",
+            "importlib._bootstrap_external")?
         if m_ext.bits == 0 { return }
         defer decref(w, mut t, m_ext)
 
@@ -531,34 +545,10 @@ pub fn importlib_bootstrap_init(w: World, mut t: Thread) needs { Sys } {
         let r1 = call2(w, mut t, inst_fn, sys_mod, imp_mod)?
         decref(w, mut t, r1)
 
-        // Populate __spec__ on frozen bootstrap modules (matching CPython's
-        // PyImport_ImportFrozenModuleObject) so importlib.util._find_spec_from_path
-        // and pyclbr see a valid ModuleSpec for importlib._bootstrap.
         let ms_k = str_new(w, mut t, "ModuleSpec")
         defer decref(w, mut t, ms_k)
-        let fi_k = str_new(w, mut t, "FrozenImporter")
-        defer decref(w, mut t, fi_k)
         let ms_cls = obj_getattr(w, mut t, m_boot, ms_k)?
         defer decref(w, mut t, ms_cls)
-        let fi_cls = obj_getattr(w, mut t, m_boot, fi_k)?
-        defer decref(w, mut t, fi_cls)
-        let orig_v = str_new(w, mut t, "frozen")
-        defer decref(w, mut t, orig_v)
-        let spec_pairs: [(Val, str); 2] = [
-            (m_boot, "_frozen_importlib"),
-            (m_ext, "_frozen_importlib_external"),
-        ]
-        for (mod_v, mname) in spec_pairs {
-            let mn_v = str_new(w, mut t, mname)
-            defer decref(w, mut t, mn_v)
-            let sp_v = call2(w, mut t, ms_cls, mn_v, fi_cls)?
-            defer decref(w, mut t, sp_v)
-            let ok_k = str_new(w, mut t, "origin")
-            defer decref(w, mut t, ok_k)
-            obj_setattr(w, mut t, sp_v, ok_k, orig_v)?
-            let md = module_dict(w, mut t, mod_v.bits)
-            dict_set_str(w, mut t, md, nm(w, SD_SPEC), sp_v)
-        }
 
         let ext_k = str_new(w, mut t, "_install_external_importers")
         defer decref(w, mut t, ext_k)
@@ -567,10 +557,61 @@ pub fn importlib_bootstrap_init(w: World, mut t: Thread) needs { Sys } {
         let r2 = call0(w, mut t, ext_fn)?
         decref(w, mut t, r2)
 
+        // Populate __loader__ and __spec__ on early-startup builtin modules
+        // (matching CPython's PyImport_Init + importlib._bootstrap._install)
+        // so sys.modules entries like sys, builtins, _imp, marshal, posix,
+        // _io, _warnings, _thread, _weakref, time have BuiltinImporter.
+        let bi_k = str_new(w, mut t, "BuiltinImporter")
+        defer decref(w, mut t, bi_k)
+        let bi_cls = obj_getattr(w, mut t, m_boot, bi_k)?
+        defer decref(w, mut t, bi_cls)
+        let b_orig = str_new(w, mut t, "built-in")
+        defer decref(w, mut t, b_orig)
+        let ok_k2 = str_new(w, mut t, "origin")
+        defer decref(w, mut t, ok_k2)
+        let startup_builtins: [str; 10] = [
+            "sys", "builtins", "_imp", "_io", "_warnings", "_thread",
+            "_weakref", "marshal", "posix", "time",
+        ]
+        let mods_d = ld(w, G_SYS_MODULES)
+        for bname in startup_builtins {
+            let bn_v = str_new(w, mut t, bname)
+            let bm = dict_get_str(w, t, mods_d, bn_v)
+            if bm.bits != 0 && is_exact(w, bm, T_MODULE) {
+                let bmd = module_dict(w, mut t, bm.bits)
+                let cur_ldr = dict_get_str(w, t, bmd, nm(w, SD_LOADER))
+                if cur_ldr.bits == 0 || cur_ldr.bits == NONE.bits {
+                    dict_set_str(w, mut t, bmd, nm(w, SD_LOADER), bi_cls)
+                }
+                decref(w, mut t, cur_ldr)
+                let cur_sp = dict_get_str(w, t, bmd, nm(w, SD_SPEC))
+                if cur_sp.bits == 0 || cur_sp.bits == NONE.bits {
+                    let bsp = try { call2(w, mut t, ms_cls, bn_v, bi_cls)? } catch {
+                        PyErr { .. } => { err_clear(w, mut t); NULL }
+                    }
+                    if bsp.bits != 0 {
+                        let _ = try { obj_setattr(w, mut t, bsp, ok_k2, b_orig)?; true } catch {
+                            PyErr { .. } => { err_clear(w, mut t); false }
+                        }
+                        dict_set_str(w, mut t, bmd, nm(w, SD_SPEC), bsp)
+                        decref(w, mut t, bsp)
+                    }
+                }
+                decref(w, mut t, cur_sp)
+            }
+            decref(w, mut t, bm)
+            decref(w, mut t, bn_v)
+        }
+
         let gcd_k = str_new(w, mut t, "_gcd_import")
         defer decref(w, mut t, gcd_k)
         let gcd_fn = obj_getattr(w, mut t, m_boot, gcd_k)?
         st(w, G_IMPORTLIB_GCD, gcd_fn.bits)
+
+        let lu_k = str_new(w, mut t, "_lock_unlock_module")
+        defer decref(w, mut t, lu_k)
+        let lu_fn = obj_getattr(w, mut t, m_boot, lu_k)?
+        st(w, G_IMPORTLIB_LOCK_UNLOCK, lu_fn.bits)
 
         let mr_k = str_new(w, mut t, "_module_repr")
         defer decref(w, mut t, mr_k)
@@ -579,12 +620,8 @@ pub fn importlib_bootstrap_init(w: World, mut t: Thread) needs { Sys } {
 
         // Register frozen `zipimport.zipimporter` at the front of
         // `sys.path_hooks` so `.zip` entries on `sys.path` work with synthetic
-        // `<frozen zipimport>` filenames.
-        let zip_path = "$stdlib/zipimport.py"
-        let m_zip = try {
-            importlib_exec_frozen(w, mut t, "zipimport", zip_path,
-                "<frozen zipimport>")?
-        } catch {
+        // `<frozen zipimport>` filenames and proper FrozenImporter __spec__.
+        let m_zip = try { import_module(w, mut t, "zipimport")? } catch {
             PyErr { .. } => { err_clear(w, mut t); NULL }
         }
         if m_zip.bits != 0 {

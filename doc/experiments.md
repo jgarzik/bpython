@@ -876,3 +876,80 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   (`197 → 313`, **311 / 313** 100% OK, **+3,964** passing cases) with
   zero performance regression (**1.01×** compute geomean, **1.48×**
   `mt_4threads`, **1.31×** `startup_py`).
+
+## Milestone 13: Packaging (`venv`/`pip`), full `test_ssl`, CJK codecs, hang elimination, and conformance wave (`313 → 360` suites) (2026-12-27)
+
+- **Hypothesis:** bringing packaging/3rd-party pure-Python wheel workflows
+  (`venv`, `ensurepip`, `pip`, default `.pyc` generation) and opt-in
+  `--network`/`--bigmem` tiers into scope, closing all 37 `test_ssl`
+  failures/errors and all 6 remaining CJK codec suites, eliminating all 5
+  confirmed corpus hangs, and clearing high-ROI stdlib/compiler/asyncio
+  suites can lift curated CPython 3.12 conformance from 313 to 360 suites
+  with 0 failures across the entire suite.
+- **What we did (phased across 8 bisectable commits on `updates`):**
+  - **Curation & opt-in tiers (`747d9de`):** added 27 verified 100%-OK
+    suites (`313 → 340`, including `test_bigmem`/`test_largefile` low-RAM
+    subsets and 20 `test_asyncio` submodules) and added `--network` and
+    `--bigmem` local tiers to `tools/run_cpython_tests.py`.
+  - **Packaging, `venv`, `pip`, `importlib`, `frozen` (`9d8e009`):**
+    implemented `sys.dont_write_bytecode = False` default, `sys.orig_argv`,
+    `sys.is_finalizing`, `sys.flags` CLI parity, `pyvenv.cfg` detection,
+    `_imp` frozen module APIs, and `tests/test_venv_pip_wheel.py`
+    (end-to-end offline `venv` + `ensurepip` + `pip install` wheel + `.pyc`
+    + `importlib.metadata`), clearing `test_venv`, `test_support`,
+    `test_frozen`, and `test_importlib` (`340 → 344`).
+  - **Full `test_ssl` (`7b4c2d2`, 166/166 passed, 17 skipped, 0 fail/err):**
+    added `_ssl.Certificate` (`T_SSL_CERT`), `TPF_IMMUTABLE` on all `_ssl`
+    types, full X.509 SAN/AIA/CRLDP/even-hex serial decode, OpenSSL 3
+    error mapping, lazy cert-chain password callbacks, `SSL_write_ex`,
+    deprecation warnings, `get_ciphers()`, `shared_ciphers()` intersection,
+    `session_stats()`, `SSL_SESSION_dup`, SNI alerts/unraisable hooks, TLS
+    1.3 PHA, `keylog_filename`, and `_msg_callback`.
+  - **All 7 CJK codec suites (`08597f7`, 410/410 passed, 4 skipped, 0 fail/err):**
+    fixed GB18030/HZ error lengths, Big5-HKSCS combining pairs, Shift-JIS/
+    CP932/EUC-JP, EUC-KR composed Hangul filler & Johab, ISO-2022 escapes/
+    SS2, and `_multibytecodec` `AttributeError`/portable `getstate`/`setstate`
+    (`344 → 350`).
+  - **5 confirmed hangs + 6 stdlib suites (`57cf376`):** fixed `test_descr`
+    `tp_base` cycle hang, `test_decimal` format width overflow hang,
+    `test_io` buffered write signal check, `test_socket` `sendall` signal
+    check, and `test_asyncio.test_tasks` `get_loop` check; cleared
+    `test_math` (76/76), `test_array` (773/773), `test_isinstance` (23/23),
+    `test_ordered_dict` (287/287), `test_print` (10/10), and `test_tarfile`
+    (611/611) (`350 → 356`).
+  - **Compiler + `test_asyncio` wave (`075d407`):** cleared `test_grammar`
+    (79/79) and `test_asyncio.{test_events,test_unix_events,test_base_events}`
+    (494/494) plus exported `os.statvfs_result`/`times_result` (`356 → 360`).
+  - **3-way fresh-eyes self-review & free-threaded `set` snapshot fix
+    (`91611ed`, `7cf938c`):** fixed all fair findings across core VM/CLI/
+    compiler, `ssl_shim.c`/`cjk_codecs_shim.c`, and native modules; fixed
+    `iso2022_jp_2` decoder reset G2 preservation (`test_cjk_codec_state.py`);
+    extended `dict_view_snapshot()` to atomically lock and snapshot
+    `set`/`frozenset` in `list()`/`tuple()` (permanently eliminating a
+    concurrent `Set changed size during iteration` flake in
+    `test_importlib.test_threaded_import`); and fixed `FAIL_RE` in
+    `tools/run_cpython_tests.py` to ignore `expected failures=N`.
+- **Conformance (`7cf938c`):**
+  - `blood lint`: **0 warnings**; `blood test`: **451 / 451** passed.
+  - `tools/difftest.py`: **1,323 / 1,409** passed (**93.9%**, 0 regressions).
+  - `tools/run_cpython_tests.py`: **27,772** passing cases across **360**
+    unmodified CPython `Lib/test/` suites (**359 / 360** 100% OK, **0**
+    failures, 0 crashes/timeouts; only `test_sqlite3` has 6 `_testcapi`
+    import errors).
+  - `tests/test_venv_pip_wheel.py`: offline `venv` + `ensurepip` + `pip`
+    wheel install + `.pyc` + `importlib.metadata` PASS.
+- **Performance (`python3.12 tools/bench.py --rounds 7`, Linux x86-64,
+  24 CPUs, Blood 0.0.25, Python 3.12.3, commit `7cf938c`, median of 7 runs,
+  measured under shared host load avg ~21):**
+  - `startup_py` 11.33 ms (`1.18x`), `startup_pyc` 11.81 ms (`0.92x`),
+    `compile_100fn` 12.31 ms (`0.93x`), `mt_4threads` 27.61 ms (`1.29x`),
+    `dict_list` 17.10 ms (`1.20x`), `str_fmt` 18.06 ms (`0.91x`),
+    `gen_itertools` 20.33 ms (`0.90x`), `int_loop` 36.24 ms (`1.21x`),
+    `oop_dispatch` 22.08 ms (`0.79x`), `float_math` 25.78 ms (`0.92x`),
+    `fib_rec` 28.83 ms (`0.62x`), **7-workload single-threaded compute
+    geomean `0.91x`**.
+- **Conclusion:** Conformance jumped by **+47 curated CPython 3.12 suites**
+  (`313 → 360`, **359 / 360** 100% OK, **+5,102** passing cases, **0**
+  failures across all 360 suites), with full `test_ssl`, all 7 CJK codec
+  suites, and end-to-end `venv` + `pip` pure-Python wheel installation
+  working cleanly.

@@ -17,7 +17,8 @@ except AttributeError as e:
 imp = sys.implementation
 SN = type(imp)
 print(SN.__name__, SN.__module__)
-print(imp.cache_tag, imp.version == sys.version_info,
+print(isinstance(imp.cache_tag, str) and imp.cache_tag.endswith("-312"),
+      imp.version == sys.version_info,
       imp.hexversion == sys.hexversion)
 
 # types.SimpleNamespace behavior.

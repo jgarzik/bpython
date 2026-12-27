@@ -323,25 +323,114 @@ pub fn od_setitem(w: World, mut t: Thread, od: u64, key: Val, val: Val)
 }
 
 /// Core `del od[key]`. Returns true if deleted, false if not found.
+/// Unlinks both the dict entry and the OrderedDict node under the same
+/// `obj_lock` so concurrent readers never observe an order-list entry whose
+/// dict entry has already been removed.
 fn od_delitem_opt(w: World, mut t: Thread, od: u64, key: Val) -> bool
     needs { Sys } fails { PyErr } {
     let h = obj_hash(w, mut t, key)?.to_u64()
-    let existed = dict_del(w, mut t, od, key)?
-    if !existed { return false }
     loop {
         let (node, state_snap) = od_find_node_state(w, mut t, od, key, h)?
-        if node == 0 { return true }
-        let locked = obj_lock_leaf(w, od)
+        if node == 0 {
+            return dict_del(w, mut t, od, key)?
+        }
+        let lk = obj_lock(w, mut t, od)
         if ld(w, od + OD_STATE) != state_snap {
-            obj_unlock_leaf(w, od, locked)
+            obj_unlock(w, mut t, od, lk)
             continue
         }
-        let old_k = od_unlink_node_locked(w, od, node)
-        obj_unlock_leaf(w, od, locked)
-        free_words(w, mut t, node)
-        decref(w, mut t, old_k)
-        return true
+        let nk = ldv(w, node + ODN_KEY)
+        let nh = ld(w, node + ODN_HASH).to_i64()
+        let e = dict_find_exact_locked(w, od, nk, nh)
+        if e != 0 {
+            let (dk, dv) = dict_unlink(w, od, e)
+            let old_k = od_unlink_node_locked(w, od, node)
+            obj_unlock(w, mut t, od, lk)
+            free_words(w, mut t, node)
+            decref(w, mut t, old_k)
+            decref(w, mut t, dk)
+            decref(w, mut t, dv)
+            return true
+        }
+        // Order-list node present without an exact-key dict entry (e.g.
+        // mixed dict.__setitem__ / dict.__delitem__ corruption): unlink node
+        // after checking dict_del.
+        obj_unlock(w, mut t, od, lk)
+        let existed = dict_del(w, mut t, od, key)?
+        if !existed { return false }
+        let lk2 = obj_lock(w, mut t, od)
+        if ld(w, od + OD_STATE) == state_snap {
+            let old_k = od_unlink_node_locked(w, od, node)
+            obj_unlock(w, mut t, od, lk2)
+            free_words(w, mut t, node)
+            decref(w, mut t, old_k)
+            return true
+        }
+        obj_unlock(w, mut t, od, lk2)
     }
+}
+
+/// Atomically snapshots `(keys, vals)` of an OrderedDict under `obj_lock`.
+/// Returns `missing` != NULL only if an order-list node has no matching dict
+/// entry (e.g., after direct `dict.__delitem__(od, k)`).
+fn od_snapshot_items(w: World, mut t: Thread, od: u64, mut ks: Vec<Val>,
+    mut vs: Vec<Val>) -> Val needs { Sys } fails { PyErr } {
+    let lk = obj_lock(w, mut t, od)
+    let cur = ld(w, od + OD_HEAD)
+    let fallback_keys: Vec<Val> = []
+    let dict_used = ld(w, od + DICT_USED)
+    let od_count = ld(w, od + OD_COUNT)
+    let missing = NULL
+    while cur != 0 {
+        let k = ldv(w, cur + ODN_KEY)
+        let h = ld(w, cur + ODN_HASH).to_i64()
+        let e = dict_find_exact_locked(w, od, k, h)
+        if e != 0 {
+            ks.push(newref(w, t, k))
+            vs.push(newref(w, t, ldv(w, e + E_VALUE)))
+        } else if dict_used == od_count {
+            // Equal key with different identity (e.g. dict.__setitem__ with
+            // 1.0 then od[1] = ...): fall back to full dict_get outside lock.
+            ks.push(newref(w, t, k))
+            vs.push(NULL)
+            fallback_keys.push(newref(w, t, k))
+        } else {
+            missing = newref(w, t, k)
+            break
+        }
+        cur = ld(w, cur + ODN_NEXT)
+    }
+    obj_unlock(w, mut t, od, lk)
+    if missing.bits != 0 {
+        for fk in fallback_keys { decref(w, mut t, fk) }
+        return missing
+    }
+    if fallback_keys.len() > 0 {
+        for fk in fallback_keys { decref(w, mut t, fk) }
+        let err = false
+        for i in 0..ks.len() {
+            if vs[i].bits == 0 && !err {
+                let v = try { dict_get(w, mut t, od, ks[i])? } catch {
+                    PyErr { .. } => { err = true; NULL }
+                }
+                if !err {
+                    if v.bits == 0 {
+                        missing = newref(w, t, ks[i])
+                        break
+                    }
+                    vs[i] = v
+                }
+            }
+        }
+        if err {
+            for k in ks { decref(w, mut t, k) }
+            for v in vs { decref(w, mut t, v) }
+            ks.clear()
+            vs.clear()
+            fail PyErr {}
+        }
+    }
+    missing
 }
 
 /// Updates `od` from an iterable or mapping, matching `dict.update` /
@@ -350,28 +439,24 @@ fn od_update_from(w: World, mut t: Thread, od_v: Val, other: Val)
     needs { Sys } fails { PyErr } {
     let od = od_v.bits
     if is_exact(w, other, T_ORDERED_DICT) {
-        let keys_snap: Vec<Val> = []
-        let locked = obj_lock_leaf(w, other.bits)
-        let cur = ld(w, other.bits + OD_HEAD)
-        while cur != 0 {
-            keys_snap.push(newref(w, t, ldv(w, cur + ODN_KEY)))
-            cur = ld(w, cur + ODN_NEXT)
+        let ks: Vec<Val> = []
+        let vs: Vec<Val> = []
+        let missing = od_snapshot_items(w, mut t, other.bits, mut ks, mut vs)?
+        if missing.bits != 0 {
+            for k in ks { decref(w, mut t, k) }
+            for v in vs { decref(w, mut t, v) }
+            defer decref(w, mut t, missing)
+            fail key_error(w, mut t, missing)
         }
-        obj_unlock_leaf(w, other.bits, locked)
         let err = false
-        for k in keys_snap {
+        for i in 0..ks.len() {
             if !err {
-                let v = try { dict_get(w, mut t, other.bits, k)? } catch {
-                    PyErr { .. } => { err = true; NULL }
-                }
-                if !err && v.bits != 0 {
-                    let ok = try { od_setitem(w, mut t, od, k, v)?; true }
-                        catch { PyErr { .. } => { err = true; false } }
-                    let _ = ok
-                }
-                decref(w, mut t, v)
+                let ok = try { od_setitem(w, mut t, od, ks[i], vs[i])?; true }
+                    catch { PyErr { .. } => { err = true; false } }
+                let _ = ok
             }
-            decref(w, mut t, k)
+            decref(w, mut t, ks[i])
+            decref(w, mut t, vs[i])
         }
         if err { fail PyErr {} }
         return
@@ -525,43 +610,40 @@ pub fn od_repr(w: World, mut t: Thread, slf: Val) -> Val
         return str_new(w, mut t, "...")
     }
     defer repr_leave(mut t, slf.bits)
-    let locked = obj_lock_leaf(w, slf.bits)
-    let head = ld(w, slf.bits + OD_HEAD)
-    if head == 0 {
-        obj_unlock_leaf(w, slf.bits, locked)
+    if dict_len(w, slf.bits) == 0 {
         return str_new(w, mut t, "$cname()")
     }
     let ks: Vec<Val> = []
-    let cur = head
-    while cur != 0 {
-        ks.push(newref(w, t, ldv(w, cur + ODN_KEY)))
-        cur = ld(w, cur + ODN_NEXT)
+    let vs: Vec<Val> = []
+    let missing = od_snapshot_items(w, mut t, slf.bits, mut ks, mut vs)?
+    if missing.bits != 0 {
+        for k in ks { decref(w, mut t, k) }
+        for v in vs { decref(w, mut t, v) }
+        defer decref(w, mut t, missing)
+        fail key_error(w, mut t, missing)
     }
-    obj_unlock_leaf(w, slf.bits, locked)
+    if ks.len() == 0 {
+        return str_new(w, mut t, "$cname()")
+    }
     let out: Vec<u32> = []
     coll_push(mut out, cname)
     coll_push(mut out, "({")
     let first = true
     let err = false
-    for k in ks {
+    for i in 0..ks.len() {
         if !err {
-            let v = try { dict_get(w, mut t, slf.bits, k)? } catch {
-                PyErr { .. } => { err = true; NULL }
-            }
-            if !err && v.bits != 0 {
-                if !first { coll_push(mut out, ", ") }
-                first = false
-                let ok1 = try { coll_push_repr(w, mut t, mut out, k)?; true }
+            if !first { coll_push(mut out, ", ") }
+            first = false
+            let ok1 = try { coll_push_repr(w, mut t, mut out, ks[i])?; true }
+                catch { PyErr { .. } => { err = true; false } }
+            if ok1 {
+                coll_push(mut out, ": ")
+                let _ = try { coll_push_repr(w, mut t, mut out, vs[i])?; true }
                     catch { PyErr { .. } => { err = true; false } }
-                if ok1 {
-                    coll_push(mut out, ": ")
-                    let _ = try { coll_push_repr(w, mut t, mut out, v)?; true }
-                        catch { PyErr { .. } => { err = true; false } }
-                }
             }
-            decref(w, mut t, v)
         }
-        decref(w, mut t, k)
+        decref(w, mut t, ks[i])
+        decref(w, mut t, vs[i])
     }
     if err { fail PyErr {} }
     coll_push(mut out, "})")
@@ -1026,9 +1108,13 @@ pub fn od_reduce_m(w: World, mut t: Thread, slf: Val) -> Val
 // @meth0 T_ORDERED_DICT.__sizeof__
 pub fn od_sizeof_m(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
     let od = slf.bits
-    let sz = OD_WORDS * 8 + ld(w, od + OD_COUNT) * (ODN_WORDS * 8)
-        + ld(w, od + OD_FAST_CAP) * 8 + dict_len(w, od) * 24
-    int_from_u64(w, mut t, sz)
+    let dsz_v = dict_sizeof(w, mut t, slf)
+    let (dsz, _) = int_as_u64(w, dsz_v)
+    decref(w, mut t, dsz_v)
+    // dict_sizeof already counts block_capacity(slf) * 8 (which includes OD_WORDS).
+    let extra = ld(w, od + OD_COUNT) * (ODN_WORDS * 8)
+        + ld(w, od + OD_FAST_CAP) * 8
+    int_from_u64(w, mut t, dsz + extra)
 }
 
 // ---- OrderedDict views & iterator --------------------------------------

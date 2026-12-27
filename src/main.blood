@@ -22,6 +22,7 @@ struct CliOpts {
     warnopts: Vec<str>
     xoptions: Vec<str>
     optimize: u64
+    dont_write_bytecode: bool
     unbuffered: bool
     no_site: bool
     no_user_site: bool
@@ -45,6 +46,8 @@ struct CliOpts {
     tracemalloc_nframe: u64
     tracemalloc_err: bool
     check_hash_pycs: u64
+    pycache_prefix_set: bool
+    pycache_prefix: str
 }
 
 fn usage() -> u8 needs { Sys } {
@@ -99,6 +102,13 @@ fn cli_apply_xopt(mut opts: CliOpts, opt: str) {
                 opts.tracemalloc_err = true
             }
         }
+    } else if opt == "pycache_prefix" {
+        opts.pycache_prefix_set = true
+        opts.pycache_prefix = ""
+    } else if opt.starts_with("pycache_prefix=") {
+        opts.pycache_prefix_set = true
+        let sub: view str = opt[15..]
+        opts.pycache_prefix = "$sub"
     }
 }
 
@@ -117,6 +127,7 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
         warnopts: [],
         xoptions: [],
         optimize: 0,
+        dont_write_bytecode: false,
         unbuffered: false,
         no_site: false,
         no_user_site: false,
@@ -140,6 +151,8 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
         tracemalloc_nframe: 0,
         tracemalloc_err: false,
         check_hash_pycs: 0,
+        pycache_prefix_set: false,
+        pycache_prefix: "",
     }
     let i: u64 = 0
     let n = args.len()
@@ -215,7 +228,10 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
             let consumed_next = false
             while j < bytes.len() {
                 let c = bytes[j]
-                if c == 'B' || c == 'R' {
+                if c == 'B' {
+                    opts.dont_write_bytecode = true
+                    j += 1
+                } else if c == 'R' {
                     j += 1
                 } else if c == 's' {
                     opts.no_user_site = true
@@ -242,7 +258,7 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
                     opts.unbuffered = true
                     j += 1
                 } else if c == 'O' {
-                    if opts.optimize < 2 { opts.optimize += 1 }
+                    opts.optimize += 1
                     j += 1
                 } else if c == 'b' {
                     if opts.bytes_warning < 2 { opts.bytes_warning += 1 }
@@ -642,15 +658,18 @@ fn run_file_path(w: World, mut t: Thread, path: str, raw_target: [u8],
     } else {
         let loaded = false
         if optimize == 0 && !skip_first && path.ends_with(".py") {
-            let pyc = cache_path_of(path)
-            let pair: (Vec<u8>, bool) = try {
-                let d = std.sys.Fs.read(pyc)?
-                (d, true)
-            } catch { std.sys.IoError { .. } => ([], false) }
-            let (pdata, pok) = pair
-            if pok && pyc_is_current(pdata, path) {
-                code = pyc_load(w, mut t, pdata)?
-                loaded = true
+            let cands: [str; 2] = [cache_path_of(path), cpython_cache_path_of(path)]
+            for pyc in cands {
+                let pair: (Vec<u8>, bool) = try {
+                    let d = std.sys.Fs.read(pyc)?
+                    (d, true)
+                } catch { std.sys.IoError { .. } => ([], false) }
+                let (pdata, pok) = pair
+                if pok && pyc_is_current(pdata, path) {
+                    code = pyc_load(w, mut t, pdata)?
+                    loaded = true
+                    break
+                }
             }
         }
         if !loaded {
@@ -878,9 +897,34 @@ pub fn exit_status(w: World, mut t: Thread, exc: Val) -> u8 needs { Sys } {
         PyErr { .. } => { err_clear(w, mut t); NULL }
     }
     if s.bits != 0 {
-        let msg = "${str_text(w, s.bits)}\n"
-        write_to_stderr(w, mut t, std.bytes.of_str(msg).view_of())
-        decref(w, mut t, s)
+        defer decref(w, mut t, s)
+        let wrote = false
+        let sys_d = ld(w, G_SYS_DICT)
+        if sys_d != 0 {
+            let err_k = str_new(w, mut t, "stderr")
+            let stderr_v = dict_get_str(w, t, sys_d, err_k)
+            decref(w, mut t, err_k)
+            if stderr_v.bits != 0 && stderr_v.bits != NONE.bits {
+                defer decref(w, mut t, stderr_v)
+                let nl = str_new(w, mut t, "\n")
+                defer decref(w, mut t, nl)
+                wrote = try {
+                    let r1 = call_method1(w, mut t, stderr_v, S_WRITE, s)?
+                    decref(w, mut t, r1)
+                    let r2 = call_method1(w, mut t, stderr_v, S_WRITE, nl)?
+                    decref(w, mut t, r2)
+                    true
+                } catch {
+                    PyErr { .. } => { err_clear(w, mut t); false }
+                }
+            } else {
+                decref(w, mut t, stderr_v)
+            }
+        }
+        if !wrote {
+            let msg = "${str_text(w, s.bits)}\n"
+            write_to_stderr(w, mut t, std.bytes.of_str(msg).view_of())
+        }
     }
     1
 }
@@ -1168,6 +1212,45 @@ fn path_norm(p: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+fn path_is_exec_file(path: str) -> bool needs { Sys } {
+    let pbs = std.bytes.of_str(path)
+    let st13: [i64; 13] = [0; 13]
+    let ok_stat = try {
+        PosixExtHost.stat_at(-100i32, pbs.view_of(), 1i32, mut st13)? == 0i32
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !ok_stat { return false }
+    // S_ISREG(st_mode) following symlinks (allows venv/bin/python symlinks,
+    // rejects directories and broken links) + X_OK permission check.
+    if (st13[0] & 0o170000) != 0o100000 { return false }
+    PosixExtHost.faccessat(-100i32, pbs.view_of(), 1i32, 0i32, 1i32) != 0
+}
+
+/// Resolves `argv[0]` to a normalized absolute path WITHOUT following symlinks,
+/// matching CPython's `sys.executable` so symlinked virtualenvs detect
+/// `pyvenv.cfg` beside the invoked binary.
+fn resolve_invoked_exe(raw_argv: [Vec<u8>], path_env: str) -> str needs { Sys } {
+    if raw_argv.len() > 0 && raw_argv[0].len() > 0 {
+        let a0 = std.text.from_utf8_lossy(raw_argv[0].view_of())
+        if a0.contains("/") {
+            let cand = path_norm(path_abs(a0))
+            if path_is_exec_file(cand) {
+                return cand
+            }
+        } else {
+            for dir in path_env.split(":") {
+                let d = if dir.len() == 0 { "." } else { "$dir" }
+                let cand = path_norm(path_abs("$d/$a0"))
+                if path_is_exec_file(cand) {
+                    return cand
+                }
+            }
+        }
+    }
+    std.sys.Process.self_path() ?? ""
+}
+
 /// Checks for `<exe>._pth` next to the invoked executable path (preserving
 /// symlinks from `argv[0]`). Returns `(found, import_site, entries)`.
 fn load_underpth(raw_argv: [Vec<u8>]) -> (bool, bool, Vec<str>) needs { Sys } {
@@ -1344,11 +1427,42 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
         let pnu = env.get("PYTHONNOUSERSITE") ?? ""
         if pnu.len() > 0 { opts.no_user_site = true }
     }
+    let eff_dwb = opts.dont_write_bytecode
+    if !eff_dwb && !opts.ignore_env {
+        let edwb = env.get("PYTHONDONTWRITEBYTECODE") ?? ""
+        if edwb.len() > 0 { eff_dwb = true }
+    }
+    let eff_pycache_prefix = if opts.pycache_prefix_set {
+        opts.pycache_prefix.clone()
+    } else if !opts.ignore_env {
+        env.get("PYTHONPYCACHEPREFIX") ?? ""
+    } else {
+        ""
+    }
+    let invoked_exe = resolve_invoked_exe(raw_argv.view_of(),
+        env.get("PATH") ?? "")
     let eff_opt = opts.optimize
     if eff_opt == 0 && !opts.ignore_env {
         let eo = env.get("PYTHONOPTIMIZE") ?? ""
         if eo.len() > 0 && eo != "0" {
-            eff_opt = if eo == "2" { 2 } else { 1 }
+            let parsed: i64 = 0
+            let all_dig = true
+            for k in 0..eo.len() {
+                let ch = eo.byte(k)
+                if ch >= '0' && ch <= '9' {
+                    let d = (ch - '0').to_i64()
+                    if parsed > 214_748_364
+                        || (parsed == 214_748_364 && d > 7) {
+                        parsed = 2_147_483_647
+                    } else {
+                        parsed = parsed * 10 + d
+                    }
+                } else {
+                    all_dig = false
+                    break
+                }
+            }
+            eff_opt = if all_dig && parsed > 0 { parsed.to_u64() } else { 1 }
         }
     }
     opts.optimize = eff_opt
@@ -1418,6 +1532,7 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
     if opts.no_debug_ranges { cli_flags |= CLIF_NO_DEBUG_RANGES }
     if opts.import_time { cli_flags |= CLIF_IMPORT_TIME }
     if fs_ascii { cli_flags |= CLIF_FS_ASCII }
+    if eff_dwb { cli_flags |= CLIF_DONT_WRITE_BYTECODE }
     cli_flags |= (opts.bytes_warning & 0xF) << CLIF_BYTES_WARN_SHIFT
     cli_flags |= (opts.verbose & 0xF) << CLIF_VERBOSE_SHIFT
     cli_flags |= (opts.debug & 0xF) << CLIF_DEBUG_SHIFT
@@ -1449,7 +1564,25 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
     } else {
         path_dirname(path_abs(opts.target))
     }
-    sys_init_opts(w, mut t, opts.py_argv, eff_warnopts, "\x02")
+    sys_init_opts(w, mut t, opts.py_argv, eff_warnopts, "\x02", invoked_exe)
+    if raw_argv.len() > 0 {
+        let cid = if fs_ascii { CODEC_ASCII } else { CODEC_UTF8 }
+        let oa = list_new(w, mut t)
+        for ri in 0..raw_argv.len() {
+            let dec = try {
+                codec_decode_id(w, mut t, cid, raw_argv[ri],
+                    nm(w, S_SURROGATEESCAPE))?
+            } catch {
+                PyErr { .. } => {
+                    err_clear(w, mut t)
+                    str_new(w, mut t,
+                        std.text.from_utf8_lossy(raw_argv[ri].view_of()))
+                }
+            }
+            list_push(w, mut t, oa.bits, dec)
+        }
+        dict_put_text(w, mut t, ld(w, G_SYS_DICT), "orig_argv", oa)
+    }
     if opts.mode == CLI_FILE && opts.py_argv_raw_start > 0
         && raw_argv.len() == args.len() + 1
         && opts.py_argv_raw_start < raw_argv.len() {
@@ -1489,6 +1622,7 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
         dict_put_text(w, mut t, ld(w, G_SYS_DICT), "path", pth_list)
     }
     sys_set_xoptions(w, mut t, opts.xoptions)
+    sys_set_pycache_prefix(w, mut t, eff_pycache_prefix)
     sys_init_stdio(w, mut t, eff_unbuf)
     importlib_bootstrap_init(w, mut t)
     FcntlHost.signal_init_main()
@@ -1559,6 +1693,7 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
     // clean thread locals & flush stdio.
     threading_join_threads(w, mut t)
     atexit_run_all(w, mut t)
+    st_rel(w, G_FINALIZING, 1)
     finalize_modules_shutdown(w, mut t)
     thread_cleanup_locals(w, mut t)
     let ok_out = flush_stream(w, mut t, "stdout")

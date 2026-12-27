@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -12,9 +14,11 @@
 #include <openssl/x509v3.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* Return status codes for SSL operations */
 #define BP_SSL_OK          0
@@ -46,13 +50,17 @@ typedef struct bp_ssl_obj bp_ssl_obj_t;
 
 struct bp_ssl_ctx {
     SSL_CTX *ctx;
+    uint64_t id;
     pthread_mutex_t mu;
     int refcnt;
     int protocol;
     int verify_mode;
     int check_hostname;
+    int post_handshake_auth;
     unsigned int host_flags;
     int has_sni_cb;
+    int has_msg_cb;
+    FILE *keylog_fp;
     uint8_t *alpn_protos;
     size_t alpn_len;
 };
@@ -64,7 +72,15 @@ typedef struct {
 
 typedef struct {
     SSL_SESSION *sess;
+    uint64_t ctx_id;
 } bp_ssl_sess_t;
+
+/* Dynamic staging buffer (declared early so bp_ssl_obj can hold msg_buf). */
+typedef struct {
+    uint8_t *data;
+    size_t cap;
+    size_t len;
+} bp_sbuf_t;
 
 struct bp_ssl_obj {
     SSL *ssl;
@@ -93,6 +109,11 @@ struct bp_ssl_obj {
     int32_t sni_reply_alert; /* -1 = OK, >= 0 = alert code */
     int32_t sni_abort;
 
+    /* Buffered TLS protocol messages for _msg_callback */
+    pthread_mutex_t msg_mu;
+    bp_sbuf_t msg_buf;
+    int32_t msg_count;
+
     /* Staging buffer for cert decode / ciphers / etc. */
     uint8_t *buf;
     size_t buf_cap;
@@ -100,12 +121,6 @@ struct bp_ssl_obj {
 };
 
 /* ---- Dynamic staging buffer helpers ------------------------------------ */
-
-typedef struct {
-    uint8_t *data;
-    size_t cap;
-    size_t len;
-} bp_sbuf_t;
 
 static int sbuf_reserve(bp_sbuf_t *b, size_t more) {
     if (more > SIZE_MAX - b->len) return 0;
@@ -150,6 +165,14 @@ static void sbuf_put_strn(bp_sbuf_t *b, const char *s, int len) {
 static void sbuf_put_cstr(bp_sbuf_t *b, const char *s) {
     if (!s) { sbuf_put_i32(b, -1); return; }
     sbuf_put_strn(b, s, (int)strlen(s));
+}
+
+static void sbuf_put_asn1_str(bp_sbuf_t *b, const ASN1_STRING *s) {
+    if (!s) { sbuf_put_strn(b, "", 0); return; }
+    const unsigned char *p = ASN1_STRING_get0_data(s);
+    int len = ASN1_STRING_length(s);
+    if (!p || len <= 0) { sbuf_put_strn(b, "", 0); return; }
+    sbuf_put_strn(b, (const char *)p, len);
 }
 
 /* ---- X509 certificate serialization ------------------------------------ */
@@ -228,13 +251,30 @@ static void sbuf_put_x509(bp_sbuf_t *b, X509 *cert) {
     sbuf_put_x509_name(b, X509_get_issuer_name(cert));
     sbuf_put_i32(b, (int32_t)(X509_get_version(cert) + 1));
 
-    /* Serial number uppercase hex */
+    /* Serial number uppercase hex (even length, e.g. "00" for 0, matching CPython) */
     const ASN1_INTEGER *serial = X509_get0_serialNumber(cert);
     BIGNUM *bn = ASN1_INTEGER_to_BN(serial, NULL);
     if (bn) {
         char *hex = BN_bn2hex(bn);
-        sbuf_put_cstr(b, hex ? hex : "");
-        if (hex) OPENSSL_free(hex);
+        if (hex) {
+            size_t hlen = strlen(hex);
+            if (hex[0] != '-' && hlen % 2 == 1) {
+                char *padded = (char *)malloc(hlen + 2);
+                if (padded) {
+                    padded[0] = '0';
+                    memcpy(padded + 1, hex, hlen + 1);
+                    sbuf_put_cstr(b, padded);
+                    free(padded);
+                } else {
+                    sbuf_put_cstr(b, hex);
+                }
+            } else {
+                sbuf_put_cstr(b, hex);
+            }
+            OPENSSL_free(hex);
+        } else {
+            sbuf_put_cstr(b, "");
+        }
         BN_free(bn);
     } else {
         sbuf_put_cstr(b, "");
@@ -243,61 +283,233 @@ static void sbuf_put_x509(bp_sbuf_t *b, X509 *cert) {
     sbuf_put_asn1_time(b, X509_get0_notBefore(cert));
     sbuf_put_asn1_time(b, X509_get0_notAfter(cert));
 
-    /* subjectAltName */
+    /* subjectAltName: each entry is (kind: i32, key: str, val: str|x509_name) */
     GENERAL_NAMES *sans = (GENERAL_NAMES *)X509_get_ext_d2i(
         cert, NID_subject_alt_name, NULL, NULL);
     if (!sans) {
         sbuf_put_i32(b, 0);
     } else {
         int nsan = sk_GENERAL_NAME_num(sans);
-        /* Count supported entries */
-        int cnt = 0;
+        sbuf_put_i32(b, (int32_t)nsan);
         for (int i = 0; i < nsan; i++) {
             GENERAL_NAME *gn = sk_GENERAL_NAME_value(sans, i);
-            if (gn->type == GEN_DNS || gn->type == GEN_EMAIL ||
-                gn->type == GEN_URI || gn->type == GEN_IPADD) {
-                cnt++;
+            if (!gn) {
+                sbuf_put_i32(b, 0);
+                sbuf_put_cstr(b, "othername");
+                sbuf_put_cstr(b, "<unsupported>");
+                continue;
             }
-        }
-        sbuf_put_i32(b, (int32_t)cnt);
-        for (int i = 0; i < nsan; i++) {
-            GENERAL_NAME *gn = sk_GENERAL_NAME_value(sans, i);
             if (gn->type == GEN_DNS) {
+                sbuf_put_i32(b, 0);
                 sbuf_put_cstr(b, "DNS");
-                sbuf_put_strn(b, (const char *)ASN1_STRING_get0_data(gn->d.dNSName),
-                              ASN1_STRING_length(gn->d.dNSName));
+                sbuf_put_asn1_str(b, gn->d.dNSName);
             } else if (gn->type == GEN_EMAIL) {
+                sbuf_put_i32(b, 0);
                 sbuf_put_cstr(b, "email");
-                sbuf_put_strn(b, (const char *)ASN1_STRING_get0_data(gn->d.rfc822Name),
-                              ASN1_STRING_length(gn->d.rfc822Name));
+                sbuf_put_asn1_str(b, gn->d.rfc822Name);
             } else if (gn->type == GEN_URI) {
+                sbuf_put_i32(b, 0);
                 sbuf_put_cstr(b, "URI");
-                sbuf_put_strn(b, (const char *)ASN1_STRING_get0_data(gn->d.uniformResourceIdentifier),
-                              ASN1_STRING_length(gn->d.uniformResourceIdentifier));
+                sbuf_put_asn1_str(b, gn->d.uniformResourceIdentifier);
             } else if (gn->type == GEN_IPADD) {
+                sbuf_put_i32(b, 0);
                 sbuf_put_cstr(b, "IP Address");
-                const unsigned char *ip = ASN1_STRING_get0_data(gn->d.iPAddress);
-                int iplen = ASN1_STRING_length(gn->d.iPAddress);
+                const unsigned char *ip = gn->d.iPAddress
+                    ? ASN1_STRING_get0_data(gn->d.iPAddress) : NULL;
+                int iplen = gn->d.iPAddress
+                    ? ASN1_STRING_length(gn->d.iPAddress) : 0;
                 char ipbuf[64];
-                if (iplen == 4) {
+                if (ip && iplen == 4) {
                     snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u",
                              ip[0], ip[1], ip[2], ip[3]);
                     sbuf_put_cstr(b, ipbuf);
-                } else if (iplen == 16) {
+                } else if (ip && iplen == 16) {
                     snprintf(ipbuf, sizeof(ipbuf),
-                             "%x:%x:%x:%x:%x:%x:%x:%x",
+                             "%X:%X:%X:%X:%X:%X:%X:%X",
                              (ip[0]<<8)|ip[1], (ip[2]<<8)|ip[3],
                              (ip[4]<<8)|ip[5], (ip[6]<<8)|ip[7],
                              (ip[8]<<8)|ip[9], (ip[10]<<8)|ip[11],
                              (ip[12]<<8)|ip[13], (ip[14]<<8)|ip[15]);
                     sbuf_put_cstr(b, ipbuf);
                 } else {
-                    sbuf_put_cstr(b, "");
+                    sbuf_put_cstr(b, "<invalid>");
                 }
+            } else if (gn->type == GEN_DIRNAME) {
+                sbuf_put_i32(b, 1);
+                sbuf_put_cstr(b, "DirName");
+                sbuf_put_x509_name(b, gn->d.dirn);
+            } else if (gn->type == GEN_RID) {
+                char oidbuf[128];
+                oidbuf[0] = '\0';
+                if (gn->d.rid) {
+                    if (OBJ_obj2txt(oidbuf, sizeof(oidbuf), gn->d.rid, 1) < 0) {
+                        oidbuf[0] = '\0';
+                    }
+                }
+                sbuf_put_i32(b, 0);
+                sbuf_put_cstr(b, "Registered ID");
+                sbuf_put_cstr(b, oidbuf);
+            } else if (gn->type == GEN_OTHERNAME) {
+                sbuf_put_i32(b, 0);
+                sbuf_put_cstr(b, "othername");
+                sbuf_put_cstr(b, "<unsupported>");
+            } else if (gn->type == GEN_X400) {
+                sbuf_put_i32(b, 0);
+                sbuf_put_cstr(b, "X400Name");
+                sbuf_put_cstr(b, "<unsupported>");
+            } else if (gn->type == GEN_EDIPARTY) {
+                sbuf_put_i32(b, 0);
+                sbuf_put_cstr(b, "EdiPartyName");
+                sbuf_put_cstr(b, "<unsupported>");
+            } else {
+                sbuf_put_i32(b, 0);
+                sbuf_put_cstr(b, "othername");
+                sbuf_put_cstr(b, "<unsupported>");
             }
         }
         GENERAL_NAMES_free(sans);
     }
+
+    /* Authority Information Access: OCSP and caIssuers */
+    AUTHORITY_INFO_ACCESS *aia = (AUTHORITY_INFO_ACCESS *)X509_get_ext_d2i(
+        cert, NID_info_access, NULL, NULL);
+    if (!aia) {
+        sbuf_put_i32(b, 0); /* OCSP count */
+        sbuf_put_i32(b, 0); /* caIssuers count */
+    } else {
+        int naia = sk_ACCESS_DESCRIPTION_num(aia);
+        int nocsp = 0, nca = 0;
+        for (int i = 0; i < naia; i++) {
+            ACCESS_DESCRIPTION *ad = sk_ACCESS_DESCRIPTION_value(aia, i);
+            if (!ad || !ad->method || !ad->location ||
+                ad->location->type != GEN_URI ||
+                !ad->location->d.uniformResourceIdentifier) continue;
+            int nid = OBJ_obj2nid(ad->method);
+            if (nid == NID_ad_OCSP) nocsp++;
+            else if (nid == NID_ad_ca_issuers) nca++;
+        }
+        sbuf_put_i32(b, (int32_t)nocsp);
+        for (int i = 0; i < naia; i++) {
+            ACCESS_DESCRIPTION *ad = sk_ACCESS_DESCRIPTION_value(aia, i);
+            if (!ad || !ad->method || !ad->location ||
+                ad->location->type != GEN_URI ||
+                !ad->location->d.uniformResourceIdentifier) continue;
+            if (OBJ_obj2nid(ad->method) == NID_ad_OCSP) {
+                sbuf_put_asn1_str(b, ad->location->d.uniformResourceIdentifier);
+            }
+        }
+        sbuf_put_i32(b, (int32_t)nca);
+        for (int i = 0; i < naia; i++) {
+            ACCESS_DESCRIPTION *ad = sk_ACCESS_DESCRIPTION_value(aia, i);
+            if (!ad || !ad->method || !ad->location ||
+                ad->location->type != GEN_URI ||
+                !ad->location->d.uniformResourceIdentifier) continue;
+            if (OBJ_obj2nid(ad->method) == NID_ad_ca_issuers) {
+                sbuf_put_asn1_str(b, ad->location->d.uniformResourceIdentifier);
+            }
+        }
+        AUTHORITY_INFO_ACCESS_free(aia);
+    }
+
+    /* crlDistributionPoints (guarding NULL distpoint / fullname for CVE-2019-5010) */
+    CRL_DIST_POINTS *crldp = (CRL_DIST_POINTS *)X509_get_ext_d2i(
+        cert, NID_crl_distribution_points, NULL, NULL);
+    if (!crldp) {
+        sbuf_put_i32(b, 0);
+    } else {
+        int ndp = sk_DIST_POINT_num(crldp);
+        int ncrl = 0;
+        for (int i = 0; i < ndp; i++) {
+            DIST_POINT *dp = sk_DIST_POINT_value(crldp, i);
+            if (!dp || !dp->distpoint || dp->distpoint->type != 0) continue;
+            GENERAL_NAMES *gens = dp->distpoint->name.fullname;
+            if (!gens) continue;
+            int ng = sk_GENERAL_NAME_num(gens);
+            for (int j = 0; j < ng; j++) {
+                GENERAL_NAME *gn = sk_GENERAL_NAME_value(gens, j);
+                if (gn && gn->type == GEN_URI && gn->d.uniformResourceIdentifier) {
+                    ncrl++;
+                }
+            }
+        }
+        sbuf_put_i32(b, (int32_t)ncrl);
+        for (int i = 0; i < ndp; i++) {
+            DIST_POINT *dp = sk_DIST_POINT_value(crldp, i);
+            if (!dp || !dp->distpoint || dp->distpoint->type != 0) continue;
+            GENERAL_NAMES *gens = dp->distpoint->name.fullname;
+            if (!gens) continue;
+            int ng = sk_GENERAL_NAME_num(gens);
+            for (int j = 0; j < ng; j++) {
+                GENERAL_NAME *gn = sk_GENERAL_NAME_value(gens, j);
+                if (gn && gn->type == GEN_URI && gn->d.uniformResourceIdentifier) {
+                    ASN1_STRING *u = gn->d.uniformResourceIdentifier;
+                    sbuf_put_strn(b, (const char *)ASN1_STRING_get0_data(u),
+                                  ASN1_STRING_length(u));
+                }
+            }
+        }
+        CRL_DIST_POINTS_free(crldp);
+    }
+}
+
+int32_t bp_ssl_decode_cert_der(const uint8_t *der, size_t dlen,
+                               uint8_t *buf, size_t cap) {
+    if (!der || dlen == 0) return -1;
+    const unsigned char *p = der;
+    X509 *cert = d2i_X509(NULL, &p, (long)dlen);
+    if (!cert) { ERR_clear_error(); return -1; }
+    bp_sbuf_t sb = {0};
+    sbuf_put_x509(&sb, cert);
+    X509_free(cert);
+    size_t cpy = (sb.len < cap) ? sb.len : cap;
+    if (cpy > 0 && buf) memcpy(buf, sb.data, cpy);
+    int32_t total = (sb.len > (size_t)INT32_MAX) ? -1 : (int32_t)sb.len;
+    free(sb.data);
+    return total;
+}
+
+int32_t bp_ssl_der_to_pem(const uint8_t *der, size_t dlen,
+                          uint8_t *buf, size_t cap) {
+    if (!der || dlen == 0) return -1;
+    const unsigned char *p = der;
+    X509 *cert = d2i_X509(NULL, &p, (long)dlen);
+    if (!cert) { ERR_clear_error(); return -1; }
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (!bio) { X509_free(cert); return -1; }
+    int ok = PEM_write_bio_X509(bio, cert);
+    X509_free(cert);
+    if (!ok) { BIO_free(bio); ERR_clear_error(); return -1; }
+    char *mem = NULL;
+    long n = BIO_get_mem_data(bio, &mem);
+    if (n <= 0 || !mem) { BIO_free(bio); return -1; }
+    size_t cpy = ((size_t)n < cap) ? (size_t)n : cap;
+    if (cpy > 0 && buf) memcpy(buf, mem, cpy);
+    int32_t total = (n > (long)INT32_MAX) ? -1 : (int32_t)n;
+    BIO_free(bio);
+    return total;
+}
+
+int32_t bp_ssl_cert_subject_str(const uint8_t *der, size_t dlen,
+                                uint8_t *buf, size_t cap) {
+    if (!der || dlen == 0) return -1;
+    const unsigned char *p = der;
+    X509 *cert = d2i_X509(NULL, &p, (long)dlen);
+    if (!cert) { ERR_clear_error(); return -1; }
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (!bio) { X509_free(cert); return -1; }
+    X509_NAME *subj = X509_get_subject_name(cert);
+    if (subj) {
+        X509_NAME_print_ex(bio, subj, 0, XN_FLAG_RFC2253);
+    }
+    X509_free(cert);
+    char *mem = NULL;
+    long n = BIO_get_mem_data(bio, &mem);
+    if (n < 0) n = 0;
+    size_t cpy = ((size_t)n < cap) ? (size_t)n : cap;
+    if (cpy > 0 && buf && mem) memcpy(buf, mem, cpy);
+    int32_t total = (n > (long)INT32_MAX) ? -1 : (int32_t)n;
+    BIO_free(bio);
+    return total;
 }
 
 /* ---- Module info & constants ------------------------------------------- */
@@ -546,22 +758,55 @@ int32_t bp_ssl_decode_cert_file(const uint8_t *path, size_t plen,
 
 /* ---- Error capture helper ---------------------------------------------- */
 
-static void bp_ssl_capture_err(char *lib_out, size_t lib_cap,
-                               char *reason_out, size_t reason_cap,
-                               char *msg_out, size_t msg_cap) {
-    unsigned long e = ERR_get_error();
-    ERR_clear_error();
+static const char *bp_ssl_short_lib(unsigned long e, char *tmp, size_t tcap) {
+    switch (ERR_GET_LIB(e)) {
+        case ERR_LIB_SSL:    return "SSL";
+        case ERR_LIB_PEM:    return "PEM";
+        case ERR_LIB_X509:   return "X509";
+        case ERR_LIB_ASN1:   return "ASN1";
+        case ERR_LIB_EVP:    return "EVP";
+        case ERR_LIB_BIO:    return "BIO";
+        case ERR_LIB_RSA:    return "RSA";
+        case ERR_LIB_EC:     return "EC";
+        case ERR_LIB_DH:     return "DH";
+        case ERR_LIB_PKCS7:  return "PKCS7";
+        case ERR_LIB_PKCS12: return "PKCS12";
+        case ERR_LIB_CRYPTO: return "CRYPTO";
+        case ERR_LIB_SYS:    return "SYS";
+        case ERR_LIB_X509V3: return "X509V3";
+        case ERR_LIB_OBJ:    return "OBJ";
+        default: break;
+    }
+    const char *raw = ERR_lib_error_string(e);
+    if (!raw) return "SSL";
+    size_t len = strlen(raw);
+    const char *suf = " routines";
+    size_t slen = strlen(suf);
+    if (len > slen && strcmp(raw + len - slen, suf) == 0) {
+        size_t n = len - slen;
+        if (n >= tcap) n = tcap - 1;
+        memcpy(tmp, raw, n);
+        tmp[n] = '\0';
+        return tmp;
+    }
+    return raw;
+}
+
+static void bp_ssl_format_err(unsigned long e,
+                              char *lib_out, size_t lib_cap,
+                              char *reason_out, size_t reason_cap,
+                              char *msg_out, size_t msg_cap) {
     if (e == 0) {
         if (lib_out && lib_cap) lib_out[0] = '\0';
         if (reason_out && reason_cap) reason_out[0] = '\0';
         if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "SSL error");
         return;
     }
-    const char *lib = ERR_lib_error_string(e);
+    char lib_tmp[64];
+    const char *lib = bp_ssl_short_lib(e, lib_tmp, sizeof(lib_tmp));
     const char *rsn = ERR_reason_error_string(e);
-    /* Uppercase reason with underscores like CPython */
     if (lib_out && lib_cap) {
-        snprintf(lib_out, lib_cap, "%s", lib ? lib : "SSL");
+        snprintf(lib_out, lib_cap, "%s", lib);
     }
     char up_rsn[128];
     size_t ui = 0;
@@ -579,10 +824,19 @@ static void bp_ssl_capture_err(char *lib_out, size_t lib_cap,
     }
     if (msg_out && msg_cap) {
         snprintf(msg_out, msg_cap, "[%s: %s] %s",
-                 lib ? lib : "SSL",
+                 lib,
                  ui ? up_rsn : "UNKNOWN",
                  rsn ? rsn : "unknown error");
     }
+}
+
+static void bp_ssl_capture_err(char *lib_out, size_t lib_cap,
+                               char *reason_out, size_t reason_cap,
+                               char *msg_out, size_t msg_cap) {
+    unsigned long e = ERR_peek_last_error();
+    ERR_clear_error();
+    bp_ssl_format_err(e, lib_out, lib_cap, reason_out, reason_cap,
+                      msg_out, msg_cap);
 }
 
 static __thread char g_tls_lib[64];
@@ -609,6 +863,8 @@ static void bp_ssl_ctx_ref(bp_ssl_ctx_t *c) {
     pthread_mutex_unlock(&c->mu);
 }
 
+static pthread_mutex_t g_keylog_mu = PTHREAD_MUTEX_INITIALIZER;
+
 static void bp_ssl_ctx_unref(bp_ssl_ctx_t *c) {
     if (!c) return;
     pthread_mutex_lock(&c->mu);
@@ -616,11 +872,68 @@ static void bp_ssl_ctx_unref(bp_ssl_ctx_t *c) {
     int dead = (c->refcnt <= 0);
     pthread_mutex_unlock(&c->mu);
     if (dead) {
+        pthread_mutex_lock(&g_keylog_mu);
+        if (c->keylog_fp) {
+            fclose(c->keylog_fp);
+            c->keylog_fp = NULL;
+        }
+        pthread_mutex_unlock(&g_keylog_mu);
         if (c->ctx) SSL_CTX_free(c->ctx);
         pthread_mutex_destroy(&c->mu);
         free(c->alpn_protos);
         free(c);
     }
+}
+
+static void cb_keylog(const SSL *ssl, const char *line) {
+    if (!ssl || !line) return;
+    bp_ssl_obj_t *so = (bp_ssl_obj_t *)SSL_get_app_data(ssl);
+    if (!so || !so->ctx) return;
+    pthread_mutex_lock(&g_keylog_mu);
+    FILE *fp = so->ctx->keylog_fp;
+    if (fp) {
+        fputs(line, fp);
+        fputc('\n', fp);
+        fflush(fp);
+    }
+    pthread_mutex_unlock(&g_keylog_mu);
+}
+
+static void cb_msg(int write_p, int version, int content_type,
+                   const void *buf, size_t len, SSL *ssl, void *arg) {
+    (void)arg;
+    bp_ssl_obj_t *so = (bp_ssl_obj_t *)SSL_get_app_data(ssl);
+    if (!so || !so->ctx || !so->ctx->has_msg_cb) return;
+    int msg_type = -1;
+    int eff_ver = version;
+    if (len > 0 && buf) {
+        const unsigned char *b = (const unsigned char *)buf;
+        if (content_type == SSL3_RT_HEADER) {
+            msg_type = (int)b[0];
+            if (len >= 3) {
+                eff_ver = ((int)b[1] << 8) | (int)b[2];
+            }
+        } else if (content_type == SSL3_RT_CHANGE_CIPHER_SPEC) {
+            msg_type = 0x0101;
+        } else if (content_type == SSL3_RT_ALERT && len >= 2) {
+            msg_type = (int)b[1];
+        } else {
+            msg_type = (int)b[0];
+        }
+    }
+    int nlen = (!buf || len == 0) ? 0
+             : ((len > (size_t)INT_MAX) ? INT_MAX : (int)len);
+    const char *src = (nlen > 0) ? (const char *)buf : "";
+    pthread_mutex_lock(&so->msg_mu);
+    if (sbuf_reserve(&so->msg_buf, 20u + (size_t)nlen)) {
+        sbuf_put_i32(&so->msg_buf, write_p ? 1 : 0);
+        sbuf_put_i32(&so->msg_buf, (int32_t)eff_ver);
+        sbuf_put_i32(&so->msg_buf, (int32_t)content_type);
+        sbuf_put_i32(&so->msg_buf, (int32_t)msg_type);
+        sbuf_put_strn(&so->msg_buf, src, nlen);
+        so->msg_count++;
+    }
+    pthread_mutex_unlock(&so->msg_mu);
 }
 
 static int cb_alpn_select(SSL *ssl, const unsigned char **out,
@@ -671,8 +984,12 @@ static int cb_servername(SSL *ssl, int *al, void *arg) {
     so->hs_state = 1;
     pthread_mutex_unlock(&so->mu);
 
-    if (abort) {
+    if (abort == 1) {
         *al = SSL_AD_INTERNAL_ERROR;
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    if (abort == 2) {
+        *al = SSL_AD_HANDSHAKE_FAILURE;
         return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
     if (alert >= 0) {
@@ -683,6 +1000,7 @@ static int cb_servername(SSL *ssl, int *al, void *arg) {
 }
 
 static pthread_once_t g_ssl_sigpipe_once = PTHREAD_ONCE_INIT;
+static _Atomic uint64_t g_next_ctx_id = 1;
 static void bp_ssl_ignore_sigpipe(void) {
     signal(SIGPIPE, SIG_IGN);
 }
@@ -706,6 +1024,7 @@ uint64_t bp_ssl_ctx_new(int32_t protocol) {
     bp_ssl_ctx_t *wrap = (bp_ssl_ctx_t *)calloc(1, sizeof(bp_ssl_ctx_t));
     if (!wrap) { SSL_CTX_free(ctx); return 0; }
     wrap->ctx = ctx;
+    wrap->id = atomic_fetch_add_explicit(&g_next_ctx_id, 1, memory_order_relaxed);
     pthread_mutex_init(&wrap->mu, NULL);
     wrap->refcnt = 1;
     wrap->protocol = (int)protocol;
@@ -754,14 +1073,103 @@ void bp_ssl_ctx_free(uint64_t ch) {
     bp_ssl_ctx_unref((bp_ssl_ctx_t *)(uintptr_t)ch);
 }
 
+static void bp_ssl_ctx_apply_verify(bp_ssl_ctx_t *c) {
+    int vm = SSL_VERIFY_NONE;
+    if (c->verify_mode == 1) vm = SSL_VERIFY_PEER;
+    else if (c->verify_mode == 2) vm = SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+#ifdef SSL_VERIFY_POST_HANDSHAKE
+    if (c->post_handshake_auth && vm != SSL_VERIFY_NONE) {
+        vm |= SSL_VERIFY_POST_HANDSHAKE;
+    }
+#endif
+    SSL_CTX_set_verify(c->ctx, vm, NULL);
+}
+
 int32_t bp_ssl_ctx_set_verify_mode(uint64_t ch, int32_t mode) {
     bp_ssl_ctx_t *c = (bp_ssl_ctx_t *)(uintptr_t)ch;
     c->verify_mode = mode;
-    int vm = SSL_VERIFY_NONE;
-    if (mode == 1) vm = SSL_VERIFY_PEER;
-    else if (mode == 2) vm = SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
-    SSL_CTX_set_verify(c->ctx, vm, NULL);
+    bp_ssl_ctx_apply_verify(c);
     return 1;
+}
+
+void bp_ssl_ctx_set_pha(uint64_t ch, int32_t on) {
+    bp_ssl_ctx_t *c = (bp_ssl_ctx_t *)(uintptr_t)ch;
+    c->post_handshake_auth = on ? 1 : 0;
+#ifdef SSL_VERIFY_POST_HANDSHAKE
+    SSL_CTX_set_post_handshake_auth(c->ctx, c->post_handshake_auth);
+#endif
+    bp_ssl_ctx_apply_verify(c);
+}
+
+int32_t bp_ssl_ctx_set_keylog(uint64_t ch, int32_t has_path,
+                              const uint8_t *path, size_t plen,
+                              int32_t *out_errno, size_t ecap) {
+    bp_ssl_ctx_t *c = (bp_ssl_ctx_t *)(uintptr_t)ch;
+    if (!has_path) {
+        pthread_mutex_lock(&g_keylog_mu);
+        SSL_CTX_set_keylog_callback(c->ctx, NULL);
+        if (c->keylog_fp) {
+            fclose(c->keylog_fp);
+            c->keylog_fp = NULL;
+        }
+        pthread_mutex_unlock(&g_keylog_mu);
+        return 0;
+    }
+    char *z = (char *)malloc(plen + 1);
+    if (!z) {
+        if (out_errno && ecap >= 1) out_errno[0] = ENOMEM;
+        return -1;
+    }
+    if (plen > 0 && path) memcpy(z, path, plen);
+    z[plen] = '\0';
+    errno = 0;
+    int kfd = open(z, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
+    int saved_eno = errno;
+    free(z);
+    if (kfd < 0) {
+        if (out_errno && ecap >= 1) out_errno[0] = saved_eno ? saved_eno : EIO;
+        return -1;
+    }
+    errno = 0;
+    FILE *fp = fdopen(kfd, "a");
+    if (!fp) {
+        saved_eno = errno;
+        close(kfd);
+        if (out_errno && ecap >= 1) out_errno[0] = saved_eno ? saved_eno : EIO;
+        return -1;
+    }
+    pthread_mutex_lock(&g_keylog_mu);
+    if (fseek(fp, 0, SEEK_END) == 0 && ftell(fp) == 0) {
+        fputs("# TLS secrets log file, generated by OpenSSL / Python\n", fp);
+        fflush(fp);
+    }
+    if (c->keylog_fp) fclose(c->keylog_fp);
+    c->keylog_fp = fp;
+    SSL_CTX_set_keylog_callback(c->ctx, cb_keylog);
+    pthread_mutex_unlock(&g_keylog_mu);
+    return 0;
+}
+
+void bp_ssl_ctx_set_msg_cb_flag(uint64_t ch, int32_t has) {
+    bp_ssl_ctx_t *c = (bp_ssl_ctx_t *)(uintptr_t)ch;
+    c->has_msg_cb = has ? 1 : 0;
+    SSL_CTX_set_msg_callback(c->ctx, has ? cb_msg : NULL);
+}
+
+void bp_ssl_ctx_session_stats(uint64_t ch, int64_t *out11, size_t n) {
+    if (!out11 || n < 11) return;
+    bp_ssl_ctx_t *c = (bp_ssl_ctx_t *)(uintptr_t)ch;
+    out11[0]  = (int64_t)SSL_CTX_sess_number(c->ctx);
+    out11[1]  = (int64_t)SSL_CTX_sess_connect(c->ctx);
+    out11[2]  = (int64_t)SSL_CTX_sess_connect_good(c->ctx);
+    out11[3]  = (int64_t)SSL_CTX_sess_connect_renegotiate(c->ctx);
+    out11[4]  = (int64_t)SSL_CTX_sess_accept(c->ctx);
+    out11[5]  = (int64_t)SSL_CTX_sess_accept_good(c->ctx);
+    out11[6]  = (int64_t)SSL_CTX_sess_accept_renegotiate(c->ctx);
+    out11[7]  = (int64_t)SSL_CTX_sess_hits(c->ctx);
+    out11[8]  = (int64_t)SSL_CTX_sess_misses(c->ctx);
+    out11[9]  = (int64_t)SSL_CTX_sess_timeouts(c->ctx);
+    out11[10] = (int64_t)SSL_CTX_sess_cache_full(c->ctx);
 }
 
 int32_t bp_ssl_ctx_get_verify_mode(uint64_t ch) {
@@ -784,13 +1192,17 @@ uint64_t bp_ssl_ctx_get_options(uint64_t ch) {
     return (uint64_t)SSL_CTX_get_options(c->ctx);
 }
 
-void bp_ssl_ctx_set_options(uint64_t ch, uint64_t opts) {
+int32_t bp_ssl_ctx_set_options(uint64_t ch, uint64_t opts) {
     bp_ssl_ctx_t *c = (bp_ssl_ctx_t *)(uintptr_t)ch;
     uint64_t cur = (uint64_t)SSL_CTX_get_options(c->ctx);
     uint64_t to_clear = cur & ~opts;
     uint64_t to_set = opts & ~cur;
     if (to_clear) SSL_CTX_clear_options(c->ctx, to_clear);
     if (to_set) SSL_CTX_set_options(c->ctx, to_set);
+    uint64_t dep_mask = (uint64_t)SSL_OP_NO_SSLv2 | (uint64_t)SSL_OP_NO_SSLv3 |
+                        (uint64_t)SSL_OP_NO_TLSv1 | (uint64_t)SSL_OP_NO_TLSv1_1 |
+                        (uint64_t)SSL_OP_NO_TLSv1_2 | (uint64_t)SSL_OP_NO_TLSv1_3;
+    return (to_set & dep_mask) ? 1 : 0;
 }
 
 int64_t bp_ssl_ctx_get_min_version(uint64_t ch) {
@@ -952,8 +1364,24 @@ int32_t bp_ssl_ctx_load_dh_params(uint64_t ch, const uint8_t *path,
     EVP_PKEY *dh = PEM_read_bio_Parameters(bio, NULL);
     BIO_free(bio);
     if (!dh) {
-        bp_ssl_capture_err(g_tls_lib, sizeof(g_tls_lib),
-            g_tls_reason, sizeof(g_tls_reason), g_tls_msg, sizeof(g_tls_msg));
+        /* Prefer PEM error from the queue (matching CPython's PEM_read_DHparams). */
+        unsigned long pem_err = 0;
+        unsigned long e;
+        while ((e = ERR_get_error()) != 0) {
+            if (ERR_GET_LIB(e) == ERR_LIB_PEM) {
+                pem_err = e;
+            }
+        }
+        if (pem_err != 0) {
+            bp_ssl_format_err(pem_err, g_tls_lib, sizeof(g_tls_lib),
+                g_tls_reason, sizeof(g_tls_reason),
+                g_tls_msg, sizeof(g_tls_msg));
+        } else {
+            snprintf(g_tls_lib, sizeof(g_tls_lib), "PEM");
+            snprintf(g_tls_reason, sizeof(g_tls_reason), "NO_START_LINE");
+            snprintf(g_tls_msg, sizeof(g_tls_msg),
+                     "[PEM: NO_START_LINE] no start line");
+        }
         return -2;
     }
     pthread_mutex_lock(&c->mu);
@@ -994,10 +1422,32 @@ int32_t bp_ssl_ctx_get_ciphers(uint64_t ch, uint8_t *buf, size_t cap) {
     sbuf_put_i32(&sb, (int32_t)n);
     for (int i = 0; i < n; i++) {
         const SSL_CIPHER *ci = sk_SSL_CIPHER_value(sk, i);
+        char desc[512];
+        desc[0] = '\0';
+        if (SSL_CIPHER_description(ci, desc, (int)sizeof(desc))) {
+            size_t dl = strlen(desc);
+            while (dl > 0 && (desc[dl - 1] == '\n' || desc[dl - 1] == '\r')) {
+                desc[--dl] = '\0';
+            }
+        }
+        int alg_bits = 0;
+        int strength_bits = SSL_CIPHER_get_bits(ci, &alg_bits);
+        int aead = SSL_CIPHER_is_aead(ci) ? 1 : 0;
+        int sym_nid = SSL_CIPHER_get_cipher_nid(ci);
+        int dig_nid = SSL_CIPHER_get_digest_nid(ci);
+        int kx_nid  = SSL_CIPHER_get_kx_nid(ci);
+        int au_nid  = SSL_CIPHER_get_auth_nid(ci);
         sbuf_put_cstr(&sb, SSL_CIPHER_get_name(ci));
         sbuf_put_cstr(&sb, SSL_CIPHER_get_version(ci));
-        sbuf_put_i32(&sb, (int32_t)SSL_CIPHER_get_bits(ci, NULL));
+        sbuf_put_cstr(&sb, desc);
+        sbuf_put_i32(&sb, (int32_t)strength_bits);
+        sbuf_put_i32(&sb, (int32_t)alg_bits);
         sbuf_put_i32(&sb, (int32_t)SSL_CIPHER_get_id(ci));
+        sbuf_put_i32(&sb, (int32_t)aead);
+        sbuf_put_cstr(&sb, sym_nid != NID_undef ? OBJ_nid2ln(sym_nid) : NULL);
+        sbuf_put_cstr(&sb, dig_nid != NID_undef ? OBJ_nid2ln(dig_nid) : NULL);
+        sbuf_put_cstr(&sb, kx_nid  != NID_undef ? OBJ_nid2ln(kx_nid)  : NULL);
+        sbuf_put_cstr(&sb, au_nid  != NID_undef ? OBJ_nid2ln(au_nid)  : NULL);
     }
     size_t cpy = (sb.len < cap) ? sb.len : cap;
     if (cpy > 0 && buf) memcpy(buf, sb.data, cpy);
@@ -1042,6 +1492,8 @@ int32_t bp_ssl_ctx_set_alpn(uint64_t ch, const uint8_t *protos, size_t len) {
 
 typedef struct {
     int has_pw;
+    int probe_pw;
+    int pw_needed;
     const uint8_t *pw;
     size_t len;
 } bp_pw_t;
@@ -1049,7 +1501,12 @@ typedef struct {
 static int cb_pw_pass(char *buf, int size, int rwflag, void *u) {
     (void)rwflag;
     bp_pw_t *pw = (bp_pw_t *)u;
-    if (!pw || !pw->has_pw || size <= 0) return -1;
+    if (!pw || size <= 0) return -1;
+    if (pw->probe_pw) {
+        pw->pw_needed = 1;
+        return -1;
+    }
+    if (!pw->has_pw) return -1;
     if (!pw->pw || pw->len == 0) return 0;
     int n = (pw->len < (size_t)size) ? (int)pw->len : size;
     if (n > 0) memcpy(buf, pw->pw, (size_t)n);
@@ -1077,7 +1534,14 @@ int32_t bp_ssl_ctx_load_cert_chain(uint64_t ch,
     }
 
     pthread_mutex_lock(&c->mu);
-    bp_pw_t pwb = { has_pw ? 1 : 0, has_pw ? pw : NULL, has_pw ? pw_len : 0 };
+    /* has_pw == 2 means probe-only (defer calling Python password callback). */
+    bp_pw_t pwb = {
+        has_pw == 1 ? 1 : 0,
+        has_pw == 2 ? 1 : 0,
+        0,
+        has_pw == 1 ? pw : NULL,
+        has_pw == 1 ? pw_len : 0
+    };
     SSL_CTX_set_default_passwd_cb(c->ctx, cb_pw_pass);
     SSL_CTX_set_default_passwd_cb_userdata(c->ctx, &pwb);
 
@@ -1100,6 +1564,10 @@ int32_t bp_ssl_ctx_load_cert_chain(uint64_t ch,
     free(zk);
 
     if (ok != 1) {
+        if (pwb.pw_needed) {
+            ERR_clear_error();
+            return -3;
+        }
         unsigned long e = ERR_peek_error();
         if (ERR_GET_LIB(e) == ERR_LIB_SYS && saved_errno != 0) {
             ERR_clear_error();
@@ -1160,24 +1628,38 @@ int32_t bp_ssl_ctx_load_verify(uint64_t ch,
         int loaded = 0;
         int err_flag = 0;
         if (is_der) {
-            const unsigned char *p = cad;
-            const unsigned char *end = cad + cad_len;
-            while (p < end) {
-                X509 *x = d2i_X509(NULL, &p, (long)(end - p));
-                if (!x) { err_flag = 1; break; }
-                int ar = X509_STORE_add_cert(store, x);
-                X509_free(x);
-                if (!ar) {
-                    unsigned long ae = ERR_peek_last_error();
-                    if (ERR_GET_LIB(ae) == ERR_LIB_X509 &&
-                        ERR_GET_REASON(ae) == X509_R_CERT_ALREADY_IN_HASH_TABLE) {
-                        ERR_clear_error();
-                    } else {
-                        err_flag = 1;
-                        break;
-                    }
+            if (cad_len > (size_t)INT_MAX) {
+                snprintf(g_tls_lib, sizeof(g_tls_lib), "SSL");
+                snprintf(g_tls_reason, sizeof(g_tls_reason), "OVERFLOW");
+                snprintf(g_tls_msg, sizeof(g_tls_msg), "cadata too large");
+                return 0;
+            }
+            if (cad_len > 0 && cad) {
+                BIO *bio = BIO_new_mem_buf(cad, (int)cad_len);
+                if (!bio) {
+                    bp_ssl_capture_err(g_tls_lib, sizeof(g_tls_lib),
+                        g_tls_reason, sizeof(g_tls_reason),
+                        g_tls_msg, sizeof(g_tls_msg));
+                    return 0;
                 }
-                loaded++;
+                while (BIO_ctrl_pending(bio) > 0) {
+                    X509 *x = d2i_X509_bio(bio, NULL);
+                    if (!x) { err_flag = 1; break; }
+                    int ar = X509_STORE_add_cert(store, x);
+                    X509_free(x);
+                    if (!ar) {
+                        unsigned long ae = ERR_peek_last_error();
+                        if (ERR_GET_LIB(ae) == ERR_LIB_X509 &&
+                            ERR_GET_REASON(ae) == X509_R_CERT_ALREADY_IN_HASH_TABLE) {
+                            ERR_clear_error();
+                        } else {
+                            err_flag = 1;
+                            break;
+                        }
+                    }
+                    loaded++;
+                }
+                BIO_free(bio);
             }
         } else {
             if (cad_len > (size_t)INT_MAX) {
@@ -1186,45 +1668,63 @@ int32_t bp_ssl_ctx_load_verify(uint64_t ch,
                 snprintf(g_tls_msg, sizeof(g_tls_msg), "cadata too large");
                 return 0;
             }
-            BIO *bio = BIO_new_mem_buf(cad, (int)cad_len);
-            if (!bio) return 0;
-            for (;;) {
-                X509 *x = PEM_read_bio_X509_AUX(bio, NULL, NULL, NULL);
-                if (!x) {
-                    unsigned long pe = ERR_peek_last_error();
-                    if (loaded > 0 && ERR_GET_LIB(pe) == ERR_LIB_PEM &&
-                        ERR_GET_REASON(pe) == PEM_R_NO_START_LINE) {
-                        ERR_clear_error();
-                    } else if (loaded == 0 || pe != 0) {
-                        err_flag = 1;
-                    }
-                    break;
+            if (cad_len > 0 && cad) {
+                BIO *bio = BIO_new_mem_buf(cad, (int)cad_len);
+                if (!bio) {
+                    bp_ssl_capture_err(g_tls_lib, sizeof(g_tls_lib),
+                        g_tls_reason, sizeof(g_tls_reason),
+                        g_tls_msg, sizeof(g_tls_msg));
+                    return 0;
                 }
-                int ar = X509_STORE_add_cert(store, x);
-                X509_free(x);
-                if (!ar) {
-                    unsigned long ae = ERR_peek_last_error();
-                    if (ERR_GET_LIB(ae) == ERR_LIB_X509 &&
-                        ERR_GET_REASON(ae) == X509_R_CERT_ALREADY_IN_HASH_TABLE) {
-                        ERR_clear_error();
-                    } else {
-                        err_flag = 1;
+                for (;;) {
+                    X509 *x = PEM_read_bio_X509_AUX(bio, NULL, NULL, NULL);
+                    if (!x) {
+                        unsigned long pe = ERR_peek_last_error();
+                        if (loaded > 0 && ERR_GET_LIB(pe) == ERR_LIB_PEM &&
+                            ERR_GET_REASON(pe) == PEM_R_NO_START_LINE) {
+                            ERR_clear_error();
+                        } else if (loaded == 0 || pe != 0) {
+                            err_flag = 1;
+                        }
                         break;
                     }
+                    int ar = X509_STORE_add_cert(store, x);
+                    X509_free(x);
+                    if (!ar) {
+                        unsigned long ae = ERR_peek_last_error();
+                        if (ERR_GET_LIB(ae) == ERR_LIB_X509 &&
+                            ERR_GET_REASON(ae) == X509_R_CERT_ALREADY_IN_HASH_TABLE) {
+                            ERR_clear_error();
+                        } else {
+                            err_flag = 1;
+                            break;
+                        }
+                    }
+                    loaded++;
                 }
-                loaded++;
+                BIO_free(bio);
             }
-            BIO_free(bio);
         }
         if (err_flag || loaded == 0) {
             if (ERR_peek_error() == 0) {
-                snprintf(g_tls_lib, sizeof(g_tls_lib), "PEM");
-                snprintf(g_tls_reason, sizeof(g_tls_reason), "NO_START_LINE");
-                snprintf(g_tls_msg, sizeof(g_tls_msg),
-                         "[PEM: NO_START_LINE] no start line");
+                g_tls_lib[0] = '\0';
+                g_tls_reason[0] = '\0';
+                snprintf(g_tls_msg, sizeof(g_tls_msg), "%s",
+                         is_der
+                             ? "not enough data: cadata does not contain a certificate"
+                             : "no start line: cadata does not contain a certificate");
             } else {
-                bp_ssl_capture_err(g_tls_lib, sizeof(g_tls_lib),
+                unsigned long e = (loaded == 0) ? ERR_peek_error() : ERR_peek_last_error();
+                ERR_clear_error();
+                bp_ssl_format_err(e, g_tls_lib, sizeof(g_tls_lib),
                     g_tls_reason, sizeof(g_tls_reason), g_tls_msg, sizeof(g_tls_msg));
+                if (loaded == 0) {
+                    const char *extra = ": cadata does not contain a certificate";
+                    size_t cur = strlen(g_tls_msg);
+                    if (cur + strlen(extra) + 1 < sizeof(g_tls_msg)) {
+                        memcpy(g_tls_msg + cur, extra, strlen(extra) + 1);
+                    }
+                }
             }
             return 0;
         }
@@ -1477,6 +1977,7 @@ static uint64_t bp_ssl_obj_create(bp_ssl_ctx_t *c, int server_side,
     so->server_side = server_side ? 1 : 0;
     so->fd = -1;
     pthread_mutex_init(&so->mu, NULL);
+    pthread_mutex_init(&so->msg_mu, NULL);
     pthread_cond_init(&so->cv_to_blood, NULL);
     pthread_cond_init(&so->cv_to_c, NULL);
     SSL_set_app_data(ssl, so);
@@ -1485,6 +1986,11 @@ static uint64_t bp_ssl_obj_create(bp_ssl_ctx_t *c, int server_side,
         SSL_set_accept_state(ssl);
     } else {
         SSL_set_connect_state(ssl);
+#ifdef SSL_VERIFY_POST_HANDSHAKE
+        if (c->post_handshake_auth) {
+            SSL_set_post_handshake_auth(ssl, 1);
+        }
+#endif
         if (has_host && host && hlen > 0) {
             if (memchr(host, '\0', hlen) != NULL) {
                 bp_ssl_obj_free((uint64_t)(uintptr_t)so);
@@ -1513,7 +2019,16 @@ static uint64_t bp_ssl_obj_create(bp_ssl_ctx_t *c, int server_side,
         }
         if (sess_h) {
             bp_ssl_sess_t *s = (bp_ssl_sess_t *)(uintptr_t)sess_h;
-            if (s->sess) SSL_set_session(ssl, s->sess);
+            if (s->sess) {
+                SSL_SESSION *dup = SSL_SESSION_dup(s->sess);
+                if (dup) {
+                    SSL_set_session(ssl, dup);
+                    SSL_SESSION_free(dup);
+                } else {
+                    ERR_clear_error();
+                    SSL_set_session(ssl, s->sess);
+                }
+            }
         }
     }
     return (uint64_t)(uintptr_t)so;
@@ -1576,14 +2091,86 @@ void bp_ssl_obj_free(uint64_t soh) {
     pthread_cond_destroy(&so->cv_to_c);
     pthread_cond_destroy(&so->cv_to_blood);
     pthread_mutex_destroy(&so->mu);
+    pthread_mutex_destroy(&so->msg_mu);
+    free(so->msg_buf.data);
     free(so->buf);
     free(so);
+}
+
+int32_t bp_ssl_drain_msgs(uint64_t soh, uint8_t *buf, size_t cap) {
+    bp_ssl_obj_t *so = (bp_ssl_obj_t *)(uintptr_t)soh;
+    pthread_mutex_lock(&so->msg_mu);
+    int32_t cnt = so->msg_count;
+    if (cnt <= 0 || so->msg_buf.len == 0) {
+        pthread_mutex_unlock(&so->msg_mu);
+        return 0;
+    }
+    if (so->msg_buf.len > (size_t)INT32_MAX - 4u) {
+        so->msg_buf.len = 0;
+        so->msg_count = 0;
+        pthread_mutex_unlock(&so->msg_mu);
+        return -1;
+    }
+    size_t need = 4u + so->msg_buf.len;
+    if (buf && cap >= need) {
+        uint32_t u = (uint32_t)cnt;
+        buf[0] = (uint8_t)(u & 0xFF);
+        buf[1] = (uint8_t)((u >> 8) & 0xFF);
+        buf[2] = (uint8_t)((u >> 16) & 0xFF);
+        buf[3] = (uint8_t)((u >> 24) & 0xFF);
+        memcpy(buf + 4, so->msg_buf.data, so->msg_buf.len);
+        so->msg_buf.len = 0;
+        so->msg_count = 0;
+    }
+    pthread_mutex_unlock(&so->msg_mu);
+    return (int32_t)need;
+}
+
+int32_t bp_ssl_verify_client_post_handshake(uint64_t soh) {
+    bp_ssl_obj_t *so = (bp_ssl_obj_t *)(uintptr_t)soh;
+    if (!so->server_side) {
+        so->last_verify_code = 0;
+        snprintf(so->last_lib, sizeof(so->last_lib), "SSL");
+        so->last_reason[0] = '\0';
+        snprintf(so->last_msg, sizeof(so->last_msg), "not server");
+        return BP_SSL_ERR_SSL;
+    }
+#ifdef SSL_VERIFY_POST_HANDSHAKE
+    ERR_clear_error();
+    int r = SSL_verify_client_post_handshake(so->ssl);
+    if (r == 0) {
+        so->last_verify_code = 0;
+        bp_ssl_capture_err(so->last_lib, sizeof(so->last_lib),
+            so->last_reason, sizeof(so->last_reason),
+            so->last_msg, sizeof(so->last_msg));
+        return BP_SSL_ERR_SSL;
+    }
+    return BP_SSL_OK;
+#else
+    snprintf(so->last_lib, sizeof(so->last_lib), "SSL");
+    so->last_reason[0] = '\0';
+    snprintf(so->last_msg, sizeof(so->last_msg), "post handshake auth not supported");
+    return BP_SSL_ERR_SSL;
+#endif
+}
+
+int32_t bp_ssl_obj_is_init_finished(uint64_t soh) {
+    bp_ssl_obj_t *so = (bp_ssl_obj_t *)(uintptr_t)soh;
+    return SSL_is_init_finished(so->ssl) ? 1 : 0;
+}
+
+int32_t bp_ssl_sess_matches_ctx(uint64_t sh, uint64_t ch) {
+    if (!sh) return 1;
+    bp_ssl_sess_t *s = (bp_ssl_sess_t *)(uintptr_t)sh;
+    bp_ssl_ctx_t *c = (bp_ssl_ctx_t *)(uintptr_t)ch;
+    return (c && s->ctx_id == c->id) ? 1 : 0;
 }
 
 void bp_ssl_obj_set_ctx(uint64_t soh, uint64_t ch) {
     bp_ssl_obj_t *so = (bp_ssl_obj_t *)(uintptr_t)soh;
     bp_ssl_ctx_t *c = (bp_ssl_ctx_t *)(uintptr_t)ch;
     if (SSL_set_SSL_CTX(so->ssl, c->ctx) == NULL) return;
+    SSL_set_msg_callback(so->ssl, c->has_msg_cb ? cb_msg : NULL);
     bp_ssl_ctx_ref(c);
     pthread_mutex_lock(&so->mu);
     bp_ssl_ctx_t *old = so->ctx;
@@ -1671,7 +2258,13 @@ int32_t bp_ssl_handshake_continue(uint64_t soh, int32_t alert, int32_t abort) {
     if (!so->worker_active) return BSSL_EV_DONE;
     pthread_mutex_lock(&so->mu);
     so->sni_reply_alert = alert;
-    so->sni_abort = abort ? 1 : 0;
+    if (abort == 1) {
+        so->sni_abort = 1;
+    } else if (abort == 2) {
+        so->sni_abort = 2;
+    } else {
+        so->sni_abort = 0;
+    }
     so->hs_state = 3;
     pthread_cond_signal(&so->cv_to_c);
     pthread_mutex_unlock(&so->mu);
@@ -1737,11 +2330,12 @@ int32_t bp_ssl_write(uint64_t soh, const uint8_t *src, size_t len,
     if (so->worker_active) return BP_SSL_ERR_SSL;
     if (len == 0) return BP_SSL_OK;
     int chunk = (len > (size_t)INT_MAX) ? INT_MAX : (int)len;
+    size_t written = 0;
     ERR_clear_error();
     errno = 0;
-    int r = SSL_write(so->ssl, src, chunk);
-    if (r > 0) {
-        if (out_n) *out_n = (int32_t)r;
+    int r = SSL_write_ex(so->ssl, src, (size_t)chunk, &written);
+    if (r == 1) {
+        if (out_n) *out_n = (written > (size_t)INT32_MAX) ? INT32_MAX : (int32_t)written;
         return BP_SSL_OK;
     }
     so->last_rc = bp_ssl_classify_err(so, r);
@@ -1846,17 +2440,41 @@ int32_t bp_ssl_cipher(uint64_t soh, uint8_t *buf, size_t cap) {
 
 int32_t bp_ssl_shared_ciphers(uint64_t soh, uint8_t *buf, size_t cap) {
     bp_ssl_obj_t *so = (bp_ssl_obj_t *)(uintptr_t)soh;
-    STACK_OF(SSL_CIPHER) *sk = SSL_get_client_ciphers(so->ssl);
-    if (!sk) return -1;
-    int n = sk_SSL_CIPHER_num(sk);
+    if (!so->server_side) return -1;
+    STACK_OF(SSL_CIPHER) *client = SSL_get_client_ciphers(so->ssl);
+    if (!client) return -1;
+    STACK_OF(SSL_CIPHER) *srv = SSL_get1_supported_ciphers(so->ssl);
+    if (!srv) return -1;
+    int nc = sk_SSL_CIPHER_num(client);
+    int ns = sk_SSL_CIPHER_num(srv);
+    int shared = 0;
+    for (int i = 0; i < nc; i++) {
+        uint32_t cid = SSL_CIPHER_get_id(sk_SSL_CIPHER_value(client, i));
+        for (int j = 0; j < ns; j++) {
+            if (SSL_CIPHER_get_id(sk_SSL_CIPHER_value(srv, j)) == cid) {
+                shared++;
+                break;
+            }
+        }
+    }
     bp_sbuf_t sb = {0};
-    sbuf_put_i32(&sb, (int32_t)n);
-    for (int i = 0; i < n; i++) {
-        const SSL_CIPHER *ci = sk_SSL_CIPHER_value(sk, i);
+    sbuf_put_i32(&sb, (int32_t)shared);
+    for (int i = 0; i < nc; i++) {
+        const SSL_CIPHER *ci = sk_SSL_CIPHER_value(client, i);
+        uint32_t cid = SSL_CIPHER_get_id(ci);
+        int match = 0;
+        for (int j = 0; j < ns; j++) {
+            if (SSL_CIPHER_get_id(sk_SSL_CIPHER_value(srv, j)) == cid) {
+                match = 1;
+                break;
+            }
+        }
+        if (!match) continue;
         sbuf_put_cstr(&sb, SSL_CIPHER_get_name(ci));
         sbuf_put_cstr(&sb, SSL_CIPHER_get_version(ci));
         sbuf_put_i32(&sb, (int32_t)SSL_CIPHER_get_bits(ci, NULL));
     }
+    sk_SSL_CIPHER_free(srv);
     size_t cpy = (sb.len < cap) ? sb.len : cap;
     if (cpy > 0 && buf) memcpy(buf, sb.data, cpy);
     int32_t total = (sb.len > (size_t)INT32_MAX) ? -1 : (int32_t)sb.len;
@@ -1878,6 +2496,7 @@ int32_t bp_ssl_selected_alpn(uint64_t soh, uint8_t *buf, size_t cap) {
 int32_t bp_ssl_getpeercert(uint64_t soh, int32_t binary_form,
                            uint8_t *buf, size_t cap) {
     bp_ssl_obj_t *so = (bp_ssl_obj_t *)(uintptr_t)soh;
+    if (!SSL_is_init_finished(so->ssl)) return -3;
     X509 *cert = SSL_get1_peer_certificate(so->ssl);
     if (!cert) return -1;
     if (binary_form) {
@@ -1922,18 +2541,31 @@ int32_t bp_ssl_channel_binding(uint64_t soh, uint8_t *buf, size_t cap) {
 
 uint64_t bp_ssl_get_session(uint64_t soh) {
     bp_ssl_obj_t *so = (bp_ssl_obj_t *)(uintptr_t)soh;
-    SSL_SESSION *s = SSL_get1_session(so->ssl);
-    if (!s) return 0;
+    SSL_SESSION *orig = SSL_get0_session(so->ssl);
+    if (!orig) return 0;
+    SSL_SESSION *s = SSL_SESSION_dup(orig);
+    if (!s) { ERR_clear_error(); return 0; }
     bp_ssl_sess_t *wrap = (bp_ssl_sess_t *)calloc(1, sizeof(bp_ssl_sess_t));
     if (!wrap) { SSL_SESSION_free(s); return 0; }
     wrap->sess = s;
+    wrap->ctx_id = so->ctx ? so->ctx->id : 0;
     return (uint64_t)(uintptr_t)wrap;
 }
 
 int32_t bp_ssl_set_session(uint64_t soh, uint64_t sess_h) {
     bp_ssl_obj_t *so = (bp_ssl_obj_t *)(uintptr_t)soh;
     bp_ssl_sess_t *s = (bp_ssl_sess_t *)(uintptr_t)sess_h;
-    return SSL_set_session(so->ssl, s ? s->sess : NULL) ? 1 : 0;
+    if (!s || !s->sess) {
+        return SSL_set_session(so->ssl, NULL) ? 1 : 0;
+    }
+    SSL_SESSION *dup = SSL_SESSION_dup(s->sess);
+    if (dup) {
+        int r = SSL_set_session(so->ssl, dup);
+        SSL_SESSION_free(dup);
+        return r ? 1 : 0;
+    }
+    ERR_clear_error();
+    return SSL_set_session(so->ssl, s->sess) ? 1 : 0;
 }
 
 int32_t bp_ssl_session_reused(uint64_t soh) {

@@ -13,7 +13,8 @@ def tail(path):
 
 import myhelper
 print(myhelper.add(2, 3), myhelper.GREETING, myhelper.__name__)
-print(tail(myhelper.__file__), tail(myhelper.__cached__))
+print(tail(myhelper.__file__),
+      tail(myhelper.__cached__).replace(sys.implementation.cache_tag, "TAG"))
 print(repr(myhelper.__package__), hasattr(myhelper, "__path__"))
 print(sys.modules["myhelper"] is myhelper, myhelper.__spec__.name)
 print(tail(myhelper.__spec__.origin), myhelper.__spec__.parent == "")
