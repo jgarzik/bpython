@@ -817,3 +817,62 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   + zero-fd futex `signal_pump` delivers 100% thread/fork/signal/futures/mp
   conformance and pushes bpython past CPython 3.12 on single-threaded
   compute geomean (**1.01×**) while keeping `mt_4threads` at **1.47×**.
+
+## Milestone 12: Conformance burn-down wave (`197 → 313` CPython `Lib/test/` suites) (2026-12-27)
+
+- **Hypothesis:** eliminating all remaining `blood trap` crashes across the
+  full CPython 3.12 `Lib/test/` corpus, curating verified 100%-OK non-stub
+  suites, backing `select`/`poll`/`epoll` with native POSIX `poll(2)` and
+  Linux `epoll(7)`, and closing high-ROI compiler, tracing/profiling,
+  warnings, codecs, and CLI/locale gaps can lift curated CPython 3.12
+  conformance above 305 suites without regressing performance.
+- **What we did (phased across Tier 0, Tier 1, Tier 2A, and Tier 2B):**
+  - **Tier 0 (all 4 corpus `blood trap` crashes eliminated):** fixed
+    `warnings_mod` NULL-frame/filter guards, `type.__new__` / `gc`
+    tracking, `posix` / `_posixsubprocess` fd-closing edge cases, and
+    inlined comprehension `SC_CLASS` symtable/closure layout; added
+    `TIO_FLUSH_LOCK` in `TextIOWrapper` and `word_lock_acquire` backoff
+    fixes.
+  - **Tier 1 curation:** audited and added 75 already-100%-OK unmodified
+    non-stub CPython `Lib/test/` suites (`197 → 272`).
+  - **Tier 2A (24 high-ROI 1–2 fail suites cleared):** cleared
+    `test_zoneinfo`, `test_xml_etree_c`, `test_codecs`,
+    `test_codeccallbacks`, `test_codecencodings_tw`, `test_generators`,
+    `test_genexps`, `test_pep646_syntax`, `test_site`, `test_super`,
+    `test_tty`, `test_termios`, `test_memoryview`/PEP 688 buffer protocol
+    gaps, and 12 additional suites (`272 → 294`).
+  - **Tier 2B — Native `poll(2)` / Linux `epoll(7)`:** implemented
+    `bp_poll_fds`, `bp_epoll_create1`, `bp_epoll_ctl`, `bp_epoll_wait` in
+    `src/ffi/posix_ext_shim.c` and wired `select.select`/`poll`/`epoll`
+    (including `epoll.fromfd` and concurrent-poll guard), clearing
+    `test_select`, `test_poll`, `test_epoll`, and `test_selectors` (78/78).
+  - **Tier 2B — Compiler/async/future, tracing/profiling/warnings, CLI/UTF-8/locale:**
+    cleared `test_eof`, `test_source_encoding`, `test_code_module`,
+    `test_codeop`, `test_asyncgen`, `test_future_stmt`, `test_pulldom`,
+    `test_profile`, `test_cprofile`, `test_trace`, `test_tracemalloc`,
+    `test_warnings` (144/144), `test_cmd_line_script` (47/47),
+    `test_utf8_mode`, `test_c_locale_coercion`, and `test_repl` (`294 → 313`).
+  - **Fresh-eyes review:** resolved all 12 findings across `select_mod`,
+    `posix_ext_shim.c`, `cjk_codecs_mod`, `io_text`, `typenew`,
+    `symtable`/`compile`, `sysmod`, and `main`, plus the `termios`
+    `ICANON`/`VMIN`/`VTIME` regression.
+- **Conformance (`6124186`):**
+  - `blood lint`: **0 warnings**; `blood test`: **451 / 451** passed.
+  - `tools/difftest.py`: **1,320 / 1,408** passed (**93.8%**, 0 regressions).
+  - `tools/run_cpython_tests.py`: **22,670** passing cases across **313**
+    unmodified CPython `Lib/test/` suites (**311 / 313** 100% OK, 0
+    crashes/timeouts; only `test_sqlite3` `_testcapi` and `test_ssl`
+    Tier 3 remain non-OK).
+- **Performance (`python3.12 tools/bench.py --rounds 7`, Linux x86-64,
+  24 CPUs, Blood 0.0.25, Python 3.12.3, commit `6124186`, median of 7 runs):**
+  - `startup_py` 7.99 ms (`1.31x`), `startup_pyc` 8.04 ms (`1.26x`),
+    `compile_100fn` 9.02 ms (`1.25x`), `mt_4threads` 22.01 ms (`1.48x`),
+    `dict_list` 15.01 ms (`1.06x`), `str_fmt` 14.30 ms (`1.03x`),
+    `gen_itertools` 15.83 ms (`0.99x`), `int_loop` 29.79 ms (`1.42x`),
+    `oop_dispatch` 17.42 ms (`0.83x`), `float_math` 17.88 ms (`1.17x`),
+    `fib_rec` 23.50 ms (`0.72x`), **7-workload single-threaded compute
+    geomean `1.01x`**.
+- **Conclusion:** Conformance jumped by **+116 curated CPython 3.12 suites**
+  (`197 → 313`, **311 / 313** 100% OK, **+3,964** passing cases) with
+  zero performance regression (**1.01×** compute geomean, **1.48×**
+  `mt_4threads`, **1.31×** `startup_py`).
