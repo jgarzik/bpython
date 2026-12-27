@@ -2721,10 +2721,11 @@ static void bp_write_all_safe(int fd, const char *buf, size_t n) {
     }
 }
 
-static void bp_errpipe_write_errno(int errfd, int err_code) {
+static void bp_errpipe_write_errno_msg(int errfd, int err_code,
+    const char *detail) {
     if (errfd < 0) { return; }
     static const char hex[] = "0123456789abcdef";
-    char msg[64];
+    char msg[96];
     size_t pos = 0;
     const char *pfx = "OSError:";
     while (*pfx) { msg[pos++] = *pfx++; }
@@ -2741,7 +2742,16 @@ static void bp_errpipe_write_errno(int errfd, int err_code) {
     }
     while (rlen > 0) { msg[pos++] = rev[--rlen]; }
     msg[pos++] = ':';
+    if (detail != NULL) {
+        while (*detail && pos < sizeof(msg)) {
+            msg[pos++] = *detail++;
+        }
+    }
     bp_write_all_safe(errfd, msg, pos);
+}
+
+static void bp_errpipe_write_errno(int errfd, int err_code) {
+    bp_errpipe_write_errno_msg(errfd, err_code, "");
 }
 
 static void bp_close_open_fds_range(int start_fd, int end_fd) {
@@ -2834,7 +2844,7 @@ static int bp_child_setup_core(const int64_t *fds10, const int64_t *opts8,
             int old_ep = errpipe_write;
             int moved = fcntl(old_ep, F_DUPFD_CLOEXEC, 3);
             if (moved < 0) {
-                bp_errpipe_write_errno(old_ep, errno);
+                bp_errpipe_write_errno_msg(old_ep, errno, "noexec");
                 return -2;
             }
             (void)close(old_ep);
@@ -2845,59 +2855,59 @@ static int bp_child_setup_core(const int64_t *fds10, const int64_t *opts8,
     }
 
     if (p2cwrite != -1 && close(p2cwrite) != 0) {
-        bp_errpipe_write_errno(errpipe_write, errno);
+        bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec");
         return -2;
     }
     if (c2pread != -1 && close(c2pread) != 0) {
-        bp_errpipe_write_errno(errpipe_write, errno);
+        bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec");
         return -2;
     }
     if (errread != -1 && close(errread) != 0) {
-        bp_errpipe_write_errno(errpipe_write, errno);
+        bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec");
         return -2;
     }
     if (errpipe_read != -1 && close(errpipe_read) != 0) {
-        bp_errpipe_write_errno(errpipe_write, errno);
+        bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec");
         return -2;
     }
 
     /* Avoid clobbering c2pwrite / errwrite when dup2-ing onto 0 / 1. */
     if (c2pwrite == 0) {
         int moved = fcntl(c2pwrite, F_DUPFD_CLOEXEC, 3);
-        if (moved < 0) { bp_errpipe_write_errno(errpipe_write, errno); return -2; }
+        if (moved < 0) { bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec"); return -2; }
         c2pwrite = moved;
     }
     if (errwrite == 0 || errwrite == 1) {
         int moved = fcntl(errwrite, F_DUPFD_CLOEXEC, 3);
-        if (moved < 0) { bp_errpipe_write_errno(errpipe_write, errno); return -2; }
+        if (moved < 0) { bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec"); return -2; }
         errwrite = moved;
     }
 
     if (p2cread != -1) {
         if (p2cread == 0) {
             if (bp_make_inheritable(0) != 0) {
-                bp_errpipe_write_errno(errpipe_write, errno); return -2;
+                bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec"); return -2;
             }
         } else if (dup2(p2cread, 0) < 0) {
-            bp_errpipe_write_errno(errpipe_write, errno); return -2;
+            bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec"); return -2;
         }
     }
     if (c2pwrite != -1) {
         if (c2pwrite == 1) {
             if (bp_make_inheritable(1) != 0) {
-                bp_errpipe_write_errno(errpipe_write, errno); return -2;
+                bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec"); return -2;
             }
         } else if (dup2(c2pwrite, 1) < 0) {
-            bp_errpipe_write_errno(errpipe_write, errno); return -2;
+            bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec"); return -2;
         }
     }
     if (errwrite != -1) {
         if (errwrite == 2) {
             if (bp_make_inheritable(2) != 0) {
-                bp_errpipe_write_errno(errpipe_write, errno); return -2;
+                bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec"); return -2;
             }
         } else if (dup2(errwrite, 2) < 0) {
-            bp_errpipe_write_errno(errpipe_write, errno); return -2;
+            bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec"); return -2;
         }
     }
     if (p2cread > 2 && !bp_fd_in_keep(p2cread, keep, nkeep)) { (void)close(p2cread); }
@@ -2910,7 +2920,7 @@ static int bp_child_setup_core(const int64_t *fds10, const int64_t *opts8,
     }
 
     if (cwd != NULL && chdir(cwd) != 0) {
-        bp_errpipe_write_errno(errpipe_write, errno); return -2;
+        bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec:chdir"); return -2;
     }
     if (opts8[7] != -1) {
         (void)umask((mode_t)opts8[7]);
@@ -2933,12 +2943,12 @@ static int bp_child_setup_core(const int64_t *fds10, const int64_t *opts8,
     }
     if (opts8[0]) {
         if (setsid() < 0) {
-            bp_errpipe_write_errno(errpipe_write, errno); return -2;
+            bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec"); return -2;
         }
     }
     if (opts8[1] != -1) {
         if (setpgid(0, (pid_t)opts8[1]) != 0) {
-            bp_errpipe_write_errno(errpipe_write, errno); return -2;
+            bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec"); return -2;
         }
     }
     if (opts8[6]) {
@@ -2947,17 +2957,17 @@ static int bp_child_setup_core(const int64_t *fds10, const int64_t *opts8,
         _Static_assert(sizeof(gid_t) == sizeof(uint32_t), "gid_t size");
         garr = (gid_t *)(uintptr_t)groups;
         if (setgroups(ngroups, garr) != 0) {
-            bp_errpipe_write_errno(errpipe_write, errno); return -2;
+            bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec"); return -2;
         }
     }
     if (opts8[2]) {
         if (setregid((gid_t)opts8[3], (gid_t)opts8[3]) != 0) {
-            bp_errpipe_write_errno(errpipe_write, errno); return -2;
+            bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec"); return -2;
         }
     }
     if (opts8[4]) {
         if (setreuid((uid_t)opts8[5], (uid_t)opts8[5]) != 0) {
-            bp_errpipe_write_errno(errpipe_write, errno); return -2;
+            bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec"); return -2;
         }
     }
     if (close_fds) {
