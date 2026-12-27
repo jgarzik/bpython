@@ -27,11 +27,33 @@ DEFAULT_SUITES = [
     "test.test_abstract_numbers",
     "test.test_argparse",
     "test.test_asyncgen",
+    "test.test_asyncio.test_buffered_proto",
+    "test.test_asyncio.test_context",
+    "test.test_asyncio.test_futures2",
+    "test.test_asyncio.test_locks",
+    "test.test_asyncio.test_pep492",
+    "test.test_asyncio.test_proactor_events",
+    "test.test_asyncio.test_protocols",
+    "test.test_asyncio.test_queues",
+    "test.test_asyncio.test_runners",
+    "test.test_asyncio.test_selector_events",
+    "test.test_asyncio.test_sendfile",
+    "test.test_asyncio.test_server",
+    "test.test_asyncio.test_sock_lowlevel",
+    "test.test_asyncio.test_sslproto",
+    "test.test_asyncio.test_staggered",
+    "test.test_asyncio.test_streams",
+    "test.test_asyncio.test_subprocess",
+    "test.test_asyncio.test_threads",
+    "test.test_asyncio.test_timeouts",
+    "test.test_asyncio.test_transports",
+    "test.test_asyncio.test_waitfor",
     "test.test_atexit",
     "test.test_augassign",
     "test.test_base64",
     "test.test_baseexception",
     "test.test_bdb",
+    "test.test_bigmem",
     "test.test_binascii",
     "test.test_binop",
     "test.test_bisect",
@@ -92,6 +114,7 @@ DEFAULT_SUITES = [
     "test.test_dynamic",
     "test.test_dynamicclassattribute",
     "test.test_email",
+    "test.test_ensurepip",
     "test.test_enum",
     "test.test_enumerate",
     "test.test_eof",
@@ -156,6 +179,7 @@ DEFAULT_SUITES = [
     "test.test_json",
     "test.test_keyword",
     "test.test_keywordonlyarg",
+    "test.test_largefile",
     "test.test_linecache",
     "test.test_list",
     "test.test_locale",
@@ -168,6 +192,7 @@ DEFAULT_SUITES = [
     "test.test_memoryview",
     "test.test_metaclass",
     "test.test_mimetypes",
+    "test.test_minidom",
     "test.test_mmap",
     "test.test_module",
     "test.test_modulefinder",
@@ -236,6 +261,7 @@ DEFAULT_SUITES = [
     "test.test_sax",
     "test.test_sched",
     "test.test_scope",
+    "test.test_script_helper",
     "test.test_secrets",
     "test.test_select",
     "test.test_selectors",
@@ -259,6 +285,7 @@ DEFAULT_SUITES = [
     "test.test_string",
     "test.test_string_literals",
     "test.test_stringprep",
+    "test.test_strptime",
     "test.test_strtod",
     "test.test_struct",
     "test.test_structseq",
@@ -336,6 +363,28 @@ DEFAULT_SUITES = [
     "test.test_zoneinfo",
 ]
 
+# Opt-in local-only suites that require live internet access (never run in CI).
+LOCAL_NETWORK_SUITES = [
+    "test.test_codecmaps_cn",
+    "test.test_codecmaps_hk",
+    "test.test_codecmaps_jp",
+    "test.test_codecmaps_kr",
+    "test.test_codecmaps_tw",
+    "test.test_smtpnet",
+    "test.test_timeout",
+    "test.test_urllib2net",
+    "test.test_urllibnet",
+    "test.test_xmlrpc_net",
+]
+
+# Opt-in local-only multi-GB RAM / sparse disk suites (never run in CI).
+LOCAL_BIGMEM_SUITES = [
+    "test.test_bigaddrspace",
+    "test.test_bigmem",
+    "test.test_largefile",
+    "test.test_zipfile64",
+]
+
 RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s", re.MULTILINE)
 FAIL_RE = re.compile(r"failures=(\d+)")
 ERR_RE = re.compile(r"errors=(\d+)")
@@ -348,12 +397,13 @@ def normalize_name(name: str) -> str:
     return f"test.{name}"
 
 
-def run_one(bpython: Path, mod: str, timeout: int) -> dict:
+def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None = None) -> dict:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT / "stdlib")
+    res_list = resources if resources is not None else ["cpu"]
     runner = (
         "import sys, test.support as _s, unittest; "
-        "_s.use_resources = ['cpu']; "
+        f"_s.use_resources = {res_list!r}; "
         "unittest.main(module=None, argv=['unittest', sys.argv[1]])"
     )
     t0 = time.monotonic()
@@ -418,17 +468,31 @@ def run_one(bpython: Path, mod: str, timeout: int) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("modules", nargs="*", help="CPython test modules (default: curated Milestone 5 suite)")
+    ap.add_argument("modules", nargs="*", help="CPython test modules (default: curated offline suite)")
     ap.add_argument("--bpython", type=Path, default=DEFAULT_BPYTHON)
     ap.add_argument("--timeout", type=int, default=90)
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--markdown", action="store_true", help="Print a Markdown summary table")
+    ap.add_argument("--network", action="store_true", help="Run opt-in local live-network suites")
+    ap.add_argument("--bigmem", action="store_true", help="Run opt-in local largefile/bigmem suites")
     args = ap.parse_args()
 
-    suites = [normalize_name(m) for m in args.modules] if args.modules else DEFAULT_SUITES
+    resources = ["cpu"]
+    if args.modules:
+        suites = [normalize_name(m) for m in args.modules]
+    elif args.network or args.bigmem:
+        suites = []
+        if args.network:
+            suites.extend(LOCAL_NETWORK_SUITES)
+            resources.extend(["network", "urlfetch"])
+        if args.bigmem:
+            suites.extend(LOCAL_BIGMEM_SUITES)
+            resources.extend(["largefile", "extralargefile"])
+    else:
+        suites = DEFAULT_SUITES
     results: dict[str, dict] = {}
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
-        futs = {ex.submit(run_one, args.bpython, m, args.timeout): m for m in suites}
+        futs = {ex.submit(run_one, args.bpython, m, args.timeout, resources): m for m in suites}
         for f in as_completed(futs):
             r = f.result()
             results[r["mod"]] = r
