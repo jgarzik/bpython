@@ -139,6 +139,7 @@ static int g_rl_eof = 0; /* 0=ok, 1=eof, 2=interrupted */
 static int g_rl_cancel = 0;
 static int g_rl_interrupted = 0;
 static uint64_t g_rl_start_sig_seq = 0;
+static uint64_t g_rl_ev_sig_seq = 0;
 
 static char *g_ev_text = NULL;
 static int g_ev_state = 0;
@@ -229,6 +230,8 @@ static int bp_rl_getc(FILE *stream) {
     int fd = (stream != NULL) ? fileno(stream) : STDIN_FILENO;
     for (;;) {
         if (bp_rl_sig_arrived()) {
+            __atomic_store_n(&g_rl_ev_sig_seq, bp_shim_signal_seq(),
+                __ATOMIC_RELEASE);
             bp_rl_pump_event(BP_REV_SIGNAL);
             if (g_reply_has_str) {
                 __atomic_store_n(&g_rl_interrupted, 1, __ATOMIC_RELEASE);
@@ -657,8 +660,8 @@ int32_t bp_rl_readline_continue(int32_t has_str, const uint8_t *s, size_t slen) 
     }
     pthread_mutex_lock(&g_rl_ev_mu);
     if (g_rl_ev_kind == BP_REV_SIGNAL && !has_str) {
-        __atomic_store_n(&g_rl_start_sig_seq, bp_shim_signal_seq(),
-            __ATOMIC_RELEASE);
+        uint64_t ev_seq = __atomic_load_n(&g_rl_ev_sig_seq, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_rl_start_sig_seq, ev_seq, __ATOMIC_RELEASE);
         __atomic_store_n(&g_rl_cancel, 0, __ATOMIC_RELEASE);
     }
     g_rl_ev_kind = BP_REV_NONE;

@@ -886,17 +886,26 @@ int32_t bp_ssl_ctx_set_ecdh_curve(uint64_t ch, const uint8_t *name,
         if (name[i] == 0) return -1;
     }
     char *z = (char *)malloc(len + 1);
-    if (!z) return -2;
+    if (!z) {
+        g_tls_lib[0] = '\0';
+        g_tls_reason[0] = '\0';
+        snprintf(g_tls_msg, sizeof(g_tls_msg), "out of memory");
+        return -2;
+    }
     memcpy(z, name, len);
     z[len] = '\0';
     int nid = OBJ_sn2nid(z);
     if (nid == NID_undef) { nid = OBJ_ln2nid(z); }
     free(z);
     if (nid == NID_undef) return -1;
+    ERR_clear_error();
     pthread_mutex_lock(&c->mu);
     int ok = (int)SSL_CTX_set1_curves(c->ctx, &nid, 1);
     pthread_mutex_unlock(&c->mu);
     if (ok != 1) {
+        if (ERR_peek_error() == 0) {
+            return -1;
+        }
         bp_ssl_capture_err(g_tls_lib, sizeof(g_tls_lib),
             g_tls_reason, sizeof(g_tls_reason), g_tls_msg, sizeof(g_tls_msg));
         return -2;
@@ -910,6 +919,10 @@ int32_t bp_ssl_ctx_load_dh_params(uint64_t ch, const uint8_t *path,
     bp_ssl_ctx_t *c = (bp_ssl_ctx_t *)(uintptr_t)ch;
     if (!c || !path || plen == 0) {
         if (out_errno && ecap >= 1) out_errno[0] = ENOENT;
+        return -1;
+    }
+    if (memchr(path, 0, plen) != NULL) {
+        if (out_errno && ecap >= 1) out_errno[0] = EINVAL;
         return -1;
     }
     char *z = (char *)malloc(plen + 1);

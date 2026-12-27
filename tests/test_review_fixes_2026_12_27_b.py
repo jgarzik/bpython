@@ -212,6 +212,12 @@ def test_module_mode_fork_shutdown():
         )
         assert r.returncode == 0 and "MOD_FORK_OK" in r.stdout, (r.returncode, r.stdout, r.stderr)
 
+    # Also verify exec(gen_func.__code__) returns None (not a generator)
+    def _gen_fn():
+        yield 1
+    assert exec(_gen_fn.__code__) is None
+    assert eval(compile("6 * 7", "<e>", "eval")) == 42
+
 
 # ---- Finding #5: Double fork + grandchild threading --------------------
 
@@ -551,8 +557,18 @@ def test_ssl_dh_and_ecdh():
     finally:
         os.unlink(bad_pem)
     try:
+        ctx.load_dh_params("/etc/hosts\x00foo")
+        raise AssertionError("embedded NUL DH path must raise ValueError")
+    except ValueError:
+        pass
+    try:
         ctx.set_ecdh_curve("nocurve_invalid_xyz")
         raise AssertionError("unknown curve must raise ValueError")
+    except ValueError:
+        pass
+    try:
+        ctx.set_ecdh_curve("sha256")
+        raise AssertionError("non-curve OID must raise ValueError")
     except ValueError:
         pass
     ctx.set_ecdh_curve("prime256v1")
