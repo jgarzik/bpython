@@ -122,11 +122,17 @@ fn is_global_in_block(blk: ScopeBlock, name: str) -> bool {
 fn child_qualname(c: CompCtx, name: str) -> str {
     let ui = cur_unit_idx(c)
     let bid = c.units[ui].block_id.to_u64()
-    let kind = c.st.blocks[bid].kind
-    if kind == SC_MODULE { return name.clone() }
-    if is_global_in_block(c.st.blocks[bid], name) { return name.clone() }
+    let blk = c.st.blocks[bid]
+    if blk.kind == SC_MODULE { return name.clone() }
+    if is_global_in_block(blk, name) { return name.clone() }
+    if blk.node_kind == NK_TPARAM && ui > 0 {
+        return "${c.units[ui - 1].qualname}.$name"
+    }
     let base = c.units[ui].qualname.clone()
-    if kind == SC_CLASS { return "$base.$name" }
+    if blk.kind == SC_CLASS || blk.kind == SC_COMP
+        || blk.node_kind == NK_TPARAM_LIST {
+        return "$base.$name"
+    }
     "$base.<locals>.$name"
 }
 
@@ -293,6 +299,29 @@ fn intern_if_ident(w: World, mut t: Thread, v: Val) -> Val needs { Sys } {
     v
 }
 
+fn fold_is_num(w: World, v: Val) -> bool {
+    is_int(w, v) || is_float(w, v) || is_exact(w, v, T_COMPLEX)
+}
+
+fn fold_int_bits(w: World, v: Val) -> u64 {
+    if v.is_int() { return 64 }
+    if is_exact(w, v, T_INT) {
+        return int_big(w, v).mag.len() * 32
+    }
+    64
+}
+
+fn fold_check_size(w: World, mut t: Thread, v: Val) -> Val needs { Sys } {
+    if v.bits == 0 { return NULL }
+    if !v.is_int() && is_exact(w, v, T_INT) {
+        if int_big(w, v).mag.len() > 128 {
+            decref(w, mut t, v)
+            return NULL
+        }
+    }
+    v
+}
+
 fn try_fold_const(w: World, mut t: Thread, arena: AstArena, eid: u32,
     depth: u64) -> Val needs { Sys } {
     if eid == AST_NONE || depth > 32 { return NULL }
@@ -301,6 +330,27 @@ fn try_fold_const(w: World, mut t: Thread, arena: AstArena, eid: u32,
         ExprKind.Constant { val, .. } => {
             let v = eval_ast_const(w, mut t, val)
             return intern_if_ident(w, mut t, v)
+        },
+        ExprKind.UnaryOp { op, operand } => {
+            let is_not = match op { UnaryOpKind.Not => true, _ => false }
+            if is_not { return NULL }
+            let ov = try_fold_const(w, mut t, arena, operand, depth + 1)
+            if ov.bits == 0 { return NULL }
+            defer decref(w, mut t, ov)
+            if !fold_is_num(w, ov) { return NULL }
+            let r = match op {
+                UnaryOpKind.USub => try {
+                    number_unary(w, mut t, ov, NB_NEG, "unary -")?
+                } catch { PyErr { .. } => { err_clear(w, mut t); NULL } },
+                UnaryOpKind.UAdd => try {
+                    number_unary(w, mut t, ov, NB_POS, "unary +")?
+                } catch { PyErr { .. } => { err_clear(w, mut t); NULL } },
+                UnaryOpKind.Invert => try {
+                    number_unary(w, mut t, ov, NB_INVERT, "unary ~")?
+                } catch { PyErr { .. } => { err_clear(w, mut t); NULL } },
+                _ => NULL,
+            }
+            return fold_check_size(w, mut t, r)
         },
         ExprKind.Tuple { elts, .. } => {
             if has_starred(arena, elts) { return NULL }
@@ -329,6 +379,87 @@ fn try_fold_const(w: World, mut t: Thread, arena: AstArena, eid: u32,
             }
             defer decref(w, mut t, lv)
             defer decref(w, mut t, rv)
+            if fold_is_num(w, lv) && fold_is_num(w, rv) {
+                match op {
+                    BinOpKind.Pow => {
+                        if is_int(w, lv) && is_int(w, rv) {
+                            if !rv.is_int() { return NULL }
+                            let exp = rv.int()
+                            if exp < 0 || exp > 200 { return NULL }
+                            if fold_int_bits(w, lv) * exp.to_u64() > 4096 {
+                                return NULL
+                            }
+                        }
+                        let r = try { number_pow(w, mut t, lv, rv, NONE)? }
+                            catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+                        return fold_check_size(w, mut t, r)
+                    },
+                    BinOpKind.LShift => {
+                        if !is_int(w, lv) || !is_int(w, rv) || !rv.is_int() {
+                            return NULL
+                        }
+                        let sh = rv.int()
+                        if sh < 0 || sh > 4096 { return NULL }
+                        if fold_int_bits(w, lv) + sh.to_u64() > 4096 {
+                            return NULL
+                        }
+                        let r = try { number_binop(w, mut t, lv, rv, NB_LSHIFT, "<<")? }
+                            catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+                        return fold_check_size(w, mut t, r)
+                    },
+                    BinOpKind.Add => {
+                        let r = try { number_add(w, mut t, lv, rv)? }
+                            catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+                        return fold_check_size(w, mut t, r)
+                    },
+                    BinOpKind.Sub => {
+                        let r = try { number_binop(w, mut t, lv, rv, NB_SUB, "-")? }
+                            catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+                        return fold_check_size(w, mut t, r)
+                    },
+                    BinOpKind.Mult => {
+                        let r = try { number_mul(w, mut t, lv, rv)? }
+                            catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+                        return fold_check_size(w, mut t, r)
+                    },
+                    BinOpKind.Div => {
+                        let r = try { number_binop(w, mut t, lv, rv, NB_TRUEDIV, "/")? }
+                            catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+                        return fold_check_size(w, mut t, r)
+                    },
+                    BinOpKind.FloorDiv => {
+                        let r = try { number_binop(w, mut t, lv, rv, NB_FLOORDIV, "//")? }
+                            catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+                        return fold_check_size(w, mut t, r)
+                    },
+                    BinOpKind.Mod => {
+                        let r = try { number_binop(w, mut t, lv, rv, NB_REM, "%")? }
+                            catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+                        return fold_check_size(w, mut t, r)
+                    },
+                    BinOpKind.RShift => {
+                        let r = try { number_binop(w, mut t, lv, rv, NB_RSHIFT, ">>")? }
+                            catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+                        return fold_check_size(w, mut t, r)
+                    },
+                    BinOpKind.BitOr => {
+                        let r = try { number_binop(w, mut t, lv, rv, NB_OR, "|")? }
+                            catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+                        return fold_check_size(w, mut t, r)
+                    },
+                    BinOpKind.BitXor => {
+                        let r = try { number_binop(w, mut t, lv, rv, NB_XOR, "^")? }
+                            catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+                        return fold_check_size(w, mut t, r)
+                    },
+                    BinOpKind.BitAnd => {
+                        let r = try { number_binop(w, mut t, lv, rv, NB_AND, "&")? }
+                            catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+                        return fold_check_size(w, mut t, r)
+                    },
+                    _ => return NULL,
+                }
+            }
             match op {
                 BinOpKind.Add => {
                     if is_exact(w, lv, T_STR) && is_exact(w, rv, T_STR) {
@@ -1110,6 +1241,12 @@ fn compile_stmt(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         StmtKind.ExprStmt { value } => {
             let ui = cur_unit_idx(c)
             let inter = c.units[ui].interactive
+            if !inter {
+                match arena.exprs[(value - 1).to_u64()].kind {
+                    ExprKind.Constant { .. } => return,
+                    _ => {},
+                }
+            }
             compile_expr(w, mut t, arena, mut c, value)?
             if inter {
                 emit_op(mut c.units[ui].em, OP_CALL_INTRINSIC_1,
@@ -2003,7 +2140,21 @@ fn compile_type_params(w: World, mut t: Thread, arena: AstArena,
                 emit_load_const_intern(w, mut t, mut c, name, tp.span)
                 if bound != AST_NONE {
                     let bbid = symtable_lookup(c.st, NK_TPARAM, tid)
-                    let qn = child_qualname(c, name)
+                    let qn = if ui > 0 {
+                        let pui = ui - 1
+                        let pbid = c.units[pui].block_id.to_u64()
+                        let pkind = c.st.blocks[pbid].kind
+                        if pkind == SC_MODULE
+                            || is_global_in_block(c.st.blocks[pbid], name) {
+                            name.clone()
+                        } else if pkind == SC_CLASS {
+                            "${c.units[pui].qualname}.$name"
+                        } else {
+                            "${c.units[pui].qualname}.<locals>.$name"
+                        }
+                    } else {
+                        name.clone()
+                    }
                     let bsp = arena.exprs[(bound - 1).to_u64()].span
                     enter_unit(mut c, bbid, qn, bsp.lineno.to_u64(), 0, 0, 0,
                         false)
@@ -2116,15 +2267,38 @@ fn compile_type_alias(w: World, mut t: Thread, arena: AstArena,
     emit_name_op(w, mut t, mut c, aname, ExprCtx.Store, sp)
 }
 
+fn try_fold_defaults(w: World, mut t: Thread, arena: AstArena,
+    defaults: [u32]) -> Val needs { Sys } {
+    let n = defaults.len()
+    if n == 0 { return NULL }
+    let vals: Vec<Val> = Vec.with_capacity(n)
+    for d in defaults {
+        let cv = try_fold_const(w, mut t, arena, d, 0)
+        if cv.bits == 0 {
+            for x in vals { decref(w, mut t, x) }
+            return NULL
+        }
+        vals.push(cv)
+    }
+    let tup = tuple_alloc(w, mut t, n)
+    for i in 0..n { tuple_put(w, tup, i, vals[i]) }
+    ptr(tup)
+}
+
 fn compile_defaults(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     args: AstArguments, sp: Span) -> u64 needs { Sys } fails { PyErr } {
     let ui = cur_unit_idx(c)
     let flags: u64 = 0
     if args.defaults.len() > 0 {
-        for d in args.defaults {
-            compile_expr(w, mut t, arena, mut c, d)?
+        let folded = try_fold_defaults(w, mut t, arena, args.defaults)
+        if folded.bits != 0 {
+            emit_load_const_val(w, mut t, mut c, folded, sp)
+        } else {
+            for d in args.defaults {
+                compile_expr(w, mut t, arena, mut c, d)?
+            }
+            emit_op(mut c.units[ui].em, OP_BUILD_TUPLE, args.defaults.len(), sp)
         }
-        emit_op(mut c.units[ui].em, OP_BUILD_TUPLE, args.defaults.len(), sp)
         flags |= 1
     }
     let nkw: u64 = 0
@@ -2264,10 +2438,60 @@ fn compile_funcdef(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     }
     let ui = cur_unit_idx(c)
     let is_gen = type_params.len() > 0
+    // When all positional defaults are pure constants (and no kwdefaults or
+    // annotations precede the function), reserve the code object in co_consts
+    // before the folded defaults tuple to match CPython 3.12's peephole order
+    // `[None, <code f>, (3, 4)]`.
+    let has_kw_def = false
+    for kd in args.kw_defaults {
+        if kd != AST_NONE { has_kw_def = true; break }
+    }
+    let has_any_ann = returns != AST_NONE
+    if !has_any_ann {
+        for aid in args.posonlyargs {
+            if arena.args[(aid - 1).to_u64()].annotation != AST_NONE {
+                has_any_ann = true; break
+            }
+        }
+    }
+    if !has_any_ann {
+        for aid in args.args {
+            if arena.args[(aid - 1).to_u64()].annotation != AST_NONE {
+                has_any_ann = true; break
+            }
+        }
+    }
+    if !has_any_ann && args.vararg != AST_NONE {
+        if arena.args[(args.vararg - 1).to_u64()].annotation != AST_NONE {
+            has_any_ann = true
+        }
+    }
+    if !has_any_ann {
+        for aid in args.kwonlyargs {
+            if arena.args[(aid - 1).to_u64()].annotation != AST_NONE {
+                has_any_ann = true; break
+            }
+        }
+    }
+    if !has_any_ann && args.kwarg != AST_NONE {
+        if arena.args[(args.kwarg - 1).to_u64()].annotation != AST_NONE {
+            has_any_ann = true
+        }
+    }
+    let folded_pos_def = if !is_gen && !has_kw_def && !has_any_ann
+        && args.defaults.len() > 0 {
+        try_fold_defaults(w, mut t, arena, args.defaults)
+    } else {
+        NULL
+    }
     if is_gen {
         emit_op(mut c.units[ui].em, OP_PUSH_NULL, 0, sp)
     }
-    let funcflags = compile_defaults(w, mut t, arena, mut c, args, sp)?
+    let funcflags: u64 = if folded_pos_def.bits != 0 {
+        1
+    } else {
+        compile_defaults(w, mut t, arena, mut c, args, sp)?
+    }
     let n_tp_args: u64 = 0
     let tbid: u32 = 0
     if is_gen {
@@ -2363,6 +2587,7 @@ fn compile_funcdef(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         }
     }
     if !ok {
+        if folded_pos_def.bits != 0 { decref(w, mut t, folded_pos_def) }
         abort_unit(w, mut t, mut c)
         if is_gen { abort_unit(w, mut t, mut c) }
         fail PyErr {}
@@ -2423,7 +2648,46 @@ fn compile_funcdef(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         emit_op(mut c.units[fui].em, OP_RERAISE, 1, span_none())
     }
     let fco = finish_unit(w, mut t, mut c)
-    emit_make_closure(w, mut t, mut c, fbid, fco, funcflags, sp)
+    if folded_pos_def.bits != 0 {
+        let fidx = emit_add_const(w, mut t, mut c.units[ui].em, fco, false)
+        emit_load_const_val(w, mut t, mut c, folded_pos_def, sp)
+        let fblk = c.st.blocks[fbid.to_u64()]
+        let fl = funcflags
+        if fblk.nfree > 0 {
+            let cur_bid = c.units[ui].block_id.to_u64()
+            let pblk = c.st.blocks[cur_bid]
+            let total = fblk.lpnames.len()
+            let first_free = total - fblk.nfree
+            for i in first_free..total {
+                let fname = fblk.lpnames[i].clone()
+                let slot: i64 = -1
+                let oidx = find_override(c.units[ui], fname)
+                if oidx >= 0 {
+                    let ov = c.units[ui].overrides[oidx.to_u64()]
+                    if ov.scope == VAR_CELL || ov.scope == VAR_FREE {
+                        slot = ov.slot.to_i64()
+                    }
+                }
+                if slot < 0 && pblk.kind == SC_CLASS
+                    && (fname == "__class__" || fname == "__classdict__") {
+                    slot = scope_slot_of_kind(pblk, fname, CO_FAST_CELL)
+                }
+                if slot < 0 {
+                    slot = scope_slot_of_kind(pblk, fname,
+                        CO_FAST_CELL | CO_FAST_FREE)
+                }
+                if slot < 0 { slot = scope_slot_of(pblk, fname) }
+                let s: u64 = if slot >= 0 { slot.to_u64() } else { 0 }
+                emit_op(mut c.units[ui].em, OP_LOAD_CLOSURE, s, sp)
+            }
+            emit_op(mut c.units[ui].em, OP_BUILD_TUPLE, fblk.nfree, sp)
+            fl |= 8
+        }
+        emit_op(mut c.units[ui].em, OP_LOAD_CONST, fidx, sp)
+        emit_op(mut c.units[ui].em, OP_MAKE_FUNCTION, fl, sp)
+    } else {
+        emit_make_closure(w, mut t, mut c, fbid, fco, funcflags, sp)
+    }
 
     if is_gen {
         let tui = cur_unit_idx(c)
@@ -3279,6 +3543,72 @@ fn cmp_oparg(cmp: u64) -> u64 {
     (cmp << 4) | mask
 }
 
+fn compile_in_rhs(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
+    rhs_id: u32, sp: Span) needs { Sys } fails { PyErr } {
+    let re = arena.exprs[(rhs_id - 1).to_u64()]
+    match re.kind {
+        ExprKind.Set { elts } => {
+            if !has_starred(arena, elts) {
+                let vals: Vec<Val> = Vec.with_capacity(elts.len())
+                let all_const = true
+                for elt in elts {
+                    let cv = try_fold_const(w, mut t, arena, elt, 0)
+                    if cv.bits == 0 {
+                        all_const = false
+                        break
+                    }
+                    vals.push(cv)
+                }
+                if all_const {
+                    let fs = frozenset_new(w, mut t)
+                    let ok = true
+                    for v in vals {
+                        let step = try {
+                            set_add(w, mut t, fs.bits, v)?
+                            true
+                        } catch {
+                            PyErr { .. } => { err_clear(w, mut t); false }
+                        }
+                        decref(w, mut t, v)
+                        if !step { ok = false }
+                    }
+                    if ok {
+                        emit_load_const_val(w, mut t, mut c, fs, re.span)
+                        return
+                    }
+                    decref(w, mut t, fs)
+                } else {
+                    for x in vals { decref(w, mut t, x) }
+                }
+            }
+        },
+        ExprKind.List { elts, .. } => {
+            if !has_starred(arena, elts) {
+                let vals: Vec<Val> = Vec.with_capacity(elts.len())
+                let all_const = true
+                for elt in elts {
+                    let cv = try_fold_const(w, mut t, arena, elt, 0)
+                    if cv.bits == 0 {
+                        all_const = false
+                        break
+                    }
+                    vals.push(cv)
+                }
+                if all_const {
+                    let tup = tuple_alloc(w, mut t, elts.len())
+                    for i in 0..elts.len() { tuple_put(w, tup, i, vals[i]) }
+                    emit_load_const_val(w, mut t, mut c, ptr(tup), re.span)
+                    return
+                } else {
+                    for x in vals { decref(w, mut t, x) }
+                }
+            }
+        },
+        _ => {},
+    }
+    compile_expr(w, mut t, arena, mut c, rhs_id)?
+}
+
 fn emit_cmp_op(mut c: CompCtx, op: CmpOpKind, sp: Span) {
     let ui = cur_unit_idx(c)
     match op {
@@ -4132,16 +4462,16 @@ fn compile_expr_one(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                                 },
                                 CmpOpKind.In => {
                                     compile_expr(w, mut t, arena, mut c, left)?
-                                    compile_expr(w, mut t, arena, mut c,
-                                        comparators[0])?
+                                    compile_in_rhs(w, mut t, arena, mut c,
+                                        comparators[0], sp)?
                                     emit_op(mut c.units[ui].em, OP_CONTAINS_OP,
                                         1, sp)
                                     true
                                 },
                                 CmpOpKind.NotIn => {
                                     compile_expr(w, mut t, arena, mut c, left)?
-                                    compile_expr(w, mut t, arena, mut c,
-                                        comparators[0])?
+                                    compile_in_rhs(w, mut t, arena, mut c,
+                                        comparators[0], sp)?
                                     emit_op(mut c.units[ui].em, OP_CONTAINS_OP,
                                         0, sp)
                                     true
@@ -4153,6 +4483,12 @@ fn compile_expr_one(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                     _ => false,
                 }
                 if folded { return }
+            } else {
+                let folded = try_fold_const(w, mut t, arena, eid, 0)
+                if folded.bits != 0 {
+                    emit_load_const_val(w, mut t, mut c, folded, sp)
+                    return
+                }
             }
             compile_expr(w, mut t, arena, mut c, operand)?
             match op {
@@ -4321,14 +4657,22 @@ fn compile_expr_one(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             compile_expr(w, mut t, arena, mut c, left)?
             let n = ops.len()
             if n == 1 {
-                compile_expr(w, mut t, arena, mut c, comparators[0])?
+                if ops[0] == CmpOpKind.In || ops[0] == CmpOpKind.NotIn {
+                    compile_in_rhs(w, mut t, arena, mut c, comparators[0], sp)?
+                } else {
+                    compile_expr(w, mut t, arena, mut c, comparators[0])?
+                }
                 emit_cmp_op(mut c, ops[0], sp)
                 return
             }
             let cleanup_lbl = emit_new_label(mut c.units[ui].em)
             let end_lbl = emit_new_label(mut c.units[ui].em)
             for i in 0..n {
-                compile_expr(w, mut t, arena, mut c, comparators[i])?
+                if ops[i] == CmpOpKind.In || ops[i] == CmpOpKind.NotIn {
+                    compile_in_rhs(w, mut t, arena, mut c, comparators[i], sp)?
+                } else {
+                    compile_expr(w, mut t, arena, mut c, comparators[i])?
+                }
                 if i + 1 < n {
                     emit_op(mut c.units[ui].em, OP_SWAP, 2, sp)
                     emit_op(mut c.units[ui].em, OP_COPY, 2, sp)
