@@ -3227,14 +3227,79 @@ int64_t bp_sendmsg(int32_t fd, const uint8_t *data, size_t dlen,
     return (int64_t)rc;
 }
 
+static int32_t bp_sockaddr_to_out(const struct sockaddr_storage *ss,
+    socklen_t slen, uint8_t *addr_buf, size_t cap,
+    int32_t *meta4, size_t mcap) {
+    if (meta4 != NULL && mcap >= 4) {
+        meta4[0] = (int32_t)ss->ss_family;
+        meta4[1] = 0;
+        meta4[2] = 0;
+        meta4[3] = 0;
+    }
+    if (ss->ss_family == AF_INET && slen >= (socklen_t)sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)ss;
+        char txt[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &s4->sin_addr, txt, sizeof(txt)) == NULL) {
+            return -1;
+        }
+        size_t n = strlen(txt);
+        if (n > cap) { n = cap; }
+        if (addr_buf != NULL && n > 0) { memcpy(addr_buf, txt, n); }
+        if (meta4 != NULL && mcap >= 4) {
+            meta4[1] = (int32_t)ntohs(s4->sin_port);
+        }
+        return (int32_t)n;
+    }
+    if (ss->ss_family == AF_INET6 && slen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)ss;
+        char txt[INET6_ADDRSTRLEN];
+        if (inet_ntop(AF_INET6, &s6->sin6_addr, txt, sizeof(txt)) == NULL) {
+            return -1;
+        }
+        size_t n = strlen(txt);
+        if (n > cap) { n = cap; }
+        if (addr_buf != NULL && n > 0) { memcpy(addr_buf, txt, n); }
+        if (meta4 != NULL && mcap >= 4) {
+            meta4[1] = (int32_t)ntohs(s6->sin6_port);
+            meta4[2] = (int32_t)ntohl(s6->sin6_flowinfo);
+            meta4[3] = (int32_t)s6->sin6_scope_id;
+        }
+        return (int32_t)n;
+    }
+    if (ss->ss_family == AF_UNIX) {
+        const struct sockaddr_un *su = (const struct sockaddr_un *)ss;
+        size_t hdr = offsetof(struct sockaddr_un, sun_path);
+        size_t n = 0;
+        if ((size_t)slen > hdr) {
+            size_t avail = (size_t)slen - hdr;
+            if (su->sun_path[0] == '\0') {
+                n = avail;
+            } else {
+                n = strnlen(su->sun_path, avail);
+            }
+        }
+        if (n > cap) { n = cap; }
+        if (addr_buf != NULL && n > 0) { memcpy(addr_buf, su->sun_path, n); }
+        return (int32_t)n;
+    }
+    if (meta4 != NULL && mcap >= 4) { meta4[0] = 0; }
+    return 0;
+}
+
 int64_t bp_recvmsg(int32_t fd, uint8_t *data, size_t dlen,
     int32_t ancbufsize, int32_t flags,
     int32_t *out_flags, size_t of_cap,
     int32_t *anc_hdr_out, size_t ah_cap,
     uint8_t *anc_data_out, size_t ad_cap,
-    int32_t *out_counts2, size_t oc_cap) {
+    int32_t *out_counts3, size_t oc_cap,
+    uint8_t *addr_buf, size_t addr_cap,
+    int32_t *addr_meta4, size_t am_cap) {
     struct msghdr msg;
     memset(&msg, 0, sizeof(msg));
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    msg.msg_name = &ss;
+    msg.msg_namelen = (socklen_t)sizeof(ss);
     struct iovec iov;
     iov.iov_base = data;
     iov.iov_len = dlen;
@@ -3292,9 +3357,19 @@ int64_t bp_recvmsg(int32_t fd, uint8_t *data, size_t dlen,
             }
         }
     }
-    if (out_counts2 != NULL && oc_cap >= 2) {
-        out_counts2[0] = n_anc;
-        out_counts2[1] = (int32_t)ad_pos;
+    int32_t alen = 0;
+    if (addr_meta4 != NULL && am_cap >= 4) {
+        addr_meta4[0] = 0; addr_meta4[1] = 0; addr_meta4[2] = 0; addr_meta4[3] = 0;
+    }
+    if (msg.msg_namelen > 0) {
+        int32_t n = bp_sockaddr_to_out(&ss, msg.msg_namelen, addr_buf, addr_cap,
+            addr_meta4, am_cap);
+        if (n > 0) { alen = n; }
+    }
+    if (out_counts3 != NULL && oc_cap >= 3) {
+        out_counts3[0] = n_anc;
+        out_counts3[1] = (int32_t)ad_pos;
+        out_counts3[2] = alen;
     }
     free(cbuf);
     return (int64_t)rc;
@@ -3581,7 +3656,7 @@ int64_t bp_mmap_find(uint64_t addr, uint64_t start, uint64_t stop,
     }
 }
 
-/* ---- Real POSIX getpeername(2) for socket(fileno=...) & getpeername() -- */
+/* ---- Real POSIX getpeername(2) / getsockname(2) ----------------------- */
 
 int32_t bp_sock_getpeername(int32_t fd, uint8_t *addr_buf, size_t cap,
     int32_t *meta4, size_t mcap) {
@@ -3591,59 +3666,18 @@ int32_t bp_sock_getpeername(int32_t fd, uint8_t *addr_buf, size_t cap,
     if (getpeername((int)fd, (struct sockaddr *)&ss, &slen) < 0) {
         return -1;
     }
-    if (meta4 != NULL && mcap >= 4) {
-        meta4[0] = (int32_t)ss.ss_family;
-        meta4[1] = 0;
-        meta4[2] = 0;
-        meta4[3] = 0;
+    return bp_sockaddr_to_out(&ss, slen, addr_buf, cap, meta4, mcap);
+}
+
+int32_t bp_sock_getsockname(int32_t fd, uint8_t *addr_buf, size_t cap,
+    int32_t *meta4, size_t mcap) {
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    memset(&ss, 0, sizeof(ss));
+    if (getsockname((int)fd, (struct sockaddr *)&ss, &slen) < 0) {
+        return -1;
     }
-    if (ss.ss_family == AF_INET) {
-        const struct sockaddr_in *s4 = (const struct sockaddr_in *)&ss;
-        char txt[INET_ADDRSTRLEN];
-        if (inet_ntop(AF_INET, &s4->sin_addr, txt, sizeof(txt)) == NULL) {
-            return -1;
-        }
-        size_t n = strlen(txt);
-        if (n > cap) { n = cap; }
-        if (addr_buf != NULL && n > 0) { memcpy(addr_buf, txt, n); }
-        if (meta4 != NULL && mcap >= 4) {
-            meta4[1] = (int32_t)ntohs(s4->sin_port);
-        }
-        return (int32_t)n;
-    }
-    if (ss.ss_family == AF_INET6) {
-        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)&ss;
-        char txt[INET6_ADDRSTRLEN];
-        if (inet_ntop(AF_INET6, &s6->sin6_addr, txt, sizeof(txt)) == NULL) {
-            return -1;
-        }
-        size_t n = strlen(txt);
-        if (n > cap) { n = cap; }
-        if (addr_buf != NULL && n > 0) { memcpy(addr_buf, txt, n); }
-        if (meta4 != NULL && mcap >= 4) {
-            meta4[1] = (int32_t)ntohs(s6->sin6_port);
-            meta4[2] = (int32_t)ntohl(s6->sin6_flowinfo);
-            meta4[3] = (int32_t)s6->sin6_scope_id;
-        }
-        return (int32_t)n;
-    }
-    if (ss.ss_family == AF_UNIX) {
-        const struct sockaddr_un *su = (const struct sockaddr_un *)&ss;
-        size_t hdr = offsetof(struct sockaddr_un, sun_path);
-        size_t n = 0;
-        if ((size_t)slen > hdr) {
-            size_t avail = (size_t)slen - hdr;
-            if (su->sun_path[0] == '\0') {
-                n = avail;
-            } else {
-                n = strnlen(su->sun_path, avail);
-            }
-        }
-        if (n > cap) { n = cap; }
-        if (addr_buf != NULL && n > 0) { memcpy(addr_buf, su->sun_path, n); }
-        return (int32_t)n;
-    }
-    return 0;
+    return bp_sockaddr_to_out(&ss, slen, addr_buf, cap, meta4, mcap);
 }
 
 /* ---- Real POSIX in-place IP connect(2) preserving bound fd & sockopts -- */
@@ -3777,4 +3811,36 @@ int32_t bp_sock_setsockopt_int(int32_t fd, int32_t level, int32_t optname,
     int v = (int)val;
     return setsockopt((int)fd, (int)level, (int)optname, &v,
         (socklen_t)sizeof(v)) == 0 ? 0 : -1;
+}
+
+int32_t bp_sock_setsockopt_bytes(int32_t fd, int32_t level, int32_t optname,
+    const uint8_t *data, size_t dlen) {
+    return setsockopt((int)fd, (int)level, (int)optname, data,
+        (socklen_t)dlen) == 0 ? 0 : -1;
+}
+
+int32_t bp_sock_setsockopt_null(int32_t fd, int32_t level, int32_t optname,
+    uint32_t optlen) {
+    return setsockopt((int)fd, (int)level, (int)optname, NULL,
+        (socklen_t)optlen) == 0 ? 0 : -1;
+}
+
+int32_t bp_sock_getsockopt_int(int32_t fd, int32_t level, int32_t optname,
+    int32_t *out1, size_t cap) {
+    int v = 0;
+    socklen_t len = (socklen_t)sizeof(v);
+    if (getsockopt((int)fd, (int)level, (int)optname, &v, &len) < 0) {
+        return -1;
+    }
+    if (out1 != NULL && cap >= 1) { out1[0] = (int32_t)v; }
+    return 0;
+}
+
+int32_t bp_sock_getsockopt_bytes(int32_t fd, int32_t level, int32_t optname,
+    uint8_t *buf, size_t blen) {
+    socklen_t len = (socklen_t)blen;
+    if (getsockopt((int)fd, (int)level, (int)optname, buf, &len) < 0) {
+        return -1;
+    }
+    return (int32_t)((size_t)len <= blen ? len : blen);
 }
