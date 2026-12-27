@@ -48,11 +48,30 @@ struct CompUnit {
     interactive: bool
 }
 
+const COMP_MAX_DEPTH: u32 = 1500
+const COMP_MAX_NATIVE: u32 = 350
+
 struct CompCtx {
     st: SymTable
     optimize: i64
     units: Vec<CompUnit>
     const_pool: Vec<Val>
+    depth: u32
+    vdepth: u32
+}
+
+fn comp_enter(w: World, mut t: Thread, mut c: CompCtx)
+    needs { Sys } fails { PyErr } {
+    if c.depth >= COMP_MAX_NATIVE || c.vdepth >= COMP_MAX_DEPTH {
+        fail recursion_error(w, mut t, " during compilation")
+    }
+    c.depth += 1
+    c.vdepth += 1
+}
+
+fn comp_leave(mut c: CompCtx) {
+    c.depth -= 1
+    c.vdepth -= 1
 }
 
 fn free_const_pool(w: World, mut t: Thread, mut c: CompCtx) needs { Sys } {
@@ -911,6 +930,8 @@ fn compile_stmts(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
 
 fn compile_stmt(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     sid: u32) needs { Sys } fails { PyErr } {
+    comp_enter(w, mut t, mut c)?
+    defer comp_leave(mut c)
     let st = arena.stmts[(sid - 1).to_u64()]
     let sp = st.span
     match st.kind {
@@ -3763,6 +3784,179 @@ fn compile_comp_inlined(w: World, mut t: Thread, arena: AstArena,
 fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     eid: u32) needs { Sys } fails { PyErr } {
     let ui = cur_unit_idx(c)
+    // Iteratively unwind left-associative BinOp chains (e.g. a+1+1+... or
+    // test_extended_arg's 1350 terms) in O(1) native stack while enforcing
+    // CPython's C_RECURSION_LIMIT (1500) on virtual AST depth.
+    match arena.exprs[(eid - 1).to_u64()].kind {
+        ExprKind.BinOp { .. } => {
+            let spine: Vec<u32> = []
+            let cur = eid
+            let folded_base = false
+            loop {
+                if c.vdepth + spine.len().to_u32() >= COMP_MAX_DEPTH {
+                    fail recursion_error(w, mut t, " during compilation")
+                }
+                let ce = arena.exprs[(cur - 1).to_u64()]
+                match ce.kind {
+                    ExprKind.BinOp { left, .. } => {
+                        let folded = try_fold_const(w, mut t, arena, cur, 0)
+                        if folded.bits != 0 {
+                            emit_load_const_val(w, mut t, mut c, folded, ce.span)
+                            folded_base = true
+                            break
+                        }
+                        spine.push(cur)
+                        cur = left
+                    },
+                    _ => break,
+                }
+            }
+            let added = spine.len().to_u32()
+            c.vdepth += added
+            defer { c.vdepth -= added }
+            if !folded_base {
+                compile_expr_one(w, mut t, arena, mut c, cur)?
+            }
+            let si = spine.len()
+            while si > 0 {
+                si -= 1
+                let node = arena.exprs[(spine[si] - 1).to_u64()]
+                match node.kind {
+                    ExprKind.BinOp { op, right, .. } => {
+                        compile_expr(w, mut t, arena, mut c, right)?
+                        emit_op(mut c.units[ui].em, OP_BINARY_OP,
+                            normal_bnb(op), node.span)
+                    },
+                    _ => {},
+                }
+            }
+            return
+        },
+        ExprKind.Attribute { .. } => {
+            let spine: Vec<u32> = []
+            let cur = eid
+            loop {
+                if c.vdepth + spine.len().to_u32() >= COMP_MAX_DEPTH {
+                    fail recursion_error(w, mut t, " during compilation")
+                }
+                let ce = arena.exprs[(cur - 1).to_u64()]
+                match ce.kind {
+                    ExprKind.Attribute { value, attr, .. } => {
+                        if try_compile_super_attr(w, mut t, arena, mut c,
+                            value, attr, false, ce.span)? {
+                            cur = AST_NONE
+                            break
+                        }
+                        spine.push(cur)
+                        cur = value
+                    },
+                    _ => break,
+                }
+            }
+            let added = spine.len().to_u32()
+            c.vdepth += added
+            defer { c.vdepth -= added }
+            if cur != AST_NONE {
+                compile_expr(w, mut t, arena, mut c, cur)?
+            }
+            let si = spine.len()
+            while si > 0 {
+                si -= 1
+                let node = arena.exprs[(spine[si] - 1).to_u64()]
+                match node.kind {
+                    ExprKind.Attribute { attr, .. } => {
+                        let m = mangle_name(cur_class_name(c), attr)
+                        let nidx = emit_add_name(w, mut t,
+                            mut c.units[ui].em, m)
+                        emit_op(mut c.units[ui].em, OP_LOAD_ATTR,
+                            nidx << 1, node.span)
+                    },
+                    _ => {},
+                }
+            }
+            return
+        },
+        ExprKind.Subscript { .. } => {
+            let spine: Vec<u32> = []
+            let cur = eid
+            loop {
+                if c.vdepth + spine.len().to_u32() >= COMP_MAX_DEPTH {
+                    fail recursion_error(w, mut t, " during compilation")
+                }
+                match arena.exprs[(cur - 1).to_u64()].kind {
+                    ExprKind.Subscript { value, .. } => {
+                        spine.push(cur)
+                        cur = value
+                    },
+                    _ => break,
+                }
+            }
+            if spine.len() > 1 {
+                let added = spine.len().to_u32()
+                c.vdepth += added
+                defer { c.vdepth -= added }
+                compile_expr(w, mut t, arena, mut c, cur)?
+                let si = spine.len()
+                while si > 0 {
+                    si -= 1
+                    let node = arena.exprs[(spine[si] - 1).to_u64()]
+                    match node.kind {
+                        ExprKind.Subscript { slice, .. } => {
+                            compile_expr(w, mut t, arena, mut c, slice)?
+                            emit_op(mut c.units[ui].em, OP_BINARY_SUBSCR, 0,
+                                node.span)
+                        },
+                        _ => {},
+                    }
+                }
+                return
+            }
+        },
+        ExprKind.Call { .. } => {
+            let spine: Vec<u32> = []
+            let cur = eid
+            loop {
+                if c.vdepth + spine.len().to_u32() >= COMP_MAX_DEPTH {
+                    fail recursion_error(w, mut t, " during compilation")
+                }
+                match arena.exprs[(cur - 1).to_u64()].kind {
+                    ExprKind.Call { func, args, keywords } => {
+                        if args.len() == 0 && keywords.len() == 0 {
+                            spine.push(cur)
+                            cur = func
+                        } else {
+                            break
+                        }
+                    },
+                    _ => break,
+                }
+            }
+            if spine.len() > 1 {
+                let added = spine.len().to_u32()
+                c.vdepth += added
+                defer { c.vdepth -= added }
+                compile_expr(w, mut t, arena, mut c, cur)?
+                let si = spine.len()
+                while si > 0 {
+                    si -= 1
+                    let node = arena.exprs[(spine[si] - 1).to_u64()]
+                    emit_op(mut c.units[ui].em, OP_PUSH_NULL, 0, node.span)
+                    emit_op(mut c.units[ui].em, OP_SWAP, 2, node.span)
+                    emit_op(mut c.units[ui].em, OP_CALL, 0, node.span)
+                }
+                return
+            }
+        },
+        _ => {},
+    }
+    compile_expr_one(w, mut t, arena, mut c, eid)?
+}
+
+fn compile_expr_one(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
+    eid: u32) needs { Sys } fails { PyErr } {
+    comp_enter(w, mut t, mut c)?
+    defer comp_leave(mut c)
+    let ui = cur_unit_idx(c)
     let e = arena.exprs[(eid - 1).to_u64()]
     let sp = e.span
     match e.kind {
@@ -4396,6 +4590,8 @@ pub fn compile_ast(w: World, mut t: Thread, arena: AstArena, optimize: i64,
         optimize,
         units: [],
         const_pool: [],
+        depth: 0,
+        vdepth: 0,
     }
 
     match arena.root {
