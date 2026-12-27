@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -3992,7 +3993,54 @@ int64_t bp_sock_recvfrom(int32_t fd, uint8_t *buf, size_t len, int32_t flags,
     return (int64_t)rc;
 }
 
-/* ---- select.poll() & select.epoll() ----------------------------------- */
+/* ---- select.select(), select.poll() & select.epoll() ------------------ */
+
+int32_t bp_select_fds(const int32_t *fds, size_t n_fds,
+    const uint8_t *want_masks, size_t n_want,
+    uint8_t *got_masks, size_t n_got, int64_t timeout_us) {
+    size_t n = n_fds;
+    if (n_want < n) { n = n_want; }
+    if (n_got < n) { n = n_got; }
+    fd_set rset, wset, xset;
+    FD_ZERO(&rset);
+    FD_ZERO(&wset);
+    FD_ZERO(&xset);
+    int maxfd = -1;
+    for (size_t i = 0; i < n; i++) {
+        int fd = (int)fds[i];
+        if (fd < 0 || fd >= FD_SETSIZE) {
+            errno = ERANGE;
+            return -1;
+        }
+        uint8_t m = want_masks[i];
+        if (m & 1U) { FD_SET(fd, &rset); }
+        if (m & 2U) { FD_SET(fd, &wset); }
+        if (m & 4U) { FD_SET(fd, &xset); }
+        if (fd > maxfd) { maxfd = fd; }
+        got_masks[i] = 0;
+    }
+    struct timeval tv;
+    struct timeval *tvp = NULL;
+    if (timeout_us >= 0) {
+        tv.tv_sec = (time_t)(timeout_us / 1000000LL);
+        tv.tv_usec = (suseconds_t)(timeout_us % 1000000LL);
+        tvp = &tv;
+    }
+    int rc = select(maxfd + 1, &rset, &wset, &xset, tvp);
+    if (rc < 0) { return -1; }
+    if (rc > 0) {
+        for (size_t i = 0; i < n; i++) {
+            int fd = (int)fds[i];
+            uint8_t m = want_masks[i];
+            uint8_t g = 0;
+            if ((m & 1U) && FD_ISSET(fd, &rset)) { g |= 1U; }
+            if ((m & 2U) && FD_ISSET(fd, &wset)) { g |= 2U; }
+            if ((m & 4U) && FD_ISSET(fd, &xset)) { g |= 4U; }
+            got_masks[i] = g;
+        }
+    }
+    return (int32_t)rc;
+}
 
 int32_t bp_poll_fds(const int32_t *fds, size_t n_fds, const int16_t *events,
     size_t n_ev, int16_t *revents, size_t n_rev, int32_t timeout_ms) {

@@ -338,33 +338,123 @@ pub fn select_select_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         .None
     }
 
-    // Deduplicate fds into combined interest masks
+    // Deduplicate fds into combined select(2) bitmasks (1=r, 2=w, 4=x)
     let uniq_fds: Vec<i32> = []
-    let uniq_masks: Vec<i64> = []
+    let want_masks: Vec<u8> = []
+    let got_masks: Vec<u8> = []
     for fd in rfds {
         let found = false
         for j in 0..uniq_fds.len() {
-            if uniq_fds[j] == fd { uniq_masks[j] |= SEL_POLLIN; found = true; break }
+            if uniq_fds[j] == fd { want_masks[j] |= 1u8; found = true; break }
         }
-        if !found { uniq_fds.push(fd); uniq_masks.push(SEL_POLLIN) }
+        if !found { uniq_fds.push(fd); want_masks.push(1u8); got_masks.push(0u8) }
     }
     for fd in wfds {
         let found = false
         for j in 0..uniq_fds.len() {
-            if uniq_fds[j] == fd { uniq_masks[j] |= SEL_POLLOUT; found = true; break }
+            if uniq_fds[j] == fd { want_masks[j] |= 2u8; found = true; break }
         }
-        if !found { uniq_fds.push(fd); uniq_masks.push(SEL_POLLOUT) }
+        if !found { uniq_fds.push(fd); want_masks.push(2u8); got_masks.push(0u8) }
     }
     for fd in xfds {
         let found = false
         for j in 0..uniq_fds.len() {
-            if uniq_fds[j] == fd { uniq_masks[j] |= SEL_POLLPRI; found = true; break }
+            if uniq_fds[j] == fd { want_masks[j] |= 4u8; found = true; break }
         }
-        if !found { uniq_fds.push(fd); uniq_masks.push(SEL_POLLPRI) }
+        if !found { uniq_fds.push(fd); want_masks.push(4u8); got_masks.push(0u8) }
     }
 
-    let events = sel_run_poll(w, mut t, uniq_fds.view_of(),
-        uniq_masks.view_of(), timeout_ns, true)?
+    // Call real POSIX select(2) with PEP 475 EINTR retry and 50ms main-thread
+    // signal slicing so POLLHUP/POLLERR never trigger spurious wakeups.
+    let start = std.sys.Clock.now()
+    let ready_count: i32 = 0
+    loop {
+        if is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
+            || FcntlHost.peek_shim_signals() != 0) {
+            signal_deliver_pending(w, mut t)?
+        }
+        let sliced = false
+        let eff_us: i64 = match timeout_ns {
+            .None => {
+                if is_main_thread(w, t) {
+                    sliced = true
+                    50_000i64
+                } else {
+                    -1i64
+                }
+            }
+            .Some(total) => {
+                let elapsed = std.sys.Clock.now().wrapping_sub(start)
+                if elapsed >= total {
+                    0i64
+                } else {
+                    let rem = total - elapsed
+                    let us = (rem + 999u64) / 1_000u64
+                    if is_main_thread(w, t) && us > 50_000u64 {
+                        sliced = true
+                        50_000i64
+                    } else if us > 1_000_000_000_000u64 {
+                        sliced = true
+                        1_000_000_000_000i64
+                    } else {
+                        us.to_i64()
+                    }
+                }
+            }
+        }
+        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
+        thread_detach(w, mut t)
+        let rc: Result<i32, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.select_fds(uniq_fds.view_of(),
+                want_masks.view_of(), mut got_masks, eff_us)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        thread_attach(w, mut t)
+
+        let interrupted = match rc {
+            Result.Ok(cnt) => {
+                ready_count = cnt
+                false
+            }
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
+                    true
+                } else if code == 34 {
+                    fail value_error(w, mut t,
+                        "filedescriptor out of range in select()")
+                } else {
+                    fail sel_errno_error(w, mut t, code)
+                }
+            }
+        }
+        if interrupted || (is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
+            || FcntlHost.peek_shim_signals() != 0)) {
+            signal_deliver_pending(w, mut t)?
+            if !interrupted && ready_count > 0 { break }
+            match timeout_ns {
+                .None => continue,
+                .Some(total) => {
+                    if std.sys.Clock.now().wrapping_sub(start) >= total {
+                        ready_count = 0
+                        break
+                    }
+                    continue
+                }
+            }
+        }
+        if sliced && ready_count == 0 {
+            match timeout_ns {
+                .None => continue,
+                .Some(total) => {
+                    if std.sys.Clock.now().wrapping_sub(start) < total {
+                        continue
+                    }
+                }
+            }
+        }
+        break
+    }
 
     let rout = list_new(w, mut t)
     errdefer decref(w, mut t, rout)
@@ -373,30 +463,32 @@ pub fn select_select_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let xout = list_new(w, mut t)
     errdefer decref(w, mut t, xout)
 
-    for i in 0..rfds.len() {
-        let fd = rfds[i]
-        for (efd, rev) in events {
-            if efd == fd && (rev & (SEL_POLLIN | SEL_POLLHUP | SEL_POLLERR)) != 0 {
-                list_append(w, mut t, rout.bits, robjs[i])
-                break
+    if ready_count > 0 {
+        for i in 0..rfds.len() {
+            let fd = rfds[i]
+            for j in 0..uniq_fds.len() {
+                if uniq_fds[j] == fd && (got_masks[j] & 1u8) != 0 {
+                    list_append(w, mut t, rout.bits, robjs[i])
+                    break
+                }
             }
         }
-    }
-    for i in 0..wfds.len() {
-        let fd = wfds[i]
-        for (efd, rev) in events {
-            if efd == fd && (rev & (SEL_POLLOUT | SEL_POLLERR)) != 0 {
-                list_append(w, mut t, wout.bits, wobjs[i])
-                break
+        for i in 0..wfds.len() {
+            let fd = wfds[i]
+            for j in 0..uniq_fds.len() {
+                if uniq_fds[j] == fd && (got_masks[j] & 2u8) != 0 {
+                    list_append(w, mut t, wout.bits, wobjs[i])
+                    break
+                }
             }
         }
-    }
-    for i in 0..xfds.len() {
-        let fd = xfds[i]
-        for (efd, rev) in events {
-            if efd == fd && (rev & (SEL_POLLPRI | SEL_POLLERR)) != 0 {
-                list_append(w, mut t, xout.bits, xobjs[i])
-                break
+        for i in 0..xfds.len() {
+            let fd = xfds[i]
+            for j in 0..uniq_fds.len() {
+                if uniq_fds[j] == fd && (got_masks[j] & 4u8) != 0 {
+                    list_append(w, mut t, xout.bits, xobjs[i])
+                    break
+                }
             }
         }
     }

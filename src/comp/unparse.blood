@@ -1,0 +1,695 @@
+/// Native Python 3.12 PEP 563 expression unparser (modeling CPython's
+/// `Python/ast_unparse.c`). Runs purely in Blood over `AstArena` without
+/// importing Python's `ast` module or touching `sys.path`/`sys.modules`.
+namespace bpython
+
+// Operator precedence levels matching CPython's `Python/ast_unparse.c`.
+const PR_NAMED_EXPR: i32 = 0
+const PR_TUPLE: i32 = 1
+const PR_TEST: i32 = 2
+const PR_OR: i32 = 3
+const PR_AND: i32 = 4
+const PR_NOT: i32 = 5
+const PR_CMP: i32 = 6
+const PR_BOR: i32 = 7
+const PR_BXOR: i32 = 8
+const PR_BAND: i32 = 9
+const PR_SHIFT: i32 = 10
+const PR_ARITH: i32 = 11
+const PR_TERM: i32 = 12
+const PR_FACTOR: i32 = 13
+const PR_POWER: i32 = 14
+const PR_AWAIT: i32 = 15
+const PR_ATOM: i32 = 16
+
+/// Unparses an AST expression node into a Python source string matching
+/// CPython 3.12's `_PyAST_ExprAsUnicode` (used by PEP 563
+/// `from __future__ import annotations`).
+pub fn unparse_expr(w: World, mut t: Thread, arena: AstArena, eid: u32) -> str
+    needs { Sys } {
+    if eid == AST_NONE { return "" }
+    unp_expr(w, mut t, arena, eid, PR_TEST)
+}
+
+fn unp_maybe_paren(lvl: i32, prec: i32, s: str) -> str {
+    if lvl > prec { "($s)" } else { s.clone() }
+}
+
+fn unp_replace_inf(s: str) -> str {
+    if !s.contains("inf") { return s.clone() }
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let out = std.bytes.Bytes.with_capacity(n + 8)
+    let i: u64 = 0
+    while i < n {
+        if i + 2 < n && bs[i] == 'i' && bs[i + 1] == 'n' && bs[i + 2] == 'f' {
+            out.push_bytes(std.bytes.of_str("1e309"))
+            i += 3
+        } else {
+            out.push_byte(bs[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn unp_const(w: World, mut t: Thread, val: AstConst, has_kind: bool,
+    kind: str) -> str needs { Sys } {
+    match val {
+        AstConst.NoneVal => "None",
+        AstConst.EllipsisVal => "...",
+        AstConst.BoolVal { v } => if v { "True" } else { "False" },
+        AstConst.FloatVal { .. } => {
+            let v = eval_ast_const(w, mut t, val)
+            defer decref(w, mut t, v)
+            let r = repr_text(w, mut t, v) ?? "..."
+            if t.exc.bits != 0 { err_clear(w, mut t) }
+            unp_replace_inf(r)
+        },
+        AstConst.ImagVal { .. } => {
+            let v = eval_ast_const(w, mut t, val)
+            defer decref(w, mut t, v)
+            let r = repr_text(w, mut t, v) ?? "..."
+            if t.exc.bits != 0 { err_clear(w, mut t) }
+            unp_replace_inf(r)
+        },
+        AstConst.ComplexVal { .. } => {
+            let v = eval_ast_const(w, mut t, val)
+            defer decref(w, mut t, v)
+            let r = repr_text(w, mut t, v) ?? "..."
+            if t.exc.bits != 0 { err_clear(w, mut t) }
+            unp_replace_inf(r)
+        },
+        AstConst.StrVal { .. } => {
+            let v = eval_ast_const(w, mut t, val)
+            defer decref(w, mut t, v)
+            let r = repr_text(w, mut t, v) ?? "''"
+            if t.exc.bits != 0 { err_clear(w, mut t) }
+            if has_kind && kind == "u" { "u$r" } else { r }
+        },
+        _ => {
+            let v = eval_ast_const(w, mut t, val)
+            defer decref(w, mut t, v)
+            let r = repr_text(w, mut t, v) ?? "..."
+            if t.exc.bits != 0 { err_clear(w, mut t) }
+            r
+        },
+    }
+}
+
+fn unp_const_is_int_literal(w: World, arena: AstArena, eid: u32) -> bool {
+    if eid == AST_NONE { return false }
+    let e = arena.exprs[(eid - 1).to_u64()]
+    match e.kind {
+        ExprKind.Constant { val, .. } => match val {
+            AstConst.IntVal { .. } => true,
+            AstConst.PyVal { val: pv } => {
+                is_int(w, pv) && !is_exact(w, pv, T_BOOL)
+                    && int_sign(w, pv) >= 0
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn unp_binop_info(op: BinOpKind) -> (str, i32, bool) {
+    match op {
+        BinOpKind.Add => (" + ", PR_ARITH, false),
+        BinOpKind.Sub => (" - ", PR_ARITH, false),
+        BinOpKind.Mult => (" * ", PR_TERM, false),
+        BinOpKind.MatMult => (" @ ", PR_TERM, false),
+        BinOpKind.Div => (" / ", PR_TERM, false),
+        BinOpKind.Mod => (" % ", PR_TERM, false),
+        BinOpKind.FloorDiv => (" // ", PR_TERM, false),
+        BinOpKind.LShift => (" << ", PR_SHIFT, false),
+        BinOpKind.RShift => (" >> ", PR_SHIFT, false),
+        BinOpKind.BitOr => (" | ", PR_BOR, false),
+        BinOpKind.BitXor => (" ^ ", PR_BXOR, false),
+        BinOpKind.BitAnd => (" & ", PR_BAND, false),
+        BinOpKind.Pow => (" ** ", PR_POWER, true),
+    }
+}
+
+fn unp_cmpop_str(op: CmpOpKind) -> str {
+    match op {
+        CmpOpKind.Eq => " == ",
+        CmpOpKind.NotEq => " != ",
+        CmpOpKind.Lt => " < ",
+        CmpOpKind.LtE => " <= ",
+        CmpOpKind.Gt => " > ",
+        CmpOpKind.GtE => " >= ",
+        CmpOpKind.Is => " is ",
+        CmpOpKind.IsNot => " is not ",
+        CmpOpKind.In => " in ",
+        CmpOpKind.NotIn => " not in ",
+    }
+}
+
+fn unp_arguments(w: World, mut t: Thread, arena: AstArena,
+    a: AstArguments) -> str needs { Sys } {
+    let out = ""
+    let first = true
+    let total_pos = a.posonlyargs.len() + a.args.len()
+    let ndef = a.defaults.len()
+    let def_start = if total_pos > ndef { total_pos - ndef } else { 0 }
+
+    for i in 0..a.posonlyargs.len() {
+        if !first { out = "$out, " }
+        first = false
+        let arg = arena.args[(a.posonlyargs[i] - 1).to_u64()]
+        out = "$out${arg.name}"
+        if i >= def_start {
+            let dv = unp_expr(w, mut t, arena, a.defaults[i - def_start], PR_TEST)
+            out = "$out=$dv"
+        }
+    }
+    if a.posonlyargs.len() > 0 {
+        if !first { out = "$out, " }
+        first = false
+        out = "$out/"
+    }
+    for i in 0..a.args.len() {
+        if !first { out = "$out, " }
+        first = false
+        let idx = a.posonlyargs.len() + i
+        let arg = arena.args[(a.args[i] - 1).to_u64()]
+        out = "$out${arg.name}"
+        if idx >= def_start {
+            let dv = unp_expr(w, mut t, arena, a.defaults[idx - def_start],
+                PR_TEST)
+            out = "$out=$dv"
+        }
+    }
+    if a.vararg != AST_NONE {
+        if !first { out = "$out, " }
+        first = false
+        let va = arena.args[(a.vararg - 1).to_u64()]
+        out = "$out*${va.name}"
+    } else if a.kwonlyargs.len() > 0 {
+        if !first { out = "$out, " }
+        first = false
+        out = "$out*"
+    }
+    for i in 0..a.kwonlyargs.len() {
+        if !first { out = "$out, " }
+        first = false
+        let ka = arena.args[(a.kwonlyargs[i] - 1).to_u64()]
+        out = "$out${ka.name}"
+        if i < a.kw_defaults.len() && a.kw_defaults[i] != AST_NONE {
+            let dv = unp_expr(w, mut t, arena, a.kw_defaults[i], PR_TEST)
+            out = "$out=$dv"
+        }
+    }
+    if a.kwarg != AST_NONE {
+        if !first { out = "$out, " }
+        let kw = arena.args[(a.kwarg - 1).to_u64()]
+        out = "$out**${kw.name}"
+    }
+    out
+}
+
+fn unp_comps(w: World, mut t: Thread, arena: AstArena,
+    gens: [AstComp]) -> str needs { Sys } {
+    let out = ""
+    for g in gens {
+        let prefix = if g.is_async { " async for " } else { " for " }
+        let tgt = unp_expr(w, mut t, arena, g.target, PR_TUPLE)
+        let itr = unp_expr(w, mut t, arena, g.iter, PR_OR)
+        out = "$out$prefix$tgt in $itr"
+        for cond in g.ifs {
+            let cs = unp_expr(w, mut t, arena, cond, PR_OR)
+            out = "$out if $cs"
+        }
+    }
+    out
+}
+
+/// Escapes braces in an f-string literal chunk (which already comes from
+/// Python `repr` with outer quotes stripped).
+fn unp_fstr_escape_braces(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bs.len() + 4)
+    for b in bs.view_of() {
+        if b == '{' {
+            out.push_byte('{')
+            out.push_byte('{')
+        } else if b == '}' {
+            out.push_byte('}')
+            out.push_byte('}')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Strips outer single/double quotes from a `repr()` string literal and
+/// normalizes escaped quotes so we can re-wrap with the chosen delimiter.
+fn unp_strip_repr_quotes(r: str) -> (str, u8) {
+    if r.len() < 2 { return (r.clone(), '\'') }
+    let q = r.byte(0)
+    let inner = "${r[1..r.len() - 1]}"
+    (inner, q)
+}
+
+/// Re-escapes a repr-inner string originally quoted with `from_q` for use
+/// inside `to_q` (single-char quote `'` or `"`).
+fn unp_requote_inner(inner: str, from_q: u8, to_q: u8) -> str {
+    if from_q == to_q { return inner.clone() }
+    let bs = std.bytes.of_str(inner)
+    let n = bs.len()
+    let out = std.bytes.Bytes.with_capacity(n + 4)
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == '\\' && i + 1 < n {
+            if bs[i + 1] == from_q {
+                // Unescape the old delimiter quote
+                out.push_byte(from_q)
+                i += 2
+                continue
+            }
+            out.push_byte(bs[i])
+            out.push_byte(bs[i + 1])
+            i += 2
+            continue
+        }
+        if bs[i] == to_q {
+            out.push_byte('\\')
+            out.push_byte(to_q)
+        } else {
+            out.push_byte(bs[i])
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn unp_has_top_colon(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let depth: i32 = 0
+    let quote: u8 = 0u8
+    let i: u64 = 0
+    while i < n {
+        let c = bs[i]
+        if quote != 0u8 {
+            if c == '\\' {
+                i += 2
+                continue
+            }
+            if c == quote { quote = 0u8 }
+            i += 1
+            continue
+        }
+        if c == '\'' || c == '"' {
+            quote = c
+        } else if c == '(' || c == '[' || c == '{' {
+            depth += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            if depth > 0 { depth -= 1 }
+        } else if c == ':' && depth == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn unp_fstr_parts(w: World, mut t: Thread, arena: AstArena, values: [u32],
+    is_spec: bool) -> (Vec<(bool, str, u8)>, str) needs { Sys } {
+    // Each part: (is_lit, text, orig_quote_if_lit)
+    let parts: Vec<(bool, str, u8)> = []
+    let raw_all = ""
+    for vid in values {
+        let ve = arena.exprs[(vid - 1).to_u64()]
+        match ve.kind {
+            ExprKind.Constant { val, has_kind, kind } => {
+                let r = unp_const(w, mut t, val, has_kind, kind)
+                let (inner, q) = unp_strip_repr_quotes(r)
+                let lit = if is_spec { inner } else { unp_fstr_escape_braces(inner) }
+                parts.push((true, lit.clone(), q))
+                raw_all = "$raw_all$lit"
+            },
+            ExprKind.FormattedValue { value, conversion, format_spec } => {
+                let es0 = unp_expr(w, mut t, arena, value, PR_TEST)
+                let es = if unp_has_top_colon(es0) { "($es0)" } else { es0 }
+                let lead = if es.len() > 0 && es.byte(0) == '{' { " " } else { "" }
+                let conv = if conversion == 115 { "!s" }
+                    else if conversion == 114 { "!r" }
+                    else if conversion == 97 { "!a" }
+                    else { "" }
+                let spec_s = ""
+                if format_spec != AST_NONE {
+                    let se = arena.exprs[(format_spec - 1).to_u64()]
+                    match se.kind {
+                        ExprKind.JoinedStr { values: svs } => {
+                            let (_, sb) = unp_fstr_parts(w, mut t, arena,
+                                svs.view_of(), true)
+                            spec_s = ":$sb"
+                        },
+                        _ => {
+                            let ss = unp_expr(w, mut t, arena, format_spec,
+                                PR_TEST)
+                            spec_s = ":$ss"
+                        },
+                    }
+                }
+                let ftxt = "{$lead$es$conv$spec_s}"
+                parts.push((false, ftxt.clone(), 0u8))
+                raw_all = "$raw_all$ftxt"
+            },
+            _ => {
+                let s = unp_expr(w, mut t, arena, vid, PR_TEST)
+                parts.push((false, s.clone(), 0u8))
+                raw_all = "$raw_all$s"
+            },
+        }
+    }
+    (parts, raw_all)
+}
+
+fn unp_joined_str(w: World, mut t: Thread, arena: AstArena,
+    values: [u32]) -> str needs { Sys } {
+    if values.len() == 0 { return "f''" }
+    let (parts, _) = unp_fstr_parts(w, mut t, arena, values, false)
+    // Check which quote chars appear in non-literal (expression) parts and
+    // whether any literal part uses double quotes.
+    let expr_has_sq = false
+    let expr_has_dq = false
+    let any_lit_dq = false
+    for (is_lit, txt, q) in parts {
+        if is_lit {
+            if q == '"' { any_lit_dq = true }
+        } else {
+            if txt.contains("'") { expr_has_sq = true }
+            if txt.contains("\"") { expr_has_dq = true }
+        }
+    }
+    // Match CPython 3.12 quote selection: prefer single quotes unless an
+    // expression contains `'` and not `"`, or both quotes force triple quotes.
+    let use_dq = (expr_has_sq && !expr_has_dq)
+        || (any_lit_dq && !expr_has_dq && !expr_has_sq)
+    let use_triple = expr_has_sq && expr_has_dq
+    if use_triple {
+        let body = ""
+        for (is_lit, txt, q) in parts {
+            if is_lit {
+                let unq = unp_requote_inner(txt, q, '\'')
+                body = "$body$unq"
+            } else {
+                body = "$body$txt"
+            }
+        }
+        if !body.contains("'''") {
+            return "f'''$body'''"
+        }
+        return "f\"\"\"$body\"\"\""
+    }
+    let delim: u8 = if use_dq { '"' } else { '\'' }
+    let body = ""
+    for (is_lit, txt, q) in parts {
+        if is_lit {
+            let rq = unp_requote_inner(txt, q, delim)
+            body = "$body$rq"
+        } else {
+            body = "$body$txt"
+        }
+    }
+    if use_dq { "f\"$body\"" } else { "f'$body'" }
+}
+
+fn unp_tuple(w: World, mut t: Thread, arena: AstArena, elts: [u32],
+    lvl: i32) -> str needs { Sys } {
+    if elts.len() == 0 { return "()" }
+    if elts.len() == 1 {
+        let e0 = unp_expr(w, mut t, arena, elts[0], PR_TEST)
+        return unp_maybe_paren(lvl, PR_TUPLE, "$e0,")
+    }
+    let out = ""
+    for i in 0..elts.len() {
+        if i > 0 { out = "$out, " }
+        let ei = unp_expr(w, mut t, arena, elts[i], PR_TEST)
+        out = "$out$ei"
+    }
+    unp_maybe_paren(lvl, PR_TUPLE, out)
+}
+
+fn unp_slice_item(w: World, mut t: Thread, arena: AstArena,
+    eid: u32) -> str needs { Sys } {
+    let e = arena.exprs[(eid - 1).to_u64()]
+    match e.kind {
+        ExprKind.Slice { lower, upper, step } => {
+            let ls = if lower != AST_NONE {
+                unp_expr(w, mut t, arena, lower, PR_TEST)
+            } else { "" }
+            let us = if upper != AST_NONE {
+                unp_expr(w, mut t, arena, upper, PR_TEST)
+            } else { "" }
+            if step != AST_NONE {
+                let ss = unp_expr(w, mut t, arena, step, PR_TEST)
+                "$ls:$us:$ss"
+            } else {
+                "$ls:$us"
+            }
+        },
+        _ => unp_expr(w, mut t, arena, eid, PR_TEST),
+    }
+}
+
+fn unp_expr(w: World, mut t: Thread, arena: AstArena, eid: u32,
+    lvl: i32) -> str needs { Sys } {
+    if eid == AST_NONE { return "" }
+    let e = arena.exprs[(eid - 1).to_u64()]
+    match e.kind {
+        ExprKind.Name { id, .. } => id.clone(),
+        ExprKind.Constant { val, has_kind, kind } => {
+            unp_const(w, mut t, val, has_kind, kind)
+        },
+        ExprKind.BoolOp { op, values } => {
+            let prec = if op == BoolOpKind.Or { PR_OR } else { PR_AND }
+            let sep = if op == BoolOpKind.Or { " or " } else { " and " }
+            let out = ""
+            for i in 0..values.len() {
+                if i > 0 { out = "$out$sep" }
+                // Render children at prec + 1 so nested same-op BoolOps
+                // keep explicit parentheses matching CPython's ast_unparse.c.
+                let s = unp_expr(w, mut t, arena, values[i], prec + 1)
+                out = "$out$s"
+            }
+            unp_maybe_paren(lvl, prec, out)
+        },
+        ExprKind.NamedExpr { target, value } => {
+            let ts = unp_expr(w, mut t, arena, target, PR_ATOM)
+            let vs = unp_expr(w, mut t, arena, value, PR_TEST)
+            unp_maybe_paren(lvl, PR_NAMED_EXPR, "$ts := $vs")
+        },
+        ExprKind.BinOp { left, op, right } => {
+            let (sym, prec, right_assoc) = unp_binop_info(op)
+            let l_lvl = if right_assoc { prec + 1 } else { prec }
+            let r_lvl = if right_assoc { prec } else { prec + 1 }
+            let ls = unp_expr(w, mut t, arena, left, l_lvl)
+            let rs = unp_expr(w, mut t, arena, right, r_lvl)
+            unp_maybe_paren(lvl, prec, "$ls$sym$rs")
+        },
+        ExprKind.UnaryOp { op, operand } => {
+            match op {
+                UnaryOpKind.Not => {
+                    let os = unp_expr(w, mut t, arena, operand, PR_NOT)
+                    unp_maybe_paren(lvl, PR_NOT, "not $os")
+                },
+                UnaryOpKind.Invert => {
+                    let os = unp_expr(w, mut t, arena, operand, PR_FACTOR)
+                    unp_maybe_paren(lvl, PR_FACTOR, "~$os")
+                },
+                UnaryOpKind.UAdd => {
+                    let os = unp_expr(w, mut t, arena, operand, PR_FACTOR)
+                    unp_maybe_paren(lvl, PR_FACTOR, "+$os")
+                },
+                UnaryOpKind.USub => {
+                    let os = unp_expr(w, mut t, arena, operand, PR_FACTOR)
+                    unp_maybe_paren(lvl, PR_FACTOR, "-$os")
+                },
+            }
+        },
+        ExprKind.Lambda { args, body } => {
+            let as_s = unp_arguments(w, mut t, arena, args)
+            let bs = unp_expr(w, mut t, arena, body, PR_TEST)
+            let s = if as_s.len() > 0 {
+                "lambda $as_s: $bs"
+            } else {
+                "lambda: $bs"
+            }
+            unp_maybe_paren(lvl, PR_TEST, s)
+        },
+        ExprKind.IfExp { cond, body, orelse } => {
+            let bs = unp_expr(w, mut t, arena, body, PR_TEST + 1)
+            let cs = unp_expr(w, mut t, arena, cond, PR_TEST + 1)
+            let os = unp_expr(w, mut t, arena, orelse, PR_TEST)
+            unp_maybe_paren(lvl, PR_TEST, "$bs if $cs else $os")
+        },
+        ExprKind.Dict { keys, values } => {
+            let out = "{"
+            for i in 0..values.len() {
+                if i > 0 { out = "$out, " }
+                let kid = if i < keys.len() { keys[i] } else { AST_NONE }
+                let vs = unp_expr(w, mut t, arena, values[i], PR_TEST)
+                if kid == AST_NONE {
+                    out = "$out**$vs"
+                } else {
+                    let ks = unp_expr(w, mut t, arena, kid, PR_TEST)
+                    out = "$out$ks: $vs"
+                }
+            }
+            "$out}"
+        },
+        ExprKind.Set { elts } => {
+            let out = "{"
+            for i in 0..elts.len() {
+                if i > 0 { out = "$out, " }
+                let es = unp_expr(w, mut t, arena, elts[i], PR_TEST)
+                out = "$out$es"
+            }
+            "$out}"
+        },
+        ExprKind.ListComp { elt, generators } => {
+            let es = unp_expr(w, mut t, arena, elt, PR_TEST)
+            let gs = unp_comps(w, mut t, arena, generators.view_of())
+            "[$es$gs]"
+        },
+        ExprKind.SetComp { elt, generators } => {
+            let es = unp_expr(w, mut t, arena, elt, PR_TEST)
+            let gs = unp_comps(w, mut t, arena, generators.view_of())
+            "{$es$gs}"
+        },
+        ExprKind.DictComp { key, value, generators } => {
+            let ks = unp_expr(w, mut t, arena, key, PR_TEST)
+            let vs = unp_expr(w, mut t, arena, value, PR_TEST)
+            let gs = unp_comps(w, mut t, arena, generators.view_of())
+            "{$ks: $vs$gs}"
+        },
+        ExprKind.GeneratorExp { elt, generators } => {
+            let es = unp_expr(w, mut t, arena, elt, PR_TEST)
+            let gs = unp_comps(w, mut t, arena, generators.view_of())
+            "($es$gs)"
+        },
+        ExprKind.Await { value } => {
+            let vs = unp_expr(w, mut t, arena, value, PR_ATOM)
+            unp_maybe_paren(lvl, PR_AWAIT, "await $vs")
+        },
+        ExprKind.Yield { value } => {
+            if value == AST_NONE {
+                "(yield)"
+            } else {
+                let vs = unp_expr(w, mut t, arena, value, PR_TUPLE)
+                "(yield $vs)"
+            }
+        },
+        ExprKind.YieldFrom { value } => {
+            let vs = unp_expr(w, mut t, arena, value, PR_TEST)
+            "(yield from $vs)"
+        },
+        ExprKind.Compare { left, ops, comparators } => {
+            let out = unp_expr(w, mut t, arena, left, PR_CMP + 1)
+            for i in 0..ops.len() {
+                let op_s = unp_cmpop_str(ops[i])
+                let cs = unp_expr(w, mut t, arena, comparators[i], PR_CMP + 1)
+                out = "$out$op_s$cs"
+            }
+            unp_maybe_paren(lvl, PR_CMP, out)
+        },
+        ExprKind.Call { func, args, keywords } => {
+            let fs = unp_expr(w, mut t, arena, func, PR_ATOM)
+            if args.len() == 1 && keywords.len() == 0 {
+                let a0 = arena.exprs[(args[0] - 1).to_u64()]
+                match a0.kind {
+                    ExprKind.GeneratorExp { elt, generators } => {
+                        let es = unp_expr(w, mut t, arena, elt, PR_TEST)
+                        let gs = unp_comps(w, mut t, arena,
+                            generators.view_of())
+                        return "$fs($es$gs)"
+                    },
+                    _ => {},
+                }
+            }
+            let out = "$fs("
+            let first = true
+            for aid in args {
+                if !first { out = "$out, " }
+                first = false
+                let s = unp_expr(w, mut t, arena, aid, PR_TEST)
+                out = "$out$s"
+            }
+            for kw in keywords {
+                if !first { out = "$out, " }
+                first = false
+                let vs = unp_expr(w, mut t, arena, kw.value, PR_TEST)
+                if kw.has_arg {
+                    out = "$out${kw.arg}=$vs"
+                } else {
+                    out = "$out**$vs"
+                }
+            }
+            "$out)"
+        },
+        ExprKind.JoinedStr { values } => {
+            unp_joined_str(w, mut t, arena, values.view_of())
+        },
+        ExprKind.FormattedValue { .. } => {
+            unp_joined_str(w, mut t, arena, [eid])
+        },
+        ExprKind.Attribute { value, attr, .. } => {
+            let vs = unp_expr(w, mut t, arena, value, PR_ATOM)
+            if unp_const_is_int_literal(w, arena, value) {
+                "$vs .$attr"
+            } else {
+                "$vs.$attr"
+            }
+        },
+        ExprKind.Subscript { value, slice, .. } => {
+            let vs = unp_expr(w, mut t, arena, value, PR_ATOM)
+            let se = arena.exprs[(slice - 1).to_u64()]
+            match se.kind {
+                ExprKind.Tuple { elts, .. } => {
+                    if elts.len() == 0 {
+                        "$vs[()]"
+                    } else if elts.len() == 1 {
+                        let s0 = unp_slice_item(w, mut t, arena, elts[0])
+                        "$vs[$s0,]"
+                    } else {
+                        let out = "$vs["
+                        for i in 0..elts.len() {
+                            if i > 0 { out = "$out, " }
+                            let si = unp_slice_item(w, mut t, arena, elts[i])
+                            out = "$out$si"
+                        }
+                        "$out]"
+                    }
+                },
+                _ => {
+                    let ss = unp_slice_item(w, mut t, arena, slice)
+                    "$vs[$ss]"
+                },
+            }
+        },
+        ExprKind.Starred { value, .. } => {
+            let vs = unp_expr(w, mut t, arena, value, PR_OR)
+            "*$vs"
+        },
+        ExprKind.List { elts, .. } => {
+            let out = "["
+            for i in 0..elts.len() {
+                if i > 0 { out = "$out, " }
+                let s = unp_expr(w, mut t, arena, elts[i], PR_TEST)
+                out = "$out$s"
+            }
+            "$out]"
+        },
+        ExprKind.Tuple { elts, .. } => {
+            unp_tuple(w, mut t, arena, elts.view_of(), lvl)
+        },
+        ExprKind.Slice { .. } => {
+            unp_slice_item(w, mut t, arena, eid)
+        },
+    }
+}
