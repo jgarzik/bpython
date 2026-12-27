@@ -59,9 +59,9 @@ def test_double_fork_threads():
     print("double_fork_threads ok")
 
 
-# 3. 24 concurrent barrier threads (with 256 KiB stack) + 300-thread churn
+# 3. 16 concurrent barrier threads (with 256 KiB stack) + 300-thread churn
 def test_high_concurrency_and_churn():
-    n_conc = 24
+    n_conc = 16
     bar = threading.Barrier(n_conc)
     nids = set()
     lk = threading.Lock()

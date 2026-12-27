@@ -340,6 +340,62 @@ int64_t bp_lseek(int32_t fd, int64_t offset, int32_t whence) {
     return (int64_t)lseek((int)fd, (off_t)offset, (int)whence);
 }
 
+static uint64_t bp_read_vmsize_bytes(void) {
+    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    char buf[128];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    uint64_t pages = 0;
+    for (ssize_t i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; i++) {
+        pages = pages * 10ULL + (uint64_t)(buf[i] - '0');
+    }
+    long ps = sysconf(_SC_PAGESIZE);
+    return pages * (uint64_t)(ps > 0 ? ps : 4096L);
+}
+
+int32_t bp_has_thread_as_headroom(uint64_t next_live_threads,
+                                  uint64_t stack_bytes) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_AS, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) {
+        return 1;
+    }
+    uint64_t lim = (uint64_t)rl.rlim_cur;
+    uint64_t eff_stack = (stack_bytes > 0)
+        ? stack_bytes : (8ULL * 1024ULL * 1024ULL);
+    /* Measured on Blood v0.0.25: ~1,120 MiB baseline (1 GiB World.mem +
+     * main + bp-signal + bp-reaper) and ~66 MiB per Blood OS thread
+     * (64 MiB per-thread arena + guard/overhead) plus stack_bytes. */
+    const uint64_t per_arena = 66ULL * 1024ULL * 1024ULL;
+    if (eff_stack > UINT64_MAX - per_arena) {
+        return 0;
+    }
+    uint64_t per_thread = per_arena + eff_stack;
+    const uint64_t base_and_margin = 1372ULL * 1024ULL * 1024ULL;
+    if (lim <= base_and_margin) {
+        return 0;
+    }
+    if (next_live_threads > (lim - base_and_margin) / per_thread) {
+        return 0;
+    }
+    uint64_t vm = bp_read_vmsize_bytes();
+    const uint64_t live_margin = 128ULL * 1024ULL * 1024ULL;
+    if (vm > 0) {
+        if (per_thread > UINT64_MAX - live_margin
+            || vm > lim
+            || (lim - vm) < per_thread + live_margin) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int32_t bp_fcntl_int(int32_t fd, int32_t cmd, int64_t arg) {
     return (int32_t)fcntl((int)fd, (int)cmd, (long)arg);
 }
