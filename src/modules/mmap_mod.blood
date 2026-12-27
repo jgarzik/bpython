@@ -1,6 +1,7 @@
 /// Native `mmap` module (`Modules/mmapmodule.c`): backed by real OS
 /// `mmap(2)` / `munmap(2)` / `mremap(2)` / `msync(2)` / `madvise(2)` via
-/// `PosixExtHost`, with on-demand PEP 3118 `bytearray` buffer export.
+/// `PosixExtHost`, with locked OS-pointer lifecycle and live range-synced
+/// PEP 3118 `memoryview` / `PyBuf` export.
 namespace bpython
 
 const MMAP_ACCESS_DEFAULT: i64 = 0
@@ -40,7 +41,7 @@ const MMAP_MADV_DODUMP: i64 = 17
 // T_MMAP instance layout (words after header)
 const MMAP_PTR: u64 = 3       // OS mmap(2) base address (0 when closed)
 const MMAP_LEN: u64 = 4       // u64 mapped length in bytes
-const MMAP_BUF: u64 = 5       // optional T_BYTEARRAY shadow while exported
+const MMAP_BUF: u64 = 5       // optional T_BYTEARRAY backing while exported
 const MMAP_POS: u64 = 6       // u64 cursor position
 const MMAP_OFFSET: u64 = 7    // u64 file offset
 const MMAP_FD: u64 = 8        // i64 duplicated fd (>= 0) or -1 (anonymous)
@@ -98,13 +99,14 @@ pub fn mmap_mod_init(w: World, mut t: Thread, d: u64) needs { Sys } {
 
 // ---- Internal helpers --------------------------------------------------
 
-fn mmap_check_open(w: World, mut t: Thread, a: u64) -> (u64, u64)
+fn mmap_check_open_unlocked(w: World, mut t: Thread, a: u64)
     needs { Sys } fails { PyErr } {
+    let lk = obj_lock(w, mut t, a)
     let p = ld(w, a + MMAP_PTR)
+    obj_unlock(w, mut t, a, lk)
     if p == 0 {
         fail value_error(w, mut t, "mmap closed or invalid")
     }
-    (p, ld(w, a + MMAP_LEN))
 }
 
 fn mmap_check_writable(w: World, mut t: Thread, a: u64)
@@ -114,46 +116,106 @@ fn mmap_check_writable(w: World, mut t: Thread, a: u64)
     }
 }
 
-/// Syncs any active exported `bytearray` shadow into the live OS mapping.
-fn mmap_pull_shadow(w: World, a: u64) needs { Sys } {
-    let ba = ld(w, a + MMAP_BUF)
-    if ba == 0 || ld(w, a + MMAP_WRITABLE) == 0 { return }
+/// Refreshes `[off .. off + len)` of an active exported `bytearray` from the
+/// live OS `mmap(2)` region so `memoryview` reads always observe live writes
+/// from other processes or direct `mmap` mutations.
+pub fn mmap_refresh_range(w: World, mut t: Thread, obj: Val, off: u64,
+    len: u64) needs { Sys } {
+    if !is_exact(w, obj, T_MMAP) || len == 0 { return }
+    let a = obj.bits
+    let lk = obj_lock(w, mut t, a)
     let p = ld(w, a + MMAP_PTR)
-    if p == 0 { return }
-    let n = bytearray_len(w, ba)
-    let lim = ld(w, a + MMAP_LEN)
-    let m = if n < lim { n } else { lim }
-    if m == 0 { return }
-    let view = bytearray_view(w, ba)
-    let tmp: Vec<u8> = Vec.with_capacity(m)
-    for i in 0..m { tmp.push(ldb(w, view.base, view.off + i)) }
-    PosixExtHost.mmap_write(p, 0, tmp.view_of())
+    let n = ld(w, a + MMAP_LEN)
+    let ba = ld(w, a + MMAP_BUF)
+    if p != 0 && ba != 0 && off < n {
+        let bn = bytearray_len(w, ba)
+        let lim = if n < bn { n } else { bn }
+        if off < lim {
+            let m = if len > lim - off { lim - off } else { len }
+            let view = bytearray_view(w, ba)
+            if m == 1 {
+                stb(w, view.base, view.off + off,
+                    PosixExtHost.mmap_get_byte(p, off))
+            } else {
+                let tmp: Vec<u8> = Vec.with_capacity(m)
+                for _ in 0..m { tmp.push(0u8) }
+                PosixExtHost.mmap_read(p, off, mut tmp)
+                for i in 0..m { stb(w, view.base, view.off + off + i, tmp[i]) }
+            }
+        }
+    }
+    obj_unlock(w, mut t, a, lk)
 }
 
-/// Refreshes any active exported `bytearray` shadow from the live OS mapping
-/// after direct `mmap` writes.
-fn mmap_push_shadow(w: World, a: u64, off: u64, len: u64) needs { Sys } {
-    let ba = ld(w, a + MMAP_BUF)
-    if ba == 0 || len == 0 { return }
+/// Writes ONLY `[off .. off + len)` from the exported `bytearray` into the
+/// live OS `mmap(2)` region, never touching surrounding bytes written by
+/// other processes or threads.
+pub fn mmap_commit_range(w: World, mut t: Thread, obj: Val, off: u64,
+    len: u64) needs { Sys } {
+    if !is_exact(w, obj, T_MMAP) || len == 0 { return }
+    let a = obj.bits
+    let lk = obj_lock(w, mut t, a)
     let p = ld(w, a + MMAP_PTR)
-    if p == 0 { return }
-    let bn = bytearray_len(w, ba)
-    if off >= bn { return }
-    let m = if len > bn - off { bn - off } else { len }
-    let tmp: Vec<u8> = Vec.with_capacity(m)
-    for _ in 0..m { tmp.push(0u8) }
-    PosixExtHost.mmap_read(p, off, mut tmp)
-    let view = bytearray_view(w, ba)
-    for i in 0..m { stb(w, view.base, view.off + off + i, tmp[i]) }
+    let n = ld(w, a + MMAP_LEN)
+    let ba = ld(w, a + MMAP_BUF)
+    if p != 0 && ba != 0 && ld(w, a + MMAP_WRITABLE) != 0 && off < n {
+        let bn = bytearray_len(w, ba)
+        let lim = if n < bn { n } else { bn }
+        if off < lim {
+            let m = if len > lim - off { lim - off } else { len }
+            let view = bytearray_view(w, ba)
+            if m == 1 {
+                PosixExtHost.mmap_set_byte(p, off,
+                    ldb(w, view.base, view.off + off))
+            } else {
+                let tmp: Vec<u8> = Vec.with_capacity(m)
+                for i in 0..m { tmp.push(ldb(w, view.base, view.off + off + i)) }
+                PosixExtHost.mmap_write(p, off, tmp.view_of())
+            }
+        }
+    }
+    obj_unlock(w, mut t, a, lk)
+}
+
+/// Writes ONLY the strided elements of a 1D `memoryview` slice store into
+/// the live OS `mmap(2)` region without touching untouched intermediate bytes.
+pub fn mmap_commit_strided(w: World, mut t: Thread, obj: Val, off: i64,
+    stride: i64, count: u64, itemsize: u64) needs { Sys } {
+    if !is_exact(w, obj, T_MMAP) || count == 0 || itemsize == 0 { return }
+    if stride == itemsize.to_i64() && off >= 0 {
+        mmap_commit_range(w, mut t, obj, off.to_u64(), count * itemsize)
+        return
+    }
+    let a = obj.bits
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let n = ld(w, a + MMAP_LEN)
+    let ba = ld(w, a + MMAP_BUF)
+    if p != 0 && ba != 0 && ld(w, a + MMAP_WRITABLE) != 0 {
+        let bn = bytearray_len(w, ba)
+        let lim = if n < bn { n } else { bn }
+        let view = bytearray_view(w, ba)
+        let cur = off
+        for k in 0..count {
+            if cur >= 0 {
+                let uo = cur.to_u64()
+                if uo < lim && itemsize <= lim - uo {
+                    for j in 0..itemsize {
+                        PosixExtHost.mmap_set_byte(p, uo + j,
+                            ldb(w, view.base, view.off + uo + j))
+                    }
+                }
+            }
+            if k + 1 < count { cur += stride }
+        }
+    }
+    obj_unlock(w, mut t, a, lk)
 }
 
 fn mmap_close_raw(w: World, mut t: Thread, a: u64) needs { Sys } {
-    mmap_pull_shadow(w, a)
+    let lk = obj_lock(w, mut t, a)
     let ba = ld(w, a + MMAP_BUF)
-    if ba != 0 {
-        st(w, a + MMAP_BUF, 0)
-        decref(w, mut t, ptr(ba))
-    }
+    if ba != 0 { st(w, a + MMAP_BUF, 0) }
     let p = ld(w, a + MMAP_PTR)
     let n = ld(w, a + MMAP_LEN)
     if p != 0 {
@@ -162,8 +224,10 @@ fn mmap_close_raw(w: World, mut t: Thread, a: u64) needs { Sys } {
         let _ = try PosixExtHost.os_munmap(p, n)
     }
     let fd = ldi(w, a + MMAP_FD)
+    if fd >= 0 { sti(w, a + MMAP_FD, -1) }
+    obj_unlock(w, mut t, a, lk)
+    if ba != 0 { decref(w, mut t, ptr(ba)) }
     if fd >= 0 {
-        sti(w, a + MMAP_FD, -1)
         let f = std.os.from_raw(fd.to_i32())
         let _ = try std.sys.Fs.close(move f)
     }
@@ -335,24 +399,33 @@ pub fn mmap_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
             Result.Ok(s) => s,
             Result.Err(e) => fail posix_raise_io(w, mut t, e, NULL, NULL),
         }
-        let fsize = st_info.len
-        if map_len == 0 {
-            if fsize == 0 {
-                fail value_error(w, mut t, "cannot mmap an empty file")
-            }
-            if offset.to_u64() >= fsize {
-                fail value_error(w, mut t,
-                    "mmap offset is greater than file size")
-            }
-            map_len = fsize - offset.to_u64()
+        // Only regular files (S_ISREG) have a meaningful file size to check;
+        // character/block devices (e.g. /dev/zero, /dev/mem) report size 0.
+        let is_reg = if st_info.mode != 0 {
+            (st_info.mode.to_u64() & 0o170000) == 0o100000
         } else {
-            if offset.to_u64() > fsize {
-                fail value_error(w, mut t,
-                    "mmap offset is greater than file size")
-            }
-            if map_len > fsize - offset.to_u64() {
-                fail value_error(w, mut t,
-                    "mmap length is greater than file size")
+            st_info.kind is std.sys.FileKind.File
+        }
+        if is_reg {
+            let fsize = st_info.len
+            if map_len == 0 {
+                if fsize == 0 {
+                    fail value_error(w, mut t, "cannot mmap an empty file")
+                }
+                if offset.to_u64() >= fsize {
+                    fail value_error(w, mut t,
+                        "mmap offset is greater than file size")
+                }
+                map_len = fsize - offset.to_u64()
+            } else {
+                if offset.to_u64() > fsize {
+                    fail value_error(w, mut t,
+                        "mmap offset is greater than file size")
+                }
+                if map_len > fsize - offset.to_u64() {
+                    fail value_error(w, mut t,
+                        "mmap length is greater than file size")
+                }
             }
         }
         let dfd = try {
@@ -403,8 +476,28 @@ pub fn mmap_tp_traverse(w: World, a: u64, mut out: Vec<u64>) {
 
 // @slot T_MMAP.tp_clear
 pub fn mmap_tp_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
-    if ld_acq(w, a + MMAP_EXPORTS) > 0 { return }
-    mmap_close_raw(w, mut t, a)
+    let lk = obj_lock(w, mut t, a)
+    if ld(w, a + MMAP_EXPORTS) > 0 {
+        obj_unlock(w, mut t, a, lk)
+        return
+    }
+    let ba = ld(w, a + MMAP_BUF)
+    if ba != 0 { st(w, a + MMAP_BUF, 0) }
+    let p = ld(w, a + MMAP_PTR)
+    let n = ld(w, a + MMAP_LEN)
+    if p != 0 {
+        st(w, a + MMAP_PTR, 0)
+        st(w, a + MMAP_LEN, 0)
+        let _ = try PosixExtHost.os_munmap(p, n)
+    }
+    let fd = ldi(w, a + MMAP_FD)
+    if fd >= 0 { sti(w, a + MMAP_FD, -1) }
+    obj_unlock(w, mut t, a, lk)
+    if ba != 0 { decref(w, mut t, ptr(ba)) }
+    if fd >= 0 {
+        let f = std.os.from_raw(fd.to_i32())
+        let _ = try std.sys.Fs.close(move f)
+    }
 }
 
 // @slot T_MMAP.tp_dealloc
@@ -418,18 +511,22 @@ pub fn mmap_tp_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
 // @slot T_MMAP.tp_repr
 pub fn mmap_tp_repr(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
     let a = slf.addr()
-    if ld(w, a + MMAP_PTR) == 0 {
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let acc = ldi(w, a + MMAP_ACCESS)
+    let n = ld(w, a + MMAP_LEN)
+    let pos = ld(w, a + MMAP_POS)
+    let off = ld(w, a + MMAP_OFFSET)
+    obj_unlock(w, mut t, a, lk)
+    if p == 0 {
         return str_new(w, mut t, "<mmap.mmap closed=True>")
     }
-    let acc_s = match ldi(w, a + MMAP_ACCESS) {
+    let acc_s = match acc {
         1 => "ACCESS_READ",
         2 => "ACCESS_WRITE",
         3 => "ACCESS_COPY",
         _ => "ACCESS_DEFAULT",
     }
-    let n = ld(w, a + MMAP_LEN)
-    let pos = ld(w, a + MMAP_POS)
-    let off = ld(w, a + MMAP_OFFSET)
     let s = "<mmap.mmap closed=False, access=${acc_s}, length=${n}, pos=${pos}, offset=${off}>"
     str_new(w, mut t, s)
 }
@@ -440,75 +537,110 @@ pub fn mmap_tp_repr(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
 pub fn mmap_bf_getbuffer(w: World, mut t: Thread, a: Val, mut buf: PyBuf,
     flags: u64) needs { Sys } fails { PyErr } {
     let obj = a.addr()
-    let (p, n) = mmap_check_open(w, mut t, obj)?
     let readonly = ld(w, obj + MMAP_WRITABLE) == 0
     if readonly && (flags & PYBUF_WRITABLE) != 0 {
+        // Still check closed first to match CPython.
+        mmap_check_open_unlocked(w, mut t, obj)?
         fail type_error(w, mut t,
             "mmap can't modify a readonly memory map.")
     }
-    let ba = ld(w, obj + MMAP_BUF)
-    if ba == 0 {
-        bytes_check_room(w, mut t, n)?
-        ba = bytearray_alloc(w, mut t, n)
-        if n > 0 {
-            let tmp: Vec<u8> = Vec.with_capacity(n)
-            for _ in 0..n { tmp.push(0u8) }
-            PosixExtHost.mmap_read(p, 0, mut tmp)
-            let view = bytearray_view(w, ba)
-            for i in 0..n { stb(w, view.base, view.off + i, tmp[i]) }
+    let view = BView { base: 0, off: 0, len: 0 }
+    loop {
+        let lk = obj_lock(w, mut t, obj)
+        let p = ld(w, obj + MMAP_PTR)
+        let n = ld(w, obj + MMAP_LEN)
+        if p == 0 {
+            obj_unlock(w, mut t, obj, lk)
+            fail value_error(w, mut t, "mmap closed or invalid")
         }
-        st(w, obj + MMAP_BUF, ba)
-    } else if ld_acq(w, obj + MMAP_EXPORTS) == 0 {
-        // Refresh shadow from OS mapping only when no live views exist
-        // (avoids clobbering uncommitted writes in an existing memoryview).
-        if n > 0 {
-            let tmp: Vec<u8> = Vec.with_capacity(n)
-            for _ in 0..n { tmp.push(0u8) }
-            PosixExtHost.mmap_read(p, 0, mut tmp)
-            let view = bytearray_view(w, ba)
-            for i in 0..n { stb(w, view.base, view.off + i, tmp[i]) }
-        }
-    }
-    let view = bytearray_view(w, ba)
-    let _ = mem_add(w, obj + MMAP_EXPORTS, 1)
-    bytearray_export(w, ba)
-    errdefer {
-        let prev = mem_add(w, obj + MMAP_EXPORTS, 0xFFFF_FFFF_FFFF_FFFF)
-        bytearray_release(w, ba)
-        if prev <= 1 {
-            let cur_ba = ld(w, obj + MMAP_BUF)
-            if cur_ba != 0 {
-                st(w, obj + MMAP_BUF, 0)
-                decref(w, mut t, ptr(cur_ba))
+        let ba = ld(w, obj + MMAP_BUF)
+        if ba != 0 {
+            let ex = ld(w, obj + MMAP_EXPORTS)
+            st(w, obj + MMAP_EXPORTS, ex + 1)
+            bytearray_export(w, ba)
+            view = bytearray_view(w, ba)
+            if n > 0 {
+                let tmp: Vec<u8> = Vec.with_capacity(n)
+                for _ in 0..n { tmp.push(0u8) }
+                PosixExtHost.mmap_read(p, 0, mut tmp)
+                for i in 0..n { stb(w, view.base, view.off + i, tmp[i]) }
             }
+            obj_unlock(w, mut t, obj, lk)
+            break
         }
+        obj_unlock(w, mut t, obj, lk)
+
+        // Allocate the backing bytearray outside the lock so GC/OOM is safe.
+        bytes_check_room(w, mut t, n)?
+        let new_ba = bytearray_alloc(w, mut t, n)
+
+        let lk2 = obj_lock(w, mut t, obj)
+        let p2 = ld(w, obj + MMAP_PTR)
+        let n2 = ld(w, obj + MMAP_LEN)
+        if p2 == 0 {
+            obj_unlock(w, mut t, obj, lk2)
+            decref(w, mut t, ptr(new_ba))
+            fail value_error(w, mut t, "mmap closed or invalid")
+        }
+        let cur_ba = ld(w, obj + MMAP_BUF)
+        if cur_ba != 0 {
+            let ex = ld(w, obj + MMAP_EXPORTS)
+            st(w, obj + MMAP_EXPORTS, ex + 1)
+            bytearray_export(w, cur_ba)
+            view = bytearray_view(w, cur_ba)
+            if n2 > 0 {
+                let tmp: Vec<u8> = Vec.with_capacity(n2)
+                for _ in 0..n2 { tmp.push(0u8) }
+                PosixExtHost.mmap_read(p2, 0, mut tmp)
+                for i in 0..n2 { stb(w, view.base, view.off + i, tmp[i]) }
+            }
+            obj_unlock(w, mut t, obj, lk2)
+            decref(w, mut t, ptr(new_ba))
+            break
+        }
+        if n2 != n {
+            obj_unlock(w, mut t, obj, lk2)
+            decref(w, mut t, ptr(new_ba))
+            continue
+        }
+        st(w, obj + MMAP_BUF, new_ba)
+        let ex = ld(w, obj + MMAP_EXPORTS)
+        st(w, obj + MMAP_EXPORTS, ex + 1)
+        bytearray_export(w, new_ba)
+        view = bytearray_view(w, new_ba)
+        if n2 > 0 {
+            let tmp: Vec<u8> = Vec.with_capacity(n2)
+            for _ in 0..n2 { tmp.push(0u8) }
+            PosixExtHost.mmap_read(p2, 0, mut tmp)
+            for i in 0..n2 { stb(w, view.base, view.off + i, tmp[i]) }
+        }
+        obj_unlock(w, mut t, obj, lk2)
+        break
     }
+    errdefer { mmap_bf_releasebuffer(w, mut t, a, pybuf_empty()) }
     buffer_fill_1d(w, mut t, mut buf, a, view.base, view.off.to_i64(),
         view.len, 1, NULL, readonly, flags)?
-}
-
-/// Immediately mirrors live `memoryview` writes into the OS `mmap(2)` region.
-pub fn mmap_sync_if_shared(w: World, obj: Val) needs { Sys } {
-    if !is_exact(w, obj, T_MMAP) { return }
-    mmap_pull_shadow(w, obj.bits)
 }
 
 // @slot T_MMAP.bf_releasebuffer
 pub fn mmap_bf_releasebuffer(w: World, mut t: Thread, a: Val, buf: PyBuf)
     needs { Sys } {
     let obj = a.addr()
-    mmap_pull_shadow(w, obj)
-    let prev = if ld_acq(w, obj + MMAP_EXPORTS) > 0 {
-        mem_add(w, obj + MMAP_EXPORTS, 0xFFFF_FFFF_FFFF_FFFF)
-    } else { 0 }
+    let lk = obj_lock(w, mut t, obj)
+    let ex = ld(w, obj + MMAP_EXPORTS)
+    let new_ex = if ex > 0 { ex - 1 } else { 0 }
+    st(w, obj + MMAP_EXPORTS, new_ex)
     let ba = ld(w, obj + MMAP_BUF)
+    let drop_ba: u64 = 0
     if ba != 0 {
         bytearray_release(w, ba)
-        if prev <= 1 {
+        if new_ex == 0 {
             st(w, obj + MMAP_BUF, 0)
-            decref(w, mut t, ptr(ba))
+            drop_ba = ba
         }
     }
+    obj_unlock(w, mut t, obj, lk)
+    if drop_ba != 0 { decref(w, mut t, ptr(drop_ba)) }
 }
 
 // ---- Sequence / Mapping slots ------------------------------------------
@@ -517,7 +649,14 @@ pub fn mmap_bf_releasebuffer(w: World, mut t: Thread, a: Val, buf: PyBuf)
 // @slot T_MMAP.mp_length
 pub fn mmap_length(w: World, mut t: Thread, slf: Val) -> i64
     needs { Sys } fails { PyErr } {
-    let (_, n) = mmap_check_open(w, mut t, slf.addr())?
+    let a = slf.addr()
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let n = ld(w, a + MMAP_LEN)
+    obj_unlock(w, mut t, a, lk)
+    if p == 0 {
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
     n.to_i64()
 }
 
@@ -525,11 +664,16 @@ pub fn mmap_length(w: World, mut t: Thread, slf: Val) -> i64
 pub fn mmap_subscript(w: World, mut t: Thread, slf: Val, key: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.addr()
-    let _ = mmap_check_open(w, mut t, a)?
+    mmap_check_open_unlocked(w, mut t, a)?
     if is_exact(w, key, T_SLICE) {
         let (raw_start, raw_stop, step) = slice_unpack_raw(w, mut t, key)?
-        let (p, nu) = mmap_check_open(w, mut t, a)?
-        mmap_pull_shadow(w, a)
+        let lk = obj_lock(w, mut t, a)
+        let p = ld(w, a + MMAP_PTR)
+        let nu = ld(w, a + MMAP_LEN)
+        if p == 0 {
+            obj_unlock(w, mut t, a, lk)
+            fail value_error(w, mut t, "mmap closed or invalid")
+        }
         let n = nu.to_i64()
         let (start, stop, slen) = slice_adjust(n, raw_start, raw_stop, step)
         let out: Vec<u8> = Vec.with_capacity(slen.to_u64())
@@ -543,48 +687,63 @@ pub fn mmap_subscript(w: World, mut t: Thread, slf: Val, key: Val) -> Val
                 if j + 1 < slen { cur += step }
             }
         }
+        obj_unlock(w, mut t, a, lk)
         return bytes_new(w, mut t, out.view_of())
     }
     let idx = as_ssize(w, mut t, key, T_INDEX_ERROR)?
-    let (p, nu) = mmap_check_open(w, mut t, a)?
-    mmap_pull_shadow(w, a)
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let nu = ld(w, a + MMAP_LEN)
+    if p == 0 {
+        obj_unlock(w, mut t, a, lk)
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
     let n = nu.to_i64()
     let i = if idx < 0 { idx + n } else { idx }
     if i < 0 || i >= n {
+        obj_unlock(w, mut t, a, lk)
         fail raise_msg(w, mut t, T_INDEX_ERROR, "mmap index out of range")
     }
-    imm(PosixExtHost.mmap_get_byte(p, i.to_u64()).to_i64())
+    let b = PosixExtHost.mmap_get_byte(p, i.to_u64())
+    obj_unlock(w, mut t, a, lk)
+    imm(b.to_i64())
 }
 
 // @slot T_MMAP.mp_ass_subscript
 pub fn mmap_ass_subscript(w: World, mut t: Thread, slf: Val, key: Val,
     val: Val) needs { Sys } fails { PyErr } {
     let a = slf.addr()
-    let _ = mmap_check_open(w, mut t, a)?
+    mmap_check_open_unlocked(w, mut t, a)?
     if is_exact(w, key, T_SLICE) {
         if val.bits == 0 {
             fail type_error(w, mut t,
                 "mmap object doesn't support slice deletion")
         }
         let (raw_start, raw_stop, step) = slice_unpack_raw(w, mut t, key)?
-        let (p, nu) = mmap_check_open(w, mut t, a)?
+        mmap_check_open_unlocked(w, mut t, a)?
         mmap_check_writable(w, mut t, a)?
         let pbuf = buffer_get(w, mut t, val, PYBUF_SIMPLE)?
         defer buffer_release(w, mut t, mut pbuf)
-        let (p2, nu2) = mmap_check_open(w, mut t, a)?
-        let n = nu2.to_i64()
-        let (start, stop, slen) = slice_adjust(n, raw_start, raw_stop, step)
-        if pbuf.len != slen.to_u64() {
-            fail raise_msg(w, mut t, T_INDEX_ERROR,
-                "mmap slice assignment is wrong size")
-        }
         let src_bytes: Vec<u8> = Vec.with_capacity(pbuf.len)
         for j in 0..pbuf.len {
             src_bytes.push(ldb(w, pbuf.base, pbuf.off.to_u64() + j))
         }
+        let lk = obj_lock(w, mut t, a)
+        let p2 = ld(w, a + MMAP_PTR)
+        let nu2 = ld(w, a + MMAP_LEN)
+        if p2 == 0 {
+            obj_unlock(w, mut t, a, lk)
+            fail value_error(w, mut t, "mmap closed or invalid")
+        }
+        let n = nu2.to_i64()
+        let (start, stop, slen) = slice_adjust(n, raw_start, raw_stop, step)
+        if src_bytes.len() != slen.to_u64() {
+            obj_unlock(w, mut t, a, lk)
+            fail raise_msg(w, mut t, T_INDEX_ERROR,
+                "mmap slice assignment is wrong size")
+        }
         if step == 1 && slen > 0 {
             PosixExtHost.mmap_write(p2, start.to_u64(), src_bytes.view_of())
-            mmap_push_shadow(w, a, start.to_u64(), slen.to_u64())
         } else {
             let cur = start
             for j in 0..slen {
@@ -592,53 +751,90 @@ pub fn mmap_ass_subscript(w: World, mut t: Thread, slf: Val, key: Val,
                     src_bytes[j.to_u64()])
                 if j + 1 < slen { cur += step }
             }
-            if slen > 0 { mmap_push_shadow(w, a, 0, nu2) }
         }
+        obj_unlock(w, mut t, a, lk)
         return
     }
     if val.bits == 0 {
         fail type_error(w, mut t, "mmap doesn't support item deletion")
     }
     let idx = as_ssize(w, mut t, key, T_INDEX_ERROR)?
-    let (p, nu) = mmap_check_open(w, mut t, a)?
+    let lk0 = obj_lock(w, mut t, a)
+    let p0 = ld(w, a + MMAP_PTR)
+    let nu0 = ld(w, a + MMAP_LEN)
+    obj_unlock(w, mut t, a, lk0)
+    if p0 == 0 {
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
     mmap_check_writable(w, mut t, a)?
-    let n = nu.to_i64()
-    let i = if idx < 0 { idx + n } else { idx }
-    if i < 0 || i >= n {
+    let n0 = nu0.to_i64()
+    let i0 = if idx < 0 { idx + n0 } else { idx }
+    if i0 < 0 || i0 >= n0 {
         fail raise_msg(w, mut t, T_INDEX_ERROR, "mmap index out of range")
     }
     let bv = bytearray_byte_value(w, mut t, val)?
-    let (p2, nu2) = mmap_check_open(w, mut t, a)?
-    if i >= nu2.to_i64() {
+    let lk = obj_lock(w, mut t, a)
+    let p2 = ld(w, a + MMAP_PTR)
+    let nu2 = ld(w, a + MMAP_LEN)
+    if p2 == 0 {
+        obj_unlock(w, mut t, a, lk)
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
+    let n = nu2.to_i64()
+    let i = if idx < 0 { idx + n } else { idx }
+    if i < 0 || i >= n {
+        obj_unlock(w, mut t, a, lk)
         fail raise_msg(w, mut t, T_INDEX_ERROR, "mmap index out of range")
     }
     PosixExtHost.mmap_set_byte(p2, i.to_u64(), bv)
-    mmap_push_shadow(w, a, i.to_u64(), 1)
+    obj_unlock(w, mut t, a, lk)
 }
 
 // ---- Methods & Getters -------------------------------------------------
 
 // @getter T_MMAP.closed
 pub fn mmap_closed_g(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
-    if ld(w, slf.addr() + MMAP_PTR) == 0 { TRUE } else { FALSE }
+    let a = slf.addr()
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    obj_unlock(w, mut t, a, lk)
+    if p == 0 { TRUE } else { FALSE }
 }
 
 // @meth0 T_MMAP.close
 pub fn mmap_close_m(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.addr()
-    if ld_acq(w, a + MMAP_EXPORTS) > 0 {
+    let lk = obj_lock(w, mut t, a)
+    if ld(w, a + MMAP_EXPORTS) > 0 {
+        obj_unlock(w, mut t, a, lk)
         fail raise_msg(w, mut t, T_BUFFER_ERROR,
             "cannot close exported pointers exist")
     }
-    mmap_close_raw(w, mut t, a)
+    let ba = ld(w, a + MMAP_BUF)
+    if ba != 0 { st(w, a + MMAP_BUF, 0) }
+    let p = ld(w, a + MMAP_PTR)
+    let n = ld(w, a + MMAP_LEN)
+    if p != 0 {
+        st(w, a + MMAP_PTR, 0)
+        st(w, a + MMAP_LEN, 0)
+        let _ = try PosixExtHost.os_munmap(p, n)
+    }
+    let fd = ldi(w, a + MMAP_FD)
+    if fd >= 0 { sti(w, a + MMAP_FD, -1) }
+    obj_unlock(w, mut t, a, lk)
+    if ba != 0 { decref(w, mut t, ptr(ba)) }
+    if fd >= 0 {
+        let f = std.os.from_raw(fd.to_i32())
+        let _ = try std.sys.Fs.close(move f)
+    }
     NONE
 }
 
 // @meth0 T_MMAP.__enter__
 pub fn mmap_enter_m(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
-    let _ = mmap_check_open(w, mut t, slf.addr())?
+    mmap_check_open_unlocked(w, mut t, slf.addr())?
     newref(w, t, slf)
 }
 
@@ -652,23 +848,38 @@ pub fn mmap_exit_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn mmap_tell_m(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.addr()
-    let _ = mmap_check_open(w, mut t, a)?
-    int_from_u64(w, mut t, ld(w, a + MMAP_POS))
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let pos = ld(w, a + MMAP_POS)
+    obj_unlock(w, mut t, a, lk)
+    if p == 0 {
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
+    int_from_u64(w, mut t, pos)
 }
 
 // @meth0 T_MMAP.size
 pub fn mmap_size_m(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.addr()
-    let (_, n) = mmap_check_open(w, mut t, a)?
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let n = ld(w, a + MMAP_LEN)
     let fd = ldi(w, a + MMAP_FD)
+    if p == 0 {
+        obj_unlock(w, mut t, a, lk)
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
     if fd >= 0 {
-        let st_info = match posix_fd_stat(fd.to_i32()) {
+        let st_res = posix_fd_stat(fd.to_i32())
+        obj_unlock(w, mut t, a, lk)
+        let st_info = match st_res {
             Result.Ok(s) => s,
             Result.Err(e) => fail posix_raise_io(w, mut t, e, NULL, NULL),
         }
         return int_from_u64(w, mut t, st_info.len)
     }
+    obj_unlock(w, mut t, a, lk)
     int_from_u64(w, mut t, n)
 }
 
@@ -678,33 +889,37 @@ pub fn mmap_seek_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     no_kwargs(w, mut t, args, "seek")?
     check_args(w, mut t, args, "seek", 1, 2)?
     let a = slf.addr()
-    let _ = mmap_check_open(w, mut t, a)?
+    mmap_check_open_unlocked(w, mut t, a)?
     let dist = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
     let how = if args.n == 2 {
         as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
     } else { 0 }
-    let (_, nu) = mmap_check_open(w, mut t, a)?
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let nu = ld(w, a + MMAP_LEN)
+    if p == 0 {
+        obj_unlock(w, mut t, a, lk)
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
     let n = nu.to_i64()
     let cur = ld(w, a + MMAP_POS).to_i64()
-    let target: i64 = if how == 0 {
-        if dist < 0 || dist > n {
-            fail value_error(w, mut t, "seek out of range")
-        }
-        dist
+    let err_kind: u8 = 0
+    let target: i64 = 0
+    if how == 0 {
+        if dist < 0 || dist > n { err_kind = 1 } else { target = dist }
     } else if how == 1 {
-        if dist < -cur || dist > n - cur {
-            fail value_error(w, mut t, "seek out of range")
-        }
-        cur + dist
+        if dist < -cur || dist > n - cur { err_kind = 1 } else { target = cur + dist }
     } else if how == 2 {
-        if dist < -n || dist > 0 {
-            fail value_error(w, mut t, "seek out of range")
-        }
-        n + dist
+        if dist < -n || dist > 0 { err_kind = 1 } else { target = n + dist }
     } else {
-        fail value_error(w, mut t, "unknown seek type")
+        err_kind = 2
     }
-    st(w, a + MMAP_POS, target.to_u64())
+    if err_kind == 0 {
+        st(w, a + MMAP_POS, target.to_u64())
+    }
+    obj_unlock(w, mut t, a, lk)
+    if err_kind == 1 { fail value_error(w, mut t, "seek out of range") }
+    if err_kind == 2 { fail value_error(w, mut t, "unknown seek type") }
     NONE
 }
 
@@ -714,14 +929,19 @@ pub fn mmap_read_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     no_kwargs(w, mut t, args, "read")?
     check_args(w, mut t, args, "read", 0, 1)?
     let a = slf.addr()
-    let _ = mmap_check_open(w, mut t, a)?
+    mmap_check_open_unlocked(w, mut t, a)?
     let req: i64 = if args.n == 0 || arg(w, args, 0).bits == NONE.bits {
         -1
     } else {
         as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
     }
-    let (p, n) = mmap_check_open(w, mut t, a)?
-    mmap_pull_shadow(w, a)
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let n = ld(w, a + MMAP_LEN)
+    if p == 0 {
+        obj_unlock(w, mut t, a, lk)
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
     let pos = ld(w, a + MMAP_POS)
     let rem = if pos < n { n - pos } else { 0 }
     let want: u64 = if req < 0 {
@@ -737,6 +957,7 @@ pub fn mmap_read_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         PosixExtHost.mmap_read(p, pos, mut out)
     }
     st(w, a + MMAP_POS, pos + want)
+    obj_unlock(w, mut t, a, lk)
     bytes_new(w, mut t, out.view_of())
 }
 
@@ -744,14 +965,21 @@ pub fn mmap_read_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn mmap_read_byte_m(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.addr()
-    let (p, n) = mmap_check_open(w, mut t, a)?
-    mmap_pull_shadow(w, a)
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let n = ld(w, a + MMAP_LEN)
+    if p == 0 {
+        obj_unlock(w, mut t, a, lk)
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
     let pos = ld(w, a + MMAP_POS)
     if pos >= n {
+        obj_unlock(w, mut t, a, lk)
         fail value_error(w, mut t, "read byte out of range")
     }
     let b = PosixExtHost.mmap_get_byte(p, pos)
     st(w, a + MMAP_POS, pos + 1)
+    obj_unlock(w, mut t, a, lk)
     imm(b.to_i64())
 }
 
@@ -759,8 +987,13 @@ pub fn mmap_read_byte_m(w: World, mut t: Thread, slf: Val) -> Val
 pub fn mmap_readline_m(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.addr()
-    let (p, n) = mmap_check_open(w, mut t, a)?
-    mmap_pull_shadow(w, a)
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let n = ld(w, a + MMAP_LEN)
+    if p == 0 {
+        obj_unlock(w, mut t, a, lk)
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
     let pos = ld(w, a + MMAP_POS)
     let end = PosixExtHost.mmap_readline_end(p, pos, n)
     let want = if end > pos { end - pos } else { 0 }
@@ -770,6 +1003,7 @@ pub fn mmap_readline_m(w: World, mut t: Thread, slf: Val) -> Val
         PosixExtHost.mmap_read(p, pos, mut out)
     }
     st(w, a + MMAP_POS, end)
+    obj_unlock(w, mut t, a, lk)
     bytes_new(w, mut t, out.view_of())
 }
 
@@ -777,40 +1011,57 @@ pub fn mmap_readline_m(w: World, mut t: Thread, slf: Val) -> Val
 pub fn mmap_write_m(w: World, mut t: Thread, slf: Val, data_v: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.addr()
-    let _ = mmap_check_open(w, mut t, a)?
+    mmap_check_open_unlocked(w, mut t, a)?
     mmap_check_writable(w, mut t, a)?
     let pbuf = buffer_get(w, mut t, data_v, PYBUF_SIMPLE)?
     defer buffer_release(w, mut t, mut pbuf)
-    let (p, n) = mmap_check_open(w, mut t, a)?
-    let pos = ld(w, a + MMAP_POS)
-    if pos > n || pbuf.len > n - pos {
-        fail value_error(w, mut t, "data out of range")
-    }
     let tmp: Vec<u8> = Vec.with_capacity(pbuf.len)
     for i in 0..pbuf.len {
         tmp.push(ldb(w, pbuf.base, pbuf.off.to_u64() + i))
     }
-    PosixExtHost.mmap_write(p, pos, tmp.view_of())
-    mmap_push_shadow(w, a, pos, pbuf.len)
-    st(w, a + MMAP_POS, pos + pbuf.len)
-    int_from_u64(w, mut t, pbuf.len)
+    let dlen = tmp.len()
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let n = ld(w, a + MMAP_LEN)
+    if p == 0 {
+        obj_unlock(w, mut t, a, lk)
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
+    let pos = ld(w, a + MMAP_POS)
+    if pos > n || dlen > n - pos {
+        obj_unlock(w, mut t, a, lk)
+        fail value_error(w, mut t, "data out of range")
+    }
+    if dlen > 0 {
+        PosixExtHost.mmap_write(p, pos, tmp.view_of())
+    }
+    st(w, a + MMAP_POS, pos + dlen)
+    obj_unlock(w, mut t, a, lk)
+    int_from_u64(w, mut t, dlen)
 }
 
 // @meth1 T_MMAP.write_byte
 pub fn mmap_write_byte_m(w: World, mut t: Thread, slf: Val, bv_val: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.addr()
-    let _ = mmap_check_open(w, mut t, a)?
+    mmap_check_open_unlocked(w, mut t, a)?
     mmap_check_writable(w, mut t, a)?
     let b = bytearray_byte_value(w, mut t, bv_val)?
-    let (p, n) = mmap_check_open(w, mut t, a)?
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let n = ld(w, a + MMAP_LEN)
+    if p == 0 {
+        obj_unlock(w, mut t, a, lk)
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
     let pos = ld(w, a + MMAP_POS)
     if pos >= n {
+        obj_unlock(w, mut t, a, lk)
         fail value_error(w, mut t, "write byte out of range")
     }
     PosixExtHost.mmap_set_byte(p, pos, b)
-    mmap_push_shadow(w, a, pos, 1)
     st(w, a + MMAP_POS, pos + 1)
+    obj_unlock(w, mut t, a, lk)
     NONE
 }
 
@@ -820,9 +1071,13 @@ fn mmap_find_impl(w: World, mut t: Thread, slf: Val, args: Args,
     no_kwargs(w, mut t, args, fname)?
     check_args(w, mut t, args, fname, 1, 3)?
     let a = slf.addr()
-    let _ = mmap_check_open(w, mut t, a)?
+    mmap_check_open_unlocked(w, mut t, a)?
     let pbuf = buffer_get(w, mut t, arg(w, args, 0), PYBUF_SIMPLE)?
     defer buffer_release(w, mut t, mut pbuf)
+    let needle: Vec<u8> = Vec.with_capacity(pbuf.len)
+    for j in 0..pbuf.len {
+        needle.push(ldb(w, pbuf.base, pbuf.off.to_u64() + j))
+    }
     let has_start = args.n >= 2
     let raw_s: i64 = if has_start {
         as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
@@ -831,8 +1086,13 @@ fn mmap_find_impl(w: World, mut t: Thread, slf: Val, args: Args,
     let raw_e: i64 = if has_stop {
         as_ssize(w, mut t, arg(w, args, 2), T_OVERFLOW_ERROR)?
     } else { 0 }
-    let (p, nu) = mmap_check_open(w, mut t, a)?
-    mmap_pull_shadow(w, a)
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let nu = ld(w, a + MMAP_LEN)
+    if p == 0 {
+        obj_unlock(w, mut t, a, lk)
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
     let n = nu.to_i64()
     let start: i64 = if has_start {
         if raw_s < 0 {
@@ -850,13 +1110,13 @@ fn mmap_find_impl(w: World, mut t: Thread, slf: Val, args: Args,
     } else { n }
     if start > n { start = n }
     if stop > n { stop = n }
-    if start > stop { return imm(-1) }
-    let needle: Vec<u8> = Vec.with_capacity(pbuf.len)
-    for j in 0..pbuf.len {
-        needle.push(ldb(w, pbuf.base, pbuf.off.to_u64() + j))
+    if start > stop {
+        obj_unlock(w, mut t, a, lk)
+        return imm(-1)
     }
     let idx = PosixExtHost.mmap_find(p, start.to_u64(), stop.to_u64(),
         needle.view_of(), if rev { 1i32 } else { 0i32 })
+    obj_unlock(w, mut t, a, lk)
     int_from_i64(w, mut t, idx)
 }
 
@@ -878,20 +1138,26 @@ pub fn mmap_move_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     no_kwargs(w, mut t, args, "move")?
     check_args(w, mut t, args, "move", 3, 3)?
     let a = slf.addr()
-    let _ = mmap_check_open(w, mut t, a)?
+    mmap_check_open_unlocked(w, mut t, a)?
     mmap_check_writable(w, mut t, a)?
     let dest = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
     let src = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
     let cnt = as_ssize(w, mut t, arg(w, args, 2), T_OVERFLOW_ERROR)?
-    let (p, nu) = mmap_check_open(w, mut t, a)?
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let nu = ld(w, a + MMAP_LEN)
+    if p == 0 {
+        obj_unlock(w, mut t, a, lk)
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
     let n = nu.to_i64()
     if dest < 0 || src < 0 || cnt < 0 || dest > n || src > n
         || cnt > n - dest || cnt > n - src {
+        obj_unlock(w, mut t, a, lk)
         fail value_error(w, mut t, "source, destination, or count out of range")
     }
-    mmap_pull_shadow(w, a)
     PosixExtHost.mmap_move(p, dest.to_u64(), src.to_u64(), cnt.to_u64())
-    mmap_push_shadow(w, a, dest.to_u64(), cnt.to_u64())
+    obj_unlock(w, mut t, a, lk)
     NONE
 }
 
@@ -901,7 +1167,7 @@ pub fn mmap_flush_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     no_kwargs(w, mut t, args, "flush")?
     check_args(w, mut t, args, "flush", 0, 2)?
     let a = slf.addr()
-    let _ = mmap_check_open(w, mut t, a)?
+    mmap_check_open_unlocked(w, mut t, a)?
     let has_off = args.n >= 1
     let off: i64 = if has_off {
         as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
@@ -910,25 +1176,37 @@ pub fn mmap_flush_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let sz_in: i64 = if has_sz {
         as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
     } else { 0 }
-    let (p, nu) = mmap_check_open(w, mut t, a)?
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let nu = ld(w, a + MMAP_LEN)
+    if p == 0 {
+        obj_unlock(w, mut t, a, lk)
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
     let n = nu.to_i64()
     if off < 0 || off > n {
+        obj_unlock(w, mut t, a, lk)
         fail value_error(w, mut t, "flush values out of range")
     }
     let sz: i64 = if has_sz { sz_in } else { n - off }
     if sz < 0 || sz > n - off {
+        obj_unlock(w, mut t, a, lk)
         fail value_error(w, mut t, "flush values out of range")
     }
-    mmap_pull_shadow(w, a)
     let acc = ldi(w, a + MMAP_ACCESS)
     if acc == MMAP_ACCESS_READ || acc == MMAP_ACCESS_COPY {
+        obj_unlock(w, mut t, a, lk)
         return NONE
     }
+    let msync_err: i64 = 0
     try {
         let _ = PosixExtHost.os_msync(p, off.to_u64(), sz.to_u64())?
     } catch {
-        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
-            code.to_i64(), NULL, NULL),
+        std.os.Errno { code } => { msync_err = code.to_i64() },
+    }
+    obj_unlock(w, mut t, a, lk)
+    if msync_err != 0 {
+        fail posix_raise_errno(w, mut t, msync_err, NULL, NULL)
     }
     NONE
 }
@@ -937,39 +1215,47 @@ pub fn mmap_flush_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn mmap_resize_m(w: World, mut t: Thread, slf: Val, newsize_v: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.addr()
-    let _ = mmap_check_open(w, mut t, a)?
+    mmap_check_open_unlocked(w, mut t, a)?
     let acc = ldi(w, a + MMAP_ACCESS)
     if ld(w, a + MMAP_WRITABLE) == 0 || acc == MMAP_ACCESS_COPY
         || (acc == MMAP_ACCESS_DEFAULT && ld(w, a + MMAP_SHARED) == 0) {
         fail type_error(w, mut t,
             "mmap can't resize a readonly or copy-on-write memory map.")
     }
-    if ld_acq(w, a + MMAP_EXPORTS) > 0 {
-        fail raise_msg(w, mut t, T_BUFFER_ERROR,
-            "mmap can't resize with extant buffers exported.")
-    }
     let newsz = as_ssize(w, mut t, newsize_v, T_OVERFLOW_ERROR)?
-    // Re-check exports after as_ssize (user __index__ may have exported a view).
-    if ld_acq(w, a + MMAP_EXPORTS) > 0 {
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let old_n = ld(w, a + MMAP_LEN)
+    if p == 0 {
+        obj_unlock(w, mut t, a, lk)
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
+    if ld(w, a + MMAP_EXPORTS) > 0 {
+        obj_unlock(w, mut t, a, lk)
         fail raise_msg(w, mut t, T_BUFFER_ERROR,
             "mmap can't resize with extant buffers exported.")
     }
-    let (p, old_n) = mmap_check_open(w, mut t, a)?
     if newsz <= 0 {
+        obj_unlock(w, mut t, a, lk)
         fail value_error(w, mut t, "new size out of range")
     }
     let fd = ldi(w, a + MMAP_FD)
     let off = ld(w, a + MMAP_OFFSET)
     if newsz.to_u64() > 0x7FFF_FFFF_FFFF_FFFFu64 - off {
+        obj_unlock(w, mut t, a, lk)
         fail raise_msg(w, mut t, T_OVERFLOW_ERROR, "new size out of range")
     }
     if fd >= 0 {
         match posix_fd_truncate(fd.to_i32(), off + newsz.to_u64()) {
             Result.Ok(_) => (),
-            Result.Err(e) => fail posix_raise_io(w, mut t, e, NULL, NULL),
+            Result.Err(e) => {
+                obj_unlock(w, mut t, a, lk)
+                fail posix_raise_io(w, mut t, e, NULL, NULL)
+            }
         }
     }
     let new_p_out: [u64; 1] = [p]
+    let mremap_err: i64 = 0
     if newsz.to_u64() != old_n {
         try {
             let _ = PosixExtHost.os_mremap(p, old_n, newsz.to_u64(),
@@ -979,14 +1265,20 @@ pub fn mmap_resize_m(w: World, mut t: Thread, slf: Val, newsize_v: Val) -> Val
                 if fd >= 0 {
                     let _ = posix_fd_truncate(fd.to_i32(), off + old_n)
                 }
-                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
+                mremap_err = code.to_i64()
             }
         }
     }
-    st(w, a + MMAP_PTR, new_p_out[0])
-    st(w, a + MMAP_LEN, newsz.to_u64())
-    if ld(w, a + MMAP_POS) > newsz.to_u64() {
-        st(w, a + MMAP_POS, newsz.to_u64())
+    if mremap_err == 0 {
+        st(w, a + MMAP_PTR, new_p_out[0])
+        st(w, a + MMAP_LEN, newsz.to_u64())
+        if ld(w, a + MMAP_POS) > newsz.to_u64() {
+            st(w, a + MMAP_POS, newsz.to_u64())
+        }
+    }
+    obj_unlock(w, mut t, a, lk)
+    if mremap_err != 0 {
+        fail posix_raise_errno(w, mut t, mremap_err, NULL, NULL)
     }
     NONE
 }
@@ -1012,7 +1304,7 @@ pub fn mmap_madvise_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     no_kwargs(w, mut t, args, "madvise")?
     check_args(w, mut t, args, "madvise", 1, 3)?
     let a = slf.addr()
-    let _ = mmap_check_open(w, mut t, a)?
+    mmap_check_open_unlocked(w, mut t, a)?
     let opt = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
     let start: i64 = if args.n >= 2 {
         as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
@@ -1021,27 +1313,40 @@ pub fn mmap_madvise_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let len_in: i64 = if has_len {
         as_ssize(w, mut t, arg(w, args, 2), T_OVERFLOW_ERROR)?
     } else { 0 }
-    let (p, nu) = mmap_check_open(w, mut t, a)?
+    let lk = obj_lock(w, mut t, a)
+    let p = ld(w, a + MMAP_PTR)
+    let nu = ld(w, a + MMAP_LEN)
+    if p == 0 {
+        obj_unlock(w, mut t, a, lk)
+        fail value_error(w, mut t, "mmap closed or invalid")
+    }
     let n = nu.to_i64()
     if start < 0 || start >= n {
+        obj_unlock(w, mut t, a, lk)
         fail value_error(w, mut t, "madvise start out of bounds")
     }
     let length: i64 = if has_len {
         if len_in < 0 {
+            obj_unlock(w, mut t, a, lk)
             fail value_error(w, mut t, "madvise length invalid")
         }
         if len_in > 0x7FFF_FFFF_FFFF_FFFF - start {
+            obj_unlock(w, mut t, a, lk)
             fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
                 "madvise length too large")
         }
         if start + len_in > n { n - start } else { len_in }
     } else { n - start }
+    let madv_err: i64 = 0
     try {
         let _ = PosixExtHost.os_madvise(p, start.to_u64(), length.to_u64(),
             opt.to_i32())?
     } catch {
-        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
-            code.to_i64(), NULL, NULL),
+        std.os.Errno { code } => { madv_err = code.to_i64() },
+    }
+    obj_unlock(w, mut t, a, lk)
+    if madv_err != 0 {
+        fail posix_raise_errno(w, mut t, madv_err, NULL, NULL)
     }
     NONE
 }

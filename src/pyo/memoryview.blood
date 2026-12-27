@@ -327,10 +327,56 @@ pub fn mv_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
 
 // ---- buffer protocol slots on memoryview -------------------------------
 
+/// Returns the underlying `T_MMAP` exporter of `memoryview` `a`, or `NULL`.
+fn mv_mmap_obj(w: World, a: u64) -> Val {
+    let mb = ld(w, a + MV_MBUF)
+    if mb == 0 { return NULL }
+    let o = ldv(w, mb + MBUF_OBJ)
+    if is_exact(w, o, T_MMAP) { o } else { NULL }
+}
+
+/// Refreshes the minimal contiguous byte span covered by `memoryview` `a`
+/// from its backing live OS `mmap(2)` mapping (no-op for non-mmap views).
+fn mv_refresh_span(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let mo = mv_mmap_obj(w, a)
+    if mo.bits == 0 { return }
+    let len = ld(w, a + MV_LEN)
+    let isz = ld(w, a + MV_ITEMSIZE)
+    if len == 0 || isz == 0 { return }
+    let nd = ld(w, a + MV_NDIM)
+    let base_off = ldi(w, a + MV_OFF)
+    let lo = base_off
+    let hi = base_off
+    if nd > 0 {
+        let sblk = ld(w, a + MV_SHAPE)
+        let tblk = ld(w, a + MV_STRIDES)
+        for i in 0..nd {
+            let dim = ldi(w, sblk + i)
+            if dim <= 0 { return }
+            let stp = ldi(w, tblk + i)
+            let delta = (dim - 1) * stp
+            if delta < 0 { lo += delta } else { hi += delta }
+        }
+    }
+    if lo < 0 { lo = 0 }
+    let span_end = hi + isz.to_i64()
+    if span_end > lo {
+        mmap_refresh_range(w, mut t, mo, lo.to_u64(), (span_end - lo).to_u64())
+    }
+}
+
+/// Refreshes a single item `[off .. off + itemsize)` from a live `T_MMAP`.
+fn mv_refresh_item(w: World, mut t: Thread, a: u64, off: i64) needs { Sys } {
+    let mo = mv_mmap_obj(w, a)
+    if mo.bits == 0 || off < 0 { return }
+    mmap_refresh_range(w, mut t, mo, off.to_u64(), ld(w, a + MV_ITEMSIZE))
+}
+
 // @slot T_MEMORYVIEW.bf_getbuffer
 pub fn memoryview_bf_getbuffer(w: World, mut t: Thread, a: Val,
     mut buf: PyBuf, flags: u64) needs { Sys } fails { PyErr } {
     mv_check_released(w, mut t, a.bits)?
+    mv_refresh_span(w, mut t, a.bits)
     let fl = ld(w, a.bits + MV_FLAGS)
     let ro = (fl & MVF_READONLY) != 0
     if ro && (flags & PYBUF_WRITABLE) != 0 {
@@ -551,6 +597,7 @@ pub fn mv_tobytes(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     }
     let n = ld(w, slf.bits + MV_LEN)
     if n == 0 { return bytes_empty(w) }
+    mv_refresh_span(w, mut t, slf.bits)
     let out = std.bytes.Bytes.with_capacity(n)
     mv_copy_bytes(w, slf.bits, order, mut out)
     bytes_new(w, mut t, out.view_of())
@@ -587,6 +634,7 @@ pub fn mv_tolist(w: World, mut t: Thread, slf: Val) -> Val
         fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
             "memoryview: format ${mv_fmt_str(w, a)} not supported")
     }
+    mv_refresh_span(w, mut t, a)
     let shape = mv_shape_vec(w, a)
     let strides = mv_strides_vec(w, a)
     mv_tolist_rec(w, mut t, ch, ld(w, a + MV_BASE), ldi(w, a + MV_OFF),
@@ -601,6 +649,7 @@ pub fn mv_hex(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let got: Vec<Val> = [NULL, NULL]
     unpack_args(w, mut t, args, "hex", names, 0, 2, 0, mut got)?
     let n = ld(w, slf.bits + MV_LEN)
+    mv_refresh_span(w, mut t, slf.bits)
     let raw = std.bytes.Bytes.with_capacity(n)
     mv_copy_bytes(w, slf.bits, 'C', mut raw)
     let bobj = bytes_new(w, mut t, raw.view_of())
@@ -784,6 +833,7 @@ pub fn mv_tp_hash(w: World, mut t: Thread, v: Val) -> i64
     let h: i64 = if n == 0 {
         0
     } else {
+        mv_refresh_span(w, mut t, a)
         let raw = std.bytes.Bytes.with_capacity(n)
         mv_copy_bytes(w, a, 'C', mut raw)
         let bobj = bytes_new(w, mut t, raw.view_of())
@@ -912,6 +962,7 @@ pub fn mv_sq_item(w: World, mut t: Thread, v: Val, idx: i64) -> Val
     let i = mv_check_index(w, mut t, idx, dim, 0)?
     let stp = ldi(w, ld(w, a + MV_STRIDES))
     let off = ldi(w, a + MV_OFF) + i * stp
+    mv_refresh_item(w, mut t, a, off)
     let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
     buf_unpack_item(w, mut t, ch, ld(w, a + MV_BASE), off.to_u64())?
 }
@@ -996,6 +1047,7 @@ pub fn mv_mp_subscript(w: World, mut t: Thread, v: Val, key: Val) -> Val
     if is_exact(w, key, T_SLICE) { return mv_slice_1d(w, mut t, a, key)? }
     if is_exact(w, key, T_TUPLE) {
         let off = mv_tuple_offset(w, mut t, a, key)?
+        mv_refresh_item(w, mut t, a, off)
         let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
         return buf_unpack_item(w, mut t, ch, ld(w, a + MV_BASE),
             off.to_u64())?
@@ -1052,6 +1104,11 @@ fn mv_assign_slice_1d(w: World, mut t: Thread, a: u64, key: Val, val: Val)
     let pos: u64 = 0
     buf_write_c_rec(w, ld(w, a + MV_BASE), dst_off, itemsize, 1, 0, shape,
         strides, src_bytes, mut pos)
+    let mo = mv_mmap_obj(w, a)
+    if mo.bits != 0 {
+        mmap_commit_strided(w, mut t, mo, dst_off, dst_stride, slen.to_u64(),
+            itemsize)
+    }
 }
 
 // @slot T_MEMORYVIEW.mp_ass_subscript
@@ -1067,8 +1124,6 @@ pub fn mv_mp_ass_subscript(w: World, mut t: Thread, v: Val, key: Val,
     }
     if is_exact(w, key, T_SLICE) {
         mv_assign_slice_1d(w, mut t, a, key, val)?
-        let mb = ld(w, a + MV_MBUF)
-        if mb != 0 { mmap_sync_if_shared(w, ldv(w, mb + MBUF_OBJ)) }
         return
     }
     if is_exact(w, key, T_TUPLE) {
@@ -1076,8 +1131,10 @@ pub fn mv_mp_ass_subscript(w: World, mut t: Thread, v: Val, key: Val,
         let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
         buf_pack_item_guarded(w, mut t, ch, ld(w, a + MV_BASE),
             off.to_u64(), val, a)?
-        let mb = ld(w, a + MV_MBUF)
-        if mb != 0 { mmap_sync_if_shared(w, ldv(w, mb + MBUF_OBJ)) }
+        let mo = mv_mmap_obj(w, a)
+        if mo.bits != 0 && off >= 0 {
+            mmap_commit_range(w, mut t, mo, off.to_u64(), ld(w, a + MV_ITEMSIZE))
+        }
         return
     }
     if has_index(w, key) {
@@ -1098,8 +1155,10 @@ pub fn mv_mp_ass_subscript(w: World, mut t: Thread, v: Val, key: Val,
         let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
         buf_pack_item_guarded(w, mut t, ch, ld(w, a + MV_BASE),
             off.to_u64(), val, a)?
-        let mb = ld(w, a + MV_MBUF)
-        if mb != 0 { mmap_sync_if_shared(w, ldv(w, mb + MBUF_OBJ)) }
+        let mo = mv_mmap_obj(w, a)
+        if mo.bits != 0 && off >= 0 {
+            mmap_commit_range(w, mut t, mo, off.to_u64(), ld(w, a + MV_ITEMSIZE))
+        }
         return
     }
     fail type_error(w, mut t, "memoryview: invalid slice key")
@@ -1115,6 +1174,7 @@ pub fn mv_count(w: World, mut t: Thread, slf: Val, value: Val) -> Val
         fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
             "memoryview.count() is only supported for 1D views")
     }
+    mv_refresh_span(w, mut t, a)
     let dim = ldi(w, ld(w, a + MV_SHAPE))
     let stp = ldi(w, ld(w, a + MV_STRIDES))
     let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
@@ -1155,6 +1215,7 @@ pub fn mv_index(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         dim
     }
     let (lo, hi) = str_adjust_indices(start, stop, dim)
+    mv_refresh_span(w, mut t, a)
     let target = arg(w, args, 0)
     let stp = ldi(w, ld(w, a + MV_STRIDES))
     let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
@@ -1214,6 +1275,7 @@ pub fn mvi_tp_iternext(w: World, mut t: Thread, v: Val) -> Val
     st(w, a + MVI_POS, pos + 1)
     let stp = ldi(w, ld(w, mv.bits + MV_STRIDES))
     let off = ldi(w, mv.bits + MV_OFF) + pos.to_i64() * stp
+    mv_refresh_item(w, mut t, mv.bits, off)
     let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, mv.bits))
     buf_unpack_item(w, mut t, ch, ld(w, mv.bits + MV_BASE), off.to_u64())?
 }
