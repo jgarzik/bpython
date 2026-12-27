@@ -2802,6 +2802,20 @@ static void bp_errpipe_write_errno(int errfd, int err_code) {
     bp_errpipe_write_errno_msg(errfd, err_code, "");
 }
 
+static int bp_fallback_max_fd(void) {
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        if (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > 1048576UL) {
+            max_fd = 1048576L;
+        } else if ((long)rl.rlim_max > max_fd) {
+            max_fd = (long)rl.rlim_max;
+        }
+    }
+    if (max_fd < 0 || max_fd > 1048576L) { max_fd = 1048576L; }
+    return (int)max_fd;
+}
+
 static void bp_close_open_fds_range(int start_fd, int end_fd) {
     if (start_fd >= end_fd) { return; }
 #ifdef __NR_close_range
@@ -2810,6 +2824,8 @@ static void bp_close_open_fds_range(int start_fd, int end_fd) {
         return;
     }
 #endif
+    int cap = bp_fallback_max_fd();
+    if (end_fd > cap) { end_fd = cap; }
     for (int fd = start_fd; fd < end_fd; fd++) {
         (void)close(fd);
     }
@@ -2822,14 +2838,8 @@ static void bp_close_open_fds_from(int start_fd) {
         return;
     }
 #endif
-    long max_fd = sysconf(_SC_OPEN_MAX);
-    struct rlimit rl;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max != RLIM_INFINITY
-        && (long)rl.rlim_max > max_fd) {
-        max_fd = (long)rl.rlim_max;
-    }
-    if (max_fd < 0 || max_fd > 1048576) { max_fd = 1048576; }
-    for (int fd = start_fd; fd < (int)max_fd; fd++) {
+    int max_fd = bp_fallback_max_fd();
+    for (int fd = start_fd; fd < max_fd; fd++) {
         (void)close(fd);
     }
 }
