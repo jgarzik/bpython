@@ -684,6 +684,40 @@ int64_t bp_curses_win_getbkgd(uint64_t win) {
     return w ? (int64_t)getbkgd(w) : 0;
 }
 
+static int bp_make_cchar(int32_t is_wide, int64_t val, int64_t attr,
+                         cchar_t *out) {
+    wchar_t wch[2];
+    wch[1] = L'\0';
+    attr_t a;
+    int pair;
+    if (is_wide) {
+        wch[0] = (wchar_t)(uint32_t)val;
+        pair = PAIR_NUMBER((attr_t)attr);
+        a = (attr_t)(attr & ~A_COLOR);
+    } else {
+        chtype comb = (chtype)(val | attr);
+        wch[0] = (wchar_t)(comb & A_CHARTEXT);
+        pair = PAIR_NUMBER((attr_t)comb);
+        a = (attr_t)(comb & (A_ATTRIBUTES & ~A_COLOR));
+    }
+#ifdef NCURSES_EXT_COLORS
+    return setcchar(out, wch, a, (short)pair, &pair);
+#else
+    return setcchar(out, wch, a, (short)pair, NULL);
+#endif
+}
+
+int32_t bp_curses_win_bkgrnd(uint64_t win, int32_t op, uint32_t cp,
+                             int64_t attr) {
+    WINDOW *w = (WINDOW *)(uintptr_t)win;
+    if (w == NULL) return ERR;
+    cchar_t cch;
+    if (bp_make_cchar(1, (int64_t)cp, attr, &cch) == ERR) return ERR;
+    if (op == 3) return wbkgrnd(w, &cch);
+    if (op == 4) { wbkgrndset(w, &cch); return OK; }
+    return ERR;
+}
+
 int32_t bp_curses_win_addch(uint64_t win, int32_t has_yx, int32_t y, int32_t x,
                             int64_t ch, int32_t op) {
     WINDOW *w = (WINDOW *)(uintptr_t)win;
@@ -693,7 +727,25 @@ int32_t bp_curses_win_addch(uint64_t win, int32_t has_yx, int32_t y, int32_t x,
     } else if (op == 1) {
         return has_yx ? mvwinsch(w, y, x, (chtype)ch) : winsch(w, (chtype)ch);
     } else {
+        if (has_yx && wmove(w, y, x) == ERR) return ERR;
         return wechochar(w, (chtype)ch);
+    }
+}
+
+int32_t bp_curses_win_addwch(uint64_t win, int32_t has_yx, int32_t y,
+                             int32_t x, uint32_t cp, int64_t attr,
+                             int32_t op) {
+    WINDOW *w = (WINDOW *)(uintptr_t)win;
+    if (w == NULL) return ERR;
+    cchar_t cch;
+    if (bp_make_cchar(1, (int64_t)cp, attr, &cch) == ERR) return ERR;
+    if (op == 0) {
+        return has_yx ? mvwadd_wch(w, y, x, &cch) : wadd_wch(w, &cch);
+    } else if (op == 1) {
+        return has_yx ? mvwins_wch(w, y, x, &cch) : wins_wch(w, &cch);
+    } else {
+        if (has_yx && wmove(w, y, x) == ERR) return ERR;
+        return wecho_wchar(w, &cch);
     }
 }
 
@@ -728,6 +780,24 @@ int32_t bp_curses_win_box(uint64_t win, int64_t verch, int64_t horch) {
     return w ? box(w, (chtype)verch, (chtype)horch) : ERR;
 }
 
+int32_t bp_curses_win_box_w(uint64_t win, int32_t vw, int64_t v, int32_t hw,
+                            int64_t h) {
+    WINDOW *w = (WINDOW *)(uintptr_t)win;
+    if (w == NULL) return ERR;
+    cchar_t cv, ch;
+    const cchar_t *vp = NULL;
+    const cchar_t *hp = NULL;
+    if (vw || v != 0) {
+        if (bp_make_cchar(vw, v, 0, &cv) == ERR) return ERR;
+        vp = &cv;
+    }
+    if (hw || h != 0) {
+        if (bp_make_cchar(hw, h, 0, &ch) == ERR) return ERR;
+        hp = &ch;
+    }
+    return box_set(w, vp, hp);
+}
+
 int32_t bp_curses_win_border(uint64_t win, int64_t ls, int64_t rs, int64_t ts,
                              int64_t bs, int64_t tl, int64_t tr, int64_t bl,
                              int64_t br) {
@@ -735,6 +805,24 @@ int32_t bp_curses_win_border(uint64_t win, int64_t ls, int64_t rs, int64_t ts,
     return w ? wborder(w, (chtype)ls, (chtype)rs, (chtype)ts, (chtype)bs,
                        (chtype)tl, (chtype)tr, (chtype)bl, (chtype)br)
              : ERR;
+}
+
+int32_t bp_curses_win_border_w(uint64_t win, const int32_t *wflags,
+                               size_t wcap, const int64_t *vals, size_t vcap) {
+    WINDOW *w = (WINDOW *)(uintptr_t)win;
+    if (w == NULL || wcap < 8 || vcap < 8) return ERR;
+    cchar_t cs[8];
+    const cchar_t *ps[8];
+    for (int i = 0; i < 8; i++) {
+        if (wflags[i] || vals[i] != 0) {
+            if (bp_make_cchar(wflags[i], vals[i], 0, &cs[i]) == ERR) return ERR;
+            ps[i] = &cs[i];
+        } else {
+            ps[i] = NULL;
+        }
+    }
+    return wborder_set(w, ps[0], ps[1], ps[2], ps[3], ps[4], ps[5], ps[6],
+                       ps[7]);
 }
 
 int32_t bp_curses_win_line(uint64_t win, int32_t is_v, int32_t has_yx,
@@ -747,6 +835,21 @@ int32_t bp_curses_win_line(uint64_t win, int32_t is_v, int32_t has_yx,
     }
     return has_yx ? mvwhline(w, y, x, (chtype)ch, n)
                   : whline(w, (chtype)ch, n);
+}
+
+int32_t bp_curses_win_line_w(uint64_t win, int32_t is_v, int32_t has_yx,
+                             int32_t y, int32_t x, uint32_t cp, int64_t attr,
+                             int32_t n) {
+    WINDOW *w = (WINDOW *)(uintptr_t)win;
+    if (w == NULL) return ERR;
+    cchar_t cch;
+    if (bp_make_cchar(1, (int64_t)cp, attr, &cch) == ERR) return ERR;
+    if (is_v) {
+        return has_yx ? mvwvline_set(w, y, x, &cch, n)
+                      : wvline_set(w, &cch, n);
+    }
+    return has_yx ? mvwhline_set(w, y, x, &cch, n)
+                  : whline_set(w, &cch, n);
 }
 
 int32_t bp_curses_win_chgat(uint64_t win, int32_t has_yx, int32_t y, int32_t x,

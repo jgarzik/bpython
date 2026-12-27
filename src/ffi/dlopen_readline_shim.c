@@ -10,12 +10,17 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+
+extern uint64_t bp_peek_shim_signals(void);
+extern uint64_t bp_shim_signal_seq(void);
 
 #define BP_LOAD_SYM(handle, dst, sym_name) do { \
     void *_bp_s = dlsym((handle), (sym_name)); \
@@ -35,6 +40,7 @@ typedef struct {
 } bp_hist_entry;
 
 typedef int (*rl_hook_fn)(void);
+typedef int (*rl_getc_fn)(FILE *);
 typedef char *(*rl_compentry_fn)(const char *, int);
 typedef char **(*rl_completion_fn)(const char *, int, int);
 typedef void (*rl_compdisp_fn)(char **, int, int);
@@ -97,6 +103,8 @@ static FILE **p_rl_instream = NULL;
 static FILE **p_rl_outstream = NULL;
 static rl_hook_fn *p_rl_startup_hook = NULL;
 static rl_hook_fn *p_rl_pre_input_hook = NULL;
+static rl_getc_fn *p_rl_getc_function = NULL;
+static int *p_rl_done = NULL;
 static rl_completion_fn *p_rl_attempted_completion_function = NULL;
 static rl_compdisp_fn *p_rl_completion_display_matches_hook = NULL;
 
@@ -126,7 +134,10 @@ static int g_rl_reply_ready = 0;
 
 static char *g_rl_prompt = NULL;
 static char *g_rl_result = NULL;
-static int g_rl_eof = 0;
+static int g_rl_eof = 0; /* 0=ok, 1=eof, 2=interrupted */
+static int g_rl_cancel = 0;
+static int g_rl_interrupted = 0;
+static uint64_t g_rl_start_sig_seq = 0;
 
 static char *g_ev_text = NULL;
 static int g_ev_state = 0;
@@ -207,6 +218,39 @@ static void bp_rl_display_trampoline(char **matches, int num_matches,
     g_ev_nmatches = 0;
 }
 
+static int bp_rl_sig_arrived(void) {
+    return __atomic_load_n(&g_rl_cancel, __ATOMIC_ACQUIRE) != 0
+        || bp_peek_shim_signals() != 0
+        || bp_shim_signal_seq() != __atomic_load_n(&g_rl_start_sig_seq, __ATOMIC_ACQUIRE);
+}
+
+static int bp_rl_getc(FILE *stream) {
+    int fd = (stream != NULL) ? fileno(stream) : STDIN_FILENO;
+    for (;;) {
+        if (bp_rl_sig_arrived()) {
+            __atomic_store_n(&g_rl_interrupted, 1, __ATOMIC_RELEASE);
+            if (p_rl_done != NULL) { *p_rl_done = 1; }
+            return EOF;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 25);
+        if (pr < 0) {
+            if (errno == EINTR) { continue; }
+            return EOF;
+        }
+        if (pr == 0) { continue; }
+        unsigned char c = 0;
+        ssize_t nr = read(fd, &c, 1);
+        if (nr == 1) { return (int)c; }
+        if (nr == 0) { return EOF; }
+        if (errno == EINTR) { continue; }
+        return EOF;
+    }
+}
+
 static int bp_rl_load_locked(void) {
     static const char *const candidates[] = {
         "libreadline.so.8",
@@ -256,6 +300,8 @@ static int bp_rl_load_locked(void) {
     p_rl_outstream = (FILE **)dlsym(h, "rl_outstream");
     p_rl_startup_hook = (rl_hook_fn *)dlsym(h, "rl_startup_hook");
     p_rl_pre_input_hook = (rl_hook_fn *)dlsym(h, "rl_pre_input_hook");
+    p_rl_getc_function = (rl_getc_fn *)dlsym(h, "rl_getc_function");
+    p_rl_done = (int *)dlsym(h, "rl_done");
     p_rl_attempted_completion_function =
         (rl_completion_fn *)dlsym(h, "rl_attempted_completion_function");
     p_rl_completion_display_matches_hook =
@@ -266,6 +312,7 @@ static int bp_rl_load_locked(void) {
     p_using_history();
     if (p_rl_readline_name != NULL) { *p_rl_readline_name = "python"; }
     if (p_rl_catch_signals != NULL) { *p_rl_catch_signals = 0; }
+    if (p_rl_getc_function != NULL) { *p_rl_getc_function = bp_rl_getc; }
     if (p_rl_outstream != NULL && !isatty(STDOUT_FILENO)) {
         *p_rl_outstream = stderr;
     }
@@ -351,14 +398,19 @@ void bp_rl_set_history_length(int32_t n) {
     g_py_history_length = (int)n;
 }
 
+static int32_t bp_rl_copy_full(const char *s, uint8_t *dst, size_t cap) {
+    size_t n = strlen(s);
+    size_t cp = (n > cap) ? cap : n;
+    if (dst != NULL && cp > 0) { memcpy(dst, s, cp); }
+    if (n > 2147483647u) { n = 2147483647u; }
+    return (int32_t)n;
+}
+
 int32_t bp_rl_get_history_item(int32_t idx, uint8_t *dst, size_t cap) {
     if (g_rl_state != 1 || idx <= 0) { return -1; }
     bp_hist_entry *e = p_history_get((int)idx);
     if (e == NULL || e->line == NULL) { return -1; }
-    size_t n = strlen(e->line);
-    if (n > cap) { n = cap; }
-    if (dst != NULL && n > 0) { memcpy(dst, e->line, n); }
-    return (int32_t)n;
+    return bp_rl_copy_full(e->line, dst, cap);
 }
 
 int32_t bp_rl_replace_history_item(int32_t pos, const uint8_t *line, size_t len) {
@@ -469,11 +521,7 @@ int32_t bp_rl_get_line_buffer(uint8_t *dst, size_t cap) {
     if (g_rl_state != 1 || p_rl_line_buffer == NULL || *p_rl_line_buffer == NULL) {
         return 0;
     }
-    const char *s = *p_rl_line_buffer;
-    size_t n = strlen(s);
-    if (n > cap) { n = cap; }
-    if (dst != NULL && n > 0) { memcpy(dst, s, n); }
-    return (int32_t)n;
+    return bp_rl_copy_full(*p_rl_line_buffer, dst, cap);
 }
 
 int32_t bp_rl_get_begidx(void) { return (int32_t)g_begidx; }
@@ -489,11 +537,7 @@ int32_t bp_rl_get_completer_delims(uint8_t *dst, size_t cap) {
         || *p_rl_completer_word_break_characters == NULL) {
         return 0;
     }
-    const char *s = *p_rl_completer_word_break_characters;
-    size_t n = strlen(s);
-    if (n > cap) { n = cap; }
-    if (dst != NULL && n > 0) { memcpy(dst, s, n); }
-    return (int32_t)n;
+    return bp_rl_copy_full(*p_rl_completer_word_break_characters, dst, cap);
 }
 
 void bp_rl_set_completer_delims(const uint8_t *s, size_t len) {
@@ -511,12 +555,37 @@ void bp_rl_set_completer_delims(const uint8_t *s, size_t len) {
 
 /* ---- Interactive readline() worker & event pump ----------------------- */
 
+static int bp_rl_wait_event_locked(void) {
+    while (g_rl_ev_kind == BP_REV_NONE) {
+        if (bp_rl_sig_arrived()) {
+            __atomic_store_n(&g_rl_cancel, 1, __ATOMIC_RELEASE);
+        }
+        struct timespec ts;
+        if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+            ts.tv_nsec += 25000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            (void)pthread_cond_timedwait(&g_rl_ev_cv, &g_rl_ev_mu, &ts);
+        } else {
+            (void)pthread_cond_wait(&g_rl_ev_cv, &g_rl_ev_mu);
+        }
+    }
+    return g_rl_ev_kind;
+}
+
 static void *bp_rl_worker_main(void *arg) {
     (void)arg;
     if (p_rl_instream != NULL) { *p_rl_instream = stdin; }
     if (p_rl_outstream != NULL) { *p_rl_outstream = stdout; }
+    if (p_rl_done != NULL) { *p_rl_done = 0; }
     char *line = p_readline(g_rl_prompt != NULL ? g_rl_prompt : "");
-    if (line != NULL && g_auto_history && line[0] != '\0') {
+    int interrupted = __atomic_load_n(&g_rl_interrupted, __ATOMIC_ACQUIRE);
+    if (interrupted) {
+        free(line);
+        line = NULL;
+    } else if (line != NULL && g_auto_history && line[0] != '\0') {
         int dup = 0;
         if (p_history_length != NULL && *p_history_length > 0) {
             int last_idx = *p_history_length
@@ -531,7 +600,7 @@ static void *bp_rl_worker_main(void *arg) {
     }
     pthread_mutex_lock(&g_rl_ev_mu);
     g_rl_result = line;
-    g_rl_eof = (line == NULL) ? 1 : 0;
+    g_rl_eof = interrupted ? 2 : ((line == NULL) ? 1 : 0);
     g_rl_ev_kind = BP_REV_DONE;
     pthread_cond_broadcast(&g_rl_ev_cv);
     pthread_mutex_unlock(&g_rl_ev_mu);
@@ -549,6 +618,9 @@ int32_t bp_rl_readline_start(const uint8_t *prompt, size_t plen) {
     }
     g_rl_result = NULL;
     g_rl_eof = 0;
+    __atomic_store_n(&g_rl_start_sig_seq, bp_shim_signal_seq(), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_rl_cancel, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_rl_interrupted, 0, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g_rl_ev_mu);
     g_rl_ev_kind = BP_REV_NONE;
     g_rl_reply_ready = 0;
@@ -562,10 +634,7 @@ int32_t bp_rl_readline_start(const uint8_t *prompt, size_t plen) {
     g_rl_worker_active = 1;
 
     pthread_mutex_lock(&g_rl_ev_mu);
-    while (g_rl_ev_kind == BP_REV_NONE) {
-        pthread_cond_wait(&g_rl_ev_cv, &g_rl_ev_mu);
-    }
-    int ev = g_rl_ev_kind;
+    int ev = bp_rl_wait_event_locked();
     pthread_mutex_unlock(&g_rl_ev_mu);
     return (int32_t)ev;
 }
@@ -585,10 +654,7 @@ int32_t bp_rl_readline_continue(int32_t has_str, const uint8_t *s, size_t slen) 
     g_rl_ev_kind = BP_REV_NONE;
     g_rl_reply_ready = 1;
     pthread_cond_broadcast(&g_rl_ev_cv);
-    while (g_rl_ev_kind == BP_REV_NONE) {
-        pthread_cond_wait(&g_rl_ev_cv, &g_rl_ev_mu);
-    }
-    int ev = g_rl_ev_kind;
+    int ev = bp_rl_wait_event_locked();
     pthread_mutex_unlock(&g_rl_ev_mu);
     return (int32_t)ev;
 }
@@ -597,10 +663,7 @@ int32_t bp_rl_ev_complete_info(uint8_t *dst, size_t cap, int32_t *state_out,
     size_t scap) {
     if (state_out != NULL && scap >= 1) { state_out[0] = (int32_t)g_ev_state; }
     if (g_ev_text == NULL) { return 0; }
-    size_t n = strlen(g_ev_text);
-    if (n > cap) { n = cap; }
-    if (dst != NULL && n > 0) { memcpy(dst, g_ev_text, n); }
-    return (int32_t)n;
+    return bp_rl_copy_full(g_ev_text, dst, cap);
 }
 
 int32_t bp_rl_ev_display_count(int32_t *max_len_out, size_t mcap) {
@@ -615,24 +678,32 @@ int32_t bp_rl_ev_display_item(int32_t idx, uint8_t *dst, size_t cap) {
         || g_ev_matches[idx] == NULL) {
         return 0;
     }
-    size_t n = strlen(g_ev_matches[idx]);
-    if (n > cap) { n = cap; }
-    if (dst != NULL && n > 0) { memcpy(dst, g_ev_matches[idx], n); }
+    return bp_rl_copy_full(g_ev_matches[idx], dst, cap);
+}
+
+/* Joins worker and returns full byte length >= 0, -1 on EOF, or -2 on
+ * signal interruption. Caller must follow with bp_rl_readline_finish(). */
+int32_t bp_rl_readline_result_len(void) {
+    if (g_rl_worker_active) {
+        (void)pthread_join(g_rl_worker, NULL);
+        g_rl_worker_active = 0;
+    }
+    if (g_rl_eof == 2) { return -2; }
+    if (g_rl_eof != 0 || g_rl_result == NULL) { return -1; }
+    size_t n = strlen(g_rl_result);
+    if (n > 2147483647u) { n = 2147483647u; }
     return (int32_t)n;
 }
 
-/* Returns >=0 line length (copied into dst up to cap), or -1 on EOF. */
+/* Returns >=0 line length (copied into dst up to cap), -1 on EOF, -2 on interrupt. */
 int32_t bp_rl_readline_finish(uint8_t *dst, size_t cap) {
     if (g_rl_worker_active) {
         (void)pthread_join(g_rl_worker, NULL);
         g_rl_worker_active = 0;
     }
-    int32_t res = -1;
-    if (!g_rl_eof && g_rl_result != NULL) {
-        size_t n = strlen(g_rl_result);
-        if (n > cap) { n = cap; }
-        if (dst != NULL && n > 0) { memcpy(dst, g_rl_result, n); }
-        res = (int32_t)n;
+    int32_t res = (g_rl_eof == 2) ? -2 : -1;
+    if (g_rl_eof == 0 && g_rl_result != NULL) {
+        res = bp_rl_copy_full(g_rl_result, dst, cap);
     }
     free(g_rl_result);
     g_rl_result = NULL;

@@ -25,6 +25,7 @@ _Static_assert(sizeof(pthread_t) <= sizeof(uintptr_t),
 static _Atomic uintptr_t g_main_tid = 0;
 static _Atomic int g_main_tid_set = 0;
 static _Atomic uint64_t g_shim_sig_pending = 0;
+static _Atomic uint64_t g_shim_sig_seq = 0;
 static pthread_mutex_t g_env_mu = PTHREAD_MUTEX_INITIALIZER;
 
 void bp_env_lock(void) { pthread_mutex_lock(&g_env_mu); }
@@ -49,6 +50,7 @@ static void bp_alrm_handler(int sig) {
     }
     atomic_fetch_or_explicit(&g_shim_sig_pending,
         1ULL << (unsigned)(sig - 1), memory_order_release);
+    atomic_fetch_add_explicit(&g_shim_sig_seq, 1, memory_order_release);
     if (atomic_load_explicit(&g_main_tid_set, memory_order_acquire)) {
         pthread_t main_t = (pthread_t)atomic_load_explicit(&g_main_tid,
             memory_order_acquire);
@@ -83,6 +85,10 @@ uint64_t bp_take_shim_signals(void) {
 
 uint64_t bp_peek_shim_signals(void) {
     return atomic_load_explicit(&g_shim_sig_pending, memory_order_acquire);
+}
+
+uint64_t bp_shim_signal_seq(void) {
+    return atomic_load_explicit(&g_shim_sig_seq, memory_order_acquire);
 }
 
 void bp_signal_init_main(void) {
