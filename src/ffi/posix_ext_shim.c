@@ -12,7 +12,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -985,7 +987,7 @@ static const struct bp_kv g_posix_consts[] = {
     {"XATTR_REPLACE", XATTR_REPLACE},
 #endif
     {"XATTR_SIZE_MAX", 65536},
-    {"P_WAIT", 0}, {"P_NOWAIT", 1}, {"P_NOWAITO", 1},
+    /* P_WAIT / P_NOWAIT / P_NOWAITO are defined by os.py on POSIX (not posix). */
 };
 
 int32_t bp_utimensat(int32_t dirfd, const uint8_t *path, size_t plen,
@@ -2801,6 +2803,20 @@ static void bp_errpipe_write_errno(int errfd, int err_code) {
     bp_errpipe_write_errno_msg(errfd, err_code, "");
 }
 
+static int bp_fallback_max_fd(void) {
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        if (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > 1048576UL) {
+            max_fd = 1048576L;
+        } else if ((long)rl.rlim_max > max_fd) {
+            max_fd = (long)rl.rlim_max;
+        }
+    }
+    if (max_fd < 0 || max_fd > 1048576L) { max_fd = 1048576L; }
+    return (int)max_fd;
+}
+
 static void bp_close_open_fds_range(int start_fd, int end_fd) {
     if (start_fd >= end_fd) { return; }
 #ifdef __NR_close_range
@@ -2809,31 +2825,38 @@ static void bp_close_open_fds_range(int start_fd, int end_fd) {
         return;
     }
 #endif
+    int cap = bp_fallback_max_fd();
+    if (end_fd > cap) { end_fd = cap; }
     for (int fd = start_fd; fd < end_fd; fd++) {
         (void)close(fd);
     }
 }
 
+static void bp_close_open_fds_from(int start_fd) {
+    if (start_fd < 0) { start_fd = 0; }
+#ifdef __NR_close_range
+    if (syscall(__NR_close_range, (unsigned int)start_fd, ~0U, 0U) == 0) {
+        return;
+    }
+#endif
+    int max_fd = bp_fallback_max_fd();
+    for (int fd = start_fd; fd < max_fd; fd++) {
+        (void)close(fd);
+    }
+}
+
 static void bp_close_all_except(const int32_t *keep, size_t nkeep, int errfd) {
-    long max_fd = sysconf(_SC_OPEN_MAX);
-    if (max_fd < 0 || max_fd > 1048576) { max_fd = 1048576; }
-    int lim = (int)max_fd;
-    /* Build sorted keep list including errfd (keep is already sorted, <= nkeep). */
+    /* Build sorted keep list including errfd (keep is already sorted, <= nkeep).
+     * Do not clamp to sysconf(_SC_OPEN_MAX): RLIMIT_NOFILE may have been
+     * lowered below already-open fds (issue #21618). */
     int prev = 3;
     size_t ki = 0;
     int err_done = (errfd < 3);
     while (ki < nkeep || !err_done) {
-        int next_k = lim;
+        int next_k = INT_MAX;
         if (ki < nkeep && (int)keep[ki] < next_k) { next_k = (int)keep[ki]; }
         if (!err_done && errfd < next_k) { next_k = errfd; }
-        if (next_k >= lim) {
-            /* All remaining kept fds / errfd are >= lim; close up to lim. */
-            if (prev < lim) {
-                bp_close_open_fds_range(prev, lim);
-                prev = lim;
-            }
-            break;
-        }
+        if (next_k == INT_MAX) { break; }
         if (next_k >= 3) {
             if (prev < next_k) {
                 bp_close_open_fds_range(prev, next_k);
@@ -2843,9 +2866,7 @@ static void bp_close_all_except(const int32_t *keep, size_t nkeep, int errfd) {
         if (ki < nkeep && (int)keep[ki] == next_k) { ki++; }
         if (!err_done && errfd == next_k) { err_done = 1; }
     }
-    if (prev < lim) {
-        bp_close_open_fds_range(prev, lim);
-    }
+    bp_close_open_fds_from(prev);
 }
 
 static int bp_fd_in_keep(int fd, const int32_t *keep, size_t nkeep) {
@@ -3970,4 +3991,138 @@ int64_t bp_sock_recvfrom(int32_t fd, uint8_t *buf, size_t len, int32_t flags,
     }
     if (alen_out != NULL && acap >= 1) { alen_out[0] = an; }
     return (int64_t)rc;
+}
+
+/* ---- select.select(), select.poll() & select.epoll() ------------------ */
+
+int32_t bp_select_fds(const int32_t *fds, size_t n_fds,
+    const uint8_t *want_masks, size_t n_want,
+    uint8_t *got_masks, size_t n_got, int64_t timeout_us) {
+    size_t n = n_fds;
+    if (n_want < n) { n = n_want; }
+    if (n_got < n) { n = n_got; }
+    fd_set rset, wset, xset;
+    FD_ZERO(&rset);
+    FD_ZERO(&wset);
+    FD_ZERO(&xset);
+    int maxfd = -1;
+    for (size_t i = 0; i < n; i++) {
+        int fd = (int)fds[i];
+        if (fd < 0 || fd >= FD_SETSIZE) {
+            errno = ERANGE;
+            return -1;
+        }
+        uint8_t m = want_masks[i];
+        if (m & 1U) { FD_SET(fd, &rset); }
+        if (m & 2U) { FD_SET(fd, &wset); }
+        if (m & 4U) { FD_SET(fd, &xset); }
+        if (fd > maxfd) { maxfd = fd; }
+        got_masks[i] = 0;
+    }
+    struct timeval tv;
+    struct timeval *tvp = NULL;
+    if (timeout_us >= 0) {
+        tv.tv_sec = (time_t)(timeout_us / 1000000LL);
+        tv.tv_usec = (suseconds_t)(timeout_us % 1000000LL);
+        tvp = &tv;
+    }
+    int rc = select(maxfd + 1, &rset, &wset, &xset, tvp);
+    if (rc < 0) { return -1; }
+    if (rc > 0) {
+        for (size_t i = 0; i < n; i++) {
+            int fd = (int)fds[i];
+            uint8_t m = want_masks[i];
+            uint8_t g = 0;
+            if ((m & 1U) && FD_ISSET(fd, &rset)) { g |= 1U; }
+            if ((m & 2U) && FD_ISSET(fd, &wset)) { g |= 2U; }
+            if ((m & 4U) && FD_ISSET(fd, &xset)) { g |= 4U; }
+            got_masks[i] = g;
+        }
+    }
+    return (int32_t)rc;
+}
+
+int32_t bp_poll_fds(const int32_t *fds, size_t n_fds, const int16_t *events,
+    size_t n_ev, int16_t *revents, size_t n_rev, int32_t timeout_ms) {
+    size_t n = n_fds;
+    if (n_ev < n) { n = n_ev; }
+    if (n_rev < n) { n = n_rev; }
+    if (n == 0) {
+        int rc = poll(NULL, 0, (int)timeout_ms);
+        return (rc < 0) ? -1 : (int32_t)rc;
+    }
+    struct pollfd stack_pfds[64];
+    struct pollfd *pfds = (n <= 64) ? stack_pfds
+        : (struct pollfd *)malloc(n * sizeof(struct pollfd));
+    if (!pfds) {
+        errno = ENOMEM;
+        return -1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        pfds[i].fd = (int)fds[i];
+        pfds[i].events = (short)events[i];
+        pfds[i].revents = 0;
+    }
+    int rc = poll(pfds, (nfds_t)n, (int)timeout_ms);
+    int saved = errno;
+    if (rc >= 0) {
+        for (size_t i = 0; i < n; i++) {
+            revents[i] = (int16_t)pfds[i].revents;
+        }
+    }
+    if (pfds != stack_pfds) { free(pfds); }
+    if (rc < 0) {
+        errno = saved;
+        return -1;
+    }
+    return (int32_t)rc;
+}
+
+int32_t bp_epoll_create1(int32_t flags) {
+    int fl = (int)flags;
+    if ((fl & ~EPOLL_CLOEXEC) != 0) {
+        return (int32_t)epoll_create1(fl);
+    }
+    return (int32_t)epoll_create1(EPOLL_CLOEXEC);
+}
+
+int32_t bp_epoll_ctl(int32_t epfd, int32_t op, int32_t fd, uint32_t events) {
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = events;
+    ev.data.fd = (int)fd;
+    int k_op = (op == 1) ? EPOLL_CTL_ADD
+        : (op == 2) ? EPOLL_CTL_DEL : EPOLL_CTL_MOD;
+    return epoll_ctl((int)epfd, k_op, (int)fd, &ev) == 0 ? 0 : -1;
+}
+
+int32_t bp_epoll_wait(int32_t epfd, int32_t *out_fds, size_t fds_cap,
+    uint32_t *out_events, size_t ev_cap, int32_t timeout_ms) {
+    size_t cap = (fds_cap < ev_cap) ? fds_cap : ev_cap;
+    if (cap == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (cap > (size_t)INT_MAX) { cap = (size_t)INT_MAX; }
+    struct epoll_event stack_evs[64];
+    struct epoll_event *evs = (cap <= 64) ? stack_evs
+        : (struct epoll_event *)malloc(cap * sizeof(struct epoll_event));
+    if (!evs) {
+        errno = ENOMEM;
+        return -1;
+    }
+    int rc = epoll_wait((int)epfd, evs, (int)cap, (int)timeout_ms);
+    int saved = errno;
+    if (rc > 0) {
+        for (int i = 0; i < rc; i++) {
+            out_fds[i] = (int32_t)evs[i].data.fd;
+            out_events[i] = evs[i].events;
+        }
+    }
+    if (evs != stack_evs) { free(evs); }
+    if (rc < 0) {
+        errno = saved;
+        return -1;
+    }
+    return (int32_t)rc;
 }

@@ -627,10 +627,6 @@ int32_t bp_prlimit(int32_t pid, int32_t res, int32_t has_new,
     struct rlimit old_rl;
     const struct rlimit *new_p = NULL;
     if (has_new) {
-        if (soft < -1 || hard < -1) {
-            errno = EINVAL;
-            return -1;
-        }
         new_rl.rlim_cur = (soft == -1) ? RLIM_INFINITY : (rlim_t)soft;
         new_rl.rlim_max = (hard == -1) ? RLIM_INFINITY : (rlim_t)hard;
         new_p = &new_rl;
