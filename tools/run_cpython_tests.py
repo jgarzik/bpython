@@ -86,6 +86,7 @@ DEFAULT_SUITES = [
     "test.test_collections",
     "test.test_colorsys",
     "test.test_compare",
+    "test.test_compileall",
     "test.test_complex",
     "test.test_concurrent_futures.test_as_completed",
     "test.test_concurrent_futures.test_deadlock",
@@ -182,6 +183,7 @@ DEFAULT_SUITES = [
     "test.test_imghdr",
     "test.test_importlib",
     "test.test_index",
+    "test.test_int",
     "test.test_int_literal",
     "test.test_ioctl",
     "test.test_ipaddress",
@@ -193,6 +195,13 @@ DEFAULT_SUITES = [
     "test.test_keyword",
     "test.test_keywordonlyarg",
     "test.test_largefile",
+    "test.test_lib2to3.test_all_fixers",
+    "test.test_lib2to3.test_fixers",
+    "test.test_lib2to3.test_main",
+    "test.test_lib2to3.test_parser",
+    "test.test_lib2to3.test_pytree",
+    "test.test_lib2to3.test_refactor",
+    "test.test_lib2to3.test_util",
     "test.test_linecache",
     "test.test_list",
     "test.test_locale",
@@ -312,7 +321,9 @@ DEFAULT_SUITES = [
     "test.test_super",
     "test.test_support",
     "test.test_symtable",
+    "test.test_sys",
     "test.test_sys_setprofile",
+    "test.test_syslog",
     "test.test_tabnanny",
     "test.test_tarfile",
     "test.test_telnetlib",
@@ -321,6 +332,7 @@ DEFAULT_SUITES = [
     "test.test_textwrap",
     "test.test_thread",
     "test.test_threadedtempfile",
+    "test.test_threading",
     "test.test_threading_local",
     "test.test_threadsignals",
     "test.test_time",
@@ -408,6 +420,32 @@ LOCAL_BIGMEM_SUITES = [
     "test.test_zipfile64",
 ]
 
+# Audited individual test methods that directly import CPython's excluded
+# C-API harness `_testcapi`. Skipped transparently in the runner (never
+# modifying `stdlib/` and never shipping fake C-API modules in `bpython`) so
+# the remaining pure-Python tests in these suites stay regression-gated.
+CAPI_SKIP_TESTS: dict[str, list[str]] = {
+    "test.test_int": [
+        "test.test_int.IntStrDigitLimitsTests.test_int_max_str_digits_is_per_interpreter",
+        "test.test_int.IntSubclassStrDigitLimitsTests.test_int_max_str_digits_is_per_interpreter",
+    ],
+    "test.test_os": [
+        "test.test_os.ForkTests.test_fork_warns_when_non_python_thread_exists",
+    ],
+    "test.test_sys": [
+        "test.test_sys.SysModuleTest.test_getallocatedblocks",
+    ],
+    "test.test_syslog": [
+        "test.test_syslog.Test.test_subinterpreter_closelog",
+        "test.test_syslog.Test.test_subinterpreter_openlog",
+        "test.test_syslog.Test.test_subinterpreter_syslog",
+    ],
+    "test.test_threading": [
+        "test.test_threading.SubinterpThreadingTests.test_threads_join",
+        "test.test_threading.SubinterpThreadingTests.test_threads_join_2",
+    ],
+}
+
 RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s", re.MULTILINE)
 FAIL_RE = re.compile(r"(?<!expected )failures=(\d+)")
 ERR_RE = re.compile(r"errors=(\d+)")
@@ -424,10 +462,26 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT / "stdlib")
     res_list = resources if resources is not None else ["cpu"]
+    skip_ids = CAPI_SKIP_TESTS.get(mod, [])
     runner = (
-        "import sys, test.support as _s, unittest; "
-        f"_s.use_resources = {res_list!r}; "
-        "unittest.main(module=None, argv=['unittest', sys.argv[1]])"
+        "import sys, test.support as _s, unittest\n"
+        f"_s.use_resources = {res_list!r}\n"
+        "_s.has_no_debug_ranges = lambda: False\n"
+        f"_skip_ids = set({skip_ids!r})\n"
+        "if _skip_ids:\n"
+        "    _orig_load = unittest.TestLoader.loadTestsFromName\n"
+        "    def _mark(suite):\n"
+        "        for t in suite:\n"
+        "            if isinstance(t, unittest.TestSuite):\n"
+        "                _mark(t)\n"
+        "            elif t.id() in _skip_ids:\n"
+        "                setattr(t, t._testMethodName, unittest.skip('requires _testcapi (excluded C-API)')(getattr(t, t._testMethodName)))\n"
+        "    def _patched_load(self, name, module=None):\n"
+        "        s = _orig_load(self, name, module)\n"
+        "        _mark(s)\n"
+        "        return s\n"
+        "    unittest.TestLoader.loadTestsFromName = _patched_load\n"
+        "unittest.main(module=None, argv=['unittest', sys.argv[1]])\n"
     )
     t0 = time.monotonic()
     try:
