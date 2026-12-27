@@ -29,6 +29,7 @@ struct FBlock {
     has_name: bool
     name: str
     finalbody: Vec<u32>
+    span: Span
 }
 
 struct CompOverride {
@@ -917,7 +918,9 @@ fn push_fblock(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     if c.units[ui].fblocks.len() >= CO_MAXBLOCKS {
         fail c_err(w, mut t, arena, "too many statically nested blocks", sp)
     }
-    c.units[ui].fblocks.push(move fb)
+    let f = move fb
+    f.span = sp
+    c.units[ui].fblocks.push(move f)
 }
 
 fn pop_fblock(mut c: CompCtx) {
@@ -938,6 +941,7 @@ fn clone_fblock(fb: FBlock) -> FBlock {
         has_name: fb.has_name,
         name: fb.name.clone(),
         finalbody: move fbody,
+        span: fb.span,
     }
 }
 
@@ -978,6 +982,7 @@ fn unwind_one_fblock(w: World, mut t: Thread, arena: AstArena,
                     has_name: false,
                     name: "",
                     finalbody: [],
+            span: span_none(),
                 }, sp)?
             }
             let r = try {
@@ -1018,6 +1023,7 @@ fn unwind_one_fblock(w: World, mut t: Thread, arena: AstArena,
             }
         },
         FB_WITH => {
+            let wsp = if fb.span.lineno > 0 { fb.span } else { sp }
             let saved_exc: Vec<i32> = []
             while c.units[ui].em.exc_stack.len() > 0 {
                 let top = emit_exc_pop(mut c.units[ui].em)
@@ -1025,15 +1031,15 @@ fn unwind_one_fblock(w: World, mut t: Thread, arena: AstArena,
                 if top == fb.exc_id { break }
             }
             if preserve_tos {
-                emit_op(mut c.units[ui].em, OP_SWAP, 2, sp)
+                emit_op(mut c.units[ui].em, OP_SWAP, 2, wsp)
             }
-            emit_call_exit_nones(w, mut t, mut c, sp)
+            emit_call_exit_nones(w, mut t, mut c, wsp)
             if fb.is_async {
-                emit_op(mut c.units[ui].em, OP_GET_AWAITABLE, 2, sp)
-                emit_load_const_val(w, mut t, mut c, NONE, sp)
-                emit_yield_from(w, mut t, mut c, true, sp)
+                emit_op(mut c.units[ui].em, OP_GET_AWAITABLE, 2, wsp)
+                emit_load_const_val(w, mut t, mut c, NONE, wsp)
+                emit_yield_from(w, mut t, mut c, true, wsp)
             }
-            emit_op(mut c.units[ui].em, OP_POP_TOP, 0, sp)
+            emit_op(mut c.units[ui].em, OP_POP_TOP, 0, wsp)
             let k = saved_exc.len()
             while k > 0 {
                 k -= 1
@@ -1114,13 +1120,25 @@ fn compile_stmt(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                 compile_expr(w, mut t, arena, mut c, value)?
                 if nfb > 0 {
                     unwind_fblocks(w, mut t, arena, mut c, 0, true, sp)?
+                    let ret_sp = emit_last_span(c.units[ui].em)
+                    emit_op(mut c.units[ui].em, OP_RETURN_VALUE, 0,
+                        if ret_sp.lineno > 0 { ret_sp } else { sp })
+                } else {
+                    emit_op(mut c.units[ui].em, OP_RETURN_VALUE, 0, sp)
                 }
-                emit_op(mut c.units[ui].em, OP_RETURN_VALUE, 0, sp)
             } else {
                 if nfb > 0 {
+                    let prev_sp = emit_last_span(c.units[ui].em)
+                    if sp.lineno > 0 && prev_sp.lineno != sp.lineno {
+                        emit_op(mut c.units[ui].em, OP_NOP, 0, sp)
+                    }
                     unwind_fblocks(w, mut t, arena, mut c, 0, false, sp)?
+                    let ret_sp = emit_last_span(c.units[ui].em)
+                    emit_return_none(w, mut t, mut c,
+                        if ret_sp.lineno > 0 { ret_sp } else { sp })
+                } else {
+                    emit_return_none(w, mut t, mut c, sp)
                 }
-                emit_return_none(w, mut t, mut c, sp)
             }
         },
         StmtKind.Delete { targets } => {
@@ -1190,6 +1208,8 @@ fn compile_stmt(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             emit_op(mut c.units[ui].em, OP_RAISE_VARARGS, argc, sp)
         },
         StmtKind.Try { is_star, body, handlers, orelse, finalbody } => {
+            let ui = cur_unit_idx(c)
+            emit_op(mut c.units[ui].em, OP_NOP, 0, sp)
             if finalbody.len() > 0 {
                 compile_try_finally(w, mut t, arena, mut c, is_star, body,
                     handlers, orelse, finalbody, sp)?
@@ -1236,8 +1256,11 @@ fn compile_stmt(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             compile_import_from(w, mut t, mut c, has_module, module,
                 names, level, sp)
         },
-        StmtKind.Global { .. } | StmtKind.Nonlocal { .. }
-            | StmtKind.Pass => {},
+        StmtKind.Global { .. } | StmtKind.Nonlocal { .. } => {},
+        StmtKind.Pass => {
+            let ui = cur_unit_idx(c)
+            emit_op(mut c.units[ui].em, OP_NOP, 0, sp)
+        },
         StmtKind.ExprStmt { value } => {
             let ui = cur_unit_idx(c)
             let inter = c.units[ui].interactive
@@ -1292,14 +1315,24 @@ fn compile_break_continue(w: World, mut t: Thread, arena: AstArena,
     let lkind = c.units[ui].fblocks[loop_idx].kind
     let start_lbl = c.units[ui].fblocks[loop_idx].start_lbl
     let end_lbl = c.units[ui].fblocks[loop_idx].end_lbl
+    let unwound = loop_idx + 1 < c.units[ui].fblocks.len()
+    if unwound && sp.lineno > 0 {
+        emit_op(mut c.units[ui].em, OP_NOP, 0, sp)
+    }
     unwind_fblocks(w, mut t, arena, mut c, loop_idx + 1, false, sp)?
+    let jump_sp = if unwound {
+        let lsp = emit_last_span(c.units[ui].em)
+        if lsp.lineno > 0 { lsp } else { sp }
+    } else {
+        sp
+    }
     if is_break {
         if lkind == FB_FOR_LOOP {
-            emit_op(mut c.units[ui].em, OP_POP_TOP, 0, sp)
+            emit_op(mut c.units[ui].em, OP_POP_TOP, 0, jump_sp)
         }
-        emit_jump(mut c.units[ui].em, OP_JUMP_FORWARD, end_lbl, sp)
+        emit_jump(mut c.units[ui].em, OP_JUMP_FORWARD, end_lbl, jump_sp)
     } else {
-        emit_jump(mut c.units[ui].em, OP_JUMP_BACKWARD, start_lbl, sp)
+        emit_jump(mut c.units[ui].em, OP_JUMP_BACKWARD, start_lbl, jump_sp)
     }
 }
 
@@ -1329,12 +1362,21 @@ fn compile_for(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         has_name: false,
         name: "",
         finalbody: [],
+            span: span_none(),
     }, sp)?
     compile_target(w, mut t, arena, mut c, target, ExprCtx.Store)?
     compile_stmts(w, mut t, arena, mut c, body)?
     pop_fblock(mut c)
 
-    let back_sp = emit_last_span(c.units[ui].em)
+    let ends_in_open_if = body.len() > 0 && match arena.stmts[(body[body.len() - 1] - 1).to_u64()].kind {
+        StmtKind.If { orelse, .. } => orelse.len() == 0,
+        _ => false,
+    }
+    let back_sp = if ends_in_open_if {
+        span_none()
+    } else {
+        emit_last_span(c.units[ui].em)
+    }
     emit_jump(mut c.units[ui].em, OP_JUMP_BACKWARD, start_lbl, back_sp)
     emit_label(mut c.units[ui].em, cleanup_lbl)
     emit_op(mut c.units[ui].em, OP_END_FOR, 0, isp)
@@ -1365,6 +1407,7 @@ fn compile_async_for(w: World, mut t: Thread, arena: AstArena,
         has_name: false,
         name: "",
         finalbody: [],
+            span: span_none(),
     }, sp)?
     let _ = emit_exc_push(mut c.units[ui].em, except_lbl, 0, false)
     emit_op(mut c.units[ui].em, OP_GET_ANEXT, 0, sp)
@@ -1374,8 +1417,7 @@ fn compile_async_for(w: World, mut t: Thread, arena: AstArena,
 
     compile_target(w, mut t, arena, mut c, target, ExprCtx.Store)?
     compile_stmts(w, mut t, arena, mut c, body)?
-    let back_sp = emit_last_span(c.units[ui].em)
-    emit_jump(mut c.units[ui].em, OP_JUMP_BACKWARD, start_lbl, back_sp)
+    emit_jump(mut c.units[ui].em, OP_JUMP_BACKWARD, start_lbl, span_none())
     pop_fblock(mut c)
 
     emit_label(mut c.units[ui].em, except_lbl)
@@ -1403,11 +1445,20 @@ fn compile_while(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         has_name: false,
         name: "",
         finalbody: [],
+            span: span_none(),
     }, sp)?
     compile_expr(w, mut t, arena, mut c, cond)?
     emit_jump(mut c.units[ui].em, OP_POP_JUMP_IF_FALSE, anchor_lbl, sp)
     compile_stmts(w, mut t, arena, mut c, body)?
-    let back_sp = emit_last_span(c.units[ui].em)
+    let ends_in_open_if = body.len() > 0 && match arena.stmts[(body[body.len() - 1] - 1).to_u64()].kind {
+        StmtKind.If { orelse, .. } => orelse.len() == 0,
+        _ => false,
+    }
+    let back_sp = if ends_in_open_if {
+        span_none()
+    } else {
+        emit_last_span(c.units[ui].em)
+    }
     emit_jump(mut c.units[ui].em, OP_JUMP_BACKWARD, loop_lbl, back_sp)
     pop_fblock(mut c)
 
@@ -1420,17 +1471,18 @@ fn compile_if(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     cond: u32, body: [u32], orelse: [u32], sp: Span)
     needs { Sys } fails { PyErr } {
     let ui = cur_unit_idx(c)
+    let cond_sp = arena.exprs[(cond - 1).to_u64()].span
     let end_lbl = emit_new_label(mut c.units[ui].em)
     if orelse.len() == 0 {
         compile_expr(w, mut t, arena, mut c, cond)?
-        emit_jump(mut c.units[ui].em, OP_POP_JUMP_IF_FALSE, end_lbl, sp)
+        emit_jump(mut c.units[ui].em, OP_POP_JUMP_IF_FALSE, end_lbl, cond_sp)
         compile_stmts(w, mut t, arena, mut c, body)?
         emit_label(mut c.units[ui].em, end_lbl)
         return
     }
     let else_lbl = emit_new_label(mut c.units[ui].em)
     compile_expr(w, mut t, arena, mut c, cond)?
-    emit_jump(mut c.units[ui].em, OP_POP_JUMP_IF_FALSE, else_lbl, sp)
+    emit_jump(mut c.units[ui].em, OP_POP_JUMP_IF_FALSE, else_lbl, cond_sp)
     compile_stmts(w, mut t, arena, mut c, body)?
     let if_end_sp = emit_last_span(c.units[ui].em)
     emit_jump(mut c.units[ui].em, OP_JUMP_FORWARD, end_lbl, if_end_sp)
@@ -1699,6 +1751,7 @@ fn compile_try_except(w: World, mut t: Thread, arena: AstArena,
         has_name: false,
         name: "",
         finalbody: [],
+            span: span_none(),
     }, sp)?
     compile_stmts(w, mut t, arena, mut c, body)?
     pop_fblock(mut c)
@@ -1727,6 +1780,7 @@ fn compile_try_except(w: World, mut t: Thread, arena: AstArena,
         has_name: false,
         name: "",
         finalbody: [],
+            span: span_none(),
     }, sp)?
 
     let last_h_sp = sp
@@ -1757,6 +1811,7 @@ fn compile_try_except(w: World, mut t: Thread, arena: AstArena,
                 has_name: true,
                 name: h.name.clone(),
                 finalbody: [],
+            span: span_none(),
             }, h.span)?
             compile_stmts(w, mut t, arena, mut c, h.body)?
             pop_fblock(mut c)
@@ -1787,6 +1842,7 @@ fn compile_try_except(w: World, mut t: Thread, arena: AstArena,
                 has_name: false,
                 name: "",
                 finalbody: [],
+            span: span_none(),
             }, h.span)?
             compile_stmts(w, mut t, arena, mut c, h.body)?
             pop_fblock(mut c)
@@ -1830,6 +1886,7 @@ fn compile_try_star_except(w: World, mut t: Thread, arena: AstArena,
         has_name: false,
         name: "",
         finalbody: [],
+            span: span_none(),
     }, sp)?
     compile_stmts(w, mut t, arena, mut c, body)?
     pop_fblock(mut c)
@@ -1848,6 +1905,7 @@ fn compile_try_star_except(w: World, mut t: Thread, arena: AstArena,
         has_name: false,
         name: "",
         finalbody: [],
+            span: span_none(),
     }, sp)?
 
     let nh = handlers.len()
@@ -1883,6 +1941,7 @@ fn compile_try_star_except(w: World, mut t: Thread, arena: AstArena,
             has_name: false,
             name: "",
             finalbody: [],
+            span: span_none(),
         }, h.span)?
         compile_stmts(w, mut t, arena, mut c, h.body)?
         pop_fblock(mut c)
@@ -1973,6 +2032,7 @@ fn compile_try_finally(w: World, mut t: Thread, arena: AstArena,
         has_name: false,
         name: "",
         finalbody: move fcopy,
+        span: sp,
     }, sp)?
     let body_start = c.units[ui].em.insns.len()
     if handlers.len() > 0 {
@@ -1989,9 +2049,16 @@ fn compile_try_finally(w: World, mut t: Thread, arena: AstArena,
     pop_fblock(mut c)
     let _ = emit_exc_pop(mut c.units[ui].em)
 
-    if handlers.len() == 0 && c.units[ui].em.insns.len() == body_start {
-        // An empty `try:` body emits no instructions and cannot raise; emit
-        // `finalbody` once while still enforcing CPython's CO_MAXBLOCKS depth.
+    let body_only_nops = true
+    for bi in body_start..c.units[ui].em.insns.len() {
+        if c.units[ui].em.insns[bi].op != OP_NOP {
+            body_only_nops = false
+            break
+        }
+    }
+    if handlers.len() == 0 && body_only_nops {
+        // A `try:` body containing only NOPs cannot raise; emit `finalbody`
+        // once while still enforcing CPython's CO_MAXBLOCKS depth.
         push_fblock(w, mut t, arena, mut c, FBlock {
             kind: FB_EXCEPT_CLEANUP,
             start_lbl: NO_LABEL,
@@ -2001,6 +2068,7 @@ fn compile_try_finally(w: World, mut t: Thread, arena: AstArena,
             has_name: false,
             name: "",
             finalbody: [],
+            span: span_none(),
         }, sp)?
         compile_stmts(w, mut t, arena, mut c, finalbody)?
         pop_fblock(mut c)
@@ -2022,6 +2090,7 @@ fn compile_try_finally(w: World, mut t: Thread, arena: AstArena,
         has_name: false,
         name: "",
         finalbody: [],
+            span: span_none(),
     }, sp)?
     compile_stmts(w, mut t, arena, mut c, finalbody)?
     pop_fblock(mut c)
@@ -2074,6 +2143,7 @@ fn compile_with(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         has_name: false,
         name: "",
         finalbody: [],
+            span: span_none(),
     }, csp)?
     if item.optional_vars != AST_NONE {
         compile_target(w, mut t, arena, mut c, item.optional_vars,
@@ -2572,6 +2642,7 @@ fn compile_funcdef(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             has_name: false,
             name: "",
             finalbody: [],
+            span: span_none(),
         }, sp)?
     }
     let start_i: u64 = if has_doc { 1 } else { 0 }
@@ -2788,25 +2859,29 @@ fn compile_classdef(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         if is_gen { abort_unit(w, mut t, mut c) }
         fail PyErr {}
     }
+    let cls_ret_sp = emit_last_span(c.units[cui].em)
+    if cls_ret_sp.lineno == 0 {
+        cls_ret_sp = span_new(firstlineno.to_u32(), 0, firstlineno.to_u32(), 0)
+    }
     if c.st.blocks[cbid.to_u64()].needs_classdict {
         let cd_slot = scope_slot_of_kind(c.st.blocks[cbid.to_u64()],
             "__classdict__", CO_FAST_CELL)
         emit_op(mut c.units[cui].em, OP_LOAD_CLOSURE, cd_slot.to_u64(),
-            span_none())
+            cls_ret_sp)
         emit_name_op(w, mut t, mut c, "__classdictcell__", ExprCtx.Store,
-            span_none())
+            cls_ret_sp)
     }
     if c.st.blocks[cbid.to_u64()].needs_class_closure {
         let cc_slot = scope_slot_of_kind(c.st.blocks[cbid.to_u64()],
             "__class__", CO_FAST_CELL)
         emit_op(mut c.units[cui].em, OP_LOAD_CLOSURE, cc_slot.to_u64(),
-            span_none())
-        emit_op(mut c.units[cui].em, OP_COPY, 1, span_none())
+            cls_ret_sp)
+        emit_op(mut c.units[cui].em, OP_COPY, 1, cls_ret_sp)
         emit_name_op(w, mut t, mut c, "__classcell__", ExprCtx.Store,
-            span_none())
-        emit_op(mut c.units[cui].em, OP_RETURN_VALUE, 0, span_none())
+            cls_ret_sp)
+        emit_op(mut c.units[cui].em, OP_RETURN_VALUE, 0, cls_ret_sp)
     } else {
-        emit_return_none(w, mut t, mut c, span_none())
+        emit_return_none(w, mut t, mut c, cls_ret_sp)
     }
     let cco = finish_unit(w, mut t, mut c)
 
@@ -3870,12 +3945,11 @@ fn compile_call(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
 // ---- comprehensions (PEP 709 inlined & nested) -------------------------
 
 fn compile_comp_iter(w: World, mut t: Thread, arena: AstArena,
-    mut c: CompCtx, gen: AstComp) needs { Sys } fails { PyErr } {
+    mut c: CompCtx, gen: AstComp, op_sp: Span) needs { Sys } fails { PyErr } {
     let ui = cur_unit_idx(c)
-    let isp = arena.exprs[(gen.iter - 1).to_u64()].span
     compile_expr(w, mut t, arena, mut c, gen.iter)?
     emit_op(mut c.units[ui].em,
-        if gen.is_async { OP_GET_AITER } else { OP_GET_ITER }, 0, isp)
+        if gen.is_async { OP_GET_AITER } else { OP_GET_ITER }, 0, op_sp)
 }
 
 fn compile_comp_gen(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
@@ -3884,6 +3958,7 @@ fn compile_comp_gen(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     let ui = cur_unit_idx(c)
     let gen = gens[gi]
     let isp = arena.exprs[(gen.iter - 1).to_u64()].span
+    let loop_sp = if iter_on_stack { sp } else { isp }
 
     if gen.is_async {
         let start_lbl = emit_new_label(mut c.units[ui].em)
@@ -3893,7 +3968,7 @@ fn compile_comp_gen(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             if gi == 0 {
                 emit_op(mut c.units[ui].em, OP_LOAD_FAST, 0, sp)
             } else {
-                compile_comp_iter(w, mut t, arena, mut c, gen)?
+                compile_comp_iter(w, mut t, arena, mut c, gen, isp)?
             }
         }
         let d = depth + 1
@@ -3906,12 +3981,13 @@ fn compile_comp_gen(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             has_name: false,
             name: "",
             finalbody: [],
+            span: span_none(),
         }, sp)?
         emit_label(mut c.units[ui].em, start_lbl)
         let _ = emit_exc_push(mut c.units[ui].em, except_lbl, 0, false)
-        emit_op(mut c.units[ui].em, OP_GET_ANEXT, 0, isp)
-        emit_load_const_val(w, mut t, mut c, NONE, isp)
-        emit_yield_from(w, mut t, mut c, true, isp)
+        emit_op(mut c.units[ui].em, OP_GET_ANEXT, 0, loop_sp)
+        emit_load_const_val(w, mut t, mut c, NONE, loop_sp)
+        emit_yield_from(w, mut t, mut c, true, loop_sp)
         let _ = emit_exc_pop(mut c.units[ui].em)
         compile_target(w, mut t, arena, mut c, gen.target, ExprCtx.Store)?
         for cond in gen.ifs {
@@ -3928,10 +4004,10 @@ fn compile_comp_gen(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         }
         pop_fblock(mut c)
         emit_label(mut c.units[ui].em, if_clean_lbl)
-        emit_jump(mut c.units[ui].em, OP_JUMP_BACKWARD, start_lbl,
-            span_none())
+        let back_sp = emit_last_span(c.units[ui].em)
+        emit_jump(mut c.units[ui].em, OP_JUMP_BACKWARD, start_lbl, back_sp)
         emit_label(mut c.units[ui].em, except_lbl)
-        emit_op(mut c.units[ui].em, OP_END_ASYNC_FOR, 0, isp)
+        emit_op(mut c.units[ui].em, OP_END_ASYNC_FOR, 0, loop_sp)
         return
     }
 
@@ -3943,12 +4019,12 @@ fn compile_comp_gen(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         if gi == 0 {
             emit_op(mut c.units[ui].em, OP_LOAD_FAST, 0, sp)
         } else {
-            compile_comp_iter(w, mut t, arena, mut c, gen)?
+            compile_comp_iter(w, mut t, arena, mut c, gen, isp)?
         }
     }
     let d = depth + 1
     emit_label(mut c.units[ui].em, start_lbl)
-    emit_jump(mut c.units[ui].em, OP_FOR_ITER, anchor_lbl, isp)
+    emit_jump(mut c.units[ui].em, OP_FOR_ITER, anchor_lbl, loop_sp)
     compile_target(w, mut t, arena, mut c, gen.target, ExprCtx.Store)?
     for cond in gen.ifs {
         compile_expr(w, mut t, arena, mut c, cond)?
@@ -3961,9 +4037,10 @@ fn compile_comp_gen(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         compile_comp_body(w, mut t, arena, mut c, elt, val, comp_kind, d, sp)?
     }
     emit_label(mut c.units[ui].em, if_clean_lbl)
-    emit_jump(mut c.units[ui].em, OP_JUMP_BACKWARD, start_lbl, span_none())
+    let back_sp = emit_last_span(c.units[ui].em)
+    emit_jump(mut c.units[ui].em, OP_JUMP_BACKWARD, start_lbl, back_sp)
     emit_label(mut c.units[ui].em, anchor_lbl)
-    emit_op(mut c.units[ui].em, OP_END_FOR, 0, span_none())
+    emit_op(mut c.units[ui].em, OP_END_FOR, 0, loop_sp)
 }
 
 fn compile_comp_body(w: World, mut t: Thread, arena: AstArena,
@@ -4034,6 +4111,7 @@ fn compile_comp(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                 has_name: false,
                 name: "",
                 finalbody: [],
+            span: span_none(),
             }, sp)?
         }
         if comp_kind == COMP_LIST {
@@ -4068,7 +4146,8 @@ fn compile_comp(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
 
     emit_op(mut c.units[ui].em, OP_PUSH_NULL, 0, sp)
     emit_make_closure(w, mut t, mut c, cbid, co, 0, sp)
-    compile_comp_iter(w, mut t, arena, mut c, gens[0])?
+    let g0_sp = arena.exprs[(gens[0].iter - 1).to_u64()].span
+    compile_comp_iter(w, mut t, arena, mut c, gens[0], g0_sp)?
     emit_op(mut c.units[ui].em, OP_CALL, 1, sp)
     if cblk.is_coroutine && comp_kind != COMP_GENEXP {
         emit_op(mut c.units[ui].em, OP_GET_AWAITABLE, 0, sp)
@@ -4089,7 +4168,7 @@ fn compile_comp_inlined(w: World, mut t: Thread, arena: AstArena,
     let pblk = c.st.blocks[pbid]
 
     // 1. Evaluate outermost iterable in enclosing scope.
-    compile_comp_iter(w, mut t, arena, mut c, gens[0])?
+    compile_comp_iter(w, mut t, arena, mut c, gens[0], sp)?
 
     // 2. Push & clear comprehension-local slots, install name overrides.
     let pushed_slots: Vec<u64> = []
@@ -4196,29 +4275,32 @@ fn compile_comp_inlined(w: World, mut t: Thread, arena: AstArena,
 
     if npushed > 0 {
         let _ = emit_exc_pop(mut c.units[ui].em)
-        emit_jump(mut c.units[ui].em, OP_JUMP_FORWARD, end_lbl, span_none())
-
-        // Exception cleanup: discard partial container, restore locals.
-        emit_label(mut c.units[ui].em, clean_lbl)
-        emit_op(mut c.units[ui].em, OP_SWAP, 2, span_none())
-        emit_op(mut c.units[ui].em, OP_POP_TOP, 0, span_none())
-        emit_op(mut c.units[ui].em, OP_SWAP, npushed + 1, span_none())
-        let k = npushed
-        while k > 0 {
-            k -= 1
-            emit_op(mut c.units[ui].em, OP_STORE_FAST, pushed_slots[k],
-                span_none())
-        }
-        emit_op(mut c.units[ui].em, OP_RERAISE, 0, span_none())
 
         // Normal exit: restore locals keeping container on TOS.
-        emit_label(mut c.units[ui].em, end_lbl)
         emit_op(mut c.units[ui].em, OP_SWAP, npushed + 1, sp)
         let j = npushed
         while j > 0 {
             j -= 1
             emit_op(mut c.units[ui].em, OP_STORE_FAST, pushed_slots[j], sp)
         }
+        emit_jump(mut c.units[ui].em, OP_JUMP_FORWARD, end_lbl, span_none())
+
+        // Cold exception cleanup: relocated to end of code object by
+        // optimize_cfg (eliminating the fall-through jump in hot code).
+        c.units[ui].em.cold_depth += 1
+        emit_label(mut c.units[ui].em, clean_lbl)
+        emit_op(mut c.units[ui].em, OP_SWAP, 2, span_none())
+        emit_op(mut c.units[ui].em, OP_POP_TOP, 0, span_none())
+        emit_op(mut c.units[ui].em, OP_SWAP, npushed + 1, sp)
+        let k = npushed
+        while k > 0 {
+            k -= 1
+            emit_op(mut c.units[ui].em, OP_STORE_FAST, pushed_slots[k], sp)
+        }
+        emit_op(mut c.units[ui].em, OP_RERAISE, 0, sp)
+        c.units[ui].em.cold_depth -= 1
+
+        emit_label(mut c.units[ui].em, end_lbl)
     }
 }
 
