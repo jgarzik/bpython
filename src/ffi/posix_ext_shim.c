@@ -1547,20 +1547,25 @@ int32_t bp_strxfrm(const uint8_t *a, size_t alen, uint8_t *out, size_t ocap) {
 
 /* ---- *at / dir_fd / scandir / Linux posix extensions ------------------ */
 
+static char *bp_dup_cstr(const uint8_t *s, size_t slen, char *stack_buf,
+    size_t scap) {
+    for (size_t i = 0; i < slen; i++) {
+        if (s[i] == 0) { errno = EINVAL; return NULL; }
+    }
+    char *cs = stack_buf;
+    if (slen >= scap) {
+        cs = (char *)malloc(slen + 1);
+        if (cs == NULL) { errno = ENOMEM; return NULL; }
+    }
+    if (slen > 0) { memcpy(cs, s, slen); }
+    cs[slen] = '\0';
+    return cs;
+}
+
 static char *bp_dup_cpath(const uint8_t *path, size_t plen, char *stack_buf,
     size_t scap) {
     if (plen == 0) { errno = ENOENT; return NULL; }
-    for (size_t i = 0; i < plen; i++) {
-        if (path[i] == 0) { errno = EINVAL; return NULL; }
-    }
-    char *cpath = stack_buf;
-    if (plen >= scap) {
-        cpath = (char *)malloc(plen + 1);
-        if (cpath == NULL) { errno = ENOMEM; return NULL; }
-    }
-    memcpy(cpath, path, plen);
-    cpath[plen] = '\0';
-    return cpath;
+    return bp_dup_cstr(path, plen, stack_buf, scap);
 }
 
 int32_t bp_openat(int32_t dirfd, const uint8_t *path, size_t plen,
@@ -2229,7 +2234,7 @@ int32_t bp_getlogin(uint8_t *out, size_t cap) {
 
 int32_t bp_system(const uint8_t *cmd, size_t clen) {
     char sb[4096];
-    char *cc = bp_dup_cpath(cmd, clen, sb, sizeof(sb));
+    char *cc = bp_dup_cstr(cmd, clen, sb, sizeof(sb));
     if (cc == NULL) { return -1; }
     int rc = system(cc);
     int saved = errno;
@@ -2263,13 +2268,55 @@ int64_t bp_getrandom(uint8_t *out, size_t cap, uint32_t flags) {
 
 int32_t bp_memfd_create(const uint8_t *name, size_t nlen, uint32_t flags) {
     char sb[256];
-    char *cn = bp_dup_cpath(name, nlen, sb, sizeof(sb));
+    char *cn = bp_dup_cstr(name, nlen, sb, sizeof(sb));
     if (cn == NULL) { return -1; }
     int fd = memfd_create(cn, (unsigned int)flags);
     int saved = errno;
     if (cn != sb) { free(cn); }
     if (fd < 0) { errno = saved; return -1; }
     return (int32_t)fd;
+}
+
+int32_t bp_setsid(void) {
+    pid_t sid = setsid();
+    return (sid < 0) ? -1 : (int32_t)sid;
+}
+
+int32_t bp_getsid(int32_t pid) {
+    pid_t sid = getsid((pid_t)pid);
+    return (sid < 0) ? -1 : (int32_t)sid;
+}
+
+int32_t bp_setpgrp(void) {
+    return setpgid(0, 0) == 0 ? 0 : -1;
+}
+
+int32_t bp_setgroups(const uint32_t *groups, size_t ngroups) {
+    _Static_assert(sizeof(gid_t) == sizeof(uint32_t), "gid_t size");
+    return setgroups(ngroups, (const gid_t *)groups) == 0 ? 0 : -1;
+}
+
+int32_t bp_initgroups(const uint8_t *user, size_t ulen, uint32_t gid) {
+    char sb[256];
+    char *cu = bp_dup_cstr(user, ulen, sb, sizeof(sb));
+    if (cu == NULL) { return -1; }
+    int rc = initgroups(cu, (gid_t)gid);
+    int saved = errno;
+    if (cu != sb) { free(cu); }
+    if (rc != 0) { errno = saved; return -1; }
+    return 0;
+}
+
+int32_t bp_login_tty(int32_t fd) {
+    (void)setsid();
+    if (ioctl((int)fd, TIOCSCTTY, (char *)NULL) == -1) {
+        return -1;
+    }
+    while (dup2((int)fd, 0) == -1 && errno == EINTR) {}
+    while (dup2((int)fd, 1) == -1 && errno == EINTR) {}
+    while (dup2((int)fd, 2) == -1 && errno == EINTR) {}
+    if (fd > 2) { (void)close((int)fd); }
+    return 0;
 }
 
 int64_t bp_preadv_buf(int32_t fd, uint8_t *buf, size_t len, int32_t has_off,
@@ -2836,7 +2883,6 @@ static int bp_child_setup_core(const int64_t *fds10, const int64_t *opts8,
     int errwrite = (int)fds10[5];
     int errpipe_read = (int)fds10[6];
     int errpipe_write = (int)fds10[7];
-    int close_fds = (int)fds10[8];
     int restore_signals = (int)fds10[9];
 
     if (errpipe_write >= 0) {
@@ -2970,6 +3016,11 @@ static int bp_child_setup_core(const int64_t *fds10, const int64_t *opts8,
             bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec"); return -2;
         }
     }
+    return errpipe_write;
+}
+
+static void bp_child_close_fds(int close_fds, int errpipe_write,
+    const int32_t *keep, size_t nkeep) {
     if (close_fds) {
         bp_close_all_except(keep, nkeep, errpipe_write);
     }
@@ -2979,7 +3030,11 @@ static int bp_child_setup_core(const int64_t *fds10, const int64_t *opts8,
             (void)bp_make_inheritable(kfd);
         }
     }
-    return errpipe_write;
+}
+
+void bp_fork_exec_child_close_fds(int32_t close_fds, int32_t errpipe_write,
+    const int32_t *keep, size_t nkeep) {
+    bp_child_close_fds((int)close_fds, (int)errpipe_write, keep, nkeep);
 }
 
 static void bp_child_exec_loop(char **execs, int32_t nexec, char **argv,
@@ -3053,6 +3108,7 @@ int32_t bp_fork_exec(
         int efd = bp_child_setup_core(fds10, opts8, cwd, keep, nkeep,
             groups, ngroups);
         if (efd == -2) { _exit(255); }
+        bp_child_close_fds((int)fds10[8], efd, keep, nkeep);
         bp_child_exec_loop(execs, nexec, argv, envp, efd);
         _exit(255);
     }

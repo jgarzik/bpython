@@ -239,6 +239,27 @@ fn blank_eval() -> Eval {
         names: 0, kwnames: NULL, relasti: 0, quiet: false }
 }
 
+/// Waits until both `thread_supervisor` and `signal_pump` have booted and
+/// reached their parked loops so an immediate `os.fork()` cannot snapshot
+/// `PoolTasks` carrier startup mid-flight.
+pub fn wait_helpers_ready(w: World) needs { Sys } {
+    while ld_acq(w, G_SUP_READY) == 0 || ld_acq(w, G_SIG_READY) == 0 {
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000 })
+    }
+    std.sys.Clock.sleep(std.time.Duration { ns: 200_000 })
+}
+
+fn eval_is_top_frame(w: World, f: u64) -> bool {
+    let cur = f
+    while cur != 0 {
+        if (ld(w, cur + F_FLAGS) & FF_ENTRY) != 0 {
+            return ld(w, cur + F_BACK) == 0
+        }
+        cur = ld(w, cur + F_BACK)
+    }
+    true
+}
+
 /// Re-enters a fresh `PoolTasks` scope inside a newly forked child so the
 /// child has live `thread_supervisor` and `signal_pump` helper tasks and can
 /// spawn OS threads (`threading.Thread`) cleanly after `os.fork()`.
@@ -247,12 +268,15 @@ fn eval_fork_child_pool(w: World, mut t: Thread, mut ev: Eval) -> Val
     needs { Sys } fails { PyErr } {
     st_rel(w, G_IS_FORKED_CHILD, 0)
     st_rel(w, G_SPAWN_STOP, 0)
+    st_rel(w, G_SUP_READY, 0)
+    st_rel(w, G_SIG_READY, 0)
     st(w, G_IDLE_WORKERS, 0)
     st(w, G_SPAWNED_WORKERS, 0)
     while w.spawn_sem.try_acquire(1) {}
     while w.worker_sem.try_acquire(1) {}
+    while w.yield_sem.try_acquire(1) {}
     let _ = mem_and(w, G_EVAL_BREAKER, 0xFFFF_FFFF_FFFF_FFFF ^ EB_CHILD_SIG)
-    let is_top = t.native_depth <= 1 && ld(w, G_IN_REPL_OR_INSPECT) == 0
+    let is_top = eval_is_top_frame(w, ev.f) && ld(w, G_IN_REPL_OR_INSPECT) == 0
     let res: Val = NULL
     let failed = false
     provide { std.tasks.PoolTasks } {
@@ -263,6 +287,7 @@ fn eval_fork_child_pool(w: World, mut t: Thread, mut ev: Eval) -> Val
         scope {
             let sup = fork { thread_supervisor(w) }
             let sig = fork { signal_pump(w) }
+            wait_helpers_ready(w)
             let code: u8 = 0
             let r = try { eval_loop(w, mut t, mut ev)? } catch {
                 PyErr { .. } => {
@@ -271,6 +296,22 @@ fn eval_fork_child_pool(w: World, mut t: Thread, mut ev: Eval) -> Val
                 }
             }
             if is_top {
+                if ld_acq(w, G_FORKED_FROM_WORKER) != 0 {
+                    if failed {
+                        if t.exc.bits != 0 {
+                            if type_is_subtype(w, obj_type(w, t.exc.bits),
+                                T_SYSTEM_EXIT) {
+                                err_clear(w, mut t)
+                            } else {
+                                err_unraisable_obj(w, mut t,
+                                    "in thread started by", true, NONE)
+                            }
+                        }
+                    } else {
+                        decref(w, mut t, r)
+                    }
+                    PosixExtHost.exit_raw(0i32)
+                }
                 if failed {
                     let exc = err_take(mut t)
                     let _ = flush_stream(w, mut t, "stdout")
@@ -293,6 +334,7 @@ fn eval_fork_child_pool(w: World, mut t: Thread, mut ev: Eval) -> Val
                 res = r
                 st_rel(w, G_SPAWN_STOP, 1)
                 w.spawn_sem.release(1)
+                w.yield_sem.release(1)
             }
             let _ = std.tasks.Task.join(move sup)
             let _ = std.tasks.Task.join(move sig)
@@ -700,8 +742,14 @@ pub fn enter_call(w: World, mut t: Thread, mut ev: Eval, f: u64)
 /// Returns `v` from the running frame. True when it was the entry frame.
 fn do_return(w: World, mut t: Thread, mut ev: Eval, v: Val) -> bool
     needs { Sys } {
+    let exec_none = (ld(w, ev.f + F_FLAGS) & FF_EXEC_NONE) != 0
     if leave_frame(w, mut t, mut ev) { return true }
-    push(w, mut ev, v)
+    if exec_none {
+        decref(w, mut t, v)
+        push(w, mut ev, NONE)
+    } else {
+        push(w, mut ev, v)
+    }
     false
 }
 
