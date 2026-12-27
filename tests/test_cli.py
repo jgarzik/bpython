@@ -15,8 +15,14 @@
 import posix
 import sys
 
-HERE = posix.getcwd() + "/tests"
-ROOT = posix.getcwd()
+_CWD = posix.getcwd()
+try:
+    posix.stat(_CWD + "/climod")
+    HERE = _CWD
+    ROOT = _CWD.rsplit("/", 1)[0]
+except OSError:
+    HERE = _CWD + "/tests"
+    ROOT = _CWD
 # Everything runs from tests/, so the package root of the fixture is climod,
 # which has an __init__.py.  `tests` itself has none: CPython treats it as a
 # PEP 420 namespace package and walks it, and this interpreter does not --
@@ -63,7 +69,10 @@ def run(*args, stdin=None, cwd=HERE):
     posix.close(ec)
     posix.close(ip)
     if stdin:
-        posix.write(ic, stdin)
+        try:
+            posix.write(ic, stdin)
+        except BrokenPipeError:
+            pass
     posix.close(ic)
     out = _drain(op)
     err = _drain(ep)

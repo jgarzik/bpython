@@ -1,0 +1,493 @@
+/// Native `_posixshmem` and `_multiprocessing` (`SemLock`, `sem_unlink`,
+/// `flags`) modules backed by POSIX shared memory (`shm_open`/`shm_unlink`)
+/// and named POSIX semaphores (`sem_open`/`sem_timedwait`/`sem_post`).
+namespace bpython
+
+const SL_HANDLE: u64 = 3    // u64 sem_t* pointer (0 if closed)
+const SL_KIND: u64 = 4      // 0 = RECURSIVE_MUTEX, 1 = SEMAPHORE
+const SL_MAXVAL: u64 = 5    // i64 maxvalue
+const SL_COUNT: u64 = 6     // i64 recursive/acquire count in this process
+const SL_LAST_TID: u64 = 7  // u64 thread ident of current owner
+const SL_NAME: u64 = 8      // Val (str or NONE)
+const SL_OWNED: u64 = 9     // 1 if this object owns the sem_t* and may sem_close it
+const SL_WORDS: u64 = 10
+
+const SL_KIND_RMUTEX: i64 = 0
+const SL_KIND_SEM: i64 = 1
+const SL_SEM_VALUE_MAX: i64 = 2147483647
+
+// @setup
+pub fn mp_mod_setup(w: World) {
+    type_spec(w, T_SEMLOCK, SL_WORDS, PRE_GC,
+        TPF_BASETYPE | TPF_WEAKREFABLE | TPF_DOTTED)
+}
+
+// @slot T_SEMLOCK.tp_traverse
+pub fn semlock_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let nm_v = ldv(w, a + SL_NAME)
+    if nm_v.is_ptr() { out.push(nm_v.bits) }
+}
+
+// @slot T_SEMLOCK.tp_clear
+pub fn semlock_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let nm_v = ldv(w, a + SL_NAME)
+    st(w, a + SL_NAME, NONE.bits)
+    decref(w, mut t, nm_v)
+}
+
+// @slot T_SEMLOCK.tp_dealloc
+pub fn semlock_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    let h = ld(w, a + SL_HANDLE)
+    let owned = ld(w, a + SL_OWNED)
+    if h != 0 {
+        st(w, a + SL_HANDLE, 0)
+        if owned != 0 { PosixExtHost.sem_close(h) }
+    }
+    let nm_v = ldv(w, a + SL_NAME)
+    st(w, a + SL_NAME, 0)
+    decref(w, mut t, nm_v)
+    obj_free(w, mut t, a)
+}
+
+fn semlock_alloc(w: World, mut t: Thread, cls: u64, handle: u64, kind: i64,
+    maxval: i64, name: Val, owned: u64) -> Val needs { Sys } fails { PyErr } {
+    let a = type_alloc(w, mut t, cls, 0)
+    st(w, a + SL_HANDLE, handle)
+    sti(w, a + SL_KIND, kind)
+    sti(w, a + SL_MAXVAL, maxval)
+    sti(w, a + SL_COUNT, 0)
+    st(w, a + SL_LAST_TID, 0)
+    stv(w, a + SL_NAME, newref(w, t, name))
+    st(w, a + SL_OWNED, owned)
+    gc_track(w, a)
+    ptr(a)
+}
+
+// @slot T_SEMLOCK.tp_new
+pub fn semlock_new(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_KIND, S_VALUE, S_MAXVALUE, S_NAME, S_UNLINK]
+    let out: Vec<Val> = [NULL, NULL, NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "SemLock", names, 0, 5, 5, mut out)?
+    let kind = mod_as_i32(w, mut t, out[0])?.to_i64()
+    if kind != SL_KIND_RMUTEX && kind != SL_KIND_SEM {
+        fail value_error(w, mut t, "unrecognized kind")
+    }
+    let val = mod_as_i32(w, mut t, out[1])?.to_i64()
+    let maxval = mod_as_i32(w, mut t, out[2])?.to_i64()
+    if val < 0 || val > SL_SEM_VALUE_MAX {
+        fail value_error(w, mut t, "initial value out of range")
+    }
+    if maxval < 0 || maxval > SL_SEM_VALUE_MAX {
+        fail value_error(w, mut t, "maxvalue out of range")
+    }
+    if !has_flag(w, out[3], TPF_STR) {
+        fail type_error2(w, mut t, "SemLock() argument 'name' must be str, not ",
+            tname(w, out[3]))
+    }
+    let ns = str_text(w, out[3].bits)
+    let nbs = std.bytes.of_str(ns)
+    if std.bytes.find_byte(nbs, 0, nbs.len(), 0u8) < nbs.len() {
+        fail value_error(w, mut t, "embedded null character")
+    }
+    let unlink = obj_truth(w, mut t, out[4])?
+    let h_out: Vec<u64> = [0]
+    let _ = try {
+        PosixExtHost.sem_open_create(nbs, val.to_u32(), mut h_out)?
+    } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), out[3], NULL),
+    }
+    let handle = h_out[0]
+    let stored_name = if unlink {
+        let _ = try { PosixExtHost.sem_unlink(nbs)? } catch {
+            std.os.Errno { code } => {
+                PosixExtHost.sem_close(handle)
+                fail posix_raise_errno(w, mut t, code.to_i64(), out[3], NULL)
+            }
+        }
+        NONE
+    } else {
+        out[3]
+    }
+    semlock_alloc(w, mut t, cls.bits, handle, kind, maxval, stored_name, 1)?
+}
+
+// @meth T_SEMLOCK._rebuild class
+pub fn semlock_rebuild(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "_rebuild")?
+    check_args(w, mut t, args, "_rebuild", 4, 4)?
+    let handle_in = as_ssize(w, mut t, arg(w, args, 0),
+        T_OVERFLOW_ERROR)?.to_u64()
+    let kind = mod_as_i32(w, mut t, arg(w, args, 1))?.to_i64()
+    if kind != SL_KIND_RMUTEX && kind != SL_KIND_SEM {
+        fail value_error(w, mut t, "unrecognized kind")
+    }
+    let maxval = mod_as_i32(w, mut t, arg(w, args, 2))?.to_i64()
+    if maxval < 0 || maxval > SL_SEM_VALUE_MAX {
+        fail value_error(w, mut t, "maxvalue out of range")
+    }
+    let name_v = arg(w, args, 3)
+    if name_v.bits != NONE.bits {
+        if !has_flag(w, name_v, TPF_STR) {
+            fail type_error(w, mut t, "name must be str or None")
+        }
+        let nbs = std.bytes.of_str(str_text(w, name_v.bits))
+        if std.bytes.find_byte(nbs, 0, nbs.len(), 0u8) < nbs.len() {
+            fail value_error(w, mut t, "embedded null character")
+        }
+        let h_out: Vec<u64> = [0]
+        let _ = try { PosixExtHost.sem_open_existing(nbs, mut h_out)? } catch {
+            std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+                code.to_i64(), name_v, NULL),
+        }
+        return semlock_alloc(w, mut t, cls.bits, h_out[0], kind, maxval,
+            name_v, 1)?
+    }
+    semlock_alloc(w, mut t, cls.bits, handle_in, kind, maxval, name_v, 0)?
+}
+
+fn semlock_acquire_impl(w: World, mut t: Thread, a: u64, blocking: bool,
+    has_timeout: bool, timeout_s: f64) -> Val needs { Sys } fails { PyErr } {
+    let kind = ldi(w, a + SL_KIND)
+    let h = ld(w, a + SL_HANDLE)
+    if kind == SL_KIND_RMUTEX {
+        let lk = obj_lock_leaf(w, a)
+        let cnt = ldi(w, a + SL_COUNT)
+        let owner = ld(w, a + SL_LAST_TID)
+        if cnt > 0 && owner == t.tid {
+            sti(w, a + SL_COUNT, cnt + 1)
+            obj_unlock_leaf(w, a, lk)
+            return TRUE
+        }
+        obj_unlock_leaf(w, a, lk)
+    }
+    let got = false
+    if !blocking {
+        let r: Result<i32, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.sem_trywait(h)?)
+        } catch { e => Result.Err(e) }
+        match r {
+            Result.Ok(_) => { got = true }
+            Result.Err(std.os.Errno { code }) => {
+                if code == 11 { return FALSE } // EAGAIN
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
+            }
+        }
+    } else if !has_timeout {
+        loop {
+            if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
+            thread_detach(w, mut t)
+            let r: Result<i32, std.os.Errno> = try {
+                Result.Ok(PosixExtHost.sem_wait(h)?)
+            } catch { e => Result.Err(e) }
+            thread_attach(w, mut t)
+            match r {
+                Result.Ok(_) => { got = true; break }
+                Result.Err(std.os.Errno { code }) => {
+                    if code == 4 {
+                        signal_deliver_pending(w, mut t)?
+                        continue
+                    }
+                    fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
+                }
+            }
+        }
+    } else {
+        if timeout_s.is_nan() {
+            fail value_error(w, mut t, "timeout value must not be NaN")
+        }
+        // Always try immediate non-blocking acquire first (handles timeout <= 0,
+        // sub-nanosecond timeouts, and avoids scheduling race on unlocked locks).
+        let r0: Result<i32, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.sem_trywait(h)?)
+        } catch { e => Result.Err(e) }
+        match r0 {
+            Result.Ok(_) => { got = true }
+            Result.Err(std.os.Errno { code }) => {
+                if code != 11 {
+                    fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
+                }
+            }
+        }
+        if !got {
+            if timeout_s <= 0.0 { return FALSE }
+            let ns_f = timeout_s * 1_000_000_000.0
+            let total_ns: u64 = if ns_f >= 9223372036854775807.0 {
+                9_223_372_036_854_775_807u64
+            } else { ns_f.to_i64().to_u64() }
+            let now0 = std.sys.Clock.now()
+            let deadline = if total_ns > 0xFFFF_FFFF_FFFF_FFFFu64 - now0 {
+                0xFFFF_FFFF_FFFF_FFFFu64
+            } else { now0 + total_ns }
+            loop {
+                let now = std.sys.Clock.now()
+                if now >= deadline { return FALSE }
+                let rem_u = deadline - now
+                let rem = if rem_u > 9_223_372_036_854_775_807u64 {
+                    9_223_372_036_854_775_807i64
+                } else { rem_u.to_i64() }
+                if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
+                thread_detach(w, mut t)
+                let r: Result<i32, std.os.Errno> = try {
+                    Result.Ok(PosixExtHost.sem_timedwait(h, rem)?)
+                } catch { e => Result.Err(e) }
+                thread_attach(w, mut t)
+                match r {
+                    Result.Ok(_) => { got = true; break }
+                    Result.Err(std.os.Errno { code }) => {
+                        if code == 110 { return FALSE } // ETIMEDOUT
+                        if code == 4 {
+                            signal_deliver_pending(w, mut t)?
+                            continue
+                        }
+                        fail posix_raise_errno(w, mut t, code.to_i64(), NULL,
+                            NULL)
+                    }
+                }
+            }
+        }
+    }
+    if got {
+        let lk = obj_lock_leaf(w, a)
+        sti(w, a + SL_COUNT, ldi(w, a + SL_COUNT) + 1)
+        st(w, a + SL_LAST_TID, t.tid)
+        obj_unlock_leaf(w, a, lk)
+        return TRUE
+    }
+    FALSE
+}
+
+// @meth T_SEMLOCK.acquire
+pub fn semlock_acquire(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_BLOCK, S_TIMEOUT]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "acquire", names, 0, 2, 0, mut out)?
+    let blocking = if out[0].bits == 0 { true }
+        else { obj_truth(w, mut t, out[0])? }
+    let has_to = out[1].bits != 0 && out[1].bits != NONE.bits
+    let to: f64 = if has_to { as_f64(w, mut t, out[1])? } else { 0.0 }
+    semlock_acquire_impl(w, mut t, slf.bits, blocking, has_to, to)?
+}
+
+// @meth0 T_SEMLOCK.release
+pub fn semlock_release(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let kind = ldi(w, a + SL_KIND)
+    let maxval = ldi(w, a + SL_MAXVAL)
+    let h = ld(w, a + SL_HANDLE)
+    if kind == SL_KIND_RMUTEX {
+        let lk = obj_lock_leaf(w, a)
+        let cnt = ldi(w, a + SL_COUNT)
+        let owner = ld(w, a + SL_LAST_TID)
+        if cnt <= 0 || owner != t.tid {
+            obj_unlock_leaf(w, a, lk)
+            fail raise_msg(w, mut t, T_ASSERTION_ERROR,
+                "attempt to release recursive lock not owned by thread")
+        }
+        if cnt > 1 {
+            sti(w, a + SL_COUNT, cnt - 1)
+            obj_unlock_leaf(w, a, lk)
+            return NONE
+        }
+        sti(w, a + SL_COUNT, 0)
+        st(w, a + SL_LAST_TID, 0)
+        obj_unlock_leaf(w, a, lk)
+        let _ = try { PosixExtHost.sem_post(h)? } catch {
+            std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+                code.to_i64(), NULL, NULL),
+        }
+        return NONE
+    }
+    let sval: Vec<i32> = [0]
+    let _ = try { PosixExtHost.sem_getvalue(h, mut sval)? } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), NULL, NULL),
+    }
+    if sval[0].to_i64() >= maxval {
+        fail value_error(w, mut t, "semaphore or lock released too many times")
+    }
+    let _ = try { PosixExtHost.sem_post(h)? } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), NULL, NULL),
+    }
+    let lk = obj_lock_leaf(w, a)
+    let c = ldi(w, a + SL_COUNT)
+    if c > 0 { sti(w, a + SL_COUNT, c - 1) }
+    obj_unlock_leaf(w, a, lk)
+    NONE
+}
+
+// @meth0 T_SEMLOCK.__enter__
+pub fn semlock_enter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    semlock_acquire_impl(w, mut t, slf.bits, true, false, 0.0)?
+}
+
+// @meth T_SEMLOCK.__exit__
+pub fn semlock_exit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    semlock_release(w, mut t, slf)?
+}
+
+// @meth0 T_SEMLOCK._count
+pub fn semlock_count(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    let lk = obj_lock_leaf(w, slf.bits)
+    let c = ldi(w, slf.bits + SL_COUNT)
+    obj_unlock_leaf(w, slf.bits, lk)
+    int_from_i64(w, mut t, c)
+}
+
+// @meth0 T_SEMLOCK._is_mine
+pub fn semlock_is_mine(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    let lk = obj_lock_leaf(w, slf.bits)
+    let mine = ldi(w, slf.bits + SL_COUNT) > 0
+        && ld(w, slf.bits + SL_LAST_TID) == t.tid
+    obj_unlock_leaf(w, slf.bits, lk)
+    bool_val(mine)
+}
+
+// @meth0 T_SEMLOCK._is_zero
+pub fn semlock_is_zero(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let sval: Vec<i32> = [0]
+    let _ = try { PosixExtHost.sem_getvalue(ld(w, slf.bits + SL_HANDLE),
+        mut sval)? } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), NULL, NULL),
+    }
+    bool_val(sval[0] == 0i32)
+}
+
+// @meth0 T_SEMLOCK._get_value
+pub fn semlock_get_value(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let sval: Vec<i32> = [0]
+    let _ = try { PosixExtHost.sem_getvalue(ld(w, slf.bits + SL_HANDLE),
+        mut sval)? } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), NULL, NULL),
+    }
+    imm(sval[0].to_i64())
+}
+
+// @meth0 T_SEMLOCK._after_fork
+pub fn semlock_after_fork(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    sti(w, slf.bits + SL_COUNT, 0)
+    st(w, slf.bits + SL_LAST_TID, 0)
+    NONE
+}
+
+// @getter T_SEMLOCK.handle
+pub fn semlock_get_handle(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    int_from_u64(w, mut t, ld(w, slf.bits + SL_HANDLE))
+}
+
+// @getter T_SEMLOCK.kind
+pub fn semlock_get_kind(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    imm(ldi(w, slf.bits + SL_KIND))
+}
+
+// @getter T_SEMLOCK.maxvalue
+pub fn semlock_get_maxvalue(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    int_from_i64(w, mut t, ldi(w, slf.bits + SL_MAXVAL))
+}
+
+// @getter T_SEMLOCK.name
+pub fn semlock_get_name(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    newref(w, t, ldv(w, slf.bits + SL_NAME))
+}
+
+// @func1 _multiprocessing.sem_unlink
+pub fn mp_sem_unlink(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !has_flag(w, name_v, TPF_STR) {
+        fail type_error2(w, mut t, "sem_unlink() argument must be str, not ",
+            tname(w, name_v))
+    }
+    let nbs = std.bytes.of_str(str_text(w, name_v.bits))
+    if std.bytes.find_byte(nbs, 0, nbs.len(), 0u8) < nbs.len() {
+        fail value_error(w, mut t, "embedded null character")
+    }
+    let _ = try { PosixExtHost.sem_unlink(nbs)? } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), name_v, NULL),
+    }
+    NONE
+}
+
+// @modinit _multiprocessing
+pub fn mp_mod_init(w: World, mut t: Thread, d: u64) needs { Sys } {
+    let smax = int_from_i64(w, mut t, SL_SEM_VALUE_MAX)
+    type_dict_set(w, mut t, T_SEMLOCK, S_SEM_VALUE_MAX, smax)
+    decref(w, mut t, smax)
+    dict_put_text(w, mut t, d, "SemLock", newref(w, t, ptr(T_SEMLOCK)))
+    let fl = dict_new(w, mut t)
+    dict_put_text(w, mut t, fl.bits, "HAVE_SEM_OPEN", imm(1))
+    dict_put_text(w, mut t, fl.bits, "HAVE_SEM_TIMEDWAIT", imm(1))
+    dict_put_text(w, mut t, d, "flags", fl)
+}
+
+// ---- _posixshmem -------------------------------------------------------
+
+// @func _posixshmem.shm_open
+pub fn posixshmem_shm_open(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_PATH, S_FLAGS, S_MODE]
+    let out: Vec<Val> = [NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "shm_open", names, 0, 3, 2, mut out)?
+    if !has_flag(w, out[0], TPF_STR) {
+        fail type_error2(w, mut t, "shm_open() argument 'path' must be str, not ",
+            tname(w, out[0]))
+    }
+    let pbs = std.bytes.of_str(str_text(w, out[0].bits))
+    if std.bytes.find_byte(pbs, 0, pbs.len(), 0u8) < pbs.len() {
+        fail value_error(w, mut t, "embedded null character")
+    }
+    let flags = mod_as_i32(w, mut t, out[1])?
+    let mode: u32 = if out[2].bits == 0 { 511u32 }
+        else { mod_as_i32(w, mut t, out[2])?.to_u32() }
+    let fd = try { PosixExtHost.shm_open(pbs, flags, mode)? } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), out[0], NULL),
+    }
+    imm(fd.to_i64())
+}
+
+// @func _posixshmem.shm_unlink
+pub fn posixshmem_shm_unlink(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_PATH]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "shm_unlink", names, 0, 1, 1, mut out)?
+    if !has_flag(w, out[0], TPF_STR) {
+        fail type_error2(w, mut t,
+            "shm_unlink() argument 'path' must be str, not ", tname(w, out[0]))
+    }
+    let pbs = std.bytes.of_str(str_text(w, out[0].bits))
+    if std.bytes.find_byte(pbs, 0, pbs.len(), 0u8) < pbs.len() {
+        fail value_error(w, mut t, "embedded null character")
+    }
+    let _ = try { PosixExtHost.shm_unlink(pbs)? } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), out[0], NULL),
+    }
+    NONE
+}
+
+// @modinit _posixshmem
+pub fn posixshmem_mod_init(w: World, mut t: Thread, d: u64) needs { Sys } {
+    let _ = d
+}

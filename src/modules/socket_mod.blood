@@ -214,6 +214,11 @@ pub fn socket_mod_init(w: World, mut t: Thread, d: u64)
     dict_put_text(w, mut t, d, "MSG_EOR", imm(MSG_EOR))
     dict_put_text(w, mut t, d, "MSG_WAITALL", imm(MSG_WAITALL))
     dict_put_text(w, mut t, d, "MSG_NOSIGNAL", imm(MSG_NOSIGNAL))
+    dict_put_text(w, mut t, d, "MSG_CTRUNC", imm(8))
+    dict_put_text(w, mut t, d, "MSG_CMSG_CLOEXEC", imm(0x4000_0000))
+    dict_put_text(w, mut t, d, "SCM_RIGHTS", imm(1))
+    dict_put_text(w, mut t, d, "SCM_CREDENTIALS", imm(2))
+    dict_put_text(w, mut t, d, "CAN_RAW", imm(1))
 
     dict_put_text(w, mut t, d, "AI_PASSIVE", imm(AI_PASSIVE))
     dict_put_text(w, mut t, d, "AI_CANONNAME", imm(AI_CANONNAME))
@@ -1183,7 +1188,11 @@ pub fn socket_socketpair_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let stype: i64 = if args.n >= 2 { as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)? } else { SOCK_STREAM }
     let proto: i64 = if args.n >= 3 { as_ssize(w, mut t, arg(w, args, 2), T_OVERFLOW_ERROR)? } else { 0 }
     if fam != AF_UNIX {
-        fail io_os_error_errno(w, mut t, 95, "Operation not supported", NULL)
+        if fam == AF_INET || fam == AF_INET6 {
+            fail io_os_error_errno(w, mut t, 95, "Operation not supported", NULL)
+        }
+        fail io_os_error_errno(w, mut t, 97,
+            "Address family not supported by protocol", NULL)
     }
     let base_type = stype & 0xff
     if base_type != SOCK_STREAM {
@@ -1343,10 +1352,24 @@ pub fn sock_init(w: World, mut t: Thread, slf: Val, args: Args)
     let to = if nonblock { 0.0 } else { sock_default_timeout(w) }
     st(w, a + SOCK_TIMEOUT, to.to_bits())
     if to == 0.0 { sock_set_nb_raw(raw, true) }
-    // If wrapping an accepted/existing fd, mark stream connected & query local port
+    // If wrapping an existing fd, query real OS peer/local addresses instead
+    // of blindly assuming the socket is connected (e.g. ssl.wrap_socket on an
+    // unconnected socket dup's the fd and calls getpeername() to detect it).
     if fd_v.bits != 0 && fd_v.bits != NONE.bits {
-        if base_type == SOCK_STREAM {
+        let pbuf: [u8; 256] = [0u8; 256]
+        let pmeta: [i32; 4] = [0i32; 4]
+        let pn = try {
+            PosixExtHost.sock_getpeername(raw, mut pbuf, mut pmeta)?
+        } catch {
+            std.os.Errno { .. } => -1i32,
+        }
+        if pn >= 0 {
             st(w, a + SOCK_FLAGS, SF_CONNECTED)
+            let paddr = sock_peer_from_raw(w, mut t, pmeta,
+                pbuf[0..pn.to_u64()])
+            if paddr.bits != 0 {
+                sock_set_addr_slot(w, mut t, a, SOCK_PADDR, paddr)
+            }
         }
         if fam == AF_INET || fam == AF_INET6 {
             let fd = std.os.from_raw(raw)
@@ -1477,11 +1500,11 @@ pub fn sock_close_m(w: World, mut t: Thread, slf: Val) -> Val
 // @meth1 T_SOCKET.setblocking
 pub fn sock_setblocking_m(w: World, mut t: Thread, slf: Val, flag: Val) -> Val
     needs { Sys } fails { PyErr } {
+    let raw = sock_require_fd(w, mut t, slf.bits)?
     let block = obj_truth(w, mut t, flag)?
     let to = if block { -1.0f64 } else { 0.0f64 }
     st(w, slf.bits + SOCK_TIMEOUT, to.to_bits())
-    let raw = ld(w, slf.bits + SOCK_FD).to_i64()
-    if raw >= 0 { sock_set_nb_raw(raw.to_i32(), !block) }
+    sock_set_nb_raw(raw, !block)
     NONE
 }
 
@@ -1528,27 +1551,49 @@ pub fn sock_setinheritable_m(w: World, mut t: Thread, slf: Val, v: Val) -> Val
 
 // ---- bind / listen / _accept / connect / connect_ex --------------------
 
+fn sock_unix_path_bytes(w: World, mut t: Thread, addr_v: Val) -> Vec<u8>
+    needs { Sys } fails { PyErr } {
+    let path_v = io_fspath(w, mut t, addr_v)?
+    defer decref(w, mut t, path_v)
+    if is_str(w, path_v) {
+        let bb = std.bytes.Bytes.new()
+        codec_encode_id(w, mut t, CODEC_UTF8, path_v.bits,
+            nm(w, S_SURROGATEESCAPE), mut bb)?
+        return std.bytes.Bytes.into_vec(move bb)
+    }
+    buf_to_bytes_simple(w, mut t, path_v)?
+}
+
+fn sock_parse_send_addr(w: World, mut t: Thread, fam: i64, av: Val)
+    -> (i32, Vec<u8>, i32, u32) needs { Sys } fails { PyErr } {
+    if fam == AF_UNIX {
+        let ab = sock_unix_path_bytes(w, mut t, av)?
+        return (AF_UNIX.to_i32(), ab, 0i32, 0u32)
+    }
+    let sa = sock_parse_ip_addr(w, mut t, fam, av)?
+    let ab: Vec<u8> = []
+    match sa {
+        .V4 { ip, port } => {
+            for b in std.bytes.of_str(std.sys.Ipv4Addr.text(ip)) { ab.push(b) }
+            (AF_INET.to_i32(), ab, port.to_i32(), 0u32)
+        },
+        .V6 { ip, port, scope_id } => {
+            for b in std.bytes.of_str(std.sys.Ipv6Addr.text(ip)) { ab.push(b) }
+            (AF_INET6.to_i32(), ab, port.to_i32(), scope_id)
+        },
+    }
+}
+
 // @meth1 T_SOCKET.bind
 pub fn sock_bind_m(w: World, mut t: Thread, slf: Val, addr_v: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
     let fam = ld(w, a + SOCK_FAMILY).to_i64()
-    let base_type = ld(w, a + SOCK_TYPE).to_i64() & 0xff
     let fl = ld(w, a + SOCK_FLAGS)
 
     if fam == AF_UNIX {
-        let path_v = io_fspath(w, mut t, addr_v)?
-        defer decref(w, mut t, path_v)
-        let abytes: Vec<u8> = if is_str(w, path_v) {
-            let s = str_text(w, path_v.bits)
-            let bs = std.bytes.of_str(s)
-            let v: Vec<u8> = Vec.with_capacity(bs.len())
-            for b in bs { v.push(b) }
-            v
-        } else {
-            buf_to_bytes_simple(w, mut t, path_v)?
-        }
+        let abytes = sock_unix_path_bytes(w, mut t, addr_v)?
         let rb: Result<i32, std.os.Errno> = try {
             Result.Ok(PosixExtHost.unix_bind(raw, abytes.view_of())?)
         } catch { e => Result.Err(e) }
@@ -1563,36 +1608,6 @@ pub fn sock_bind_m(w: World, mut t: Thread, slf: Val, addr_v: Val) -> Val
     }
 
     let sa = sock_parse_ip_addr(w, mut t, fam, addr_v)?
-    if base_type == SOCK_STREAM {
-        let opts = std.sys.ListenOptions {
-            reuse_addr: (fl & SF_REUSEADDR) != 0,
-            reuse_port: (fl & SF_REUSEPORT) != 0,
-            backlog: 128,
-        }
-        let lfd = try { std.sys.Net.listen(sa, opts)? } catch {
-            std.sys.IoError { kind, path } => {
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
-            }
-        }
-        let actual_port = try { std.sys.Net.local_port(lfd)? } catch {
-            std.sys.IoError { .. } => std.sys.SocketAddr.port(sa)
-        }
-        let new_raw = sock_replace_fd(w, a, std.os.into_raw(move lfd))
-        let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-        if to == 0.0 { sock_set_nb_raw(new_raw, true) }
-        let actual_sa = match sa {
-            .V4 { ip, .. } => std.sys.SocketAddr.v4(ip, actual_port),
-            .V6 { ip, scope_id, .. } => {
-                std.sys.SocketAddr.v6_scoped(ip, actual_port, scope_id)
-            },
-        }
-        st(w, a + SOCK_FLAGS, fl | SF_BOUND | SF_LISTENING)
-        let py_sa = sock_addr_to_py(w, mut t, actual_sa)
-        sock_set_addr_slot(w, mut t, a, SOCK_LADDR, py_sa)
-        return NONE
-    }
-
-    // UDP / SOCK_DGRAM
     let fd = std.os.from_raw(raw)
     let ok = try { std.sys.Net.bind(fd, sa)?; true } catch {
         std.sys.IoError { kind, path } => {
@@ -1623,7 +1638,7 @@ pub fn sock_listen_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "listen", 0, 1)?
     let a = slf.bits
-    let _ = sock_require_fd(w, mut t, a)?
+    let raw = sock_require_fd(w, mut t, a)?
     let backlog: i32 = if args.n == 1 {
         let b = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
         if b < -2147483648 || b > 2147483647 {
@@ -1633,51 +1648,30 @@ pub fn sock_listen_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         if b < 0 { 0 } else { b.to_i32() }
     } else { 128 }
     let fl = ld(w, a + SOCK_FLAGS)
-    if (fl & SF_LISTENING) != 0 { return NONE }
-    let fam = ld(w, a + SOCK_FAMILY).to_i64()
-    if fam == AF_UNIX {
-        let raw = sock_require_fd(w, mut t, a)?
-        let rl: Result<i32, std.os.Errno> = try {
-            Result.Ok(PosixExtHost.unix_listen(raw, backlog)?)
-        } catch { e => Result.Err(e) }
-        match rl {
-            Result.Ok(_) => {
-                st(w, a + SOCK_FLAGS, fl | SF_LISTENING)
-                return NONE
-            }
-            Result.Err(std.os.Errno { code }) =>
-                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL),
-        }
+    let rl: Result<i32, std.os.Errno> = try {
+        Result.Ok(PosixExtHost.unix_listen(raw, backlog)?)
+    } catch { e => Result.Err(e) }
+    match rl {
+        Result.Ok(_) => (),
+        Result.Err(std.os.Errno { code }) =>
+            fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL),
     }
-    if fam == AF_INET || fam == AF_INET6 {
-        let sa = if fam == AF_INET { std.sys.SocketAddr.unspecified(0) }
-            else { std.sys.SocketAddr.unspecified_v6(0) }
-        let opts = std.sys.ListenOptions {
-            reuse_addr: (fl & SF_REUSEADDR) != 0,
-            reuse_port: (fl & SF_REUSEPORT) != 0,
-            backlog: backlog,
-        }
-        let lfd = try { std.sys.Net.listen(sa, opts)? } catch {
-            std.sys.IoError { kind, path } => {
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
-            }
-        }
-        let actual_port = try { std.sys.Net.local_port(lfd)? } catch {
+    let fam = ld(w, a + SOCK_FAMILY).to_i64()
+    if (fl & SF_BOUND) == 0 && (fam == AF_INET || fam == AF_INET6) {
+        let fd = std.os.from_raw(raw)
+        let actual_port = try { std.sys.Net.local_port(fd)? } catch {
             std.sys.IoError { .. } => 0u16
         }
-        let new_raw = sock_replace_fd(w, a, std.os.into_raw(move lfd))
-        if f64.from_bits(ld(w, a + SOCK_TIMEOUT)) == 0.0 {
-            sock_set_nb_raw(new_raw, true)
-        }
+        let _ = std.os.into_raw(move fd)
         let actual_sa = if fam == AF_INET {
             std.sys.SocketAddr.unspecified(actual_port)
         } else {
             std.sys.SocketAddr.unspecified_v6(actual_port)
         }
-        st(w, a + SOCK_FLAGS, fl | SF_BOUND | SF_LISTENING)
         let py_sa = sock_addr_to_py(w, mut t, actual_sa)
         sock_set_addr_slot(w, mut t, a, SOCK_LADDR, py_sa)
     }
+    st(w, a + SOCK_FLAGS, fl | SF_BOUND | SF_LISTENING)
     NONE
 }
 
@@ -1727,20 +1721,25 @@ pub fn sock_accept_m(w: World, mut t: Thread, slf: Val) -> Val
             }
         }
     }
-    let peer_addr = if fam == AF_UNIX {
-        str_new(w, mut t, "")
-    } else if fam == AF_INET {
-        let p = tuple_alloc(w, mut t, 2)
-        tuple_put(w, p, 0, str_new(w, mut t, "127.0.0.1"))
-        tuple_put(w, p, 1, imm(1))
-        ptr(p)
-    } else {
-        let p = tuple_alloc(w, mut t, 4)
-        tuple_put(w, p, 0, str_new(w, mut t, "::1"))
-        tuple_put(w, p, 1, imm(1))
-        tuple_put(w, p, 2, imm(0))
-        tuple_put(w, p, 3, imm(0))
-        ptr(p)
+    let pbuf: [u8; 256] = [0u8; 256]
+    let pmeta: [i32; 4] = [0i32; 4]
+    let peer_addr = try {
+        let pn = PosixExtHost.sock_getpeername(client_raw, mut pbuf,
+            mut pmeta)?
+        let pa = sock_peer_from_raw(w, mut t, pmeta, pbuf[0..pn.to_u64()])
+        if pa.bits != 0 { pa } else { str_new(w, mut t, "") }
+    } catch {
+        std.os.Errno { .. } => {
+            if fam == AF_UNIX {
+                str_new(w, mut t, "")
+            } else if fam == AF_INET {
+                let s0 = str_new(w, mut t, "0.0.0.0")
+                tuple_from_owned(w, mut t, [s0, imm(0)])
+            } else {
+                let s6 = str_new(w, mut t, "::")
+                tuple_from_owned(w, mut t, [s6, imm(0), imm(0), imm(0)])
+            }
+        }
     }
     let res = tuple_alloc(w, mut t, 2)
     tuple_put(w, res, 0, int_from_i64(w, mut t, client_raw.to_i64()))
@@ -1750,25 +1749,13 @@ pub fn sock_accept_m(w: World, mut t: Thread, slf: Val) -> Val
 
 fn sock_connect_core(w: World, mut t: Thread, a: u64, addr_v: Val)
     -> i64 needs { Sys } fails { PyErr } {
-    let _ = sock_require_fd(w, mut t, a)?
+    let raw = sock_require_fd(w, mut t, a)?
     let fam = ld(w, a + SOCK_FAMILY).to_i64()
-    let base_type = ld(w, a + SOCK_TYPE).to_i64() & 0xff
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
     let fl = ld(w, a + SOCK_FLAGS)
 
     if fam == AF_UNIX {
-        let raw = sock_require_fd(w, mut t, a)?
-        let path_v = io_fspath(w, mut t, addr_v)?
-        defer decref(w, mut t, path_v)
-        let abytes: Vec<u8> = if is_str(w, path_v) {
-            let s = str_text(w, path_v.bits)
-            let bs = std.bytes.of_str(s)
-            let v: Vec<u8> = Vec.with_capacity(bs.len())
-            for b in bs { v.push(b) }
-            v
-        } else {
-            buf_to_bytes_simple(w, mut t, path_v)?
-        }
+        let abytes = sock_unix_path_bytes(w, mut t, addr_v)?
         loop {
             thread_detach(w, mut t)
             let cr: Result<i32, std.os.Errno> = try {
@@ -1790,91 +1777,79 @@ fn sock_connect_core(w: World, mut t: Thread, a: u64, addr_v: Val)
         let pv = if abytes.len() > 0 && abytes[0] == 0 {
             bytes_new(w, mut t, abytes.view_of())
         } else {
-            str_new(w, mut t, std.text.from_utf8_lossy(abytes.view_of()))
+            posix_decode_fs(w, mut t, abytes.view_of())?
         }
         sock_set_addr_slot(w, mut t, a, SOCK_PADDR, pv)
         return 0
     }
 
     let sa = sock_parse_ip_addr(w, mut t, fam, addr_v)?
-    if base_type == SOCK_DGRAM {
-        // Record default remote peer for UDP send()/recv()
-        st(w, a + SOCK_FLAGS, fl | SF_CONNECTED)
-        let py_sa = sock_addr_to_py(w, mut t, sa)
-        sock_set_addr_slot(w, mut t, a, SOCK_PADDR, py_sa)
-        return 0
+
+    let (host_str, port_u16, scope_u32) = match sa {
+        .V4 { ip, port } => (std.sys.Ipv4Addr.text(ip), port, 0u32),
+        .V6 { ip, port, scope_id } => (std.sys.Ipv6Addr.text(ip), port, scope_id),
+    }
+    let host_bs = std.bytes.of_str(host_str)
+    let to_ms: i32 = if to == 0.0 {
+        0i32
+    } else if to > 0.0 {
+        let ms = std.f64.ceil(to * 1000.0)
+        if ms > 2_000_000_000.0 { 2_000_000_000i32 }
+        else if ms < 1.0 { 1i32 }
+        else { ms.to_i32() }
+    } else {
+        -1i32
     }
 
-    if to == 0.0 {
-        let start = try { std.sys.Net.connect_start(sa)? } catch {
-            std.sys.IoError { kind, path } => {
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
-            }
-        }
-        let (cfd, done) = match start {
-            .Connected { fd } => (move fd, true),
-            .InProgress { fd } => (move fd, false),
-        }
-        let lp = try { std.sys.Net.local_port(cfd)? } catch {
-            std.sys.IoError { .. } => 0u16
-        }
-        let _ = sock_replace_fd(w, a, std.os.into_raw(move cfd))
-        let lsa = if fam == AF_INET { std.sys.SocketAddr.localhost(lp) }
-            else { std.sys.SocketAddr.localhost_v6(lp) }
-        let py_lsa = sock_addr_to_py(w, mut t, lsa)
-        sock_set_addr_slot(w, mut t, a, SOCK_LADDR, py_lsa)
-        let py_sa = sock_addr_to_py(w, mut t, sa)
-        sock_set_addr_slot(w, mut t, a, SOCK_PADDR, py_sa)
-        if done {
-            st(w, a + SOCK_FLAGS, fl | SF_CONNECTED)
-            return 0
-        }
-        st(w, a + SOCK_FLAGS, fl | SF_CONNECTING)
-        return 115 // EINPROGRESS
-    }
-
-    let ts: Option<std.os.Timespec> = if to > 0.0 {
-        let clamped = if to > 1_000_000_000.0 { 1_000_000_000.0 } else { to }
-        let sec = std.f64.floor(clamped).to_i64()
-        let nsec = ((clamped - sec.to_f64()) * 1_000_000_000.0).to_i64()
-        if nsec < 0 { nsec = 0 }
-        if nsec > 999_999_999 { nsec = 999_999_999 }
-        .Some(std.os.Timespec { sec: sec, nsec: nsec })
-    } else { .None }
-    let new_raw: i32 = -1
-    let lp: u16 = 0
+    let in_progress = false
+    let deadline_ns: u64 = if to_ms > 0 {
+        std.sys.Clock.now() + (to_ms.to_u64() * 1_000_000u64)
+    } else { 0 }
     loop {
-        thread_detach(w, mut t)
-        let cr: Result<std.os.Fd, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.connect(sa, ts)?)
+        let cur_ms = if to_ms > 0 {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns { fail sock_timeout_err(w, mut t) }
+            let rem = ((deadline_ns - now) + 999_999u64) / 1_000_000u64
+            if rem > 2_000_000_000u64 { 2_000_000_000i32 }
+            else if rem < 1u64 { 1i32 }
+            else { rem.to_i32() }
+        } else { to_ms }
+        if cur_ms != 0 { thread_detach(w, mut t) }
+        let cr: Result<i32, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.sock_connect_ip(raw, fam.to_i32(),
+                host_bs.view_of(), port_u16.to_i32(), scope_u32, cur_ms)?)
         } catch { e => Result.Err(e) }
-        thread_attach(w, mut t)
+        if cur_ms != 0 { thread_attach(w, mut t) }
         match cr {
-            Result.Ok(cfd) => {
-                lp = try { std.sys.Net.local_port(cfd)? } catch {
-                    std.sys.IoError { .. } => 0u16
-                }
-                new_raw = std.os.into_raw(move cfd)
+            Result.Ok(rc) => {
+                if rc == 115 { in_progress = true }
                 break
             }
-            Result.Err(std.sys.IoError { kind, path }) => {
-                let eno = io_kind_errno(kind)
-                if eno == 4 {
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
                     signal_deliver_pending(w, mut t)?
                     continue
                 }
-                if eno == 110 { fail sock_timeout_err(w, mut t) }
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+                if code == 110 { fail sock_timeout_err(w, mut t) }
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
             }
         }
     }
-    let _ = sock_replace_fd(w, a, new_raw)
-    let lsa = if fam == AF_INET { std.sys.SocketAddr.localhost(lp) }
-        else { std.sys.SocketAddr.localhost_v6(lp) }
-    let py_lsa = sock_addr_to_py(w, mut t, lsa)
-    sock_set_addr_slot(w, mut t, a, SOCK_LADDR, py_lsa)
+    let lbuf: [u8; 256] = [0u8; 256]
+    let lmeta: [i32; 4] = [0i32; 4]
+    let py_lsa = try {
+        let ln = PosixExtHost.sock_getsockname(raw, mut lbuf, mut lmeta)?
+        sock_peer_from_raw(w, mut t, lmeta, lbuf[0..ln.to_u64()])
+    } catch { std.os.Errno { .. } => NULL }
+    if py_lsa.bits != 0 {
+        sock_set_addr_slot(w, mut t, a, SOCK_LADDR, py_lsa)
+    }
     let py_sa = sock_addr_to_py(w, mut t, sa)
     sock_set_addr_slot(w, mut t, a, SOCK_PADDR, py_sa)
+    if in_progress {
+        st(w, a + SOCK_FLAGS, fl | SF_CONNECTING)
+        return 115 // EINPROGRESS
+    }
     st(w, a + SOCK_FLAGS, fl | SF_CONNECTED)
     0
 }
@@ -1924,57 +1899,29 @@ pub fn sock_connect_ex_m(w: World, mut t: Thread, slf: Val, addr_v: Val) -> Val
 pub fn sock_send_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "send", 1, 2)?
-    if args.n == 2 { let _ = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)? }
+    let flags: i32 = if args.n == 2 {
+        mod_as_i32(w, mut t, arg(w, args, 1))?
+    } else { 0i32 }
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
     let data = buf_to_bytes_simple(w, mut t, arg(w, args, 0))?
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-    if to > 0.0 { sock_wait_ready(w, mut t, raw, true, to)? }
-    let base_type = ld(w, a + SOCK_TYPE).to_i64() & 0xff
-    if base_type == SOCK_DGRAM {
-        let paddr = sock_get_addr_slot(w, mut t, a, SOCK_PADDR)
-        defer decref(w, mut t, paddr)
-        if paddr.bits == 0 {
-            fail io_os_error_errno(w, mut t, 89, "Destination address required", NULL)
-        }
-        let sa = sock_parse_ip_addr(w, mut t, ld(w, a + SOCK_FAMILY).to_i64(), paddr)?
-        loop {
-            let fd = std.os.from_raw(raw)
-            thread_detach(w, mut t)
-            let sr: Result<u64, std.sys.IoError> = try {
-                Result.Ok(std.sys.Net.send_to(fd, sa, data.view_of())?)
-            } catch { e => Result.Err(e) }
-            thread_attach(w, mut t)
-            let _ = std.os.into_raw(move fd)
-            match sr {
-                Result.Ok(n) => return int_from_u64(w, mut t, n),
-                Result.Err(std.sys.IoError { kind, path }) => {
-                    if io_kind_errno(kind) == 4 {
-                        signal_deliver_pending(w, mut t)?
-                        continue
-                    }
-                    fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
-                }
-            }
-        }
-    }
-    let tx = std.bytes.Bytes.from_vec(move data)
     loop {
-        let fd = std.os.from_raw(raw)
+        if to > 0.0 { sock_wait_ready(w, mut t, raw, true, to)? }
+        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
         thread_detach(w, mut t)
-        let sr: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.send_from(fd, tx, 0)?)
+        let sr: Result<i64, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.sock_send(raw, data.view_of(), flags)?)
         } catch { e => Result.Err(e) }
         thread_attach(w, mut t)
-        let _ = std.os.into_raw(move fd)
         match sr {
-            Result.Ok(n) => return int_from_u64(w, mut t, n),
-            Result.Err(std.sys.IoError { kind, path }) => {
-                if io_kind_errno(kind) == 4 {
+            Result.Ok(n) => return int_from_i64(w, mut t, n),
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
                     signal_deliver_pending(w, mut t)?
                     continue
                 }
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
             }
         }
     }
@@ -1984,63 +1931,33 @@ pub fn sock_send_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn sock_sendall_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "sendall", 1, 2)?
-    if args.n == 2 { let _ = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)? }
+    let flags: i32 = if args.n == 2 {
+        mod_as_i32(w, mut t, arg(w, args, 1))?
+    } else { 0i32 }
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
     let data = buf_to_bytes_simple(w, mut t, arg(w, args, 0))?
     let total = data.len()
     if total == 0 { return NONE }
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-    let base_type = ld(w, a + SOCK_TYPE).to_i64() & 0xff
-    if base_type == SOCK_DGRAM {
-        let paddr = sock_get_addr_slot(w, mut t, a, SOCK_PADDR)
-        defer decref(w, mut t, paddr)
-        if paddr.bits == 0 {
-            fail io_os_error_errno(w, mut t, 89,
-                "Destination address required", NULL)
-        }
-        let sa = sock_parse_ip_addr(w, mut t, ld(w, a + SOCK_FAMILY).to_i64(),
-            paddr)?
-        if to > 0.0 { sock_wait_ready(w, mut t, raw, true, to)? }
-        loop {
-            let fd = std.os.from_raw(raw)
-            thread_detach(w, mut t)
-            let sr: Result<u64, std.sys.IoError> = try {
-                Result.Ok(std.sys.Net.send_to(fd, sa, data.view_of())?)
-            } catch { e => Result.Err(e) }
-            thread_attach(w, mut t)
-            let _ = std.os.into_raw(move fd)
-            match sr {
-                Result.Ok(_) => return NONE,
-                Result.Err(std.sys.IoError { kind, path }) => {
-                    if io_kind_errno(kind) == 4 {
-                        signal_deliver_pending(w, mut t)?
-                        continue
-                    }
-                    fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
-                }
-            }
-        }
-    }
-    let tx = std.bytes.Bytes.from_vec(move data)
+    let view = data.view_of()
     let sent: u64 = 0
     while sent < total {
         if to > 0.0 { sock_wait_ready(w, mut t, raw, true, to)? }
-        let fd = std.os.from_raw(raw)
+        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
         thread_detach(w, mut t)
-        let sr: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.send_from(fd, tx, sent)?)
+        let sr: Result<i64, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.sock_send(raw, view[sent..total], flags)?)
         } catch { e => Result.Err(e) }
         thread_attach(w, mut t)
-        let _ = std.os.into_raw(move fd)
         let n = match sr {
-            Result.Ok(v) => v,
-            Result.Err(std.sys.IoError { kind, path }) => {
-                if io_kind_errno(kind) == 4 {
+            Result.Ok(v) => v.to_u64(),
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
                     signal_deliver_pending(w, mut t)?
                     continue
                 }
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
             }
         }
         if n == 0 {
@@ -2058,28 +1975,30 @@ pub fn sock_sendto_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
     let data = buf_to_bytes_simple(w, mut t, arg(w, args, 0))?
-    if args.n == 3 { let _ = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)? }
+    let flags: i32 = if args.n == 3 {
+        mod_as_i32(w, mut t, arg(w, args, 1))?
+    } else { 0i32 }
     let addr_v = if args.n == 3 { arg(w, args, 2) } else { arg(w, args, 1) }
-    let sa = sock_parse_ip_addr(w, mut t, ld(w, a + SOCK_FAMILY).to_i64(),
-        addr_v)?
+    let (afam, abytes, aport, ascope) = sock_parse_send_addr(w, mut t,
+        ld(w, a + SOCK_FAMILY).to_i64(), addr_v)?
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-    if to > 0.0 { sock_wait_ready(w, mut t, raw, true, to)? }
     loop {
-        let fd = std.os.from_raw(raw)
+        if to > 0.0 { sock_wait_ready(w, mut t, raw, true, to)? }
+        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
         thread_detach(w, mut t)
-        let sr: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.send_to(fd, sa, data.view_of())?)
+        let sr: Result<i64, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.sock_sendto(raw, data.view_of(), flags,
+                afam, abytes.view_of(), aport, ascope)?)
         } catch { e => Result.Err(e) }
         thread_attach(w, mut t)
-        let _ = std.os.into_raw(move fd)
         match sr {
-            Result.Ok(n) => return int_from_u64(w, mut t, n),
-            Result.Err(std.sys.IoError { kind, path }) => {
-                if io_kind_errno(kind) == 4 {
+            Result.Ok(n) => return int_from_i64(w, mut t, n),
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
                     signal_deliver_pending(w, mut t)?
                     continue
                 }
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
             }
         }
     }
@@ -2089,7 +2008,9 @@ pub fn sock_sendto_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn sock_recv_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "recv", 1, 2)?
-    if args.n == 2 { let _ = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)? }
+    let flags: i32 = if args.n == 2 {
+        mod_as_i32(w, mut t, arg(w, args, 1))?
+    } else { 0i32 }
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
     let n_i = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
@@ -2100,33 +2021,32 @@ pub fn sock_recv_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         fail raise_msg(w, mut t, T_MEMORY_ERROR, "out of memory")
     }
     if n_i == 0 { return bytes_empty(w) }
+    let n = n_i.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { buf.push(0u8) }
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-    let buf = std.bytes.Bytes.new()
     let got: u64 = 0
     loop {
         if to > 0.0 { sock_wait_ready(w, mut t, raw, false, to)? }
-        buf.clear()
-        let fd = std.os.from_raw(raw)
+        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
         thread_detach(w, mut t)
-        let rr: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.recv_upto(fd, mut buf, n_i.to_u64())?)
+        let rr: Result<i64, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.sock_recv(raw, mut buf, flags)?)
         } catch { e => Result.Err(e) }
         thread_attach(w, mut t)
-        let _ = std.os.into_raw(move fd)
         match rr {
-            Result.Ok(v) => { got = v; break }
-            Result.Err(std.sys.IoError { kind, path }) => {
-                if io_kind_errno(kind) == 4 {
+            Result.Ok(v) => { got = v.to_u64(); break }
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
                     signal_deliver_pending(w, mut t)?
                     continue
                 }
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
             }
         }
     }
     if got == 0 { return bytes_empty(w) }
-    let view: [u8] = buf.view_of()
-    bytes_new(w, mut t, view[0..got])
+    bytes_new(w, mut t, buf[0..got])
 }
 
 // @meth T_SOCKET.recv_into
@@ -2136,13 +2056,15 @@ pub fn sock_recv_into_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
     let target = arg(w, args, 0)
-    let pbuf = buffer_get(w, mut t, target, PYBUF_WRITABLE)?
+    let pbuf = io_writable_buf(w, mut t, target, "argument 1")?
     defer buffer_release(w, mut t, mut pbuf)
     let max_len = pbuf.len
     let req: i64 = if args.n >= 2 {
         as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
     } else { 0 }
-    if args.n >= 3 { let _ = as_ssize(w, mut t, arg(w, args, 2), T_OVERFLOW_ERROR)? }
+    let flags: i32 = if args.n >= 3 {
+        mod_as_i32(w, mut t, arg(w, args, 2))?
+    } else { 0i32 }
     if req < 0 {
         fail value_error(w, mut t, "negative buffersize in recv_into")
     }
@@ -2152,33 +2074,31 @@ pub fn sock_recv_into_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             "buffer too small for requested bytes")
     }
     if n == 0 { return imm(0) }
+    let tmp: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { tmp.push(0u8) }
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-    let tmp = std.bytes.Bytes.new()
     let got: u64 = 0
     loop {
         if to > 0.0 { sock_wait_ready(w, mut t, raw, false, to)? }
-        tmp.clear()
-        let fd = std.os.from_raw(raw)
+        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
         thread_detach(w, mut t)
-        let rr: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.recv_upto(fd, mut tmp, n)?)
+        let rr: Result<i64, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.sock_recv(raw, mut tmp, flags)?)
         } catch { e => Result.Err(e) }
         thread_attach(w, mut t)
-        let _ = std.os.into_raw(move fd)
         match rr {
-            Result.Ok(v) => { got = v; break }
-            Result.Err(std.sys.IoError { kind, path }) => {
-                if io_kind_errno(kind) == 4 {
+            Result.Ok(v) => { got = v.to_u64(); break }
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
                     signal_deliver_pending(w, mut t)?
                     continue
                 }
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
             }
         }
     }
-    let view: [u8] = tmp.view_of()
-    for i in 0..got {
-        stb(w, pbuf.base, pbuf.off.to_u64() + i, view[i])
+    if got > 0 {
+        bytes_in(w, pbuf.base, pbuf.off.to_u64(), tmp[0..got])
     }
     int_from_u64(w, mut t, got)
 }
@@ -2187,7 +2107,9 @@ pub fn sock_recv_into_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn sock_recvfrom_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "recvfrom", 1, 2)?
-    if args.n == 2 { let _ = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)? }
+    let flags: i32 = if args.n == 2 {
+        mod_as_i32(w, mut t, arg(w, args, 1))?
+    } else { 0i32 }
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
     let n_i = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
@@ -2195,36 +2117,41 @@ pub fn sock_recvfrom_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     if n_i > 0x4000_0000 {
         fail raise_msg(w, mut t, T_MEMORY_ERROR, "out of memory")
     }
+    let n = n_i.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { buf.push(0u8) }
+    let abuf: [u8; 256] = [0u8; 256]
+    let ameta: [i32; 4] = [0i32; 4]
+    let alen_out: [i32; 1] = [0i32; 1]
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-    let tmp = std.bytes.Bytes.new()
-    let info = loop {
+    let got: u64 = 0
+    loop {
         if to > 0.0 { sock_wait_ready(w, mut t, raw, false, to)? }
-        tmp.clear()
-        let fd = std.os.from_raw(raw)
+        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
         thread_detach(w, mut t)
-        let rr: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.recv_from(fd, mut tmp, n_i.to_u64())?)
+        let rr: Result<i64, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.sock_recvfrom(raw, mut buf, flags,
+                mut abuf, mut ameta, mut alen_out)?)
         } catch { e => Result.Err(e) }
         thread_attach(w, mut t)
-        let _ = std.os.into_raw(move fd)
         match rr {
-            Result.Ok(v) => break v,
-            Result.Err(std.sys.IoError { kind, path }) => {
-                if io_kind_errno(kind) == 4 {
+            Result.Ok(v) => { got = v.to_u64(); break }
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
                     signal_deliver_pending(w, mut t)?
                     continue
                 }
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
             }
         }
     }
-    let view: [u8] = tmp.view_of()
-    let bv = bytes_new(w, mut t, view[0..info.len])
-    let addr = sock_addr_to_py(w, mut t, info.addr)
-    let tup = tuple_alloc(w, mut t, 2)
-    tuple_put(w, tup, 0, bv)
-    tuple_put(w, tup, 1, addr)
-    ptr(tup)
+    let bv = if got == 0 { bytes_empty(w) } else { bytes_new(w, mut t, buf[0..got]) }
+    let alen = if alen_out[0] > 0 { alen_out[0].to_u64() } else { 0u64 }
+    let addr = if ameta[0] != 0i32 {
+        let pa = sock_peer_from_raw(w, mut t, ameta, abuf[0..alen])
+        if pa.bits != 0 { pa } else { NONE }
+    } else { NONE }
+    tuple_from_owned(w, mut t, [bv, addr])
 }
 
 // @meth T_SOCKET.recvfrom_into
@@ -2234,13 +2161,15 @@ pub fn sock_recvfrom_into_m(w: World, mut t: Thread, slf: Val, args: Args)
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
     let target = arg(w, args, 0)
-    let pbuf = buffer_get(w, mut t, target, PYBUF_WRITABLE)?
+    let pbuf = io_writable_buf(w, mut t, target, "argument 1")?
     defer buffer_release(w, mut t, mut pbuf)
     let max_len = pbuf.len
     let req: i64 = if args.n >= 2 {
         as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
     } else { 0 }
-    if args.n >= 3 { let _ = as_ssize(w, mut t, arg(w, args, 2), T_OVERFLOW_ERROR)? }
+    let flags: i32 = if args.n >= 3 {
+        mod_as_i32(w, mut t, arg(w, args, 2))?
+    } else { 0i32 }
     if req < 0 {
         fail value_error(w, mut t, "negative buffersize in recvfrom_into")
     }
@@ -2248,35 +2177,43 @@ pub fn sock_recvfrom_into_m(w: World, mut t: Thread, slf: Val, args: Args)
     if n > max_len {
         fail value_error(w, mut t, "buffer too small for requested bytes")
     }
+    let tmp: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { tmp.push(0u8) }
+    let abuf: [u8; 256] = [0u8; 256]
+    let ameta: [i32; 4] = [0i32; 4]
+    let alen_out: [i32; 1] = [0i32; 1]
     let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
-    let tmp = std.bytes.Bytes.new()
-    let info = loop {
+    let got: u64 = 0
+    loop {
         if to > 0.0 { sock_wait_ready(w, mut t, raw, false, to)? }
-        tmp.clear()
-        let fd = std.os.from_raw(raw)
+        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
         thread_detach(w, mut t)
-        let rr: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.recv_from(fd, mut tmp, n)?)
+        let rr: Result<i64, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.sock_recvfrom(raw, mut tmp, flags,
+                mut abuf, mut ameta, mut alen_out)?)
         } catch { e => Result.Err(e) }
         thread_attach(w, mut t)
-        let _ = std.os.into_raw(move fd)
         match rr {
-            Result.Ok(v) => break v,
-            Result.Err(std.sys.IoError { kind, path }) => {
-                if io_kind_errno(kind) == 4 {
+            Result.Ok(v) => { got = v.to_u64(); break }
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
                     signal_deliver_pending(w, mut t)?
                     continue
                 }
-                fail io_os_error(w, mut t, std.sys.IoError { kind, path }, NULL)
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
             }
         }
     }
-    let view: [u8] = tmp.view_of()
-    for i in 0..info.len { stb(w, pbuf.base, pbuf.off.to_u64() + i, view[i]) }
-    let tup = tuple_alloc(w, mut t, 2)
-    tuple_put(w, tup, 0, int_from_u64(w, mut t, info.len))
-    tuple_put(w, tup, 1, sock_addr_to_py(w, mut t, info.addr))
-    ptr(tup)
+    if got > 0 {
+        bytes_in(w, pbuf.base, pbuf.off.to_u64(), tmp[0..got])
+    }
+    let alen = if alen_out[0] > 0 { alen_out[0].to_u64() } else { 0u64 }
+    let addr = if ameta[0] != 0i32 {
+        let pa = sock_peer_from_raw(w, mut t, ameta, abuf[0..alen])
+        if pa.bits != 0 { pa } else { NONE }
+    } else { NONE }
+    let nv = int_from_u64(w, mut t, got)
+    tuple_from_owned(w, mut t, [nv, addr])
 }
 
 // ---- shutdown / getsockname / getpeername / setsockopt / getsockopt ----
@@ -2316,55 +2253,65 @@ pub fn sock_getsockname_m(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
     let raw = sock_require_fd(w, mut t, a)?
+    let lbuf: [u8; 256] = [0u8; 256]
+    let lmeta: [i32; 4] = [0i32; 4]
+    let ln = try {
+        PosixExtHost.sock_getsockname(raw, mut lbuf, mut lmeta)?
+    } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), NULL, NULL),
+    }
+    let res = sock_peer_from_raw(w, mut t, lmeta, lbuf[0..ln.to_u64()])
+    if res.bits != 0 { return res }
     let la = sock_get_addr_slot(w, mut t, a, SOCK_LADDR)
     if la.bits != 0 { return la }
-    let fam = ld(w, a + SOCK_FAMILY).to_i64()
-    if fam == AF_UNIX {
-        let buf: Vec<u8> = Vec.with_capacity(256)
-        for _ in 0..256 { buf.push(0) }
-        let bb = std.bytes.Bytes.from_vec(move buf)
-        let rn: Result<i32, std.os.Errno> = try {
-            Result.Ok(PosixExtHost.unix_getsockname(raw, mut bb.slice_mut(0, 256))?)
-        } catch { e => Result.Err(e) }
-        let n = match rn {
-            Result.Ok(k) => k,
-            Result.Err(std.os.Errno { code }) =>
-                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL),
-        }
-        if n <= 0 { return str_new(w, mut t, "") }
-        let view: [u8] = bb.view_of()
-        let nu = n.to_u64()
-        if view[0] == 0 {
-            return bytes_new(w, mut t, view[0..nu])
-        }
-        return str_new(w, mut t, std.text.from_utf8_lossy(view[0..nu]))
+    str_new(w, mut t, "")
+}
+
+fn sock_peer_from_raw(w: World, mut t: Thread, meta: [i32], raw: [u8]) -> Val
+    needs { Sys } {
+    let f = meta[0].to_i64()
+    if f == AF_INET {
+        let host = str_from_utf8(w, mut t, raw)
+        return tuple_from_owned(w, mut t, [host, imm(meta[1].to_i64())])
     }
-    let fd = std.os.from_raw(raw)
-    let port = try { std.sys.Net.local_port(fd)? } catch {
-        std.sys.IoError { .. } => 0u16
+    if f == AF_INET6 {
+        let host = str_from_utf8(w, mut t, raw)
+        return tuple_from_owned(w, mut t, [host, imm(meta[1].to_i64()),
+            imm(meta[2].to_i64()), imm(meta[3].to_i64())])
     }
-    let _ = std.os.into_raw(move fd)
-    let sa = if fam == AF_INET { std.sys.SocketAddr.unspecified(port) }
-        else { std.sys.SocketAddr.unspecified_v6(port) }
-    sock_addr_to_py(w, mut t, sa)
+    if f == AF_UNIX {
+        if raw.len() > 0 && raw[0] == 0u8 {
+            return bytes_new(w, mut t, raw)
+        }
+        return try { posix_decode_fs(w, mut t, raw)? } catch {
+            PyErr { .. } => {
+                err_clear(w, mut t)
+                str_new(w, mut t, std.text.from_utf8_lossy(raw))
+            }
+        }
+    }
+    NULL
 }
 
 // @meth0 T_SOCKET.getpeername
 pub fn sock_getpeername_m(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
-    let _ = sock_require_fd(w, mut t, a)?
+    let raw = sock_require_fd(w, mut t, a)?
+    let pbuf: [u8; 256] = [0u8; 256]
+    let pmeta: [i32; 4] = [0i32; 4]
+    let pn = try {
+        PosixExtHost.sock_getpeername(raw, mut pbuf, mut pmeta)?
+    } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), NULL, NULL),
+    }
+    let res = sock_peer_from_raw(w, mut t, pmeta, pbuf[0..pn.to_u64()])
+    if res.bits != 0 { return res }
     let pa = sock_get_addr_slot(w, mut t, a, SOCK_PADDR)
     if pa.bits != 0 { return pa }
-    if (ld(w, a + SOCK_FLAGS) & SF_CONNECTED) == 0 {
-        fail io_os_error_errno(w, mut t, 107,
-            "Transport endpoint is not connected", NULL)
-    }
-    let fam = ld(w, a + SOCK_FAMILY).to_i64()
-    if fam == AF_UNIX { return str_new(w, mut t, "") }
-    let sa = if fam == AF_INET { std.sys.SocketAddr.localhost(0) }
-        else { std.sys.SocketAddr.localhost_v6(0) }
-    sock_addr_to_py(w, mut t, sa)
+    str_new(w, mut t, "")
 }
 
 // @meth T_SOCKET.setsockopt
@@ -2372,28 +2319,71 @@ pub fn sock_setsockopt_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "setsockopt", 3, 4)?
     let a = slf.bits
-    let _ = sock_require_fd(w, mut t, a)?
+    let raw = sock_require_fd(w, mut t, a)?
     let level = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
     let opt = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
     let val_v = arg(w, args, 2)
-    let flag_on = if is_int(w, val_v) {
-        as_ssize(w, mut t, val_v, T_OVERFLOW_ERROR)? != 0
-    } else { true }
-    let fl = ld(w, a + SOCK_FLAGS)
-    if level == SOL_SOCKET {
-        if opt == SO_REUSEADDR {
-            fl = if flag_on { fl | SF_REUSEADDR } else { fl & (~SF_REUSEADDR) }
-        } else if opt == SO_REUSEPORT {
-            fl = if flag_on { fl | SF_REUSEPORT } else { fl & (~SF_REUSEPORT) }
-        } else if opt == SO_KEEPALIVE {
-            fl = if flag_on { fl | SF_KEEPALIVE } else { fl & (~SF_KEEPALIVE) }
-        } else if opt == SO_BROADCAST {
-            fl = if flag_on { fl | SF_BROADCAST } else { fl & (~SF_BROADCAST) }
+    let ival: i64 = 0
+    let have_int = false
+    if args.n == 4 {
+        if val_v.bits != NONE.bits {
+            fail type_error(w, mut t,
+                "setsockopt() argument 3 must be None when optlen is given")
         }
-    } else if level == SOL_TCP && opt == TCP_NODELAY {
-        fl = if flag_on { fl | SF_NODELAY } else { fl & (~SF_NODELAY) }
+        let olen = as_ssize(w, mut t, arg(w, args, 3), T_OVERFLOW_ERROR)?
+        if olen < 0 || olen > 0xFFFF_FFFF {
+            fail overflow_error(w, mut t, "optlen out of range")
+        }
+        try {
+            let _ = PosixExtHost.sock_setsockopt_null(raw, level.to_i32(),
+                opt.to_i32(), olen.to_u32())?
+        } catch {
+            std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+                code.to_i64(), NULL, NULL),
+        }
+    } else if is_int(w, val_v) {
+        ival = as_ssize(w, mut t, val_v, T_OVERFLOW_ERROR)?
+        if ival < -2147483648 || ival > 2147483647 {
+            fail overflow_error(w, mut t,
+                "Python int too large to convert to C int")
+        }
+        have_int = true
+        try {
+            let _ = PosixExtHost.sock_setsockopt_int(raw, level.to_i32(),
+                opt.to_i32(), ival.to_i32())?
+        } catch {
+            std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+                code.to_i64(), NULL, NULL),
+        }
+    } else {
+        let bb = std.bytes.Bytes.new()
+        bytes_like_out(w, mut t, val_v, mut bb)?
+        try {
+            let _ = PosixExtHost.sock_setsockopt_bytes(raw, level.to_i32(),
+                opt.to_i32(), bb.view_of())?
+        } catch {
+            std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+                code.to_i64(), NULL, NULL),
+        }
     }
-    st(w, a + SOCK_FLAGS, fl)
+    if have_int {
+        let flag_on = ival != 0
+        let fl = ld(w, a + SOCK_FLAGS)
+        if level == SOL_SOCKET {
+            if opt == SO_REUSEADDR {
+                fl = if flag_on { fl | SF_REUSEADDR } else { fl & (~SF_REUSEADDR) }
+            } else if opt == SO_REUSEPORT {
+                fl = if flag_on { fl | SF_REUSEPORT } else { fl & (~SF_REUSEPORT) }
+            } else if opt == SO_KEEPALIVE {
+                fl = if flag_on { fl | SF_KEEPALIVE } else { fl & (~SF_KEEPALIVE) }
+            } else if opt == SO_BROADCAST {
+                fl = if flag_on { fl | SF_BROADCAST } else { fl & (~SF_BROADCAST) }
+            }
+        } else if level == SOL_TCP && opt == TCP_NODELAY {
+            fl = if flag_on { fl | SF_NODELAY } else { fl & (~SF_NODELAY) }
+        }
+        st(w, a + SOCK_FLAGS, fl)
+    }
     NONE
 }
 
@@ -2413,55 +2403,38 @@ pub fn sock_getsockopt_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         }
         bl
     } else { 0 }
-    let fl = ld(w, a + SOCK_FLAGS)
-
-    let iv: i64 = 0
-    if level == SOL_SOCKET {
-        if opt == SO_TYPE {
-            iv = ld(w, a + SOCK_TYPE).to_i64() & 0xff
-        } else if opt == SO_ERROR {
-            if (fl & SF_CONNECTING) != 0 {
-                let fd = std.os.from_raw(raw)
-                let res: i64 = try {
-                    std.sys.Net.connect_finish(fd)?
-                    0
-                } catch {
-                    std.sys.IoError { kind, .. } => io_kind_errno(kind)
-                }
-                let _ = std.os.into_raw(move fd)
-                if res == 0 {
-                    st(w, a + SOCK_FLAGS, (fl & (~SF_CONNECTING)) | SF_CONNECTED)
-                } else {
-                    st(w, a + SOCK_FLAGS, fl & (~SF_CONNECTING))
-                }
-                iv = res
-            }
-        } else if opt == SO_REUSEADDR {
-            iv = if (fl & SF_REUSEADDR) != 0 { 1 } else { 0 }
-        } else if opt == SO_REUSEPORT {
-            iv = if (fl & SF_REUSEPORT) != 0 { 1 } else { 0 }
-        } else if opt == SO_KEEPALIVE {
-            iv = if (fl & SF_KEEPALIVE) != 0 { 1 } else { 0 }
-        } else if opt == SO_BROADCAST {
-            iv = if (fl & SF_BROADCAST) != 0 { 1 } else { 0 }
-        } else if opt == SO_ACCEPTCONN {
-            iv = if (fl & SF_LISTENING) != 0 { 1 } else { 0 }
-        } else if opt == SO_SNDBUF || opt == SO_RCVBUF {
-            iv = 65536
-        }
-    } else if level == SOL_TCP && opt == TCP_NODELAY {
-        iv = if (fl & SF_NODELAY) != 0 { 1 } else { 0 }
-    }
     if buflen != 0 {
-        let out: Vec<u8> = Vec.with_capacity(buflen.to_u64())
-        let u = iv.to_u64()
-        for i in 0..buflen.to_u64() {
-            if i < 4 { out.push(((u >> (i * 8)) & 0xff).to_u8()) }
-            else { out.push(0) }
+        let buf: Vec<u8> = Vec.with_capacity(buflen.to_u64())
+        for _ in 0..buflen.to_u64() { buf.push(0) }
+        let got = try {
+            PosixExtHost.sock_getsockopt_bytes(raw, level.to_i32(),
+                opt.to_i32(), mut buf)?
+        } catch {
+            std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+                code.to_i64(), NULL, NULL),
         }
-        return bytes_new(w, mut t, out.view_of())
+        return bytes_new(w, mut t, buf[0..got.to_u64()])
     }
-    imm(iv)
+    let out1: [i32; 1] = [0i32]
+    try {
+        let _ = PosixExtHost.sock_getsockopt_int(raw, level.to_i32(),
+            opt.to_i32(), mut out1)?
+    } catch {
+        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+            code.to_i64(), NULL, NULL),
+    }
+    let iv = out1[0].to_i64()
+    if level == SOL_SOCKET && opt == SO_ERROR {
+        let fl = ld(w, a + SOCK_FLAGS)
+        if (fl & SF_CONNECTING) != 0 {
+            if iv == 0 {
+                st(w, a + SOCK_FLAGS, (fl & (~SF_CONNECTING)) | SF_CONNECTED)
+            } else {
+                st(w, a + SOCK_FLAGS, fl & (~SF_CONNECTING))
+            }
+        }
+    }
+    int_from_i64(w, mut t, iv)
 }
 
 // @func1 _socket.dup
@@ -2473,4 +2446,267 @@ pub fn sock_dup_f(w: World, mut t: Thread, slf: Val, fd_v: Val) -> Val
             code.to_i64(), NULL, NULL),
     }
     int_from_i64(w, mut t, new_fd.to_i64())
+}
+
+// @func1 _socket.CMSG_LEN
+pub fn sock_cmsg_len_f(w: World, mut t: Thread, slf: Val, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let n = as_ssize(w, mut t, v, T_OVERFLOW_ERROR)?
+    if n < 0 || n > 0x7FFF_FFE0 {
+        fail overflow_error(w, mut t, "CMSG_LEN() argument out of range")
+    }
+    int_from_i64(w, mut t, PosixExtHost.cmsg_len(n))
+}
+
+// @func1 _socket.CMSG_SPACE
+pub fn sock_cmsg_space_f(w: World, mut t: Thread, slf: Val, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let n = as_ssize(w, mut t, v, T_OVERFLOW_ERROR)?
+    if n < 0 || n > 0x7FFF_FFE0 {
+        fail overflow_error(w, mut t, "CMSG_SPACE() argument out of range")
+    }
+    int_from_i64(w, mut t, PosixExtHost.cmsg_space(n))
+}
+
+// @meth T_SOCKET.sendmsg
+pub fn sock_sendmsg_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "sendmsg")?
+    check_args(w, mut t, args, "sendmsg", 1, 4)?
+    let a = slf.bits
+    let raw = sock_require_fd(w, mut t, a)?
+    let flat = std.bytes.Bytes.new()
+    let it = obj_iter(w, mut t, arg(w, args, 0))?
+    defer decref(w, mut t, it)
+    loop {
+        let item = iter_next(w, mut t, it)?
+        if item.bits == 0 { break }
+        defer decref(w, mut t, item)
+        let cur = std.bytes.Bytes.new()
+        bytes_like_out(w, mut t, item, mut cur)?
+        flat.push_bytes(cur.view_of())
+    }
+    let anc_hdr: Vec<i32> = []
+    let anc_data = std.bytes.Bytes.new()
+    if args.n >= 2 {
+        let ait = obj_iter(w, mut t, arg(w, args, 1))?
+        defer decref(w, mut t, ait)
+        loop {
+            let entry = iter_next(w, mut t, ait)?
+            if entry.bits == 0 { break }
+            defer decref(w, mut t, entry)
+            if !has_flag(w, entry, TPF_TUPLE)
+                || tuple_len(w, entry.bits) != 3 {
+                fail type_error(w, mut t,
+                    "sendmsg() ancdata items must be 3-tuples (level, type, data)")
+            }
+            let lvl = mod_as_i32(w, mut t, tuple_get(w, entry.bits, 0))?
+            let ctp = mod_as_i32(w, mut t, tuple_get(w, entry.bits, 1))?
+            let cbuf = std.bytes.Bytes.new()
+            bytes_like_out(w, mut t, tuple_get(w, entry.bits, 2), mut cbuf)?
+            anc_hdr.push(lvl)
+            anc_hdr.push(ctp)
+            anc_hdr.push(cbuf.len().to_i32())
+            anc_data.push_bytes(cbuf.view_of())
+        }
+    }
+    let flags: i32 = if args.n >= 3 {
+        mod_as_i32(w, mut t, arg(w, args, 2))?
+    } else { 0i32 }
+    let addr_fam: i32 = 0
+    let addr_bytes: Vec<u8> = []
+    let addr_port: i32 = 0
+    let addr_scope: u32 = 0
+    if args.n >= 4 && arg(w, args, 3).bits != NONE.bits {
+        let (af, ab, ap, asc) = sock_parse_send_addr(w, mut t,
+            ld(w, a + SOCK_FAMILY).to_i64(), arg(w, args, 3))?
+        addr_fam = af
+        addr_bytes = ab
+        addr_port = ap
+        addr_scope = asc
+    }
+    let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
+    loop {
+        if to > 0.0 { sock_wait_ready(w, mut t, raw, true, to)? }
+        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
+        thread_detach(w, mut t)
+        let r: Result<i64, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.sendmsg(raw, flat.view_of(), anc_hdr,
+                anc_data.view_of(), flags, addr_fam, addr_bytes.view_of(),
+                addr_port, addr_scope)?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        match r {
+            Result.Ok(sent) => return int_from_i64(w, mut t, sent),
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
+                }
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
+            }
+        }
+    }
+}
+
+fn sock_recvmsg_core(w: World, mut t: Thread, a: u64, raw: i32,
+    mut buf: [u8], ancbufsize: i32, flags: i32)
+    -> (i64, Val, i32, Val) needs { Sys } fails { PyErr } {
+    let to = f64.from_bits(ld(w, a + SOCK_TIMEOUT))
+    let min_hdrs = if ancbufsize > 0 { (ancbufsize.to_u64() / 16u64 + 4u64) * 3u64 }
+        else { 192u64 }
+    let ah_cap: u64 = if min_hdrs > 192u64 { min_hdrs } else { 192u64 }
+    let ad_cap: u64 = if ancbufsize > 0 { ancbufsize.to_u64() } else { 1 }
+    let out_flags: Vec<i32> = [0]
+    let anc_hdr: Vec<i32> = Vec.with_capacity(ah_cap)
+    for _ in 0..ah_cap { anc_hdr.push(0) }
+    let anc_data: Vec<u8> = Vec.with_capacity(ad_cap)
+    for _ in 0..ad_cap { anc_data.push(0) }
+    let counts3: Vec<i32> = [0, 0, 0]
+    let abuf: [u8; 256] = [0u8; 256]
+    let ameta: [i32; 4] = [0i32; 4]
+    let got: i64 = 0
+    loop {
+        if to > 0.0 { sock_wait_ready(w, mut t, raw, false, to)? }
+        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
+        thread_detach(w, mut t)
+        let r: Result<i64, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.recvmsg(raw, mut buf, ancbufsize, flags,
+                mut out_flags, mut anc_hdr, mut anc_data, mut counts3,
+                mut abuf, mut ameta)?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        match r {
+            Result.Ok(n) => {
+                if is_main_thread(w, t)
+                    && (ld_acq(w, G_SIG_PENDING) != 0
+                        || FcntlHost.peek_shim_signals() != 0) {
+                    signal_deliver_pending(w, mut t)?
+                }
+                got = n
+                break
+            }
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 {
+                    signal_deliver_pending(w, mut t)?
+                    continue
+                }
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
+            }
+        }
+    }
+    let anc_list = list_new(w, mut t)
+    let n_anc = counts3[0].to_u64()
+    let pos: u64 = 0
+    for i in 0..n_anc {
+        let lvl = imm(anc_hdr[i * 3 + 0].to_i64())
+        let ctp = imm(anc_hdr[i * 3 + 1].to_i64())
+        let clen = anc_hdr[i * 3 + 2].to_u64()
+        let cbytes = bytes_new(w, mut t, anc_data[pos..pos + clen])
+        pos += clen
+        let tup = tuple_from_owned(w, mut t, [lvl, ctp, cbytes])
+        list_push(w, mut t, anc_list.bits, tup)
+    }
+    let alen = counts3[2].to_u64()
+    let sender = if ameta[0] != 0i32 {
+        let p = sock_peer_from_raw(w, mut t, ameta, abuf[0..alen])
+        if p.bits != 0 { p } else { NONE }
+    } else { NONE }
+    (got, anc_list, out_flags[0], sender)
+}
+
+// @meth T_SOCKET.recvmsg
+pub fn sock_recvmsg_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "recvmsg")?
+    check_args(w, mut t, args, "recvmsg", 1, 3)?
+    let a = slf.bits
+    let raw = sock_require_fd(w, mut t, a)?
+    let bufsize = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
+    if bufsize < 0 { fail value_error(w, mut t, "negative buffer size in recvmsg") }
+    let ancbufsize: i64 = if args.n >= 2 {
+        as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    } else { 0 }
+    if ancbufsize < 0 {
+        fail value_error(w, mut t, "negative ancillary buffer size in recvmsg")
+    }
+    if ancbufsize > 0x7FFF_FFFF {
+        fail overflow_error(w, mut t, "ancillary buffer size too large")
+    }
+    let flags: i32 = if args.n >= 3 {
+        mod_as_i32(w, mut t, arg(w, args, 2))?
+    } else { 0i32 }
+    let cap = if bufsize > 0 { bufsize.to_u64() } else { 1 }
+    let v: Vec<u8> = Vec.with_capacity(cap)
+    for _ in 0..cap { v.push(0) }
+    let bb = std.bytes.Bytes.from_vec(move v)
+    let (got, anc_list, mflags, sender) = sock_recvmsg_core(w, mut t, a, raw,
+        mut bb.slice_mut(0, bufsize.to_u64()), ancbufsize.to_i32(), flags)?
+    let view: [u8] = bb.view_of()
+    let data = bytes_new(w, mut t, view[0..got.to_u64()])
+    let fv = imm(mflags.to_i64())
+    tuple_from_owned(w, mut t, [data, anc_list, fv, sender])
+}
+
+// @meth T_SOCKET.recvmsg_into
+pub fn sock_recvmsg_into_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "recvmsg_into")?
+    check_args(w, mut t, args, "recvmsg_into", 1, 3)?
+    let a = slf.bits
+    let raw = sock_require_fd(w, mut t, a)?
+    let ancbufsize: i64 = if args.n >= 2 {
+        as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    } else { 0 }
+    if ancbufsize < 0 {
+        fail value_error(w, mut t,
+            "negative ancillary buffer size in recvmsg_into")
+    }
+    if ancbufsize > 0x7FFF_FFFF {
+        fail overflow_error(w, mut t, "ancillary buffer size too large")
+    }
+    let flags: i32 = if args.n >= 3 {
+        mod_as_i32(w, mut t, arg(w, args, 2))?
+    } else { 0i32 }
+    let it = obj_iter(w, mut t, arg(w, args, 0))?
+    defer decref(w, mut t, it)
+    let bufs: Vec<PyBuf> = []
+    let total: u64 = 0
+    defer {
+        for i in 0..bufs.len() {
+            let b = bufs[i]
+            buffer_release(w, mut t, mut b)
+        }
+    }
+    loop {
+        let item = iter_next(w, mut t, it)?
+        if item.bits == 0 { break }
+        defer decref(w, mut t, item)
+        let dst = io_writable_buf(w, mut t, item, "buffers element")?
+        total += dst.len
+        bufs.push(move dst)
+    }
+    let cap = if total > 0 { total } else { 1 }
+    let tmp: Vec<u8> = Vec.with_capacity(cap)
+    for _ in 0..cap { tmp.push(0) }
+    let bb = std.bytes.Bytes.from_vec(move tmp)
+    let (got, anc_list, mflags, sender) = sock_recvmsg_core(w, mut t, a, raw,
+        mut bb.slice_mut(0, total), ancbufsize.to_i32(), flags)?
+    let view: [u8] = bb.view_of()
+    let pos: u64 = 0
+    let rem = got.to_u64()
+    for i in 0..bufs.len() {
+        if rem == 0 { break }
+        let blen = bufs[i].len
+        let take = if blen < rem { blen } else { rem }
+        if take > 0 {
+            bytes_in(w, bufs[i].base, bufs[i].off.to_u64(),
+                view[pos..pos + take])
+            pos += take
+            rem -= take
+        }
+    }
+    let nv = int_from_i64(w, mut t, got)
+    let fv = imm(mflags.to_i64())
+    tuple_from_owned(w, mut t, [nv, anc_list, fv, sender])
 }

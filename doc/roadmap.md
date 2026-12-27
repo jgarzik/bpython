@@ -7,15 +7,19 @@ with a fresh-eyes review of `main..updates` and a full dual-arch CI run.
 ## 1. Conformance burn-down
 
 - Burn down remaining failures in `tools/difftest.py` (currently
-  1,281 / 1,403 passing, 91.3%) and the 11 remaining non-OK unmodified
-  CPython `Lib/test/` suites (`test_contextlib`, `test_fcntl`,
-  `test_functools`, `test_json`, `test_mmap`, `test_module`, `test_patma`,
-  `test_positional_only_arg`, `test_sqlite3`, `test_ssl`, `test_typing`;
-  136 / 147 curated suites are 100% OK with 11,947 passing cases and 0
-  crashes/timeouts).
+  1,311 / 1,403 passing, 93.4%) and the 4 remaining non-OK curated
+  unmodified CPython `Lib/test/` suites (`test_zoneinfo`: 1 static-type
+  `gc.is_tracked` fail / 0 err; `test_sqlite3`: 0 fail / 6 `_testcapi`
+  import errors — `test_backup`, `test_factory`, and `test_types` are
+  100% OK; `test_xml_etree_c`: 11 fail / 1 err; `test_ssl`: 32 fail /
+  7 err; **171 / 175** curated suites are 100% OK with **17,341** passing
+  cases and 0 crashes/timeouts).
+- Drive larger remaining stdlib suites (`test_datetime`, `test_decimal`,
+  `test_pickle`, `test_tarfile`, `test_selectors`, `test_logging`,
+  `test_subprocess`, `test_socket`, `test_posix`) toward 100% OK and add
+  them to `tools/run_cpython_tests.py`.
 - Add unit tests for pure-Blood core/module helpers (`Val`, allocator,
-  `decimal_core`, `math_special`, `hashlib_core`) and continue expanding
-  curated `tools/run_cpython_tests.py` coverage.
+  `decimal_core`, `math_special`, `hashlib_core`).
 
 ## 2. Performance (next measurement-driven wave)
 
@@ -24,9 +28,9 @@ Continue profiling with `blood profile bpython.main --release --sample
 [doc/experiments.md](experiments.md):
 
 - Focus on the remaining sub-1.0x single-threaded workloads (`fib_rec`
-  0.61x, `oop_dispatch` 0.92x, `dict_list` 0.98x; 7-workload compute
-  geomean is currently 1.00x and `mt_4threads` is 1.66x) and reduce
-  `import site` startup latency (8.57 ms vs CPython 9.83 ms).
+  0.64x, `oop_dispatch` 0.80x; 7-workload compute geomean is currently
+  0.99x–1.00x and `mt_4threads` is 1.49x) and reduce `import site`
+  startup latency (8.51 ms vs CPython 8.51 ms).
 - Evaluate release build flags (`--lto thin`, `--opt 3`, PGO) and reduce
   per-object lock contention under heavy multi-threaded workloads.
 
@@ -59,22 +63,20 @@ ships:
 - **Allocator page return:** freed blocks recycle across threads via
   `G_GLOBAL_FREE` and `G_BUMP_FREE`, but committed pages are not unmapped
   back to the OS.
-- **`posix` syscalls:** omits `fork`, `forkpty`, `system`, `posix_spawn*`,
-  `killpg`, `chroot`, `closerange`, `copy_file_range`/`splice`, and
-  xattrs. (`stat`/`lstat`/`fstat`/`utime`/`unlink`/`rename`/`access`/
-  `mkfifo`/`mknod` with `dir_fd`, fd `scandir`, `chown`, `statvfs`,
-  `uname`, `umask`, `nice`, `times`, `getloadavg`, `ttyname`, `tc*`,
-  `sync`, `pathconf`/`sysconf`, `get_terminal_size`, `getgroups`,
-  `sched_param`, `openpty`, `pidfd_open`, `eventfd*`, `sendfile`,
-  `execv`/`execve`, `register_at_fork`, `resource.prlimit`, `pwd`, `grp`,
-  `termios`, `syslog`, and `_locale` are implemented.)
-- **`_socket`:** omits `AF_ALG`, `AF_CAN`, `SOCK_RAW`, and `SCM_RIGHTS`
-  (`sendmsg`/`recvmsg`); Linux abstract `AF_UNIX` names are supported.
-- **`_posixsubprocess`:** runs over `std.sys.spawn_io` rather than raw
-  `fork()`; fork-only hooks (`preexec_fn`, `uid`, `gid`, `extra_groups`,
-  `umask`) raise `NotImplementedError`, and arbitrary extra `pass_fds`
-  beyond stdio are not forwarded.
-- **`_signal`:** supports POSIX signal handlers, timers, masks,
-  `set_wakeup_fd`, `siginterrupt`, `pthread_sigmask`, `sigpending`,
-  `pthread_kill`, `sigwait`, `sigwaitinfo`, `sigtimedwait`, and `pause`;
-  `os.fork()` signal-inheritance paths remain omitted.
+- **C-API-only / intentionally omitted modules:** `_testcapi`, `ctypes`,
+  `_tkinter`, `_xxsubinterpreters`, and deprecated-in-3.12 legacy modules
+  (`audioop`, `ossaudiodev`, `nis`, `spwd`, `_crypt`). Optional
+  GPL-licensed libraries (`_gdbm`, `_dbm`, `readline`) are supported via
+  runtime `dlopen` with zero link-time dependency.
+- **`_socket`:** omits `AF_ALG`, `AF_CAN`, and `SOCK_RAW`; `AF_INET`,
+  `AF_INET6`, `AF_UNIX` (including Linux abstract names), `sendmsg`/
+  `recvmsg`/`recvmsg_into` (`SCM_RIGHTS`), in-place `connect(2)`, and
+  `getpeername(2)` are implemented.
+- **Process / OS / signals:** STW-safe multithreaded `os.fork()`/
+  `forkpty()`, async-signal-safe C11 `_posixsubprocess.fork_exec()`
+  (including `preexec_fn`, `pass_fds`, `uid`/`gid`/`extra_groups`,
+  `umask`), `posix_spawn*`, `*xattr`, `copy_file_range`/`splice`,
+  `pipe2`, `closerange`, `sysconf`/`confstr`, OS-backed `mmap(2)`,
+  `_posixshmem`, `_multiprocessing.SemLock`, `_zoneinfo`, `_elementtree`,
+  `_curses`/`_curses_panel`, `_opcode`, and `_statistics` are
+  implemented.

@@ -1,0 +1,1183 @@
+/// Native `_zoneinfo` module (`Modules/_zoneinfo.c`): TZif v1/v2/v3 parser,
+/// POSIX TZ string evaluator, per-class strong/weak caches, and `ZoneInfo`.
+namespace bpython
+
+const ZI_KEY: u64 = 3          // Val (str or NONE)
+const ZI_FROM_CACHE: u64 = 4   // 1 if created from cache
+const ZI_TRANS_UTC: u64 = 5    // raw block: [n, utc0, ...]
+const ZI_TRANS_IDX: u64 = 6    // raw block: [n, idx0, ...]
+const ZI_TTINFO: u64 = 7       // raw block: [ntt, (utcoff, dstoff, name_val)*]
+const ZI_TT_BEFORE: u64 = 8    // u64 index into ZI_TTINFO
+const ZI_HAS_TZSTR: u64 = 9    // 0/1
+const ZI_TZSTR: u64 = 10       // raw 16-word block if ZI_HAS_TZSTR != 0
+const ZI_WORDS: u64 = 11
+
+// ZI_TZSTR layout (16 words):
+const TZS_STD_OFF: u64 = 0     // i64 seconds east of UTC
+const TZS_STD_NAME: u64 = 1    // Val (str)
+const TZS_HAS_DST: u64 = 2     // 0/1
+const TZS_DST_OFF: u64 = 3     // i64 seconds east of UTC
+const TZS_DST_NAME: u64 = 4    // Val (str)
+const TZS_S_KIND: u64 = 5      // 1=M, 2=J, 3=n
+const TZS_S_A: u64 = 6         // month (M) or day (J/n)
+const TZS_S_B: u64 = 7         // week (M)
+const TZS_S_C: u64 = 8         // weekday (M)
+const TZS_S_SEC: u64 = 9       // transition time seconds
+const TZS_E_KIND: u64 = 10
+const TZS_E_A: u64 = 11
+const TZS_E_B: u64 = 12
+const TZS_E_C: u64 = 13
+const TZS_E_SEC: u64 = 14
+const TZS_DST_DIFF: u64 = 15   // dst_off - std_off
+const TZS_WORDS: u64 = 16
+
+const ZI_EPOCH_ORD: i64 = 719163 // dt_ymd_to_ord(1970, 1, 1)
+const ZI_STRONG_CAP: u64 = 8
+
+// @setup
+pub fn zoneinfo_mod_setup(w: World) {
+    type_spec(w, T_ZONEINFO, ZI_WORDS, PRE_GC,
+        TPF_BASETYPE | TPF_WEAKREFABLE | TPF_DOTTED)
+}
+
+// @slot T_ZONEINFO.tp_traverse
+pub fn zi_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let kv = ldv(w, a + ZI_KEY)
+    if kv.is_ptr() { out.push(kv.bits) }
+    let tt = ld(w, a + ZI_TTINFO)
+    if tt != 0 {
+        let ntt = ld(w, tt)
+        for i in 0..ntt {
+            let nm_v = ldv(w, tt + 1 + i * 3 + 2)
+            if nm_v.is_ptr() { out.push(nm_v.bits) }
+        }
+    }
+    let tzs = ld(w, a + ZI_TZSTR)
+    if tzs != 0 {
+        let sn = ldv(w, tzs + TZS_STD_NAME)
+        if sn.is_ptr() { out.push(sn.bits) }
+        let dn = ldv(w, tzs + TZS_DST_NAME)
+        if dn.is_ptr() { out.push(dn.bits) }
+    }
+}
+
+// @slot T_ZONEINFO.tp_clear
+pub fn zi_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let kv = ldv(w, a + ZI_KEY)
+    st(w, a + ZI_KEY, NONE.bits)
+    decref(w, mut t, kv)
+}
+
+// @slot T_ZONEINFO.tp_dealloc
+pub fn zi_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    weakrefs_clear(w, mut t, a)
+    let kv = ldv(w, a + ZI_KEY)
+    st(w, a + ZI_KEY, 0)
+    decref(w, mut t, kv)
+    let tu = ld(w, a + ZI_TRANS_UTC)
+    if tu != 0 { st(w, a + ZI_TRANS_UTC, 0); free_words(w, mut t, tu) }
+    let ti = ld(w, a + ZI_TRANS_IDX)
+    if ti != 0 { st(w, a + ZI_TRANS_IDX, 0); free_words(w, mut t, ti) }
+    let tt = ld(w, a + ZI_TTINFO)
+    if tt != 0 {
+        st(w, a + ZI_TTINFO, 0)
+        let ntt = ld(w, tt)
+        for i in 0..ntt {
+            let nm_v = ldv(w, tt + 1 + i * 3 + 2)
+            decref(w, mut t, nm_v)
+        }
+        free_words(w, mut t, tt)
+    }
+    let tzs = ld(w, a + ZI_TZSTR)
+    if tzs != 0 {
+        st(w, a + ZI_TZSTR, 0)
+        decref(w, mut t, ldv(w, tzs + TZS_STD_NAME))
+        decref(w, mut t, ldv(w, tzs + TZS_DST_NAME))
+        free_words(w, mut t, tzs)
+    }
+    obj_free(w, mut t, a)
+}
+
+// ---- Big-endian binary readers -----------------------------------------
+
+fn zi_be_u32(b: [u8], off: u64) -> u64 {
+    ((b[off].to_u64()) << 24)
+        | ((b[off + 1].to_u64()) << 16)
+        | ((b[off + 2].to_u64()) << 8)
+        | (b[off + 3].to_u64())
+}
+
+fn zi_be_i32(b: [u8], off: u64) -> i64 {
+    let u = zi_be_u32(b, off)
+    if (u & 0x8000_0000) != 0 { (u | 0xFFFF_FFFF_0000_0000).to_i64() }
+    else { u.to_i64() }
+}
+
+fn zi_be_i64(b: [u8], off: u64) -> i64 {
+    let hi = zi_be_u32(b, off)
+    let lo = zi_be_u32(b, off + 4)
+    ((hi << 32) | lo).to_i64()
+}
+
+// ---- POSIX TZ string parser --------------------------------------------
+
+fn zi_is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn zi_is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn zi_parse_abbr(raw: [u8], mut pos: u64) -> Option<(u64, u64)> {
+    let n = raw.len()
+    if pos >= n { return .None }
+    if raw[pos] == '<' {
+        pos += 1
+        let start = pos
+        while pos < n && raw[pos] != '>' {
+            let c = raw[pos]
+            if !zi_is_alpha(c) && !zi_is_digit(c) && c != '+' && c != '-' {
+                return .None
+            }
+            pos += 1
+        }
+        if pos >= n || pos - start < 3 { return .None }
+        let end = pos
+        pos += 1
+        return .Some((start, end))
+    }
+    let start = pos
+    while pos < n && zi_is_alpha(raw[pos]) {
+        pos += 1
+    }
+    if pos - start < 3 { return .None }
+    .Some((start, pos))
+}
+
+fn zi_parse_uint(raw: [u8], mut pos: u64, min_d: u64, max_d: u64) -> Option<i64> {
+    let n = raw.len()
+    let start = pos
+    let acc: i64 = 0
+    while pos < n && zi_is_digit(raw[pos]) && (pos - start) < max_d {
+        acc = acc * 10 + (raw[pos] - '0').to_i64()
+        pos += 1
+    }
+    let got = pos - start
+    if got < min_d { return .None }
+    .Some(acc)
+}
+
+fn zi_parse_hms(raw: [u8], mut pos: u64, max_h: i64, allow_3h: bool)
+    -> Option<i64> {
+    let n = raw.len()
+    if pos >= n { return .None }
+    let sign: i64 = 1
+    if raw[pos] == '+' { pos += 1 }
+    else if raw[pos] == '-' { sign = -1; pos += 1 }
+    let hmax_d: u64 = if allow_3h { 3 } else { 2 }
+    let h = match zi_parse_uint(raw, mut pos, 1, hmax_d) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if h > max_h { return .None }
+    let m: i64 = 0
+    let s: i64 = 0
+    if pos < n && raw[pos] == ':' {
+        pos += 1
+        m = match zi_parse_uint(raw, mut pos, 2, 2) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if m >= 60 { return .None }
+        if pos < n && raw[pos] == ':' {
+            pos += 1
+            s = match zi_parse_uint(raw, mut pos, 2, 2) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if s >= 60 { return .None }
+        }
+    }
+    .Some(sign * (h * 3600 + m * 60 + s))
+}
+
+fn zi_parse_rule(raw: [u8], mut pos: u64)
+    -> Option<(i64, i64, i64, i64, i64)> {
+    let n = raw.len()
+    if pos >= n { return .None }
+    let kind: i64 = 0
+    let a: i64 = 0
+    let b: i64 = 0
+    let c: i64 = 0
+    if raw[pos] == 'M' {
+        pos += 1
+        kind = 1
+        a = match zi_parse_uint(raw, mut pos, 1, 2) {
+            .Some(v) => v, .None => return .None,
+        }
+        if a < 1 || a > 12 || pos >= n || raw[pos] != '.' { return .None }
+        pos += 1
+        b = match zi_parse_uint(raw, mut pos, 1, 1) {
+            .Some(v) => v, .None => return .None,
+        }
+        if b < 1 || b > 5 || pos >= n || raw[pos] != '.' { return .None }
+        pos += 1
+        c = match zi_parse_uint(raw, mut pos, 1, 1) {
+            .Some(v) => v, .None => return .None,
+        }
+        if c < 0 || c > 6 { return .None }
+    } else if raw[pos] == 'J' {
+        pos += 1
+        kind = 2
+        a = match zi_parse_uint(raw, mut pos, 1, 3) {
+            .Some(v) => v, .None => return .None,
+        }
+        if a < 1 || a > 365 { return .None }
+    } else if zi_is_digit(raw[pos]) {
+        kind = 3
+        a = match zi_parse_uint(raw, mut pos, 1, 3) {
+            .Some(v) => v, .None => return .None,
+        }
+        if a < 0 || a > 365 { return .None }
+    } else {
+        return .None
+    }
+    let sec: i64 = 7200 // default 02:00:00
+    if pos < n && raw[pos] == '/' {
+        pos += 1
+        sec = match zi_parse_hms(raw, mut pos, 167, true) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+    }
+    .Some((kind, a, b, c, sec))
+}
+
+fn zi_parse_tzstr(w: World, mut t: Thread, raw: [u8]) -> u64
+    needs { Sys } fails { PyErr } {
+    let n = raw.len()
+    if n == 0 { return 0 }
+    if !raw.is_valid_utf8() {
+        fail value_error(w, mut t, "Invalid TZ string: invalid UTF-8")
+    }
+    let raw_v = str_from_utf8(w, mut t, raw)
+    defer decref(w, mut t, raw_v)
+    let raw_s = str_text(w, raw_v.bits)
+    for b in raw {
+        if b == 0u8 {
+            fail value_error(w, mut t, "Invalid TZ string: $raw_s")
+        }
+    }
+    let pos: u64 = 0
+    let (s0, s1) = match zi_parse_abbr(raw, mut pos) {
+        .Some(p) => p,
+        .None => fail value_error(w, mut t, "Invalid TZ string: $raw_s"),
+    }
+    let std_raw_off = match zi_parse_hms(raw, mut pos, 24, false) {
+        .Some(v) => v,
+        .None => fail value_error(w, mut t, "Invalid STD offset in $raw_s"),
+    }
+    // POSIX sign convention is inverted relative to UTC offset!
+    let std_off = -std_raw_off
+    let std_name = str_from_utf8(w, mut t, raw[s0..s1])
+    errdefer decref(w, mut t, std_name)
+    let has_dst: u64 = 0
+    let dst_off: i64 = std_off + 3600
+    let dst_name = NULL
+    errdefer decref(w, mut t, dst_name)
+    let sk: i64 = 0
+    let sa: i64 = 0
+    let sb: i64 = 0
+    let sc: i64 = 0
+    let ssec: i64 = 7200
+    let ek: i64 = 0
+    let ea: i64 = 0
+    let eb: i64 = 0
+    let ec: i64 = 0
+    let esec: i64 = 7200
+    if pos < n {
+        let (d0, d1) = match zi_parse_abbr(raw, mut pos) {
+            .Some(p) => p,
+            .None => fail value_error(w, mut t, "Invalid TZ string: $raw_s"),
+        }
+        has_dst = 1
+        dst_name = str_from_utf8(w, mut t, raw[d0..d1])
+        if pos < n && raw[pos] != ',' {
+            let dro = match zi_parse_hms(raw, mut pos, 24, false) {
+                .Some(v) => v,
+                .None => fail value_error(w, mut t,
+                    "Invalid DST offset in $raw_s"),
+            }
+            dst_off = -dro
+        }
+        if pos >= n || raw[pos] != ',' {
+            fail value_error(w, mut t, "Missing transition rules: $raw_s")
+        }
+        pos += 1
+        let sr = match zi_parse_rule(raw, mut pos) {
+            .Some(r) => r,
+            .None => fail value_error(w, mut t, "Invalid TZ string: $raw_s"),
+        }
+        sk = sr.0; sa = sr.1; sb = sr.2; sc = sr.3; ssec = sr.4
+        if pos >= n || raw[pos] != ',' {
+            fail value_error(w, mut t, "Invalid TZ string: $raw_s")
+        }
+        pos += 1
+        let er = match zi_parse_rule(raw, mut pos) {
+            .Some(r) => r,
+            .None => fail value_error(w, mut t, "Invalid TZ string: $raw_s"),
+        }
+        ek = er.0; ea = er.1; eb = er.2; ec = er.3; esec = er.4
+    }
+    if pos != n {
+        fail value_error(w, mut t, "Invalid TZ string: $raw_s")
+    }
+    let blk = alloc_raw(w, mut t, TZS_WORDS)
+    sti(w, blk + TZS_STD_OFF, std_off)
+    stv(w, blk + TZS_STD_NAME, std_name)
+    st(w, blk + TZS_HAS_DST, has_dst)
+    sti(w, blk + TZS_DST_OFF, dst_off)
+    stv(w, blk + TZS_DST_NAME, dst_name)
+    sti(w, blk + TZS_S_KIND, sk)
+    sti(w, blk + TZS_S_A, sa)
+    sti(w, blk + TZS_S_B, sb)
+    sti(w, blk + TZS_S_C, sc)
+    sti(w, blk + TZS_S_SEC, ssec)
+    sti(w, blk + TZS_E_KIND, ek)
+    sti(w, blk + TZS_E_A, ea)
+    sti(w, blk + TZS_E_B, eb)
+    sti(w, blk + TZS_E_C, ec)
+    sti(w, blk + TZS_E_SEC, esec)
+    sti(w, blk + TZS_DST_DIFF, dst_off - std_off)
+    blk
+}
+
+fn zi_rule_day_of_year(year: i64, kind: i64, a: i64, b: i64, c: i64) -> i64 {
+    if kind == 1 {
+        // Mm.w.d: month a (1..12), week b (1..5), weekday c (0=Sun..6=Sat)
+        let first_wd = (dt_weekday(year, a, 1) + 1) % 7 // Sun=0..Sat=6
+        let diff = (c - first_wd + 7) % 7
+        let day = 1 + diff + (b - 1) * 7
+        let dim = dt_days_in_month(year, a)
+        if day > dim { day -= 7 }
+        return dt_days_before_month(year, a) + day - 1 // 0-indexed day of year
+    }
+    if kind == 2 {
+        // Jn: 1..365 (CPython _DayOffset: days_before_year + d (+1 if leap and d >= 59))
+        let d = a
+        if dt_is_leap(year) && d >= 59 { d += 1 }
+        return d - 1
+    }
+    // n: 0..365 (CPython _DayOffset: days_before_year + d, where days_before_year = Jan 1 - 1)
+    a - 1
+}
+
+fn zi_year_epoch_sec(year: i64) -> i64 {
+    (dt_ymd_to_ord(year, 1, 1) - ZI_EPOCH_ORD) * 86400
+}
+
+// Computes (std_to_dst_utc, dst_to_std_utc) for `year`.
+fn zi_tzstr_year_trans(w: World, tzs: u64, year: i64) -> (i64, i64) {
+    let base = zi_year_epoch_sec(year)
+    let sd = zi_rule_day_of_year(year, ldi(w, tzs + TZS_S_KIND),
+        ldi(w, tzs + TZS_S_A), ldi(w, tzs + TZS_S_B), ldi(w, tzs + TZS_S_C))
+    let ed = zi_rule_day_of_year(year, ldi(w, tzs + TZS_E_KIND),
+        ldi(w, tzs + TZS_E_A), ldi(w, tzs + TZS_E_B), ldi(w, tzs + TZS_E_C))
+    let std_off = ldi(w, tzs + TZS_STD_OFF)
+    let dst_off = ldi(w, tzs + TZS_DST_OFF)
+    let s_utc = base + sd * 86400 + ldi(w, tzs + TZS_S_SEC) - std_off
+    let e_utc = base + ed * 86400 + ldi(w, tzs + TZS_E_SEC) - dst_off
+    (s_utc, e_utc)
+}
+
+// ---- TZif binary loader ------------------------------------------------
+
+fn zi_load_tzif(w: World, mut t: Thread, a: u64, raw: [u8])
+    needs { Sys } fails { PyErr } {
+    let n = raw.len()
+    if n < 44 || raw[0] != 'T' || raw[1] != 'Z'
+        || raw[2] != 'i' || raw[3] != 'f' {
+        fail value_error(w, mut t, "Invalid TZif file: magic not found")
+    }
+    let ver = raw[4]
+    if ver != 0u8 && !(ver >= '1' && ver <= '9') {
+        fail value_error(w, mut t, "Invalid TZif file: unsupported version")
+    }
+    let v1_isut = zi_be_u32(raw, 20)
+    let v1_isstd = zi_be_u32(raw, 24)
+    let v1_leap = zi_be_u32(raw, 28)
+    let v1_time = zi_be_u32(raw, 32)
+    let v1_type = zi_be_u32(raw, 36)
+    let v1_char = zi_be_u32(raw, 40)
+
+    let pos: u64 = 44
+    let is_v2 = ver >= '2'
+    let n_time = v1_time
+    let n_type = v1_type
+    let n_char = v1_char
+    let n_leap = v1_leap
+    let n_isstd = v1_isstd
+    let n_isut = v1_isut
+    if is_v2 {
+        let skip = v1_time * 5 + v1_type * 6 + v1_char + v1_leap * 8
+            + v1_isstd + v1_isut
+        if pos + skip + 44 > n {
+            fail value_error(w, mut t, "Invalid TZif file: truncated v1 block")
+        }
+        pos += skip
+        if raw[pos] != 'T' || raw[pos + 1] != 'Z'
+            || raw[pos + 2] != 'i' || raw[pos + 3] != 'f' {
+            fail value_error(w, mut t, "Invalid TZif file: missing v2 header")
+        }
+        n_isut = zi_be_u32(raw, pos + 20)
+        n_isstd = zi_be_u32(raw, pos + 24)
+        n_leap = zi_be_u32(raw, pos + 28)
+        n_time = zi_be_u32(raw, pos + 32)
+        n_type = zi_be_u32(raw, pos + 36)
+        n_char = zi_be_u32(raw, pos + 40)
+        pos += 44
+    }
+    let t_sz: u64 = if is_v2 { 8 } else { 4 }
+    let leap_sz: u64 = if is_v2 { 12 } else { 8 }
+    let need = n_time * (t_sz + 1) + n_type * 6 + n_char + n_leap * leap_sz
+        + n_isstd + n_isut
+    if pos + need > n {
+        fail value_error(w, mut t, "Invalid TZif file: truncated body")
+    }
+
+    let trans_utc_off = pos
+    pos += n_time * t_sz
+    let trans_idx_off = pos
+    pos += n_time
+    let tt_off = pos
+    pos += n_type * 6
+    let abbr_off = pos
+    pos += n_char
+    pos += n_leap * leap_sz + n_isstd + n_isut
+
+    // Validate transition indices
+    for i in 0..n_time {
+        if raw[trans_idx_off + i].to_u64() >= n_type {
+            fail value_error(w, mut t,
+                "Invalid TZif file: transition index out of range")
+        }
+    }
+
+    // Parse raw ttinfo entries
+    let utcoffs: Vec<i64> = []
+    let isdsts: Vec<u8> = []
+    let dstoffs: Vec<i64> = []
+    let names: Vec<Val> = []
+    errdefer {
+        for i in 0..names.len() { decref(w, mut t, names[i]) }
+    }
+    for i in 0..n_type {
+        let base = tt_off + i * 6
+        let uo = zi_be_i32(raw, base)
+        let id = raw[base + 4]
+        let ai = raw[base + 5].to_u64()
+        if ai >= n_char {
+            fail value_error(w, mut t,
+                "Invalid TZif file: abbreviation index out of range")
+        }
+        let end = ai
+        while end < n_char && raw[abbr_off + end] != 0u8 { end += 1 }
+        let abbr_s = raw[abbr_off + ai..abbr_off + end]
+        if !abbr_s.is_valid_utf8() {
+            fail value_error(w, mut t,
+                "Invalid TZif file: invalid UTF-8 in time zone abbreviation")
+        }
+        let nm_v = str_from_utf8(w, mut t, abbr_s)
+        utcoffs.push(uo)
+        isdsts.push(id)
+        dstoffs.push(0)
+        names.push(nm_v)
+    }
+
+    // Infer dstoffs using CPython's exact `_utcoff_to_dstoff` algorithm
+    let dst_cnt: u64 = 0
+    for i in 0..n_type {
+        dstoffs[i] = 0
+        if isdsts[i] != 0u8 { dst_cnt += 1 }
+    }
+    let dst_found: u64 = 0
+    for i in 1..n_time {
+        if dst_found == dst_cnt { break }
+        let idx = raw[trans_idx_off + i].to_u64()
+        if isdsts[idx] == 0u8 || dstoffs[idx] != 0 { continue }
+        let dstoff: i64 = 0
+        let pidx = raw[trans_idx_off + i - 1].to_u64()
+        if isdsts[pidx] == 0u8 {
+            dstoff = utcoffs[idx] - utcoffs[pidx]
+        }
+        if dstoff == 0 && i + 1 < n_time {
+            let nidx = raw[trans_idx_off + i + 1].to_u64()
+            if isdsts[nidx] != 0u8 { continue }
+            dstoff = utcoffs[idx] - utcoffs[nidx]
+        }
+        if dstoff != 0 {
+            dstoffs[idx] = dstoff
+            dst_found += 1
+        }
+    }
+    if dst_found < dst_cnt {
+        for i in 0..n_type {
+            if isdsts[i] != 0u8 && dstoffs[i] == 0 {
+                dstoffs[i] = 3600
+            }
+        }
+    }
+
+    // Parse optional trailing TZ string in v2/v3
+    let tzs: u64 = 0
+    if is_v2 && pos < n {
+        if raw[pos] != '\n' || raw[n - 1] != '\n' {
+            fail value_error(w, mut t, "Invalid TZif footer")
+        }
+        if pos + 2 < n {
+            tzs = zi_parse_tzstr(w, mut t, raw[pos + 1..n - 1])?
+        }
+    }
+    if n_type == 0 && tzs == 0 {
+        fail value_error(w, mut t, "No time zone information found.")
+    }
+
+    // Populate raw blocks on `a`
+    let tu_blk = alloc_raw(w, mut t, 1 + n_time)
+    st(w, tu_blk, n_time)
+    let ti_blk = alloc_raw(w, mut t, 1 + n_time)
+    st(w, ti_blk, n_time)
+    for i in 0..n_time {
+        let ts = if is_v2 {
+            zi_be_i64(raw, trans_utc_off + i * 8)
+        } else {
+            zi_be_i32(raw, trans_utc_off + i * 4)
+        }
+        sti(w, tu_blk + 1 + i, ts)
+        st(w, ti_blk + 1 + i, raw[trans_idx_off + i].to_u64())
+    }
+    let tt_blk = alloc_raw(w, mut t, 1 + n_type * 3)
+    st(w, tt_blk, n_type)
+    for i in 0..n_type {
+        let base = tt_blk + 1 + i * 3
+        sti(w, base + 0, utcoffs[i])
+        sti(w, base + 1, dstoffs[i])
+        stv(w, base + 2, names[i])
+    }
+    // `tt_before`: first non-DST ttinfo, or 0 if all are DST
+    let tt_before: u64 = 0
+    for i in 0..n_type {
+        if isdsts[i] == 0u8 { tt_before = i; break }
+    }
+    st(w, a + ZI_TRANS_UTC, tu_blk)
+    st(w, a + ZI_TRANS_IDX, ti_blk)
+    st(w, a + ZI_TTINFO, tt_blk)
+    st(w, a + ZI_TT_BEFORE, tt_before)
+    st(w, a + ZI_HAS_TZSTR, if tzs != 0 { 1 } else { 0 })
+    st(w, a + ZI_TZSTR, tzs)
+}
+
+// ---- Transition lookup (local wall time & UTC) -------------------------
+
+fn zi_tt_get(w: World, a: u64, idx: u64) -> (i64, i64, Val) {
+    let base = ld(w, a + ZI_TTINFO) + 1 + idx * 3
+    (ldi(w, base + 0), ldi(w, base + 1), ldv(w, base + 2))
+}
+
+/// Evaluates the trailing POSIX TZ string for local wall time `(year, ts_local, fold)`.
+fn zi_tzstr_find_local(w: World, tzs: u64, year: i64, ts_local: i64,
+    fold: i64) -> (i64, i64, Val) {
+    let std_off = ldi(w, tzs + TZS_STD_OFF)
+    let std_nm = ldv(w, tzs + TZS_STD_NAME)
+    if ld(w, tzs + TZS_HAS_DST) == 0 {
+        return (std_off, 0, std_nm)
+    }
+    let dst_off = ldi(w, tzs + TZS_DST_OFF)
+    let dst_nm = ldv(w, tzs + TZS_DST_NAME)
+    let dst_diff = ldi(w, tzs + TZS_DST_DIFF)
+    let base = zi_year_epoch_sec(year)
+    let sd = zi_rule_day_of_year(year, ldi(w, tzs + TZS_S_KIND),
+        ldi(w, tzs + TZS_S_A), ldi(w, tzs + TZS_S_B), ldi(w, tzs + TZS_S_C))
+    let ed = zi_rule_day_of_year(year, ldi(w, tzs + TZS_E_KIND),
+        ldi(w, tzs + TZS_E_A), ldi(w, tzs + TZS_E_B), ldi(w, tzs + TZS_E_C))
+    let start = base + sd * 86400 + ldi(w, tzs + TZS_S_SEC)
+    let end = base + ed * 86400 + ldi(w, tzs + TZS_E_SEC)
+    if (fold != 0) == (dst_diff >= 0) {
+        end -= dst_diff
+    } else {
+        start += dst_diff
+    }
+    let is_dst = if start < end {
+        start <= ts_local && ts_local < end
+    } else {
+        !(end <= ts_local && ts_local < start)
+    }
+    if is_dst { (dst_off, dst_diff, dst_nm) } else { (std_off, 0, std_nm) }
+}
+
+fn zi_tzstr_find_utc(w: World, tzs: u64, year: i64, ts_utc: i64)
+    -> (i64, i64, Val, i64) {
+    let std_off = ldi(w, tzs + TZS_STD_OFF)
+    let std_nm = ldv(w, tzs + TZS_STD_NAME)
+    if ld(w, tzs + TZS_HAS_DST) == 0 {
+        return (std_off, 0, std_nm, 0)
+    }
+    let dst_off = ldi(w, tzs + TZS_DST_OFF)
+    let dst_nm = ldv(w, tzs + TZS_DST_NAME)
+    let dst_diff = ldi(w, tzs + TZS_DST_DIFF)
+    let (s_utc, e_utc) = zi_tzstr_year_trans(w, tzs, year)
+    // Check ambiguity window (fold=1) after backward jump
+    let is_dst = if s_utc < e_utc {
+        ts_utc >= s_utc && ts_utc < e_utc
+    } else {
+        ts_utc < e_utc || ts_utc >= s_utc
+    }
+    let off = if is_dst { dst_off } else { std_off }
+    let d = if is_dst { dst_diff } else { 0 }
+    let nm_v = if is_dst { dst_nm } else { std_nm }
+    // Fold=1 if this UTC time falls inside the repeated wall-clock interval
+    // after a backward transition.
+    let fold: i64 = 0
+    if dst_diff > 0 {
+        // Backward jump at e_utc of size dst_diff
+        if ts_utc >= e_utc && ts_utc < e_utc + dst_diff { fold = 1 }
+    } else if dst_diff < 0 {
+        // Negative DST (e.g., Europe/Dublin): backward jump at s_utc of size -dst_diff
+        if ts_utc >= s_utc && ts_utc < s_utc - dst_diff { fold = 1 }
+    }
+    (off, d, nm_v, fold)
+}
+
+fn zi_sat_add(a: i64, b: i64) -> i64 {
+    if b > 0 && a > std.i64.MAX - b { return std.i64.MAX }
+    if b < 0 && a < std.i64.MIN - b { return std.i64.MIN }
+    a + b
+}
+
+fn zi_find_local(w: World, a: u64, year: i64, ts_local: i64, fold: i64)
+    -> (i64, i64, Val) {
+    let tu = ld(w, a + ZI_TRANS_UTC)
+    let ti = ld(w, a + ZI_TRANS_IDX)
+    let n = ld(w, tu)
+    if n == 0 {
+        let tzs = ld(w, a + ZI_TZSTR)
+        if tzs != 0 { return zi_tzstr_find_local(w, tzs, year, ts_local, fold) }
+        return zi_tt_get(w, a, ld(w, a + ZI_TT_BEFORE))
+    }
+    // Check if past last transition
+    let last_utc = ldi(w, tu + n)
+    let last_idx = ld(w, ti + n)
+    let prev_idx = if n >= 2 { ld(w, ti + n - 1) } else { ld(w, a + ZI_TT_BEFORE) }
+    let (last_off, _, _) = zi_tt_get(w, a, last_idx)
+    let (prev_off, _, _) = zi_tt_get(w, a, prev_idx)
+    let max_last_local = zi_sat_add(last_utc,
+        if last_off > prev_off { last_off } else { prev_off })
+    if ts_local >= max_last_local {
+        let tzs = ld(w, a + ZI_TZSTR)
+        if tzs != 0 { return zi_tzstr_find_local(w, tzs, year, ts_local, fold) }
+        return zi_tt_get(w, a, last_idx)
+    }
+    // Binary search for largest i in 0..n with trans_local(i, fold) <= ts_local
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let u_mid = ldi(w, tu + 1 + mid)
+        let idx_after = ld(w, ti + 1 + mid)
+        let idx_before = if mid == 0 { ld(w, a + ZI_TT_BEFORE) }
+            else { ld(w, ti + mid) }
+        let (off_a, _, _) = zi_tt_get(w, a, idx_after)
+        let (off_b, _, _) = zi_tt_get(w, a, idx_before)
+        let wall = if fold == 0 {
+            zi_sat_add(u_mid, if off_a > off_b { off_a } else { off_b })
+        } else {
+            zi_sat_add(u_mid, if off_a < off_b { off_a } else { off_b })
+        }
+        if wall <= ts_local {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return zi_tt_get(w, a, ld(w, a + ZI_TT_BEFORE))
+    }
+    zi_tt_get(w, a, ld(w, ti + lo))
+}
+
+fn zi_find_utc(w: World, a: u64, year: i64, ts_utc: i64)
+    -> (i64, i64, Val, i64) {
+    let tu = ld(w, a + ZI_TRANS_UTC)
+    let ti = ld(w, a + ZI_TRANS_IDX)
+    let n = ld(w, tu)
+    if n == 0 {
+        let tzs = ld(w, a + ZI_TZSTR)
+        if tzs != 0 { return zi_tzstr_find_utc(w, tzs, year, ts_utc) }
+        let (o, d, nm_v) = zi_tt_get(w, a, ld(w, a + ZI_TT_BEFORE))
+        return (o, d, nm_v, 0)
+    }
+    let last_utc = ldi(w, tu + n)
+    if ts_utc > last_utc {
+        let tzs = ld(w, a + ZI_TZSTR)
+        if tzs != 0 {
+            let (o, d, nm_v, fl) = zi_tzstr_find_utc(w, tzs, year, ts_utc)
+            // Also check overlap across the final TZif transition itself
+            if fl == 0 {
+                let prev_idx = if n >= 2 { ld(w, ti + n - 1) }
+                    else { ld(w, a + ZI_TT_BEFORE) }
+                let (prev_off, _, _) = zi_tt_get(w, a, prev_idx)
+                let diff = prev_off - o
+                if diff > 0 && ts_utc < zi_sat_add(last_utc, diff) { fl = 1 }
+            }
+            return (o, d, nm_v, fl)
+        }
+        let last_idx = ld(w, ti + n)
+        let prev_idx = if n >= 2 { ld(w, ti + n - 1) }
+            else { ld(w, a + ZI_TT_BEFORE) }
+        let (o, d, nm_v) = zi_tt_get(w, a, last_idx)
+        let (prev_off, _, _) = zi_tt_get(w, a, prev_idx)
+        let diff = prev_off - o
+        let fl: i64 = if diff > 0 && ts_utc < zi_sat_add(last_utc, diff) { 1 }
+            else { 0 }
+        return (o, d, nm_v, fl)
+    }
+    if ts_utc == last_utc {
+        let last_idx = ld(w, ti + n)
+        let prev_idx = if n >= 2 { ld(w, ti + n - 1) }
+            else { ld(w, a + ZI_TT_BEFORE) }
+        let (o, d, nm_v) = zi_tt_get(w, a, last_idx)
+        let (prev_off, _, _) = zi_tt_get(w, a, prev_idx)
+        let diff = prev_off - o
+        let fl: i64 = if diff > 0 { 1 } else { 0 }
+        return (o, d, nm_v, fl)
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ldi(w, tu + 1 + mid) <= ts_utc { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 {
+        let (o, d, nm_v) = zi_tt_get(w, a, ld(w, a + ZI_TT_BEFORE))
+        return (o, d, nm_v, 0)
+    }
+    let idx = ld(w, ti + lo)
+    let prev_idx = if lo == 1 { ld(w, a + ZI_TT_BEFORE) }
+        else { ld(w, ti + lo - 1) }
+    let (o, d, nm_v) = zi_tt_get(w, a, idx)
+    let (prev_off, _, _) = zi_tt_get(w, a, prev_idx)
+    let diff = prev_off - o
+    let trans_t = ldi(w, tu + lo)
+    let fl: i64 = if diff > 0 && ts_utc < trans_t + diff { 1 } else { 0 }
+    (o, d, nm_v, fl)
+}
+
+// ---- Datetime validation & timedelta creation --------------------------
+
+fn zi_check_dt(w: World, mut t: Thread, dt: Val, allow_none: bool,
+    fname: str) -> bool needs { Sys } fails { PyErr } {
+    if dt.bits == NONE.bits {
+        if allow_none { return false }
+        fail type_error(w, mut t,
+            "$fname() argument must be a datetime instance, not NoneType")
+    }
+    if !is_instance_plain(w, dt, T_DATETIME) {
+        fail type_error2(w, mut t,
+            "$fname() argument must be a datetime instance, not ",
+            tname(w, dt))
+    }
+    true
+}
+
+fn zi_dt_local_ts(w: World, dt: Val) -> (i64, i64, i64) {
+    let a = dt.bits
+    let y = ldi(w, a + DATE_YEAR)
+    let mo = ldi(w, a + DATE_MONTH)
+    let d = ldi(w, a + DATE_DAY)
+    let h = ldi(w, a + DT_HOUR)
+    let mi = ldi(w, a + DT_MIN)
+    let s = ldi(w, a + DT_SEC)
+    let fl = ldi(w, a + DT_FOLD)
+    let ord = dt_ymd_to_ord(y, mo, d)
+    let ts = (ord - ZI_EPOCH_ORD) * 86400 + h * 3600 + mi * 60 + s
+    (y, ts, fl)
+}
+
+fn zi_make_td(w: World, mut t: Thread, secs: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let d = secs / 86400
+    let s = secs % 86400
+    if s < 0 { d -= 1; s += 86400 }
+    td_alloc(w, mut t, T_TIMEDELTA, d, s, 0)?
+}
+
+// ---- Per-class strong + weak caches (in World globals, NOT class dict) -
+
+fn zi_ensure_dict(w: World, mut t: Thread, slot: u64) -> u64 needs { Sys } {
+    let cur = ld_acq(w, slot)
+    if cur != 0 { return cur }
+    let d = dict_new(w, mut t)
+    if mem_cas(w, slot, 0, d.bits) { d.bits }
+    else { decref(w, mut t, d); ld_acq(w, slot) }
+}
+
+fn zi_get_cls_cache(w: World, mut t: Thread, root_slot: u64, cls: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let root = zi_ensure_dict(w, mut t, root_slot)
+    let sub = dict_get(w, mut t, root, cls)?
+    if sub.bits != 0 { return sub }
+    let nd = dict_new(w, mut t)
+    errdefer decref(w, mut t, nd)
+    dict_set(w, mut t, root, cls, nd)?
+    nd
+}
+
+fn zi_is_fixed_offset(w: World, a: u64) -> bool {
+    let tt = ld(w, a + ZI_TTINFO)
+    let ntt = if tt != 0 { ld(w, tt) } else { 0 }
+    if ntt > 1 { return false }
+    if ld(w, a + ZI_HAS_TZSTR) != 0 {
+        let tzs = ld(w, a + ZI_TZSTR)
+        if ld(w, tzs + TZS_HAS_DST) != 0 { return false }
+        if ntt == 0 { return true }
+        let (off, dst, nm) = zi_tt_get(w, a, 0)
+        let soff = ldi(w, tzs + TZS_STD_OFF)
+        let snm = ldv(w, tzs + TZS_STD_NAME)
+        return off == soff && dst == 0
+            && str_text(w, nm.bits) == str_text(w, snm.bits)
+    }
+    true
+}
+
+fn zi_fixed_tt(w: World, a: u64) -> (i64, i64, Val) {
+    if ld(w, a + ZI_HAS_TZSTR) != 0 {
+        let tzs = ld(w, a + ZI_TZSTR)
+        return (ldi(w, tzs + TZS_STD_OFF), 0, ldv(w, tzs + TZS_STD_NAME))
+    }
+    let tt = ld(w, a + ZI_TTINFO)
+    if tt != 0 && ld(w, tt) > 0 {
+        return zi_tt_get(w, a, 0)
+    }
+    (0, 0, NULL)
+}
+
+fn zi_load_from_key(w: World, mut t: Thread, cls: Val, key_v: Val,
+    from_cache: bool) -> Val needs { Sys } fails { PyErr } {
+    let tzpath_mod = import_module(w, mut t, "zoneinfo._tzpath")?
+    defer decref(w, mut t, tzpath_mod)
+    let ftf_k = str_new(w, mut t, "find_tzfile")
+    defer decref(w, mut t, ftf_k)
+    let ftf = obj_getattr(w, mut t, tzpath_mod, ftf_k)?
+    defer decref(w, mut t, ftf)
+    let path_v = call1(w, mut t, ftf, key_v)?
+    defer decref(w, mut t, path_v)
+    let fobj = if path_v.bits != NONE.bits {
+        let io_mod = import_module(w, mut t, "_io")?
+        defer decref(w, mut t, io_mod)
+        let ok = str_new(w, mut t, "open")
+        defer decref(w, mut t, ok)
+        let open_fn = obj_getattr(w, mut t, io_mod, ok)?
+        defer decref(w, mut t, open_fn)
+        let mode_v = str_new(w, mut t, "rb")
+        defer decref(w, mut t, mode_v)
+        call2(w, mut t, open_fn, path_v, mode_v)?
+    } else {
+        let common = import_module(w, mut t, "zoneinfo._common")?
+        defer decref(w, mut t, common)
+        let fn_k = str_new(w, mut t, "load_tzdata")
+        defer decref(w, mut t, fn_k)
+        let loader = obj_getattr(w, mut t, common, fn_k)?
+        defer decref(w, mut t, loader)
+        call1(w, mut t, loader, key_v)?
+    }
+    defer {
+        let cl = try { call_method0(w, mut t, fobj, S_CLOSE)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        decref(w, mut t, cl)
+        decref(w, mut t, fobj)
+    }
+    let data_v = call_method0(w, mut t, fobj, S_READ)?
+    defer decref(w, mut t, data_v)
+    let bs = std.bytes.Bytes.new()
+    bytes_like_out(w, mut t, data_v, mut bs)?
+    let a = type_alloc(w, mut t, cls.bits, 0)
+    stv(w, a + ZI_KEY, newref(w, t, key_v))
+    st(w, a + ZI_FROM_CACHE, if from_cache { 1 } else { 0 })
+    gc_track(w, a)
+    errdefer decref(w, mut t, ptr(a))
+    zi_load_tzif(w, mut t, a, bs.view_of())?
+    ptr(a)
+}
+
+// @slot T_ZONEINFO.tp_new
+pub fn zi_new(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_KEY]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "ZoneInfo", names, 0, 1, 1, mut out)?
+    let key_v = out[0]
+    if !has_flag(w, key_v, TPF_STR) {
+        fail type_error2(w, mut t, "ZoneInfo() argument 'key' must be str, not ",
+            tname(w, key_v))
+    }
+    // Check weak cache first
+    let wcache = zi_get_cls_cache(w, mut t, G_ZI_WEAK, cls)?
+    defer decref(w, mut t, wcache)
+    let wr = dict_get(w, mut t, wcache.bits, key_v)?
+    if wr.bits != 0 {
+        let alive = call0(w, mut t, wr) ?? NULL
+        decref(w, mut t, wr)
+        if alive.bits == 0 { err_clear(w, mut t) }
+        else if alive.bits != NONE.bits { return alive }
+        else { decref(w, mut t, alive) }
+    }
+    let zi = zi_load_from_key(w, mut t, cls, key_v, true)?
+    errdefer decref(w, mut t, zi)
+    // Store in weak cache
+    let new_wr = weakref_new(w, mut t, T_WEAKREF, zi, NULL)?
+    defer decref(w, mut t, new_wr)
+    dict_set(w, mut t, wcache.bits, key_v, new_wr)?
+    // Store in strong cache (bounded FIFO of size ZI_STRONG_CAP)
+    let scache = zi_get_cls_cache(w, mut t, G_ZI_STRONG, cls)?
+    defer decref(w, mut t, scache)
+    dict_set(w, mut t, scache.bits, key_v, zi)?
+    if dict_len(w, scache.bits) > ZI_STRONG_CAP {
+        let (first_e, _) = dict_next(w, scache.bits, 0)
+        if first_e != 0 {
+            let fk = newref(w, t, ldv(w, first_e + E_KEY))
+            defer decref(w, mut t, fk)
+            let _ = try { dict_del(w, mut t, scache.bits, fk)? } catch {
+                PyErr { .. } => { err_clear(w, mut t); false }
+            }
+        }
+    }
+    zi
+}
+
+// @meth T_ZONEINFO.no_cache class
+pub fn zi_no_cache(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_KEY]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "no_cache", names, 0, 1, 1, mut out)?
+    zi_load_from_key(w, mut t, cls, out[0], false)?
+}
+
+// @meth T_ZONEINFO.from_file class
+pub fn zi_from_file(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_FILE_OBJ, S_KEY]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "from_file", names, 1, 2, 1, mut out)?
+    let key_v = if out[1].bits == 0 { NONE } else { out[1] }
+    if key_v.bits != NONE.bits && !has_flag(w, key_v, TPF_STR) {
+        fail type_error2(w, mut t, "key must be str or None, not ",
+            tname(w, key_v))
+    }
+    let data_v = call_method0(w, mut t, out[0], S_READ)?
+    defer decref(w, mut t, data_v)
+    let bs = std.bytes.Bytes.new()
+    bytes_like_out(w, mut t, data_v, mut bs)?
+    let a = type_alloc(w, mut t, cls.bits, 0)
+    stv(w, a + ZI_KEY, newref(w, t, key_v))
+    st(w, a + ZI_FROM_CACHE, 2)
+    gc_track(w, a)
+    errdefer decref(w, mut t, ptr(a))
+    zi_load_tzif(w, mut t, a, bs.view_of())?
+    ptr(a)
+}
+
+// @meth T_ZONEINFO.clear_cache class
+pub fn zi_clear_cache(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_ONLY_KEYS]
+    let out: Vec<Val> = [NULL]
+    unpack_args(w, mut t, args, "clear_cache", names, 0, 0, 0, mut out)?
+    let scache = zi_get_cls_cache(w, mut t, G_ZI_STRONG, cls)?
+    defer decref(w, mut t, scache)
+    let wcache = zi_get_cls_cache(w, mut t, G_ZI_WEAK, cls)?
+    defer decref(w, mut t, wcache)
+    if out[0].bits == 0 || out[0].bits == NONE.bits {
+        dict_clear(w, mut t, scache.bits)
+        dict_clear(w, mut t, wcache.bits)
+        return NONE
+    }
+    let it = obj_iter(w, mut t, out[0])?
+    defer decref(w, mut t, it)
+    loop {
+        let k = iter_next(w, mut t, it)?
+        if k.bits == 0 { break }
+        defer decref(w, mut t, k)
+        let _ = dict_del(w, mut t, scache.bits, k)?
+        let _ = dict_del(w, mut t, wcache.bits, k)?
+    }
+    NONE
+}
+
+// @meth T_ZONEINFO._unpickle class
+pub fn zi_unpickle(w: World, mut t: Thread, cls: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "_unpickle")?
+    check_args(w, mut t, args, "_unpickle", 2, 2)?
+    let key_v = arg(w, args, 0)
+    let from_c = mod_as_i32(w, mut t, arg(w, args, 1))?
+    if from_c != 0i32 {
+        return call1(w, mut t, cls, key_v)?
+    }
+    zi_load_from_key(w, mut t, cls, key_v, false)?
+}
+
+// @meth0 T_ZONEINFO.__reduce__
+pub fn zi_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let fc_raw = ld(w, slf.bits + ZI_FROM_CACHE)
+    if fc_raw == 2 {
+        let pk_mod = import_module(w, mut t, "pickle")?
+        defer decref(w, mut t, pk_mod)
+        let pek = str_new(w, mut t, "PicklingError")
+        defer decref(w, mut t, pek)
+        let pcls = obj_getattr(w, mut t, pk_mod, pek)?
+        defer decref(w, mut t, pcls)
+        let msg = str_new(w, mut t,
+            "Cannot pickle a ZoneInfo file from a file stream.")
+        defer decref(w, mut t, msg)
+        let exc = call1(w, mut t, pcls, msg)?
+        fail raise_obj(w, mut t, exc)
+    }
+    let kv = ldv(w, slf.bits + ZI_KEY)
+    let cls = ptr(obj_type(w, slf.bits))
+    let fk = str_new(w, mut t, "_unpickle")
+    defer decref(w, mut t, fk)
+    let unp = obj_getattr(w, mut t, cls, fk)?
+    let fc = imm(fc_raw.to_i64())
+    let args_t = tuple_from_owned(w, mut t, [newref(w, t, kv), fc])
+    tuple_from_owned(w, mut t, [unp, args_t])
+}
+
+// @getter T_ZONEINFO.key
+pub fn zi_get_key(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    newref(w, t, ldv(w, slf.bits + ZI_KEY))
+}
+
+// @slot T_ZONEINFO.tp_str
+pub fn zi_str(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    let kv = ldv(w, slf.bits + ZI_KEY)
+    if kv.bits != NONE.bits { return newref(w, t, kv) }
+    zi_repr(w, mut t, slf)
+}
+
+// @slot T_ZONEINFO.tp_repr
+pub fn zi_repr(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    let tp = obj_type(w, slf.bits)
+    let cls_nm = if tp == T_ZONEINFO { "zoneinfo.ZoneInfo" }
+        else { type_short_name(w, tp) }
+    let kv = ldv(w, slf.bits + ZI_KEY)
+    if kv.bits != NONE.bits {
+        let kr = try { repr_text(w, mut t, kv)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); "'?'" }
+        }
+        return str_new(w, mut t, "$cls_nm(key=$kr)")
+    }
+    str_new(w, mut t, "$cls_nm.from_file(...)")
+}
+
+// @meth T_ZONEINFO.utcoffset
+pub fn zi_utcoffset(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "utcoffset")?
+    check_args(w, mut t, args, "utcoffset", 1, 1)?
+    let dt = arg(w, args, 0)
+    if !zi_check_dt(w, mut t, dt, true, "utcoffset")? {
+        if zi_is_fixed_offset(w, slf.bits) {
+            let (off, _, _) = zi_fixed_tt(w, slf.bits)
+            return zi_make_td(w, mut t, off)?
+        }
+        return NONE
+    }
+    let (y, ts, fl) = zi_dt_local_ts(w, dt)
+    let (off, _, _) = zi_find_local(w, slf.bits, y, ts, fl)
+    zi_make_td(w, mut t, off)?
+}
+
+// @meth T_ZONEINFO.dst
+pub fn zi_dst(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "dst")?
+    check_args(w, mut t, args, "dst", 1, 1)?
+    let dt = arg(w, args, 0)
+    if !zi_check_dt(w, mut t, dt, true, "dst")? {
+        if zi_is_fixed_offset(w, slf.bits) {
+            let (_, d, _) = zi_fixed_tt(w, slf.bits)
+            return zi_make_td(w, mut t, d)?
+        }
+        return NONE
+    }
+    let (y, ts, fl) = zi_dt_local_ts(w, dt)
+    let (_, d, _) = zi_find_local(w, slf.bits, y, ts, fl)
+    zi_make_td(w, mut t, d)?
+}
+
+// @meth T_ZONEINFO.tzname
+pub fn zi_tzname(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "tzname")?
+    check_args(w, mut t, args, "tzname", 1, 1)?
+    let dt = arg(w, args, 0)
+    if !zi_check_dt(w, mut t, dt, true, "tzname")? {
+        if zi_is_fixed_offset(w, slf.bits) {
+            let (_, _, nm_v) = zi_fixed_tt(w, slf.bits)
+            if nm_v.bits == 0 { return NONE }
+            return newref(w, t, nm_v)
+        }
+        return NONE
+    }
+    let (y, ts, fl) = zi_dt_local_ts(w, dt)
+    let (_, _, nm_v) = zi_find_local(w, slf.bits, y, ts, fl)
+    if nm_v.bits == 0 { return NONE }
+    newref(w, t, nm_v)
+}
+
+// @meth T_ZONEINFO.fromutc
+pub fn zi_fromutc(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "fromutc")?
+    check_args(w, mut t, args, "fromutc", 1, 1)?
+    let dt = arg(w, args, 0)
+    let _ = zi_check_dt(w, mut t, dt, false, "fromutc")?
+    if ldv(w, dt.bits + DT_TZ).bits != slf.bits {
+        fail value_error(w, mut t, "fromutc: dt.tzinfo is not self")
+    }
+    let (y, ts_utc, _) = zi_dt_local_ts(w, dt)
+    let (off, _, _, fold) = zi_find_utc(w, slf.bits, y, ts_utc)
+    let local_ts = ts_utc + off
+    let days_from_epoch = local_ts / 86400
+    let rem_s = local_ts % 86400
+    if rem_s < 0 { days_from_epoch -= 1; rem_s += 86400 }
+    let ord = ZI_EPOCH_ORD + days_from_epoch
+    if ord < 1 || ord > DT_MAXORDINAL {
+        fail overflow_error(w, mut t, "date value out of range")
+    }
+    let (ny, nmo, nd) = dt_ord_to_ymd(ord)
+    let nh = rem_s / 3600
+    let nmi = (rem_s % 3600) / 60
+    let ns = rem_s % 60
+    let us = ldi(w, dt.bits + DT_USEC)
+    dt_alloc(w, mut t, obj_type(w, dt.bits), ny, nmo, nd, nh, nmi, ns, us,
+        slf, fold)?
+}
+
+// @modinit _zoneinfo
+pub fn zoneinfo_mod_init(w: World, mut t: Thread, d: u64) needs { Sys } {
+    let doc = str_new(w, mut t, "C implementation of the zoneinfo module")
+    dict_put_text(w, mut t, d, "__doc__", doc)
+    dict_put_text(w, mut t, d, "ZoneInfo", newref(w, t, ptr(T_ZONEINFO)))
+    type_set_meth_doc_sig(w, mut t, T_ZONEINFO, "clear_cache", "",
+        "($$type, /, *, only_keys=None)")
+    type_set_meth_doc_sig(w, mut t, T_ZONEINFO, "no_cache", "",
+        "($$type, /, key)")
+    type_set_meth_doc_sig(w, mut t, T_ZONEINFO, "from_file", "",
+        "($$type, file_obj, /, key=None)")
+}

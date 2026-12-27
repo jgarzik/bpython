@@ -5,29 +5,36 @@
 
 A free-threaded Python 3.12 interpreter written in safe
 [Blood](https://blood-lang.org) (with isolated C11 FFI shims in `src/ffi/`
-for system C libraries: OpenSSL, SQLite, Expat, libz, libbz2, and liblzma),
-ported from [apython](https://github.com/jgarzik/apython).
+for direct-linked permissive system libraries — OpenSSL, SQLite, Expat,
+libz, libbz2, liblzma, ncursesw/panelw — plus runtime `dlopen` shims for
+optional `libgdbm`, `libgdbm_compat`, and `libreadline`/`libedit`), ported
+from [apython](https://github.com/jgarzik/apython).
 
 bpython compiles and executes `.py` source files and CPython 3.12 `.pyc`
 bytecode directly, provides a native interactive REPL, runs CPython's
 unmodified `stdlib/` modules across multiple OS threads with no GIL,
 bootstraps CPython's own `importlib._bootstrap` and `site`, and passes
-**1,281 / 1,403** differential tests against CPython 3.12 (**91.3%**, 0
+**1,311 / 1,403** differential tests against CPython 3.12 (**93.4%**, 0
 regressions; **755 / 755** non-test stdlib `.py` modules compile under
-bpython's own compiler; **11,947** passing cases across **147** unmodified
+bpython's own compiler; **17,341** passing cases across **175** unmodified
 CPython `Lib/test/` suites via `tools/run_cpython_tests.py`, with
-**136 / 147** suites at 100% OK and 0 crashes/timeouts, including
-`test_argparse`, `test_ast`, `test_collections`, `test_dataclasses`,
-`test_enum`, `test_gc`, `test_itertools`, `test_pathlib`, `test_pickle`,
-`test_pstats`, `test_pyexpat`, `test_raise`, `test_re`, `test_struct`,
-`test_symtable`, `test_unicodedata`, `test_xml_etree`, and `test_zlib`).
+**171 / 175** suites at 100% OK and 0 crashes/timeouts, including
+`test_argparse`, `test_collections`, `test_contextlib`, `test_dataclasses`,
+`test_dbm`, `test_dbm_gnu`, `test_dbm_ndbm`, `test_email`, `test_enum`,
+`test_fcntl`, `test_fork1`, `test_ftplib`, `test_functools`, `test_gc`,
+`test_httplib`, `test_imaplib`, `test_itertools`, `test_json`,
+`test_mailbox`, `test_mmap`, `test_opcodes`, `test_pathlib`, `test_patma`,
+`test_pyexpat`, `test_re`, `test_readline`, `test_sax`, `test_shelve`,
+`test_statistics`, `test_struct`, `test_tempfile`, `test_typing`,
+`test_unicodedata`, `test_unittest`, `test_urllib`, `test_xml_etree`,
+`test_zipfile`, and `test_zlib`).
 See [doc/roadmap.md](doc/roadmap.md) for remaining work and platform limits.
 
 ## Conformance and benchmarks
 
 Measured on Linux x86-64 (24 CPUs, Blood `0.0.20` pinned in
-`package.blood`, release build, Python 3.12.3, median of 5 interleaved runs
-via `python3.12 tools/bench.py --rounds 5`; `>1.0x` means bpython is
+`package.blood`, release build, Python 3.12.3, median of 7 interleaved runs
+via `python3.12 tools/bench.py --rounds 7`; `>1.0x` means bpython is
 faster). See [doc/experiments.md](doc/experiments.md) for full methodology
 and history.
 
@@ -38,8 +45,8 @@ and history.
 | Blood lint (`blood lint`) | **0 warnings** (gated in CI) |
 | Blood unit tests (`blood test`) | **449 / 449** passed |
 | Stdlib source compile (`tools/check_stdlib_compile.py`) | **755 / 755** `.py` files |
-| Differential suite (`tools/difftest.py`) | **1,281 / 1,403** passed (91.3%, 0 regressions) |
-| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **11,947** passing cases across **147** suites (**136 / 147** 100% OK, 0 crashes/timeouts) |
+| Differential suite (`tools/difftest.py`) | **1,311 / 1,403** passed (93.4%, 0 regressions) |
+| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **17,341** passing cases across **175** suites (**171 / 175** 100% OK, 0 crashes/timeouts) |
 
 ### Performance vs CPython 3.12
 
@@ -48,29 +55,32 @@ interpreters:
 
 | Workload | bpython | CPython 3.12 | Speedup |
 |----------|---------|--------------|---------|
-| `startup_py` (direct `.py`, full `importlib` + `site` + `TextIOWrapper`) | 8.57 ms | 9.83 ms | **1.15x** |
-| `startup_pyc` (`.pyc`) | 10.01 ms | 11.19 ms | **1.12x** |
-| `compile_100fn` (compile + run 100 funcs) | 11.25 ms | 12.96 ms | **1.15x** |
-| `mt_4threads` (4 pure-Python OS threads, 300k iters/thread) | 21.91 ms | 36.45 ms | **1.66x** |
-| `dict_list` (50k dict/list comprehension) | 16.14 ms | 15.78 ms | 0.98x |
-| `str_fmt` (25k f-string formatting) | 14.11 ms | 15.30 ms | **1.08x** |
-| `gen_itertools` (200k generator + `islice`) | 15.42 ms | 16.22 ms | **1.05x** |
-| `int_loop` (1M integer loop) | 33.16 ms | 46.92 ms | **1.41x** |
-| `oop_dispatch` (150k method calls) | 20.91 ms | 19.30 ms | 0.92x |
-| `float_math` (150k `sin` + `sqrt`) | 20.97 ms | 23.08 ms | **1.10x** |
-| `fib_rec` (`fib(26)` recursive) | 28.05 ms | 17.06 ms | 0.61x |
-| **7-workload single-threaded compute geomean** | — | — | **1.00x** |
+| `startup_py` (direct `.py`, full `importlib` + `site` + `TextIOWrapper`) | 8.51 ms | 8.51 ms | **1.00x** |
+| `startup_pyc` (`.pyc`) | 8.76 ms | 9.41 ms | **1.07x** |
+| `compile_100fn` (compile + run 100 funcs) | 11.53 ms | 9.94 ms | 0.86x |
+| `mt_4threads` (4 pure-Python OS threads, 300k iters/thread) | 21.28 ms | 31.78 ms | **1.49x** |
+| `dict_list` (50k dict/list comprehension) | 11.74 ms | 13.10 ms | **1.12x** |
+| `str_fmt` (25k f-string formatting) | 11.75 ms | 12.48 ms | **1.06x** |
+| `gen_itertools` (200k generator + `islice`) | 15.56 ms | 17.00 ms | **1.09x** |
+| `int_loop` (1M integer loop) | 31.00 ms | 39.79 ms | **1.28x** |
+| `oop_dispatch` (150k method calls) | 19.37 ms | 15.40 ms | 0.80x |
+| `float_math` (150k `sin` + `sqrt`) | 19.17 ms | 21.19 ms | **1.11x** |
+| `fib_rec` (`fib(26)` recursive) | 24.13 ms | 15.36 ms | 0.64x |
+| **7-workload single-threaded compute geomean** | — | — | **0.99x** |
 
 ## Goals
 
 - Conformance with CPython 3.12.x, judged by CPython's own test suite.
 - Core VM, compiler, allocator, and GC written in safe Blood with no
-  `std.Unsafe`; thin isolated C11 FFI shims under `src/ffi/` only where
-  stdlib modules wrap system C libraries (`libssl`/`libcrypto`,
-  `libsqlite3`, `libexpat`, `libz`, `libbz2`, `liblzma`, `libm`, CJK
-  codec tables) or OS syscalls (`fcntl`, `mmap`, `resource`, `posix`,
-  `pwd`/`grp`, `termios`, `syslog`, `locale`, `signal`, `time`,
-  `AF_UNIX` sockets).
+  `std.Unsafe`; thin isolated C11 FFI shims under `src/ffi/` split into
+  direct-linked permissive libraries (`libssl`/`libcrypto`, `libsqlite3`,
+  `libexpat`, `libz`, `libbz2`, `liblzma`, `libncursesw`/`libpanelw`,
+  `libm`, CJK codec tables), runtime-`dlopen` optional libraries
+  (`libgdbm`, `libgdbm_compat`, `libreadline`/`libedit` with zero
+  link-time GPL dependency), and OS syscalls (`fcntl`, `mmap`, `resource`,
+  `posix`, `_posixsubprocess`, `pwd`/`grp`, `termios`, `syslog`, `locale`,
+  `signal`, `time`, `_posixshmem`, `_multiprocessing`, `AF_UNIX`/`SCM_RIGHTS`
+  sockets).
 - Free-threaded: bytecode runs in parallel on several cores, with no GIL.
 - Fast on Linux x86-64 and correct on Linux AArch64.
 - Run CPython's standard library unmodified.

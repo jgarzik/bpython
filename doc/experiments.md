@@ -689,3 +689,82 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   (136 / 147 OK, 0 crashes/timeouts)** while recovering single-threaded
   compute performance from `0.77x` to **`1.00x` geomean** (`1.66x` on
   `mt_4threads`) via `@cold` hook outlining and compact VM fast paths.
+
+## Milestone 10: fork/subprocess/OS parity, full stdlib native modules, and dlopen tier
+
+- **Hypothesis:** closing the remaining non-C-API stdlib gaps — STW-safe
+  multithreaded `os.fork()`/`forkpty()`, async-signal-safe C11
+  `_posixsubprocess.fork_exec()`, Linux POSIX syscalls (`posix_spawn*`,
+  `*xattr`, `copy_file_range`/`splice`, `pipe2`, `closerange`, `sysconf`),
+  `_socket` `sendmsg`/`recvmsg`/`SCM_RIGHTS`/in-place `connect(2)`/
+  `getpeername(2)`, OS-backed `mmap(2)`, direct-linked `_opcode`/
+  `_statistics`/`_posixshmem`/`_multiprocessing`/`_zoneinfo`/
+  `_elementtree`/`_curses`/`_curses_panel`, runtime-`dlopen` `_gdbm`/
+  `_dbm`/`readline` (zero link-time GPL dependency), and driving the
+  remaining non-OK curated suites (`test_fcntl`, `test_json`,
+  `test_contextlib`, `test_module`, `test_positional_only_arg`,
+  `test_functools`, `test_typing`, `test_patma`, `test_mmap`,
+  `test_sqlite3.{test_backup,test_factory,test_types}`, `_ssl`) — will
+  push differential conformance above 93% and unmodified CPython
+  `Lib/test/` coverage above 17,000 passing cases with 0 regressions and
+  no compute-geomean regression.
+- **Conformance progression (0 regressions throughout):**
+  - Baseline (`a6f2a21`): **1,281 / 1,403** difftest (91.3%), **11,947**
+    CPython `Lib/test/` cases across 147 suites (136 / 147 OK).
+  - Bucket 1 (`9369333`..`6024eb2`): STW-safe MT `os.fork()`/`forkpty()`
+    with child `PoolTasks` continuation and pooled worker threads; Linux
+    POSIX syscalls (`posix_extra_mod.blood`); async-signal-safe C11
+    `_posixsubprocess.fork_exec()` + `preexec_fn`; `_socket.sendmsg`/
+    `recvmsg`/`recvmsg_into` (`SCM_RIGHTS`).
+  - Bucket 2 (`8064c57`..`9d4bbad`): direct-linked `_opcode`,
+    `_statistics`, `_posixshmem`, `_multiprocessing` (`SemLock`),
+    `_zoneinfo` (TZif v1/v2/v3), `_elementtree` (over `pyexpat`), and
+    `_curses`/`_curses_panel` (MIT `libncursesw`/`libpanelw`).
+  - Bucket 3 (`7c0efbd`..`146da21`): drove 9 of 11 previously non-OK
+    curated suites to 100% OK (`test_fcntl`, `test_json`,
+    `test_contextlib`, `test_module`, `test_positional_only_arg`,
+    `test_functools`, `test_typing`, `test_patma`, `test_mmap` over real
+    OS `mmap(2)`/`mremap(2)`), cut `test_ssl` errors from 78 -> 7 (0
+    hangs), drove `test_sqlite3.{test_backup,test_factory,test_types}` to
+    87/87 OK, fixed in-place POSIX `connect(2)` (driving `test_httplib`
+    135/135 and `test_ftplib` 93/93 to 100% OK), and expanded
+    `tools/run_cpython_tests.py` to 170 suites.
+  - Runtime `dlopen` tier (`b97baea`..`b75a3f9`): added `_gdbm`
+    (`libgdbm.so.6`), `_dbm` (`libgdbm_compat.so.4`), and `readline`
+    (`libreadline.so.8`/`libedit.so.2` + `input()` PTY hook) via
+    `dlopen(..., RTLD_LAZY | RTLD_LOCAL)` with zero build-time or
+    link-time GPL dependencies. Unlocked `test_gdbm`, `test_dbm`,
+    `test_readline_native` difftests and `test_dbm`, `test_dbm_dumb`,
+    `test_dbm_gnu`, `test_dbm_ndbm`, `test_readline` (5/5 suites 100% OK),
+    and lifted `test_shelve` from 182 -> 350/350 OK.
+  - 3-angle fresh-eyes code review fixes (`ab7c51b`..`4351289`): fixed
+    every fair finding across core/fork/threading/memoryview (`G_FORK_GEN`
+    waiter invalidation, `G_SPAWNED_WORKERS` pool cap, generator/inner
+    `eval_fork_child_pool` re-entry), FFI/POSIX/subprocess/socket/mmap/
+    SSL/curses (`bp_close_all_except` bound, `bp_confstr`/`bp_getgrouplist`
+    negative-return ABI, `MSG_CTRUNC` clamp, real `setsockopt(2)`,
+    `mmap.resize(0)` safety, `curses` GC cycle and signed-char fixes),
+    and new modules (GC subclass double-counting across 5 types,
+    `Element` slice/`__setstate__`/mutation/recursion safety, TZif UTF-8
+    validation and saturating timestamps, `SemLock._rebuild` ownership
+    and `NaN` timeout handling).
+  - Final conformance at `4351289`: **1,311 / 1,403** difftest
+    (**93.4%**, +30 net, 0 regressions), **17,341** passing cases across
+    **175** unmodified CPython `Lib/test/` suites (**171 / 175** 100% OK,
+    565 skipped, 44 fail, 14 err, 0 crashes, 0 timeouts).
+- **Performance guard (`python3.12 tools/bench.py --rounds 7`, Linux
+  x86-64, 24 CPUs, Blood 0.0.20, Python 3.12.3, commit `4351289`, median
+  of 7 runs, no `nice`):**
+  - `startup_py` 8.51 ms (`1.00x`), `startup_pyc` 8.76 ms (`1.07x`),
+    `compile_100fn` 11.53 ms (`0.86x`), `mt_4threads` 21.28 ms (`1.49x`),
+    `dict_list` 11.74 ms (`1.12x`), `str_fmt` 11.75 ms (`1.06x`),
+    `gen_itertools` 15.56 ms (`1.09x`), `int_loop` 31.00 ms (`1.28x`),
+    `oop_dispatch` 19.37 ms (`0.80x`), `float_math` 19.17 ms (`1.11x`),
+    `fib_rec` 24.13 ms (`0.64x`), **7-workload compute geomean `0.99x`**
+    (`1.00x` at `146da21`).
+- **Conclusion:** Milestone 10 lifts differential conformance to **1,311 /
+  1,403 (93.4%, +30 net, 0 regressions)** and unmodified CPython
+  `Lib/test/` coverage to **17,341 passing cases across 175 suites
+  (171 / 175 OK, 0 crashes/timeouts)** while keeping the MIT binary
+  free of link-time GPL dependencies via runtime `dlopen` and preserving
+  `~1.00x` single-threaded compute parity (`1.49x` on `mt_4threads`).
