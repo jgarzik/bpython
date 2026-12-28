@@ -361,6 +361,7 @@ DEFAULT_SUITES = [
     "test.test_tuple",
     "test.test_type_aliases",
     "test.test_type_annotations",
+    "test.test_type_comments",
     "test.test_type_params",
     "test.test_typechecks",
     "test.test_typing",
