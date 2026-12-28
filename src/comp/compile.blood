@@ -49,7 +49,7 @@ struct CompUnit {
     interactive: bool
 }
 
-const COMP_MAX_DEPTH: u32 = 1500
+const COMP_MAX_DEPTH: u32 = 10000
 const COMP_MAX_NATIVE: u32 = 350
 
 struct CompCtx {
@@ -1479,22 +1479,47 @@ fn compile_if(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     cond: u32, body: [u32], orelse: [u32], sp: Span)
     needs { Sys } fails { PyErr } {
     let ui = cur_unit_idx(c)
-    let cond_sp = arena.exprs[(cond - 1).to_u64()].span
     let end_lbl = emit_new_label(mut c.units[ui].em)
-    if orelse.len() == 0 {
-        compile_expr(w, mut t, arena, mut c, cond)?
-        emit_jump(mut c.units[ui].em, OP_POP_JUMP_IF_FALSE, end_lbl, cond_sp)
-        compile_stmts(w, mut t, arena, mut c, body)?
-        emit_label(mut c.units[ui].em, end_lbl)
-        return
+    let cur_cond = cond
+    let cur_body: Vec<u32> = []
+    for s in body { cur_body.push(s) }
+    let cur_orelse: Vec<u32> = []
+    for s in orelse { cur_orelse.push(s) }
+    loop {
+        let cond_sp = arena.exprs[(cur_cond - 1).to_u64()].span
+        if cur_orelse.len() == 0 {
+            compile_expr(w, mut t, arena, mut c, cur_cond)?
+            emit_jump(mut c.units[ui].em, OP_POP_JUMP_IF_FALSE, end_lbl,
+                cond_sp)
+            compile_stmts(w, mut t, arena, mut c, cur_body)?
+            break
+        }
+        let next_lbl = emit_new_label(mut c.units[ui].em)
+        compile_expr(w, mut t, arena, mut c, cur_cond)?
+        emit_jump(mut c.units[ui].em, OP_POP_JUMP_IF_FALSE, next_lbl, cond_sp)
+        compile_stmts(w, mut t, arena, mut c, cur_body)?
+        emit_jump(mut c.units[ui].em, OP_JUMP_FORWARD, end_lbl, span_none())
+        emit_label(mut c.units[ui].em, next_lbl)
+        if cur_orelse.len() == 1 {
+            let next_st = arena.stmts[(cur_orelse[0] - 1).to_u64()]
+            let is_elif = match next_st.kind {
+                StmtKind.If { cond: nc, body: nb, orelse: no } => {
+                    cur_cond = nc
+                    let nb_v: Vec<u32> = []
+                    for s in nb { nb_v.push(s) }
+                    cur_body = move nb_v
+                    let no_v: Vec<u32> = []
+                    for s in no { no_v.push(s) }
+                    cur_orelse = move no_v
+                    true
+                },
+                _ => false,
+            }
+            if is_elif { continue }
+        }
+        compile_stmts(w, mut t, arena, mut c, cur_orelse)?
+        break
     }
-    let else_lbl = emit_new_label(mut c.units[ui].em)
-    compile_expr(w, mut t, arena, mut c, cond)?
-    emit_jump(mut c.units[ui].em, OP_POP_JUMP_IF_FALSE, else_lbl, cond_sp)
-    compile_stmts(w, mut t, arena, mut c, body)?
-    emit_jump(mut c.units[ui].em, OP_JUMP_FORWARD, end_lbl, span_none())
-    emit_label(mut c.units[ui].em, else_lbl)
-    compile_stmts(w, mut t, arena, mut c, orelse)?
     emit_label(mut c.units[ui].em, end_lbl)
 }
 
@@ -3817,6 +3842,19 @@ fn attr_load_span(sp: Span, attr: str) -> Span {
     }
 }
 
+fn is_super_call_node(arena: AstArena, eid: u32) -> bool {
+    match arena.exprs[(eid - 1).to_u64()].kind {
+        ExprKind.Call { func, keywords, .. } => {
+            if keywords.len() > 0 { return false }
+            match arena.exprs[(func - 1).to_u64()].kind {
+                ExprKind.Name { id, .. } => id == "super",
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
 /// Attempts `LOAD_SUPER_ATTR` optimization for `super().attr` /
 /// `super(cls, self).attr` (both attribute load and method call).
 fn try_compile_super_attr(w: World, mut t: Thread, arena: AstArena,
@@ -4340,8 +4378,15 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             }
             return
         },
-        ExprKind.Attribute { .. } => {
+        ExprKind.Attribute { .. } | ExprKind.Subscript { .. }
+        | ExprKind.Call { .. } => {
+            // Iteratively unwind mixed postfix chains (`Attribute`,
+            // `Subscript`, `Call`, including calls with arguments and
+            // `obj.meth(...)` method calls) in O(1) native stack while
+            // stopping at `super().attr` / `super().meth(...)` so
+            // `LOAD_SUPER_ATTR` still triggers on the innermost node.
             let spine: Vec<u32> = []
+            let is_meth_call: Vec<bool> = []
             let cur = eid
             loop {
                 if c.vdepth + spine.len().to_u32() >= COMP_MAX_DEPTH {
@@ -4349,54 +4394,39 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                 }
                 let ce = arena.exprs[(cur - 1).to_u64()]
                 match ce.kind {
-                    ExprKind.Attribute { value, attr, .. } => {
-                        if try_compile_super_attr(w, mut t, arena, mut c,
-                            value, attr, false, ce.span)? {
-                            cur = AST_NONE
-                            break
-                        }
+                    ExprKind.Attribute { value, .. } => {
                         spine.push(cur)
+                        is_meth_call.push(false)
+                        if is_super_call_node(arena, value) { break }
                         cur = value
                     },
-                    _ => break,
-                }
-            }
-            let orig_vd = c.vdepth
-            let added = spine.len().to_u32()
-            defer { c.vdepth = orig_vd }
-            c.vdepth = orig_vd + added
-            if cur != AST_NONE {
-                compile_expr(w, mut t, arena, mut c, cur)?
-            }
-            let si = spine.len()
-            while si > 0 {
-                si -= 1
-                c.vdepth = orig_vd + si.to_u32() + 1
-                let node = arena.exprs[(spine[si] - 1).to_u64()]
-                match node.kind {
-                    ExprKind.Attribute { attr, .. } => {
-                        let m = mangle_name(cur_class_name(c), attr)
-                        let nidx = emit_add_name(w, mut t,
-                            mut c.units[ui].em, m)
-                        emit_op(mut c.units[ui].em, OP_LOAD_ATTR,
-                            nidx << 1, attr_load_span(node.span, attr))
-                    },
-                    _ => {},
-                }
-            }
-            return
-        },
-        ExprKind.Subscript { .. } => {
-            let spine: Vec<u32> = []
-            let cur = eid
-            loop {
-                if c.vdepth + spine.len().to_u32() >= COMP_MAX_DEPTH {
-                    fail recursion_error(w, mut t, " during compilation")
-                }
-                match arena.exprs[(cur - 1).to_u64()].kind {
                     ExprKind.Subscript { value, .. } => {
                         spine.push(cur)
+                        is_meth_call.push(false)
                         cur = value
+                    },
+                    ExprKind.Call { func, args, keywords } => {
+                        let use_ex = has_starred(arena, args)
+                            || has_double_star(keywords)
+                        let next_cur = func
+                        let meth = false
+                        let stop_super = false
+                        if !use_ex {
+                            match arena.exprs[(func - 1).to_u64()].kind {
+                                ExprKind.Attribute { value: obj, .. } => {
+                                    meth = true
+                                    next_cur = obj
+                                    if is_super_call_node(arena, obj) {
+                                        stop_super = true
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                        spine.push(cur)
+                        is_meth_call.push(meth)
+                        if stop_super { break }
+                        cur = next_cur
                     },
                     _ => break,
                 }
@@ -4405,8 +4435,9 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                 let orig_vd = c.vdepth
                 let outer_len = spine.len() - 1
                 defer { c.vdepth = orig_vd }
-                // Compile the innermost Subscript via compile_expr_one so
-                // SyntaxWarnings, const folding, and OP_BINARY_SLICE apply.
+                // Compile the innermost postfix node via compile_expr_one so
+                // SyntaxWarnings, constant folding, LOAD_SUPER_ATTR, and
+                // LOAD_GLOBAL|1 fast paths still apply.
                 c.vdepth = orig_vd + outer_len.to_u32()
                 compile_expr_one(w, mut t, arena, mut c, spine[outer_len])?
                 let si = outer_len
@@ -4414,18 +4445,26 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                     si -= 1
                     c.vdepth = orig_vd + si.to_u32() + 1
                     let node = arena.exprs[(spine[si] - 1).to_u64()]
+                    let nsp = node.span
                     match node.kind {
+                        ExprKind.Attribute { attr, .. } => {
+                            let m = mangle_name(cur_class_name(c), attr)
+                            let nidx = emit_add_name(w, mut t,
+                                mut c.units[ui].em, m)
+                            emit_op(mut c.units[ui].em, OP_LOAD_ATTR,
+                                nidx << 1, attr_load_span(nsp, attr))
+                        },
                         ExprKind.Subscript { slice, .. } => {
                             let se = arena.exprs[(slice - 1).to_u64()]
                             let is_bin_slice = match se.kind {
                                 ExprKind.Slice { lower, upper, step } => {
                                     if step == AST_NONE {
-                                        compile_opt_none(w, mut t, arena, mut c,
-                                            lower, node.span)?
-                                        compile_opt_none(w, mut t, arena, mut c,
-                                            upper, node.span)?
+                                        compile_opt_none(w, mut t, arena,
+                                            mut c, lower, nsp)?
+                                        compile_opt_none(w, mut t, arena,
+                                            mut c, upper, nsp)?
                                         emit_op(mut c.units[ui].em,
-                                            OP_BINARY_SLICE, 0, node.span)
+                                            OP_BINARY_SLICE, 0, nsp)
                                         true
                                     } else {
                                         false
@@ -4435,51 +4474,38 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                             }
                             if !is_bin_slice {
                                 compile_expr(w, mut t, arena, mut c, slice)?
-                                emit_op(mut c.units[ui].em, OP_BINARY_SUBSCR, 0,
-                                    node.span)
+                                emit_op(mut c.units[ui].em, OP_BINARY_SUBSCR,
+                                    0, nsp)
+                            }
+                        },
+                        ExprKind.Call { func, args, keywords } => {
+                            if is_meth_call[si] {
+                                let fe = arena.exprs[(func - 1).to_u64()]
+                                match fe.kind {
+                                    ExprKind.Attribute { attr, .. } => {
+                                        let m = mangle_name(cur_class_name(c),
+                                            attr)
+                                        let nidx = emit_add_name(w, mut t,
+                                            mut c.units[ui].em, m)
+                                        emit_op(mut c.units[ui].em,
+                                            OP_LOAD_ATTR, (nidx << 1) | 1,
+                                            attr_load_span(fe.span, attr))
+                                    },
+                                    _ => {},
+                                }
+                                compile_call_tail(w, mut t, arena, mut c, 0,
+                                    args, keywords, false, nsp)?
+                            } else {
+                                let fe_sp = arena.exprs[(func - 1).to_u64()].span
+                                emit_op(mut c.units[ui].em, OP_PUSH_NULL, 0,
+                                    fe_sp)
+                                emit_op(mut c.units[ui].em, OP_SWAP, 2, fe_sp)
+                                compile_call_tail(w, mut t, arena, mut c, 0,
+                                    args, keywords, false, nsp)?
                             }
                         },
                         _ => {},
                     }
-                }
-                return
-            }
-        },
-        ExprKind.Call { .. } => {
-            let spine: Vec<u32> = []
-            let cur = eid
-            loop {
-                if c.vdepth + spine.len().to_u32() >= COMP_MAX_DEPTH {
-                    fail recursion_error(w, mut t, " during compilation")
-                }
-                match arena.exprs[(cur - 1).to_u64()].kind {
-                    ExprKind.Call { func, args, keywords } => {
-                        if args.len() == 0 && keywords.len() == 0 {
-                            spine.push(cur)
-                            cur = func
-                        } else {
-                            break
-                        }
-                    },
-                    _ => break,
-                }
-            }
-            if spine.len() > 1 {
-                let orig_vd = c.vdepth
-                let outer_len = spine.len() - 1
-                defer { c.vdepth = orig_vd }
-                // Compile the innermost Call via compile_expr_one so
-                // SyntaxWarnings and LOAD_ATTR/LOAD_SUPER_ATTR/LOAD_GLOBAL
-                // method-call fast paths still apply.
-                c.vdepth = orig_vd + outer_len.to_u32()
-                compile_expr_one(w, mut t, arena, mut c, spine[outer_len])?
-                let si = outer_len
-                while si > 0 {
-                    si -= 1
-                    let node = arena.exprs[(spine[si] - 1).to_u64()]
-                    emit_op(mut c.units[ui].em, OP_PUSH_NULL, 0, node.span)
-                    emit_op(mut c.units[ui].em, OP_SWAP, 2, node.span)
-                    emit_op(mut c.units[ui].em, OP_CALL, 0, node.span)
                 }
                 return
             }
