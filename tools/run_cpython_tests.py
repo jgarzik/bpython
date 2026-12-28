@@ -121,6 +121,7 @@ DEFAULT_SUITES = [
     "test.test_cprofile",
     "test.test_csv",
     "test.test_dataclasses",
+    "test.test_datetime",
     "test.test_dbm",
     "test.test_dbm_dumb",
     "test.test_dbm_gnu",
