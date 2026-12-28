@@ -252,6 +252,7 @@ DEFAULT_SUITES = [
     "test.test_os",
     "test.test_pathlib",
     "test.test_patma",
+    "test.test_pdb",
     "test.test_pep646_syntax",
     "test.test_picklebuffer",
     "test.test_pipes",
