@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -520,7 +521,7 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
     with tempfile.TemporaryDirectory(
         prefix="bpython-test-", ignore_cleanup_errors=True
     ) as workdir:
-        proc = subprocess.Popen(
+        with subprocess.Popen(
             [str(bpython), "-B", "-c", runner, mod],
             cwd=workdir,
             env=env,
@@ -528,29 +529,38 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=True,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
+        ) as proc:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except BaseException as exc:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    try:
+                        proc.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        for stream in (proc.stdout, proc.stderr):
+                            if stream is not None:
+                                stream.close()
+                        proc.wait()
+                    return {
+                        "mod": mod,
+                        "status": "TIMEOUT",
+                        "ran": 0,
+                        "passed": 0,
+                        "skipped": 0,
+                        "failures": 0,
+                        "errors": 0,
+                        "elapsed": float(timeout),
+                        "note": f"timed out after {timeout}s",
+                    }
                 proc.kill()
-            return {
-                "mod": mod,
-                "status": "TIMEOUT",
-                "ran": 0,
-                "passed": 0,
-                "skipped": 0,
-                "failures": 0,
-                "errors": 0,
-                "elapsed": float(timeout),
-                "note": f"timed out after {timeout}s",
-            }
+                proc.wait()
+                raise
+            returncode = proc.returncode
         elapsed = time.monotonic() - t0
         out = (stdout or "") + "\n" + (stderr or "")
         matches = list(RAN_RE.finditer(out))
@@ -558,7 +568,7 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
             tail = [ln for ln in out.strip().splitlines() if ln.strip()][-3:]
             return {
                 "mod": mod,
-                "status": f"CRASH({proc.returncode})",
+                "status": f"CRASH({returncode})",
                 "ran": 0,
                 "passed": 0,
                 "skipped": 0,
@@ -574,7 +584,7 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
         errs = int(ERR_RE.search(tail_block).group(1)) if ERR_RE.search(tail_block) else 0
         skips = int(SKIP_RE.search(tail_block).group(1)) if SKIP_RE.search(tail_block) else 0
         passed = max(0, ran - fails - errs - skips)
-        status = "OK" if proc.returncode == 0 else "FAIL"
+        status = "OK" if returncode == 0 else "FAIL"
         return {
             "mod": mod,
             "status": status,
@@ -598,7 +608,13 @@ def main() -> int:
     ap.add_argument("--network", action="store_true", help="Run opt-in local live-network suites")
     ap.add_argument("--bigmem", action="store_true", help="Run opt-in local largefile/bigmem suites")
     args = ap.parse_args()
-    args.bpython = args.bpython.resolve()
+    bp_str = str(args.bpython)
+    if os.sep in bp_str or (os.altsep and os.altsep in bp_str) or args.bpython.exists():
+        args.bpython = args.bpython.resolve()
+    else:
+        found = shutil.which(bp_str)
+        if found:
+            args.bpython = Path(found).resolve()
 
     resources = ["cpu"]
     if args.network:

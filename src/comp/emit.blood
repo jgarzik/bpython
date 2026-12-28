@@ -878,16 +878,20 @@ fn optimize_cfg(mut em: Emitter) {
         em.insns = move reordered
     }
 
-    // 2. Thread unconditional jumps through chained unconditional jumps
-    // within the same exception region, and thread conditional jumps through
-    // forward no-line unconditional jumps.
+    // 2. Thread unconditional jumps through chained no-line unconditional
+    // jumps within the same exception region, and thread conditional jumps
+    // through forward no-line unconditional jumps. Iterating backward resolves
+    // arbitrarily deep chains (e.g. >8 nested if/else) in one pass without
+    // losing source lines on lined jumps (`break`/`continue`) or lined returns.
     let n2 = em.insns.len()
-    for i in 0..n2 {
+    let i = n2
+    while i > 0 {
+        i -= 1
         if !em.insns[i].has_target || !is_uncond_jump(em.insns[i].op) {
             continue
         }
         let eid = em.insns[i].exc_id
-        for _ in 0..8 {
+        for _ in 0..n2 {
             let tpos = em.labels[em.insns[i].target.to_u64()]
             if tpos < 0 || tpos.to_u64() >= n2 { break }
             let ti = tpos.to_u64()
@@ -895,6 +899,11 @@ fn optimize_cfg(mut em: Emitter) {
             if (em.insns[ti].op == OP_RETURN_CONST
                 || em.insns[ti].op == OP_RETURN_VALUE)
                 && !(ti == i + 1 && em.insns[ti].exc_id == eid) {
+                if !is_no_line(em.insns[i].span)
+                    && !is_no_line(em.insns[ti].span)
+                    && em.insns[i].span.lineno != em.insns[ti].span.lineno {
+                    break
+                }
                 em.insns[i].op = em.insns[ti].op
                 em.insns[i].arg = em.insns[ti].arg
                 em.insns[i].exc_id = em.insns[ti].exc_id
@@ -909,20 +918,26 @@ fn optimize_cfg(mut em: Emitter) {
                 || em.insns[ti].exc_id != eid {
                 break
             }
+            let same_or_noline = is_no_line(em.insns[ti].span)
+                || (!is_no_line(em.insns[i].span)
+                    && em.insns[i].span.lineno == em.insns[ti].span.lineno)
+            if !same_or_noline { break }
             em.insns[i].op = em.insns[ti].op
             em.insns[i].target = em.insns[ti].target
         }
     }
-    for i in 0..n2 {
-        if !em.insns[i].has_target || is_uncond_jump(em.insns[i].op) {
+    let ci = n2
+    while ci > 0 {
+        ci -= 1
+        if !em.insns[ci].has_target || is_uncond_jump(em.insns[ci].op) {
             continue
         }
-        let eid = em.insns[i].exc_id
-        for _ in 0..8 {
-            let tpos = em.labels[em.insns[i].target.to_u64()]
+        let eid = em.insns[ci].exc_id
+        for _ in 0..n2 {
+            let tpos = em.labels[em.insns[ci].target.to_u64()]
             if tpos < 0 || tpos.to_u64() >= n2 { break }
             let ti = tpos.to_u64()
-            if ti == i { break }
+            if ti == ci { break }
             if !em.insns[ti].has_target || !is_uncond_jump(em.insns[ti].op)
                 || !is_no_line(em.insns[ti].span)
                 || em.insns[ti].exc_id != eid {
@@ -930,8 +945,8 @@ fn optimize_cfg(mut em: Emitter) {
             }
             let next_lbl = em.insns[ti].target
             let t2 = em.labels[next_lbl.to_u64()]
-            if t2 <= i.to_i64() || t2.to_u64() >= n2 { break }
-            em.insns[i].target = next_lbl
+            if t2 <= ci.to_i64() || t2.to_u64() >= n2 { break }
+            em.insns[ci].target = next_lbl
         }
     }
 
@@ -1019,10 +1034,10 @@ fn optimize_cfg(mut em: Emitter) {
         }
     }
 
-    // 4. Duplicate no-line RETURN_CONST / RETURN_VALUE exits reached by
-    // multiple CFG edges (CPython 3.12's `duplicate_exits_without_lineno`),
-    // so conditional jumps skipping a trailing loop/if body get their own
-    // return line instead of inheriting the skipped body's line.
+    // 4. Duplicate short (1..=4 op) no-line unwind+return exit tails reached
+    // by multiple CFG edges (CPython 3.12's `duplicate_exits_without_lineno`),
+    // so branches jumping into a shared implicit or unwound return get their
+    // own return line instead of inheriting a skipped branch's line or `None`.
     let n3 = em.insns.len()
     if n3 == 0 { return }
     let in_deg: Vec<u64> = Vec.with_capacity(n3)
@@ -1045,25 +1060,43 @@ fn optimize_cfg(mut em: Emitter) {
         }
     }
     for i in 0..n3 {
-        if !em.insns[i].has_target || is_uncond_jump(em.insns[i].op)
-            || em.insns[i].target == NO_LABEL {
+        if !em.insns[i].has_target || em.insns[i].target == NO_LABEL {
             continue
         }
         let tpos = em.labels[em.insns[i].target.to_u64()]
         if tpos < 0 || tpos.to_u64() >= n3 { continue }
         let ti = tpos.to_u64()
-        if (em.insns[ti].op == OP_RETURN_CONST
-            || em.insns[ti].op == OP_RETURN_VALUE)
-            && is_no_line(em.insns[ti].span) && in_deg[ti] > 1 {
-            let dup = em.insns[ti]
-            let dup_idx = em.insns.len()
-            em.insns.push(dup)
+        if in_deg[ti] <= 1 { continue }
+        let tail_end: i64 = -1
+        let eid0 = em.insns[ti].exc_id
+        for step in 0..4u64 {
+            let k = ti + step
+            if k >= n3 { break }
+            if step > 0 && in_deg[k] != 1 { break }
+            if !is_no_line(em.insns[k].span) || em.insns[k].exc_id != eid0 {
+                break
+            }
+            let op = em.insns[k].op
+            if op == OP_RETURN_CONST || op == OP_RETURN_VALUE {
+                tail_end = k.to_i64()
+                break
+            }
+            if op != OP_SWAP && op != OP_POP_TOP && op != OP_POP_EXCEPT {
+                break
+            }
+        }
+        if tail_end >= 0 {
+            let dup_start = em.insns.len()
+            let end_u = tail_end.to_u64()
+            for k in ti..end_u + 1 {
+                em.insns.push(em.insns[k])
+                in_deg.push(1)
+            }
             let new_lbl = em.labels.len().to_u32()
-            em.labels.push(dup_idx.to_i64())
-            em.label_cold.push(dup.cold)
+            em.labels.push(dup_start.to_i64())
+            em.label_cold.push(em.insns[ti].cold)
             em.insns[i].target = new_lbl
             in_deg[ti] -= 1
-            in_deg.push(1)
         }
     }
 
