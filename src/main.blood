@@ -48,6 +48,10 @@ struct CliOpts {
     check_hash_pycs: u64
     pycache_prefix_set: bool
     pycache_prefix: str
+    hash_random: bool
+    int_max_str_digits_set: bool
+    int_max_str_digits: u64
+    int_max_str_digits_err: bool
 }
 
 fn usage() -> u8 needs { Sys } {
@@ -67,6 +71,42 @@ fn cli_parse_tm_u16(s: str) -> i64 {
         if v > 65535u64 { return -1 }
     }
     v.to_i64()
+}
+
+fn cli_parse_int_max_digits(s: str) -> i64 {
+    if s.len() == 0 { return -1 }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return -1 }
+        if v > 214_748_364u64 { return -1 }
+        v = v * 10 + (b - '0').to_u64()
+        if v > 2_147_483_647u64 { return -1 }
+    }
+    if v != 0 && v < 640 { return -1 }
+    v.to_i64()
+}
+
+fn cli_parse_env_level(s: str) -> u64 {
+    if s.len() == 0 || s == "0" { return 0 }
+    let parsed: i64 = 0
+    let all_dig = true
+    for k in 0..s.len() {
+        let ch = s.byte(k)
+        if ch >= '0' && ch <= '9' {
+            let d = (ch - '0').to_i64()
+            if parsed > 214_748_364
+                || (parsed == 214_748_364 && d > 7) {
+                parsed = 2_147_483_647
+            } else {
+                parsed = parsed * 10 + d
+            }
+        } else {
+            all_dig = false
+            break
+        }
+    }
+    if all_dig && parsed > 0 { parsed.to_u64() } else { 1 }
 }
 
 fn cli_apply_xopt(mut opts: CliOpts, opt: str) {
@@ -109,6 +149,19 @@ fn cli_apply_xopt(mut opts: CliOpts, opt: str) {
         opts.pycache_prefix_set = true
         let sub: view str = opt[15..]
         opts.pycache_prefix = "$sub"
+    } else if opt == "int_max_str_digits" {
+        opts.int_max_str_digits_set = true
+        opts.int_max_str_digits_err = true
+    } else if opt.starts_with("int_max_str_digits=") {
+        opts.int_max_str_digits_set = true
+        let sub: view str = opt[19..]
+        let v = cli_parse_int_max_digits("$sub")
+        if v >= 0 {
+            opts.int_max_str_digits = v.to_u64()
+            opts.int_max_str_digits_err = false
+        } else {
+            opts.int_max_str_digits_err = true
+        }
     }
 }
 
@@ -153,6 +206,10 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
         check_hash_pycs: 0,
         pycache_prefix_set: false,
         pycache_prefix: "",
+        hash_random: false,
+        int_max_str_digits_set: false,
+        int_max_str_digits: 4300,
+        int_max_str_digits_err: false,
     }
     let i: u64 = 0
     let n = args.len()
@@ -232,6 +289,7 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
                     opts.dont_write_bytecode = true
                     j += 1
                 } else if c == 'R' {
+                    opts.hash_random = true
                     j += 1
                 } else if c == 's' {
                     opts.no_user_site = true
@@ -1026,13 +1084,39 @@ pub fn finalize_modules_shutdown(w: World, mut t: Thread) needs { Sys } {
         decref(w, mut t, k)
     }
     let mods = ld(w, G_SYS_MODULES)
-    // Stage 1: release `__main__` while imports & stdlib remain live (non-cyclic
-    // `__del__` finalizers run immediately on decref).
+    // Stage 1: release `__main__` and clear its dict (matching CPython's
+    // _PyModule_ClearDict) while builtins, imports & stdio remain live so
+    // module-level __del__ finalizers run cleanly even when `__main__` is
+    // referenced from `builtins` or `sys`.
     let mk_main = str_new(w, mut t, "__main__")
+    let main_mod = dict_get_str(w, t, mods, mk_main)
     let _ = try { dict_del(w, mut t, mods, mk_main)? } catch {
         PyErr { .. } => { err_clear(w, mut t); false }
     }
     decref(w, mut t, mk_main)
+    if main_mod.bits != 0 && is_exact(w, main_mod, T_MODULE) {
+        let md = module_dict(w, mut t, main_mod.bits)
+        if md != 0 {
+            let mkeys: Vec<Val> = []
+            let mp: u64 = 0
+            loop {
+                let (e, np) = dict_next(w, md, mp)
+                if e == 0 { break }
+                let kv = ldv(w, e + E_KEY)
+                if is_str(w, kv) && !str_is(w, kv.bits, "__builtins__") {
+                    mkeys.push(newref(w, t, kv))
+                }
+                mp = np
+            }
+            for mk in mkeys {
+                let _ = try { dict_set(w, mut t, md, mk, NONE)? } catch {
+                    PyErr { .. } => { err_clear(w, mut t) }
+                }
+                decref(w, mut t, mk)
+            }
+        }
+    }
+    decref(w, mut t, main_mod)
     // Stage 2: disable imports (`sys.meta_path = None`), then collect cyclic
     // `__main__` objects and finalize remaining non-core modules.
     dict_put_text(w, mut t, sys_d, "meta_path", NONE)
@@ -1060,12 +1144,13 @@ pub fn finalize_modules_shutdown(w: World, mut t: Thread) needs { Sys } {
     gc_report_shutdown_garbage(w, mut t)
 }
 
-/// Parses `PYTHONHASHSEED` (or draws 8 OS random bytes when unset/"random").
-/// Returns `(seed, randomized, ok)`.
-fn resolve_hash_seed(env: std.sys.EnvMap, ignore_env: bool) -> (u64, bool, bool)
+/// Parses `PYTHONHASHSEED` (or draws 8 OS random bytes when unset/"random" or
+/// forced by `-R`). Returns `(seed, randomized, ok)`.
+fn resolve_hash_seed(env: std.sys.EnvMap, ignore_env: bool,
+    force_random: bool) -> (u64, bool, bool)
     needs { Sys } {
     let raw = if ignore_env { "" } else { env.get("PYTHONHASHSEED") ?? "" }
-    if raw.len() == 0 || raw == "random" {
+    if force_random || raw.len() == 0 || raw == "random" {
         let rb: Vec<u8> = try { std.sys.Random.bytes(8)? } catch {
             std.os.Errno { .. } => [],
         }
@@ -1418,7 +1503,8 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
             return 1
         }
     }
-    let (hash_seed, hash_rand, seed_ok) = resolve_hash_seed(env, opts.ignore_env)
+    let (hash_seed, hash_rand, seed_ok) = resolve_hash_seed(env,
+        opts.ignore_env, opts.hash_random)
     if !seed_ok {
         std.sys.Stdio.eprintln(
             "Fatal Python error: init_fs_encoding: PYTHONHASHSEED must be \"random\" or an integer in range [0; 4294967295]")
@@ -1444,29 +1530,15 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
         env.get("PATH") ?? "")
     let eff_opt = opts.optimize
     if eff_opt == 0 && !opts.ignore_env {
-        let eo = env.get("PYTHONOPTIMIZE") ?? ""
-        if eo.len() > 0 && eo != "0" {
-            let parsed: i64 = 0
-            let all_dig = true
-            for k in 0..eo.len() {
-                let ch = eo.byte(k)
-                if ch >= '0' && ch <= '9' {
-                    let d = (ch - '0').to_i64()
-                    if parsed > 214_748_364
-                        || (parsed == 214_748_364 && d > 7) {
-                        parsed = 2_147_483_647
-                    } else {
-                        parsed = parsed * 10 + d
-                    }
-                } else {
-                    all_dig = false
-                    break
-                }
-            }
-            eff_opt = if all_dig && parsed > 0 { parsed.to_u64() } else { 1 }
-        }
+        eff_opt = cli_parse_env_level(env.get("PYTHONOPTIMIZE") ?? "")
     }
     opts.optimize = eff_opt
+    if opts.debug == 0 && !opts.ignore_env {
+        opts.debug = cli_parse_env_level(env.get("PYTHONDEBUG") ?? "")
+    }
+    if opts.verbose == 0 && !opts.ignore_env {
+        opts.verbose = cli_parse_env_level(env.get("PYTHONVERBOSE") ?? "")
+    }
     let eff_unbuf = opts.unbuffered
     if !eff_unbuf && !opts.ignore_env {
         let eu = env.get("PYTHONUNBUFFERED") ?? ""
@@ -1496,6 +1568,18 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
         if (env.get("PYTHONNODEBUGRANGES") ?? "").len() > 0 {
             opts.no_debug_ranges = true
         }
+        if !opts.int_max_str_digits_set {
+            let pim = env.get("PYTHONINTMAXSTRDIGITS") ?? ""
+            if pim.len() > 0 {
+                opts.int_max_str_digits_set = true
+                let v = cli_parse_int_max_digits(pim)
+                if v >= 0 {
+                    opts.int_max_str_digits = v.to_u64()
+                } else {
+                    opts.int_max_str_digits_err = true
+                }
+            }
+        }
         if !opts.tracemalloc_set {
             let ptm = env.get("PYTHONTRACEMALLOC") ?? ""
             if ptm.len() > 0 {
@@ -1509,6 +1593,11 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
                 }
             }
         }
+    }
+    if opts.int_max_str_digits_err {
+        std.sys.Stdio.eprintln(
+            "Fatal Python error: init_sys_config: int_max_str_digits must be 0 or >= 640")
+        return 1
     }
     if opts.tracemalloc_err {
         std.sys.Stdio.eprintln(
@@ -1541,6 +1630,14 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
     cli_flags |= (opts.verbose & 0xF) << CLIF_VERBOSE_SHIFT
     cli_flags |= (opts.debug & 0xF) << CLIF_DEBUG_SHIFT
     st(w, G_OPTIMIZE, eff_opt)
+    if opts.int_max_str_digits_set {
+        st(w, G_INT_MAX_STR_DIGITS,
+            if opts.int_max_str_digits == 0 {
+                0xFFFF_FFFF_FFFF_FFFF
+            } else {
+                opts.int_max_str_digits
+            })
+    }
     st(w, G_CLI_FLAGS, cli_flags)
     st(w, G_CHECK_HASH_PYCS, opts.check_hash_pycs)
     builtins_init(w, mut t)

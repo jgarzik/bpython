@@ -63,6 +63,7 @@ DEFAULT_SUITES = [
     "test.test_bisect",
     "test.test_bool",
     "test.test_bufio",
+    "test.test_builtin",
     "test.test_bz2",
     "test.test_c_locale_coercion",
     "test.test_calendar",
@@ -72,7 +73,9 @@ DEFAULT_SUITES = [
     "test.test_class",
     "test.test_cmath",
     "test.test_cmd",
+    "test.test_cmd_line",
     "test.test_cmd_line_script",
+    "test.test_code",
     "test.test_code_module",
     "test.test_codeccallbacks",
     "test.test_codecencodings_cn",
@@ -245,6 +248,7 @@ DEFAULT_SUITES = [
     "test.test_operator",
     "test.test_optparse",
     "test.test_ordered_dict",
+    "test.test_os",
     "test.test_pathlib",
     "test.test_patma",
     "test.test_pep646_syntax",
@@ -258,6 +262,7 @@ DEFAULT_SUITES = [
     "test.test_popen",
     "test.test_poplib",
     "test.test_positional_only_arg",
+    "test.test_posix",
     "test.test_posixpath",
     "test.test_pow",
     "test.test_pprint",
@@ -345,6 +350,7 @@ DEFAULT_SUITES = [
     "test.test_tuple",
     "test.test_type_aliases",
     "test.test_type_annotations",
+    "test.test_type_params",
     "test.test_typechecks",
     "test.test_typing",
     "test.test_ucn",
@@ -426,6 +432,9 @@ LOCAL_BIGMEM_SUITES = [
 # modifying `stdlib/` and never shipping fake C-API modules in `bpython`) so
 # the remaining pure-Python tests in these suites stay regression-gated.
 CAPI_SKIP_TESTS: dict[str, list[str]] = {
+    "test.test_cmd_line": [
+        "test.test_cmd_line.CmdLineTest.test_pythonmalloc",
+    ],
     "test.test_int": [
         "test.test_int.IntStrDigitLimitsTests.test_int_max_str_digits_is_per_interpreter",
         "test.test_int.IntSubclassStrDigitLimitsTests.test_int_max_str_digits_is_per_interpreter",
