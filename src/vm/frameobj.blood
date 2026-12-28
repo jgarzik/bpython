@@ -174,7 +174,10 @@ pub fn frame_get_lineno(w: World, mut t: Thread, f: Val) -> Val
 const SK_VAL: u64 = 0
 const SK_FOR_BASE: u64 = 1 << 32
 const SK_EXC_BASE: u64 = 2 << 32
-const SK_KIND_MASK: u64 = 3 << 32
+const SK_NULL_BASE: u64 = 3 << 32
+const SK_TRUE_BASE: u64 = 4 << 32
+const SK_FALSE_BASE: u64 = 5 << 32
+const SK_KIND_MASK: u64 = 7 << 32
 
 fn sk_pop(src: [u64], n: u64) -> Vec<u64> {
     let keep = if n >= src.len() { 0 } else { src.len() - n }
@@ -250,9 +253,26 @@ fn frame_analyze_stacks(w: World, code: u64) -> (Vec<bool>, Vec<Vec<u64>>) {
             OP_POP_JUMP_IF_FALSE | OP_POP_JUMP_IF_TRUE
                 | OP_POP_JUMP_IF_NONE | OP_POP_JUMP_IF_NOT_NONE => {
                 let nxt = sk_pop(cur, 1)
-                sk_enqueue(pc + 1 + arg, nxt, n, mut visited,
-                    mut stacks, mut wl)
-                sk_enqueue(pc + 1, nxt, n, mut visited, mut stacks, mut wl)
+                let topk = if cur.len() > 0 {
+                    cur[cur.len() - 1] & SK_KIND_MASK
+                } else { 0 }
+                let take_jump = if op == OP_POP_JUMP_IF_FALSE {
+                    topk == SK_FALSE_BASE
+                } else if op == OP_POP_JUMP_IF_TRUE {
+                    topk == SK_TRUE_BASE
+                } else { false }
+                let take_fall = if op == OP_POP_JUMP_IF_FALSE {
+                    topk == SK_TRUE_BASE
+                } else if op == OP_POP_JUMP_IF_TRUE {
+                    topk == SK_FALSE_BASE
+                } else { false }
+                if take_jump || topk == 0 {
+                    sk_enqueue(pc + 1 + arg, nxt, n, mut visited,
+                        mut stacks, mut wl)
+                }
+                if take_fall || topk == 0 {
+                    sk_enqueue(pc + 1, nxt, n, mut visited, mut stacks, mut wl)
+                }
             },
             OP_FOR_ITER => {
                 let jst = sk_pop(cur, 1)
@@ -307,13 +327,26 @@ fn frame_analyze_stacks(w: World, code: u64) -> (Vec<bool>, Vec<Vec<u64>>) {
                 sk_enqueue(fall, fst, n, mut visited, mut stacks, mut wl)
             },
             _ => {
-                let eff = op_stack_effect(op, arg, false)
-                let fst = if eff < 0 {
-                    sk_pop(cur, (-eff).to_u64())
-                } else {
-                    let out = sk_clone(cur)
-                    for _ in 0..eff.to_u64() { out.push(SK_VAL) }
-                    out
+                let (pops, pushes) = op_stack_pops_pushes(op, arg)
+                let fst = sk_pop(cur, pops)
+                for _ in 0..pushes { fst.push(SK_VAL) }
+                if op == OP_LOAD_CONST && fst.len() > 0 {
+                    let cv = tuple_get(w, ld(w, code + CODE_CONSTS), arg)
+                    if cv.bits == TRUE.bits {
+                        fst[fst.len() - 1] = SK_TRUE_BASE | pc
+                    } else if cv.bits == FALSE.bits {
+                        fst[fst.len() - 1] = SK_FALSE_BASE | pc
+                    }
+                }
+                // Tag PUSH_NULL sentinels so jumps cannot cross them.
+                if op == OP_PUSH_NULL && fst.len() > 0 {
+                    fst[fst.len() - 1] = SK_NULL_BASE | pc
+                } else if op == OP_LOAD_GLOBAL && (arg & 1) != 0
+                    && fst.len() >= 2 {
+                    fst[fst.len() - 2] = SK_NULL_BASE | pc
+                } else if op == OP_LOAD_ATTR && (arg & 1) != 0
+                    && fst.len() >= 2 {
+                    fst[fst.len() - 2] = SK_NULL_BASE | pc
                 }
                 sk_enqueue(fall, fst, n, mut visited, mut stacks, mut wl)
             },
@@ -351,6 +384,12 @@ fn frame_jump_check(cur_st: [u64], tgt_st: [u64]) -> str {
         if ck == SK_EXC_BASE && cur_st[i] != tgt_st[i] {
             return "can't jump into a block that changes exception state"
         }
+        if tk == SK_NULL_BASE && cur_st[i] != tgt_st[i] {
+            return "can't jump into a block with a null sentinel on the stack"
+        }
+        if ck == SK_NULL_BASE && cur_st[i] != tgt_st[i] {
+            return "can't jump out of a block with a null sentinel on the stack"
+        }
     }
     ""
 }
@@ -371,7 +410,7 @@ pub fn frame_set_lineno(w: World, mut t: Thread, f: Val, v: Val)
         fail value_error(w, mut t,
             "can't jump from the 'call' trace event of a new frame")
     }
-    if t.trace_event != TEV_LINE {
+    if t.trace_event != TEV_LINE && t.trace_event != TEV_RETURN {
         fail value_error(w, mut t,
             "can only jump from a 'line' trace event")
     }
@@ -401,9 +440,22 @@ pub fn frame_set_lineno(w: World, mut t: Thread, f: Val, v: Val)
 
     let lines = code_all_lines(w, code)
     let n = lines.len()
+    let lasti = frame_lasti(w, f.bits)
+    if lasti < 0 || lasti.to_u64() >= n {
+        fail value_error(w, mut t,
+            "f_lineno can only be set in a trace function")
+    }
+    if t.trace_event == TEV_RETURN
+        && (ld(w, ld(w, code + CODE_INSTR) + lasti.to_u64()) & 0xFF)
+            != OP_YIELD_VALUE {
+        fail value_error(w, mut t,
+            "can only jump from a 'line' trace event")
+    }
+    let (visited0, _) = frame_analyze_stacks(w, code)
     let max_line = first_line
     let resolved: i64 = -1
     for pc in 0..n {
+        if !visited0[pc] { continue }
         let ln = lines[pc]
         if ln < 0 { continue }
         if ln > max_line { max_line = ln }
@@ -414,12 +466,6 @@ pub fn frame_set_lineno(w: World, mut t: Thread, f: Val, v: Val)
     if target_line > max_line || resolved < 0 {
         fail value_error(w, mut t,
             "line $target_line comes after the current code block")
-    }
-
-    let lasti = frame_lasti(w, f.bits)
-    if lasti < 0 || lasti.to_u64() >= n {
-        fail value_error(w, mut t,
-            "f_lineno can only be set in a trace function")
     }
     let cur_pc = lasti.to_u64()
     let (visited, stacks) = frame_analyze_stacks(w, code)
@@ -486,6 +532,22 @@ pub fn frame_set_lineno(w: World, mut t: Thread, f: Val, v: Val)
     sti(w, f.bits + F_TRACE_LINE, resolved)
     let fl = ld(w, f.bits + F_TRACE_FLAGS)
     st(w, f.bits + F_TRACE_FLAGS, fl | FTF_JUMPED)
+    // Unbound fast locals become None (CPython emits a RuntimeWarning);
+    // cell/free-var slots are left alone.
+    let nlp = ld(w, code + CODE_NLOCALS)
+    let unbound: u64 = 0
+    for i in 0..nlp {
+        if ld(w, f.bits + F_LOCALSPLUS + i) == 0 {
+            stv(w, f.bits + F_LOCALSPLUS + i, newref(w, t, NONE))
+            unbound += 1
+        }
+    }
+    if unbound > 0 {
+        let plural = if unbound > 1 { "s" } else { "" }
+        warn_simple(w, mut t,
+            "assigning None to $unbound unbound local$plural",
+            T_RUNTIME_WARNING)?
+    }
 }
 
 /// `f_lasti` counts bytes of bytecode, two per instruction index.

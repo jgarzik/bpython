@@ -30,6 +30,7 @@ DEFAULT_SUITES = [
     "test.test_abstract_numbers",
     "test.test_argparse",
     "test.test_array",
+    "test.test_ast",
     "test.test_asyncgen",
     "test.test_asyncio.test_base_events",
     "test.test_asyncio.test_buffered_proto",
@@ -48,6 +49,7 @@ DEFAULT_SUITES = [
     "test.test_asyncio.test_sendfile",
     "test.test_asyncio.test_server",
     "test.test_asyncio.test_sock_lowlevel",
+    "test.test_asyncio.test_ssl",
     "test.test_asyncio.test_sslproto",
     "test.test_asyncio.test_staggered",
     "test.test_asyncio.test_streams",
@@ -97,6 +99,7 @@ DEFAULT_SUITES = [
     "test.test_codeop",
     "test.test_collections",
     "test.test_colorsys",
+    "test.test_curses",
     "test.test_compare",
     "test.test_compileall",
     "test.test_complex",
@@ -119,6 +122,7 @@ DEFAULT_SUITES = [
     "test.test_cprofile",
     "test.test_csv",
     "test.test_dataclasses",
+    "test.test_datetime",
     "test.test_dbm",
     "test.test_dbm_dumb",
     "test.test_dbm_gnu",
@@ -141,6 +145,7 @@ DEFAULT_SUITES = [
     "test.test_enum",
     "test.test_enumerate",
     "test.test_eof",
+    "test.test_eintr",
     "test.test_epoll",
     "test.test_errno",
     "test.test_except_star",
@@ -164,6 +169,7 @@ DEFAULT_SUITES = [
     "test.test_fractions",
     "test.test_frame",
     "test.test_frozen",
+    "test.test_fstring",
     "test.test_ftplib",
     "test.test_funcattrs",
     "test.test_functools",
@@ -267,7 +273,9 @@ DEFAULT_SUITES = [
     "test.test_patma",
     "test.test_pdb",
     "test.test_pep646_syntax",
+    "test.test_pickle",
     "test.test_picklebuffer",
+    "test.test_pickletools",
     "test.test_pipes",
     "test.test_pkg",
     "test.test_pkgutil",
@@ -323,6 +331,7 @@ DEFAULT_SUITES = [
     "test.test_slice",
     "test.test_smtplib",
     "test.test_sndhdr",
+    "test.test_socketserver",
     "test.test_sort",
     "test.test_source_encoding",
     "test.test_sqlite3",
@@ -337,6 +346,7 @@ DEFAULT_SUITES = [
     "test.test_strtod",
     "test.test_struct",
     "test.test_structseq",
+    "test.test_syntax",
     "test.test_subclassinit",
     "test.test_subprocess",
     "test.test_sundry",
@@ -346,12 +356,14 @@ DEFAULT_SUITES = [
     "test.test_sys",
     "test.test_sys_setprofile",
     "test.test_syslog",
+    "test.test_sys_settrace",
     "test.test_tabnanny",
     "test.test_tarfile",
     "test.test_telnetlib",
     "test.test_tempfile",
     "test.test_termios",
     "test.test_textwrap",
+    "test.test_tokenize",
     "test.test_thread",
     "test.test_threadedtempfile",
     "test.test_threading",
@@ -480,6 +492,14 @@ CAPI_SKIP_TESTS: dict[str, list[str]] = {
     ],
 }
 
+# Extra test.support resources required by individual suites, on top of
+# the global resources selected by --network / --bigmem.
+SUITE_RESOURCES = {
+    "test.test_eintr": ["walltime"],
+    "test.test_socketserver": ["network"],
+    "test.test_curses": ["curses"],
+}
+
 RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s", re.MULTILINE)
 FAIL_RE = re.compile(r"(?<!expected )failures=(\d+)")
 ERR_RE = re.compile(r"errors=(\d+)")
@@ -495,7 +515,12 @@ def normalize_name(name: str) -> str:
 def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None = None) -> dict:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT / "stdlib")
+    if mod == "test.test_curses":
+        env["TERM"] = "xterm-256color"
     res_list = resources if resources is not None else ["cpu"]
+    for extra in SUITE_RESOURCES.get(mod, []):
+        if extra not in res_list:
+            res_list = res_list + [extra]
     skip_ids = CAPI_SKIP_TESTS.get(mod, [])
     runner = (
         "import sys, test.support as _s, unittest\n"
@@ -577,12 +602,18 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
                 "elapsed": elapsed,
                 "note": " | ".join(tail)[:140],
             }
-        m = matches[-1]
-        ran = int(m.group(1))
-        tail_block = out[m.end():]
-        fails = int(FAIL_RE.search(tail_block).group(1)) if FAIL_RE.search(tail_block) else 0
-        errs = int(ERR_RE.search(tail_block).group(1)) if ERR_RE.search(tail_block) else 0
-        skips = int(SKIP_RE.search(tail_block).group(1)) if SKIP_RE.search(tail_block) else 0
+        # First summary: suites like test_eintr run an inner unittest in a
+        # subprocess and then print an outer "Ran 1 test" wrapper summary.
+        # Use the first summary's ran count, but merge failures/errors/
+        # skips across all summaries so an outer wrapper failure counts.
+        ran = int(matches[0].group(1))
+        fails = errs = skips = 0
+        for i, m in enumerate(matches):
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(out)
+            tail_block = out[m.end():end]
+            fails = max(fails, int(FAIL_RE.search(tail_block).group(1)) if FAIL_RE.search(tail_block) else 0)
+            errs = max(errs, int(ERR_RE.search(tail_block).group(1)) if ERR_RE.search(tail_block) else 0)
+            skips = max(skips, int(SKIP_RE.search(tail_block).group(1)) if SKIP_RE.search(tail_block) else 0)
         passed = max(0, ran - fails - errs - skips)
         status = "OK" if returncode == 0 else "FAIL"
         return {

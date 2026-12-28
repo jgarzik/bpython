@@ -45,7 +45,7 @@ fn upk_read_exact(w: World, mut t: Thread, mut inp: UpkIn, n: u64) -> Vec<u8>
     }
     let avail = inp.data.len() - inp.pos
     if inp.is_mem && avail < n {
-        fail raise_msg(w, mut t, T_EOF_ERROR, "Ran out of input")
+        fail upk_err(w, mut t, "pickle data was truncated")
     }
     let cap = if n > 65536 { 65536 } else { n }
     let out: Vec<u8> = Vec.with_capacity(cap)
@@ -59,7 +59,7 @@ fn upk_read_exact(w: World, mut t: Thread, mut inp: UpkIn, n: u64) -> Vec<u8>
         return out
     }
     if inp.is_mem {
-        fail raise_msg(w, mut t, T_EOF_ERROR, "Ran out of input")
+        fail upk_err(w, mut t, "pickle data was truncated")
     }
     // Drain remaining frame bytes first
     for i in 0..avail { out.push(inp.data[inp.pos + i]) }
@@ -75,7 +75,7 @@ fn upk_read_exact(w: World, mut t: Thread, mut inp: UpkIn, n: u64) -> Vec<u8>
         defer decref(w, mut t, chunk)
         let bs = buf_to_bytes_simple(w, mut t, chunk)?
         if bs.len() == 0 {
-            fail raise_msg(w, mut t, T_EOF_ERROR, "Ran out of input")
+            fail upk_err(w, mut t, "pickle data was truncated")
         }
         if bs.len() > rem {
             fail upk_err(w, mut t, "pickle data was truncated")
@@ -99,6 +99,37 @@ fn upk_read_u8(w: World, mut t: Thread, mut inp: UpkIn) -> u8
     }
     let bs = upk_read_exact(w, mut t, mut inp, 1)?
     bs[0]
+}
+
+// Opcode fetch: running out of input here is EOFError, unlike the
+// UnpicklingError("pickle data was truncated") from operand reads.
+fn upk_read_opcode(w: World, mut t: Thread, mut inp: UpkIn) -> u8
+    needs { Sys } fails { PyErr } {
+    if inp.pos < inp.data.len() {
+        let b = inp.data[inp.pos]
+        inp.pos += 1
+        if !inp.is_mem && inp.pos == inp.data.len() {
+            inp.data.clear()
+            inp.pos = 0
+        }
+        return b
+    }
+    if inp.is_mem {
+        fail raise_msg(w, mut t, T_EOF_ERROR, "Ran out of input")
+    }
+    let r: Result<Vec<u8>, PyErr> = try {
+        Result.Ok(upk_read_exact(w, mut t, mut inp, 1)?)
+    } catch { e => Result.Err(e) }
+    match r {
+        Result.Ok(bs) => bs[0],
+        Result.Err(e) => {
+            if err_is(w, t, T_UNPICKLING_ERROR) {
+                err_clear(w, mut t)
+                fail raise_msg(w, mut t, T_EOF_ERROR, "Ran out of input")
+            }
+            fail e
+        },
+    }
 }
 
 fn upk_read_u16_le(w: World, mut t: Thread, mut inp: UpkIn) -> u64
@@ -159,7 +190,7 @@ fn upk_readline(w: World, mut t: Thread, mut inp: UpkIn) -> Vec<u8>
     defer decref(w, mut t, chunk)
     let bs = buf_to_bytes_simple(w, mut t, chunk)?
     if bs.len() == 0 {
-        fail raise_msg(w, mut t, T_EOF_ERROR, "Ran out of input")
+        fail upk_err(w, mut t, "pickle data was truncated")
     }
     let n = bs.len()
     if bs[n - 1] != '\n' {
@@ -252,22 +283,26 @@ pub fn upk_init(w: World, mut t: Thread, slf: Val, args: Args)
         fail type_error(w, mut t,
             "Unpickler() missing required argument 'file' (pos 1)")
     }
+    // AttributeError from either fetch alone means a missing method
+    // (CPython Unpickler_init); any other error propagates.
     let read_fn = try { getattr_id(w, mut t, file_v, S_READ)? } catch {
         PyErr { .. } => {
-            err_clear(w, mut t)
-            fail type_error(w, mut t,
-                "file must have 'read' and 'readline' attributes")
+            if err_is(w, t, T_ATTRIBUTE_ERROR) { err_clear(w, mut t); NULL }
+            else { fail PyErr {} }
         }
     }
     errdefer decref(w, mut t, read_fn)
     let rl_fn = try { getattr_id(w, mut t, file_v, S_READLINE)? } catch {
         PyErr { .. } => {
-            err_clear(w, mut t)
-            fail type_error(w, mut t,
-                "file must have 'read' and 'readline' attributes")
+            if err_is(w, t, T_ATTRIBUTE_ERROR) { err_clear(w, mut t); NULL }
+            else { fail PyErr {} }
         }
     }
     errdefer decref(w, mut t, rl_fn)
+    if read_fn.bits == 0 || rl_fn.bits == 0 {
+        fail type_error(w, mut t,
+            "file must have 'read' and 'readline' attributes")
+    }
     let fix = if fix_v.bits == 0 { true } else { obj_truth(w, mut t, fix_v)? }
     let enc = if enc_v.bits == 0 { str_new(w, mut t, "ASCII") } else {
         if !is_str(w, enc_v) {
@@ -506,6 +541,11 @@ pub fn upk_find_class_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 }
             }
         }
+    }
+    // Dotted qualnames are only valid for protocol >= 4.
+    if proto < 4 && name_s.contains(".") {
+        fail attribute_error(w, mut t, "dotted qualname in protocol < 4",
+            NULL, NULL)
     }
     let m = import_module(w, mut t, mod_s)?
     defer decref(w, mut t, m)
@@ -810,16 +850,28 @@ fn upk_build_state(w: World, mut t: Thread, inst: Val, state: Val)
             p = np
         }
         obj_unlock(w, mut t, dict_state.bits, lk)
+        // `intern` consumes k when it finds an existing entry, so
+        // only decref k in the defer when it was kept as-is.
+        let interned: Vec<bool> = []
+        for _ in 0..pairs.len() { interned.push(false) }
         defer {
             for i in 0..pairs.len() {
-                let (k, v) = pairs[i]
-                decref(w, mut t, k)
-                decref(w, mut t, v)
+                if !interned[i] {
+                    decref(w, mut t, pairs[i].0)
+                }
+                decref(w, mut t, pairs[i].1)
             }
         }
         for i in 0..pairs.len() {
             let (k, v) = pairs[i]
-            obj_setitem(w, mut t, idict, k, v)?
+            // Intern attribute names so __dict__ keys are identical
+            // objects to the corresponding class attribute names.
+            let key = if is_exact(w, k, T_STR) {
+                intern(w, mut t, k)
+            } else { k }
+            if key.bits != k.bits { interned[i] = true }
+            obj_setitem(w, mut t, idict, key, v)?
+            if key.bits != k.bits { decref(w, mut t, key) }
         }
     }
     if slotstate.bits != NONE.bits {
@@ -882,7 +934,7 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
     }
 
     loop {
-        let op = upk_read_u8(w, mut t, mut inp)?
+        let op = upk_read_opcode(w, mut t, mut inp)?
         if op == '.' {
             // STOP
             let res = upk_pop(w, mut t, mut stack, marks)?
@@ -1111,11 +1163,34 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             if is_exact(w, lst, T_LIST) {
                 for el in items { list_push(w, mut t, lst.bits, el) }
             } else {
-                let tmp = list_new(w, mut t)
-                for el in items { list_push(w, mut t, tmp.bits, el) }
-                defer decref(w, mut t, tmp)
-                let r = call_method1(w, mut t, lst, S_EXTEND, tmp)?
-                decref(w, mut t, r)
+                // Fall back to per-item append when extend() is absent
+                // (e.g. custom __reduce__ listitems targets). Check
+                // first so items are not freed by tmp before append.
+                let has_ext = try {
+                    let m = getattr_id(w, mut t, lst, S_EXTEND)?
+                    decref(w, mut t, m)
+                    true
+                } catch {
+                    PyErr { .. } => {
+                        if err_is(w, t, T_ATTRIBUTE_ERROR) {
+                            err_clear(w, mut t)
+                            false
+                        } else { fail PyErr {} }
+                    }
+                }
+                if has_ext {
+                    let tmp = list_new(w, mut t)
+                    defer decref(w, mut t, tmp)
+                    for el in items { list_push(w, mut t, tmp.bits, el) }
+                    let rv = call_method1(w, mut t, lst, S_EXTEND, tmp)?
+                    decref(w, mut t, rv)
+                } else {
+                    for el in items {
+                        let ar = call_method1(w, mut t, lst, S_APPEND, el)?
+                        decref(w, mut t, ar)
+                        decref(w, mut t, el)
+                    }
+                }
             }
         } else if op == '}' {
             // EMPTY_DICT
@@ -1213,6 +1288,9 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             // GLOBAL
             let mod_l = upk_readline(w, mut t, mut inp)?
             let name_l = upk_readline(w, mut t, mut inp)?
+            if mod_l.len() == 0 || name_l.len() == 0 {
+                fail upk_err(w, mut t, "pickle data was truncated")
+            }
             let mod_s = upk_decode_utf8_strict(w, mut t, mod_l.view_of())?
             let name_s = upk_decode_utf8_strict(w, mut t, name_l.view_of())?
             let obj = upk_find_class_call(w, mut t, upk_v, mod_s, name_s)?
@@ -1236,7 +1314,7 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             let func = upk_pop(w, mut t, mut stack, marks)?
             defer decref(w, mut t, func)
             if !has_flag(w, args, TPF_TUPLE) {
-                fail upk_err(w, mut t, "REDUCE args must be a tuple")
+                fail type_error(w, mut t, "REDUCE args must be a tuple")
             }
             stack.push(upk_call_tuple(w, mut t, func, args)?)
         } else if op == 0x81 {
@@ -1286,6 +1364,9 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
             // INST
             let mod_l = upk_readline(w, mut t, mut inp)?
             let name_l = upk_readline(w, mut t, mut inp)?
+            if mod_l.len() == 0 || name_l.len() == 0 {
+                fail upk_err(w, mut t, "pickle data was truncated")
+            }
             let mod_s = upk_decode_utf8_strict(w, mut t, mod_l.view_of())?
             let name_s = upk_decode_utf8_strict(w, mut t, name_l.view_of())?
             let cls = upk_find_class_call(w, mut t, upk_v, mod_s, name_s)?
@@ -1363,6 +1444,12 @@ fn upk_load_impl(w: World, mut t: Thread, upk_v: Val, mut inp: UpkIn) -> Val
                 upk_pop(w, mut t, mut stack, marks)?
             } else {
                 let line = upk_readline(w, mut t, mut inp)?
+                for b in line {
+                    if b >= 0x80 {
+                        fail upk_err(w, mut t,
+                            "persistent IDs in protocol 0 must be ASCII strings")
+                    }
+                }
                 upk_decode_utf8_surrogatepass(w, mut t, line.view_of())?
             }
             defer decref(w, mut t, pid)

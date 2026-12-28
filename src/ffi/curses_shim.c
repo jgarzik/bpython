@@ -722,6 +722,35 @@ int32_t bp_curses_delwin(uint64_t win) {
     return rc;
 }
 
+/* putwin/getwin take a FILE*; dup the Python file's fd so closing the
+   FILE* here does not close the Python file object. */
+int32_t bp_curses_putwin(uint64_t win, int32_t fd) {
+    WINDOW *w = (WINDOW *)(uintptr_t)win;
+    if (w == NULL || fd < 0) return ERR;
+    int dfd = dup((int)fd);
+    if (dfd < 0) return ERR;
+    FILE *f = fdopen(dfd, "w");
+    if (f == NULL) { close(dfd); return ERR; }
+    pthread_mutex_lock(&g_curses_mu);
+    int32_t rc = putwin(w, f);
+    pthread_mutex_unlock(&g_curses_mu);
+    fclose(f);
+    return rc;
+}
+
+uint64_t bp_curses_getwin(int32_t fd) {
+    if (fd < 0) return 0;
+    int dfd = dup((int)fd);
+    if (dfd < 0) return 0;
+    FILE *f = fdopen(dfd, "r");
+    if (f == NULL) { close(dfd); return 0; }
+    pthread_mutex_lock(&g_curses_mu);
+    WINDOW *w = getwin(f);
+    pthread_mutex_unlock(&g_curses_mu);
+    fclose(f);
+    return (uint64_t)(uintptr_t)w;
+}
+
 uint64_t bp_curses_subwin(uint64_t win, int32_t kind, int32_t nlines,
                           int32_t ncols, int32_t by, int32_t bx) {
     WINDOW *w = (WINDOW *)(uintptr_t)win;

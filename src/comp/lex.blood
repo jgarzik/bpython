@@ -59,6 +59,7 @@ pub struct Tok {
 pub struct LexResult {
     pub tokens: Vec<Tok>
     pub lines: Vec<str>
+    pub line_ends: Vec<u8>
     pub type_ignores: Vec<AstTypeIgnore>
     pub deferred_exc: Val
 }
@@ -418,6 +419,10 @@ struct LexParen {
 struct LexFstrExpr {
     pub paren_base: u64
     pub in_format_spec: bool
+    pub has_expr: bool
+    pub has_marker: bool
+    pub has_conv: bool
+    pub tok_start: u64
     pub has_debug: bool
     pub debug_done: bool
     pub expr_start: u64
@@ -442,14 +447,25 @@ struct Lexer {
     pub line_start: u64
     pub filename: str
     pub lines: Vec<str>
+    pub line_ends: Vec<u8>  // per line: 0=\n, 1=\r\n, 2=\r, 3=none
     pub tokens: Vec<Tok>
     pub type_ignores: Vec<AstTypeIgnore>
     pub indstack: Vec<u32>
     pub altindstack: Vec<u32>
     pub atbol: bool
     pub has_logical_tokens: bool
+    // A `:` at paren depth 0 was lexed; the next line may indent.
+    pub suite_expected: bool
+    // Any line (even a blank one) has been processed.
+    pub seen_line: bool
+    // Compiling in eval mode: EOF after a backslash reports the
+    // line-continuation error, not "unexpected EOF".
+    pub eval_mode: bool
     pub paren_stack: Vec<LexParen>
     pub fstr_stack: Vec<LexFstrFrame>
+    // Number of `}` closes owed to frames already popped by an
+    // in-spec FStringEnd (the `}` follows the closing quote).
+    pub fstr_owed: u64
     pub allow_error_tokens: bool
     pub flags: u64
     pub barry_as_bdfl: bool
@@ -460,8 +476,9 @@ struct Lexer {
     pub feature_version: i32
 }
 
-/// Normalizes `\r\n` and `\r` to `\n` and splits into lines without `\n`.
-fn lex_normalize_and_split(src: str) -> (str, Vec<str>) {
+/// Normalizes `\r\n` and `\r` to `\n`, splits into lines without `\n`,
+/// and records each line's original ending (0=\n, 1=\r\n, 2=\r, 3=none).
+fn lex_normalize_and_split(src: str) -> (str, Vec<str>, Vec<u8>) {
     let raw: [u8] = src
     let n = raw.len()
     let norm = std.bytes.Bytes.with_capacity(n)
@@ -476,23 +493,50 @@ fn lex_normalize_and_split(src: str) -> (str, Vec<str>) {
             i += 1
         }
     }
-    let out = norm.to_str() ?? ""
+    // Split the original source, recording each line's ending.
+    // (The normalized source `norm` above is returned as before.)
     let lines: Vec<str> = []
-    let b: [u8] = out
-    let start: u64 = 0
-    for k in 0..b.len() {
-        if b[k] == '\n' {
-            lines.push("${out[start..k]}")
-            start = k + 1
+    let ends: Vec<u8> = []
+    let j: u64 = 0
+    while j < n {
+        let ls = j
+        while j < n && raw[j] != '\n' && raw[j] != '\r' { j += 1 }
+        lines.push("${src[ls..j]}")
+        if j < n {
+            if raw[j] == '\r' {
+                if j + 1 < n && raw[j + 1] == '\n' {
+                    ends.push(1)
+                    j += 2
+                } else {
+                    ends.push(2)
+                    j += 1
+                }
+            } else {
+                ends.push(0)
+                j += 1
+            }
+        } else {
+            ends.push(3)
         }
     }
-    if start < b.len() {
-        lines.push("${out[start..b.len()]}")
-    }
-    (out, lines)
+    let out = norm.to_str() ?? ""
+    (out, lines, ends)
 }
 
 fn lex_col(lx: Lexer) -> u32 { (lx.pos - lx.line_start).to_u32() }
+
+// (text, width) of the current line's original ending, for NEWLINE/NL
+// tokens: CPython preserves \r\n and \r in token text.
+fn lex_nl_text(lx: Lexer, lineno: u32) -> (str, u32) {
+    let idx = lineno.to_u64()
+    if idx >= 1 && idx <= lx.line_ends.len() {
+        match lx.line_ends[idx - 1] {
+            1 => ("\r\n", 2),
+            2 => ("\r", 1),
+            _ => ("\n", 1),
+        }
+    } else { ("\n", 1) }
+}
 
 fn lex_at_end(lx: Lexer) -> bool { lx.pos >= lx.src.len() }
 
@@ -523,6 +567,11 @@ fn lex_err(w: World, mut t: Thread, lx: Lexer, tp: u64, msg: str,
         } else {
             ""
         }
+    } else if msg.contains("unterminated triple-quoted f-string") {
+        // CPython reports the f-string's start line without newline.
+        if span.lineno >= 1 && span.lineno.to_u64() <= lx.lines.len() {
+            lx.lines[(span.lineno - 1).to_u64()].clone()
+        } else { "" }
     } else {
         ast_source_line(lx.lines, span.lineno)
     }
@@ -533,6 +582,17 @@ fn lex_err_here(w: World, mut t: Thread, lx: Lexer, tp: u64, msg: str)
     -> PyErr needs { Sys } {
     let c = lex_col(lx)
     lex_err(w, mut t, lx, tp, msg, span_new(lx.lineno, c, lx.lineno, c))
+}
+
+fn lex_is_expr_start_kind(k: TokKind) -> bool {
+    // A token that completes a primary expression (operators do not).
+    k == TokKind.Name || k == TokKind.Int || k == TokKind.Float
+        || k == TokKind.Imag || k == TokKind.Str || k == TokKind.Bytes
+        || k == TokKind.LParen || k == TokKind.LBrack
+        || k == TokKind.KwTrue || k == TokKind.KwFalse
+        || k == TokKind.KwNone || k == TokKind.KwLambda
+        || k == TokKind.KwAwait || k == TokKind.Ellipsis
+        || k == TokKind.FStringStart
 }
 
 fn lex_in_fstr_text(lx: Lexer) -> bool {
@@ -572,6 +632,10 @@ fn lex_hex_u32(c: u32) -> str {
 fn lex_bad_char_err(w: World, mut t: Thread, lx: Lexer, c: u32,
     start_line: u32, start_col: u32, end_col: u32) -> PyErr needs { Sys } {
     let span = span_new(start_line, start_col, start_line, end_col)
+    if c == 0 {
+        return lex_err(w, mut t, lx, T_SYNTAX_ERROR,
+            "source code string cannot contain null bytes", span)
+    }
     if c < 128 && uni_isprintable(c) {
         return lex_err(w, mut t, lx, T_SYNTAX_ERROR, "invalid syntax", span)
     }
@@ -736,10 +800,10 @@ fn lex_line_continuation(w: World, mut t: Thread, mut lx: Lexer)
     let _ = lex_advance(mut lx) // consume '\'
     if lex_at_end(lx) {
         if lx.fstr_stack.len() == 0 && lx.paren_stack.len() > 0 { return }
-        let msg = if lx.fstr_stack.len() > 0 {
-            "unexpected character after line continuation character"
-        } else if (lx.flags & 0x4000) != 0 {
+        let msg = if (lx.flags & 0x4000) != 0 {
             "incomplete input"
+        } else if lx.eval_mode {
+            "unexpected character after line continuation character"
         } else {
             "unexpected EOF while parsing"
         }
@@ -804,7 +868,31 @@ fn lex_handle_bol(w: World, mut t: Thread, mut lx: Lexer) -> bool
                 cont_altcol = altcol
                 has_cont = true
             }
+            // A continuation line's indent is checked before the
+            // continuation itself (CPython: indent errors win).
+            if has_cont {
+                let top_c = lx.indstack[lx.indstack.len() - 1]
+                let span = span_new(lx.lineno, 0, lx.lineno, col)
+                if col > top_c && !lx.suite_expected
+                    && lx.has_logical_tokens {
+                    fail lex_err(w, mut t, lx, T_INDENTATION_ERROR,
+                        "unexpected indent", span)
+                }
+                if col < top_c {
+                    let ok_level = false
+                    for lv in lx.indstack {
+                        if lv == col { ok_level = true }
+                    }
+                    if !ok_level {
+                        fail lex_err(w, mut t, lx, T_INDENTATION_ERROR,
+                            "unindent does not match any outer indentation level",
+                            span)
+                    }
+                }
+            }
             lex_line_continuation(w, mut t, mut lx)?
+            col = 0
+            altcol = 0
         } else {
             break
         }
@@ -823,9 +911,10 @@ fn lex_handle_bol(w: World, mut t: Thread, mut lx: Lexer) -> bool
                 "${lx.src[cstart..lx.pos]}", cspan))
             if !lex_at_end(lx) && lex_peek(lx) == '\n' {
                 let nl_col = lex_col(lx)
+                let (nl_txt, nl_w) = lex_nl_text(lx, cline)
                 let _ = lex_advance(mut lx)
-                lx.tokens.push(tok_new(TokKind.Nl, "\n",
-                    span_new(cline, nl_col, cline, nl_col + 1)))
+                lx.tokens.push(tok_new(TokKind.Nl, nl_txt,
+                    span_new(cline, nl_col, cline, nl_col + nl_w)))
             }
         } else {
             lex_skip_comment(mut lx)
@@ -834,23 +923,28 @@ fn lex_handle_bol(w: World, mut t: Thread, mut lx: Lexer) -> bool
             }
         }
         lx.atbol = true
+        lx.seen_line = true
         return true
     }
     if next == '\n' {
         if lx.allow_error_tokens {
             let nl_line = lx.lineno
             let nl_col = lex_col(lx)
+            let (nl_txt, nl_w) = lex_nl_text(lx, nl_line)
             let _ = lex_advance(mut lx)
-            lx.tokens.push(tok_new(TokKind.Nl, "\n",
-                span_new(nl_line, nl_col, nl_line, nl_col + 1)))
+            lx.tokens.push(tok_new(TokKind.Nl, nl_txt,
+                span_new(nl_line, nl_col, nl_line, nl_col + nl_w)))
         } else {
             let _ = lex_advance(mut lx)
         }
         lx.atbol = true
+        lx.seen_line = true
         return true
     }
     let eff_col = if has_cont { cont_col } else { col }
     let eff_alt = if has_cont { cont_altcol } else { altcol }
+    let suite_expected = lx.suite_expected
+    lx.suite_expected = false
     let top_idx = lx.indstack.len() - 1
     let top_col = lx.indstack[top_idx]
     let top_alt = lx.altindstack[top_idx]
@@ -862,6 +956,37 @@ fn lex_handle_bol(w: World, mut t: Thread, mut lx: Lexer) -> bool
                 "inconsistent use of tabs and spaces in indentation", span)
         }
     } else if eff_col > top_col {
+        // Indent increase is allowed after a suite colon, on the
+        // very first line, after blank lines (NL tokens), or
+        // after a compound-statement keyword awaiting ':'.
+        let last_is_nl = !lx.seen_line
+            || (lx.tokens.len() > 0
+                && lx.tokens[lx.tokens.len() - 1].kind == TokKind.Nl)
+        let last_kw = lx.tokens.len() > 0 && match lx.tokens[
+            if lx.tokens.len() > 1
+                && lx.tokens[lx.tokens.len() - 1].kind == TokKind.Newline {
+                lx.tokens.len() - 2
+            } else {
+                lx.tokens.len() - 1
+            }].kind {
+            TokKind.KwTry => true,
+            TokKind.KwDef => true,
+            TokKind.KwClass => true,
+            TokKind.KwIf => true,
+            TokKind.KwFor => true,
+            TokKind.KwWhile => true,
+            TokKind.KwWith => true,
+            TokKind.KwElif => true,
+            TokKind.KwElse => true,
+            TokKind.KwExcept => true,
+            TokKind.KwFinally => true,
+            TokKind.KwAsync => true,
+            _ => false,
+        }
+        if !suite_expected && !last_is_nl && !last_kw {
+            fail lex_err(w, mut t, lx, T_INDENTATION_ERROR,
+                "unexpected indent", span)
+        }
         if lx.indstack.len() >= LEX_MAX_INDENT {
             fail lex_err(w, mut t, lx, T_INDENTATION_ERROR,
                 "too many levels of indentation", span)
@@ -963,7 +1088,7 @@ fn lex_verify_number_end(w: World, mut t: Thread, lx: Lexer, kind: str,
     } else {
         false
     }
-    if !ok_kw {
+    if !ok_kw && !lx.allow_error_tokens {
         let span = span_new(lx.lineno, start_col, lx.lineno, lex_col(lx))
         fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
             "invalid $kind literal", span)
@@ -1227,7 +1352,7 @@ fn lex_number(w: World, mut t: Thread, mut lx: Lexer)
                 return
             }
         }
-        if nonzero {
+        if nonzero && !lx.allow_error_tokens {
             let span = span_new(lx.lineno, start_col, lx.lineno, lex_col(lx))
             let a = "leading zeros in decimal integer literals are not "
             let b = "permitted; use an 0o prefix for octal integers"
@@ -1455,13 +1580,15 @@ fn lex_decode_str_body(w: World, mut t: Thread, lx: Lexer, body: [u8],
             let p = i + 1
             if p >= n || body[p] != '{' {
                 fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
-                    "(unicode error) malformed \\N character escape", span)
+                    "(unicode error) 'unicodeescape' codec can't decode bytes in position $i: malformed \\N character escape",
+                    span)
             }
             let close = p + 1
             while close < n && body[close] != '}' { close += 1 }
             if close >= n || close == p + 1 {
                 fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
-                    "(unicode error) malformed \\N character escape", span)
+                    "(unicode error) 'unicodeescape' codec can't decode bytes in position $i: malformed \\N character escape",
+                    span)
             }
             // Match CPython: fail if sys.modules['unicodedata'] is blocked (None).
             if ucd_module_blocked(w, mut t)? {
@@ -1655,7 +1782,45 @@ fn lex_scan_string(w: World, mut t: Thread, mut lx: Lexer, start: u64,
             let fn_len = lx.fstr_stack.len()
             if fn_len > 0 {
                 let fr = lx.fstr_stack[fn_len - 1]
-                if fr.quote == quote && fr.quote_size == quote_size {
+                if fr.quote == quote && fr.quote_size == quote_size
+                    && fr.exprs.len() > 0
+                    && !fr.exprs[fr.exprs.len() - 1].has_expr {
+                    // Closing quote with an empty expression: emit
+                    // FStringEnd, let the parser report.
+                    let fspan = span_new(start_line, start_col, lx.lineno,
+                        lex_col(lx))
+                    let ftok = tok_new(TokKind.FStringEnd,
+                        "${lx.src[start..lx.pos]}", fspan)
+                    ftok.fstr_raw = is_raw
+                    lx.tokens.push(move ftok)
+                    let pb = fr.exprs[0].paren_base
+                    if pb > 0 && lx.paren_stack.len() >= pb {
+                        lx.paren_stack.truncate(pb - 1)
+                    }
+                    lx.fstr_stack.truncate(fn_len - 1)
+                    return
+                }
+                if fr.quote == quote && fr.quote_size == quote_size
+                    && fr.exprs.len() > 0
+                    && lx.tokens.len() - 1 >= fr.exprs[
+                        fr.exprs.len() - 1].tok_start + 2 {
+                    // Multi-token expression at EOF: emit FStringEnd
+                    // so the parser reports the junk after it.
+                    let fspan = span_new(start_line, start_col, lx.lineno,
+                        lex_col(lx))
+                    let ftok = tok_new(TokKind.FStringEnd,
+                        "${lx.src[start..lx.pos]}", fspan)
+                    ftok.fstr_raw = is_raw
+                    lx.tokens.push(move ftok)
+                    let pb = fr.exprs[0].paren_base
+                    if pb > 0 && lx.paren_stack.len() >= pb {
+                        lx.paren_stack.truncate(pb - 1)
+                    }
+                    lx.fstr_stack.truncate(fn_len - 1)
+                    return
+                }
+                if fr.quote == quote && fr.quote_size == quote_size
+                    && fr.exprs.len() > 0 {
                     fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
                         "f-string: expecting '}'", span)
                 }
@@ -1744,6 +1909,16 @@ fn lex_start_fstring(w: World, mut t: Thread, mut lx: Lexer, start: u64,
     tok.fstr_raw = is_raw
     lx.tokens.push(move tok)
     lx.has_logical_tokens = true
+    // A nested f-string is a primary expression in the parent expr.
+    if lx.fstr_stack.len() > 0 {
+        let pi = lx.fstr_stack.len() - 1
+        if lx.fstr_stack[pi].exprs.len() > 0 {
+            let pei = lx.fstr_stack[pi].exprs.len() - 1
+            if !lx.fstr_stack[pi].exprs[pei].in_format_spec {
+                lx.fstr_stack[pi].exprs[pei].has_expr = true
+            }
+        }
+    }
     lx.fstr_stack.push(LexFstrFrame {
         quote,
         quote_size,
@@ -1816,6 +1991,10 @@ fn lex_fstr_push_expr(w: World, mut t: Thread, mut lx: Lexer)
     lx.fstr_stack[fi].exprs.push(LexFstrExpr {
         paren_base: lx.paren_stack.len() + 1,
         in_format_spec: false,
+        has_expr: false,
+        has_marker: false,
+        has_conv: false,
+        tok_start: lx.tokens.len(),
         has_debug: false,
         debug_done: false,
         expr_start: lx.pos + 1,
@@ -1856,7 +2035,7 @@ fn lex_step_fstr_text(w: World, mut t: Thread, mut lx: Lexer)
     }
 
     // Immediate '}' in format spec returns to normal mode to close expr
-    if !lex_at_end(lx) && lex_peek(lx) == '}' && in_spec {
+    if !lex_at_end(lx) && lex_peek(lx) == 125 && in_spec {
         let ei = lx.fstr_stack[fi].exprs.len() - 1
         lx.fstr_stack[fi].exprs[ei].in_format_spec = false
         return
@@ -1864,9 +2043,27 @@ fn lex_step_fstr_text(w: World, mut t: Thread, mut lx: Lexer)
 
     // Immediate closing quotes
     if lex_fstr_matches_end(lx, quote, quote_size) {
-        if in_spec {
+        // A closing quote in spec mode with an empty expression
+        // still ends the f-string; the parser reports the missing
+        // expression. With real content, the lexer reports.
+        if in_spec && lx.fstr_stack[fi].exprs.len() > 0
+            && lx.fstr_stack[fi].exprs[lx.fstr_stack[fi].exprs.len() - 1].has_expr
+            && (!lx.fstr_stack[fi].exprs[lx.fstr_stack[fi].exprs.len() - 1]
+                .in_format_spec
+                || !lx.fstr_stack[fi].exprs[lx.fstr_stack[fi].exprs.len() - 1]
+                .has_marker) {
             fail lex_err_here(w, mut t, lx, T_SYNTAX_ERROR,
                 "f-string: expecting '}'")
+        }
+        if in_spec {
+            let pb = lx.fstr_stack[lx.fstr_stack.len() - 1]
+                .exprs[0].paren_base
+            if pb > 0 && lx.paren_stack.len() >= pb {
+                lx.paren_stack.truncate(pb - 1)
+            }
+            // The field's `}` follows the closing quote; the frame
+            // is popped below, so remember the owed close.
+            lx.fstr_owed += 1
         }
         for _ in 0..quote_size { let _ = lex_advance(mut lx) }
         let span = span_new(start_line, start_col, lx.lineno, lex_col(lx))
@@ -1978,7 +2175,26 @@ fn lex_step_fstr_text(w: World, mut t: Thread, mut lx: Lexer)
             let _ = lex_advance(mut lx)
             if lex_at_end(lx) { continue }
             let next = lex_peek(lx)
-            if next == '{' || next == '}' { continue }
+            if next == '{' || next == '}' {
+                // \{ and \} are invalid escapes (warn) but the
+                // brace still opens/closes. Emit the backslash as
+                // middle text, warn, and continue at the brace.
+                if lx.pos > start {
+                    lex_emit_fstr_middle(w, mut t, mut lx, start, lx.pos,
+                        start_line, start_col, lx.lineno, lex_col(lx),
+                        mid_raw)?
+                }
+                if !is_raw {
+                    let esp = span_new(lx.lineno, lex_col(lx) - 1,
+                        lx.lineno, lex_col(lx) + 1)
+                    let ch_v = str_from_chars(w, mut t, [next.to_u32()])
+                    defer decref(w, mut t, ch_v)
+                    lex_syntax_warning(w, mut t, lx,
+                        "invalid escape sequence '\\${str_text(w, ch_v.bits)}'",
+                        esp)?
+                }
+                return
+            }
             if !is_raw && next == 'N' {
                 let _ = lex_advance(mut lx)
                 if !lex_at_end(lx) && lex_peek(lx) == '{' {
@@ -2146,6 +2362,16 @@ fn lex_close_paren(w: World, mut t: Thread, mut lx: Lexer, ch: u8,
     kind: TokKind, start: u64, start_col: u32) needs { Sys } fails { PyErr } {
     let close_s = "${lx.src[start..start + 1]}"
     let span = span_new(lx.lineno, start_col, lx.lineno, start_col + 1)
+    // A `}` owed to a frame popped by an in-spec FStringEnd closes
+    // that field; parens were already truncated at the quote.
+    if ch == '}' && lx.fstr_owed > 0 {
+        lx.fstr_owed -= 1
+        let _ = lex_advance(mut lx)
+        let text = "${lx.src[start..lx.pos]}"
+        lx.tokens.push(tok_new(kind, text, span))
+        lx.has_logical_tokens = true
+        return
+    }
     if lx.paren_stack.len() == 0 {
         if lx.allow_error_tokens {
             let _ = lex_advance(mut lx)
@@ -2158,6 +2384,52 @@ fn lex_close_paren(w: World, mut t: Thread, mut lx: Lexer, ch: u8,
             "unmatched '$close_s'", span)
     }
     let top = lx.paren_stack[lx.paren_stack.len() - 1]
+    // In an f-string expression, `}` closes the field even when
+    // brackets are open inside it.
+    if ch == '}' && lx.fstr_stack.len() > 0
+        && lx.fstr_stack[lx.fstr_stack.len() - 1].exprs.len() > 0
+        && !lx.fstr_stack[lx.fstr_stack.len() - 1].exprs[
+            lx.fstr_stack[lx.fstr_stack.len() - 1].exprs.len() - 1]
+            .in_format_spec
+        && lx.paren_stack.len() > 0
+        && lx.paren_stack[lx.paren_stack.len() - 1].ch != '{' {
+        let fi = lx.fstr_stack.len() - 1
+        if lx.tokens.len() <= lx.fstr_stack[fi].exprs[
+            lx.fstr_stack[fi].exprs.len() - 1].tok_start {
+            fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
+                "f-string: valid expression required before '}'", span)
+        }
+        let pb = lx.fstr_stack[fi].exprs[
+            lx.fstr_stack[fi].exprs.len() - 1].paren_base
+        if lx.paren_stack.len() > pb
+            && lx.paren_stack[lx.paren_stack.len() - 1].ch == '(' {
+            fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
+                "closing parenthesis '}' does not match opening parenthesis '('", span)
+        }
+        lex_finalize_fstr_debug(mut lx, start)
+        let _ = lex_advance(mut lx)
+        if pb > 0 && lx.paren_stack.len() >= pb {
+            lx.paren_stack.truncate(pb - 1)
+        }
+        lx.fstr_stack[fi].exprs.truncate(
+            lx.fstr_stack[fi].exprs.len() - 1)
+        let text = "${lx.src[start..lx.pos]}"
+        lx.tokens.push(tok_new(kind, text, span))
+        lx.has_logical_tokens = true
+        // A nested field closing inside a format spec emits an
+        // empty FStringMiddle only when the spec closes right
+        // after it (next char is '}').
+        if !lex_at_end(lx) && lex_peek(lx) == 125
+            && lx.fstr_stack[fi].exprs.len() > 0
+            && lx.fstr_stack[fi].exprs[
+                lx.fstr_stack[fi].exprs.len() - 1].in_format_spec {
+            let mspan = span_new(lx.lineno, lex_col(lx), lx.lineno,
+                lex_col(lx))
+            lx.tokens.push(tok_new(TokKind.FStringMiddle, "", mspan))
+            lx.has_logical_tokens = true
+        }
+        return
+    }
     let matches = (top.ch == '(' && ch == ')')
         || (top.ch == '[' && ch == ']')
         || (top.ch == '{' && ch == '}')
@@ -2189,18 +2461,36 @@ fn lex_close_paren(w: World, mut t: Thread, mut lx: Lexer, ch: u8,
     }
     let closes_fstr = ch == '}' && lex_in_fstr_expr_top(lx)
     if closes_fstr {
+        let fi = lx.fstr_stack.len() - 1
+        let ei = lx.fstr_stack[fi].exprs.len() - 1
+        if lx.tokens.len() <= lx.fstr_stack[fi].exprs[ei].tok_start {
+            fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
+                "f-string: valid expression required before '}'", span)
+        }
         lex_finalize_fstr_debug(mut lx, start)
     }
     let _ = lex_advance(mut lx)
     lx.paren_stack.truncate(lx.paren_stack.len() - 1)
+    let text = "${lx.src[start..lx.pos]}"
+    lx.tokens.push(tok_new(kind, text, span))
+    lx.has_logical_tokens = true
     if closes_fstr {
         let fi = lx.fstr_stack.len() - 1
         let elen = lx.fstr_stack[fi].exprs.len()
         lx.fstr_stack[fi].exprs.truncate(elen - 1)
+        // A nested field closing inside a format spec emits an
+        // empty FStringMiddle only when the spec closes right
+        // after it (next char is '}').
+        if !lex_at_end(lx) && lex_peek(lx) == 125
+            && lx.fstr_stack[fi].exprs.len() > 0
+            && lx.fstr_stack[fi].exprs[
+                lx.fstr_stack[fi].exprs.len() - 1].in_format_spec {
+            let mspan = span_new(lx.lineno, lex_col(lx), lx.lineno,
+                lex_col(lx))
+            lx.tokens.push(tok_new(TokKind.FStringMiddle, "", mspan))
+            lx.has_logical_tokens = true
+        }
     }
-    let text = "${lx.src[start..lx.pos]}"
-    lx.tokens.push(tok_new(kind, text, span))
-    lx.has_logical_tokens = true
 }
 
 fn lex_match_op3(c1: u8, c2: u8, c3: u8) -> (bool, TokKind) {
@@ -2306,17 +2596,20 @@ fn lex_step_normal(w: World, mut t: Thread, mut lx: Lexer)
         if lx.paren_stack.len() == 0 {
             lx.atbol = true
             if lx.has_logical_tokens {
-                let span = span_new(nl_line, nl_col, nl_line, nl_col + 1)
-                lx.tokens.push(tok_new(TokKind.Newline, "\n", span))
+                let (nl_txt, nl_w) = lex_nl_text(lx, nl_line)
+                let span = span_new(nl_line, nl_col, nl_line, nl_col + nl_w)
+                lx.tokens.push(tok_new(TokKind.Newline, nl_txt, span))
                 lx.has_logical_tokens = false
                 lex_check_future_stmt(mut lx)
             } else if lx.allow_error_tokens {
-                let span = span_new(nl_line, nl_col, nl_line, nl_col + 1)
-                lx.tokens.push(tok_new(TokKind.Nl, "\n", span))
+                let (nl_txt, nl_w) = lex_nl_text(lx, nl_line)
+                let span = span_new(nl_line, nl_col, nl_line, nl_col + nl_w)
+                lx.tokens.push(tok_new(TokKind.Nl, nl_txt, span))
             }
         } else if lx.allow_error_tokens {
-            let span = span_new(nl_line, nl_col, nl_line, nl_col + 1)
-            lx.tokens.push(tok_new(TokKind.Nl, "\n", span))
+            let (nl_txt, nl_w) = lex_nl_text(lx, nl_line)
+            let span = span_new(nl_line, nl_col, nl_line, nl_col + nl_w)
+            lx.tokens.push(tok_new(TokKind.Nl, nl_txt, span))
         }
         return
     }
@@ -2397,6 +2690,13 @@ fn lex_step_normal(w: World, mut t: Thread, mut lx: Lexer)
     // Top-level ':' inside an f-string expression always starts format spec
     // (never `:=`, so `f"{x:=5}"` is `:` followed by `=5`).
     if c == ':' && lex_in_fstr_expr_top(lx) {
+        let fi = lx.fstr_stack.len() - 1
+        let ei = lx.fstr_stack[fi].exprs.len() - 1
+        if !lx.fstr_stack[fi].exprs[ei].has_expr {
+            fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
+                "f-string: valid expression required before ':'",
+                span_new(start_line, start_col, start_line, start_col + 1))
+        }
         lex_finalize_fstr_debug(mut lx, start)
         let _ = lex_advance(mut lx)
         let span = span_new(start_line, start_col, lx.lineno, lex_col(lx))
@@ -2490,6 +2790,14 @@ fn lex_step_normal(w: World, mut t: Thread, mut lx: Lexer)
     let (ok1, k1) = lex_match_op1(c)
     if ok1 {
         if c == '!' && lex_in_fstr_expr_top(lx) {
+            let fi = lx.fstr_stack.len() - 1
+            let ei = lx.fstr_stack[fi].exprs.len() - 1
+            if !lx.fstr_stack[fi].exprs[ei].has_expr {
+                fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
+                    "f-string: valid expression required before '!'",
+                    span_new(start_line, start_col, start_line,
+                        start_col + 1))
+            }
             lex_finalize_fstr_debug(mut lx, start)
         }
         let _ = lex_advance(mut lx)
@@ -2497,12 +2805,21 @@ fn lex_step_normal(w: World, mut t: Thread, mut lx: Lexer)
         let span = span_new(start_line, start_col, lx.lineno, lex_col(lx))
         lx.tokens.push(tok_new(k1, text, span))
         lx.has_logical_tokens = true
+        if c == ':' && lx.paren_stack.len() == 0 {
+            lx.suite_expected = true
+        }
         if c == ';' && lx.paren_stack.len() == 0 {
             lex_check_future_stmt(mut lx)
         }
         if c == '=' && lex_in_fstr_expr_top(lx) {
             let fi = lx.fstr_stack.len() - 1
             let ei = lx.fstr_stack[fi].exprs.len() - 1
+            if !lx.fstr_stack[fi].exprs[ei].has_expr {
+                fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
+                    "f-string: valid expression required before '='",
+                    span_new(start_line, start_col, start_line,
+                        start_col + 1))
+            }
             if !lx.fstr_stack[fi].exprs[ei].has_debug {
                 lx.fstr_stack[fi].exprs[ei].has_debug = true
                 lx.fstr_stack[fi].exprs[ei].eq_tok_idx = lx.tokens.len() - 1
@@ -2512,6 +2829,10 @@ fn lex_step_normal(w: World, mut t: Thread, mut lx: Lexer)
     }
 
     // Invalid ASCII character
+    if !lx.allow_error_tokens && c < 32 && c != '\t' {
+        fail lex_bad_char_err(w, mut t, lx, c.to_u32(), start_line,
+            start_col, start_col + 1)
+    }
     let _ = lex_advance(mut lx)
     if lx.allow_error_tokens {
         let b = std.bytes.Bytes.with_capacity(1)
@@ -2522,8 +2843,13 @@ fn lex_step_normal(w: World, mut t: Thread, mut lx: Lexer)
         lx.has_logical_tokens = true
         return
     }
-    fail lex_bad_char_err(w, mut t, lx, c.to_u32(), start_line, start_col,
-        start_col + 1)
+    // Unrecognized characters become ERRORTOKEN; the parser
+    // reports them (CPython's C tokenizer does the same).
+    let text = "${lx.src[start..lx.pos]}"
+    let span = span_new(start_line, start_col, lx.lineno, lex_col(lx))
+    lx.tokens.push(tok_new(TokKind.ErrorToken, text, span))
+    lx.has_logical_tokens = true
+    return
 }
 
 /// Inspects the just-completed header statement for `from __future__ import
@@ -2585,20 +2911,29 @@ fn lex_check_future_stmt(mut lx: Lexer) {
 /// `# type: ignore` entries.
 pub fn lex_tokenize(w: World, mut t: Thread, src: str, filename: str)
     -> LexResult needs { Sys } fails { PyErr } {
-    lex_tokenize_mode(w, mut t, src, filename, false, 0, 12)?
+    lex_tokenize_mode(w, mut t, src, filename, false, 0, 12, false)?
+}
+
+/// Like `lex_tokenize`, but in `mode` (PARSE_EVAL makes EOF after a
+/// backslash report the line-continuation error).
+pub fn lex_tokenize_mode_eval(w: World, mut t: Thread, src: str,
+    filename: str, mode: u8, flags: u64, feature_version: i32)
+    -> LexResult needs { Sys } fails { PyErr } {
+    lex_tokenize_mode(w, mut t, src, filename, false, flags,
+        feature_version, mode == 1)?
 }
 
 /// Tokenizes Python 3.12 source text with compiler future `flags`.
 pub fn lex_tokenize_flags(w: World, mut t: Thread, src: str, filename: str,
     flags: u64) -> LexResult needs { Sys } fails { PyErr } {
-    lex_tokenize_mode(w, mut t, src, filename, false, flags, 12)?
+    lex_tokenize_mode(w, mut t, src, filename, false, flags, 12, false)?
 }
 
 /// Tokenizes Python source text with compiler future `flags` and
 /// Python 3.`feature_version` grammar compatibility.
 pub fn lex_tokenize_flags_fv(w: World, mut t: Thread, src: str, filename: str,
     flags: u64, feature_version: i32) -> LexResult needs { Sys } fails { PyErr } {
-    lex_tokenize_mode(w, mut t, src, filename, false, flags, feature_version)?
+    lex_tokenize_mode(w, mut t, src, filename, false, flags, feature_version, false)?
 }
 
 /// Tokenizes Python source for `_tokenize.TokenizerIter`, emitting
@@ -2606,18 +2941,19 @@ pub fn lex_tokenize_flags_fv(w: World, mut t: Thread, src: str, filename: str,
 /// signatures) instead of raising `SyntaxError`.
 pub fn lex_tokenize_raw(w: World, mut t: Thread, src: str, filename: str)
     -> LexResult needs { Sys } fails { PyErr } {
-    lex_tokenize_mode(w, mut t, src, filename, true, 0, 12)?
+    lex_tokenize_mode(w, mut t, src, filename, true, 0, 12, false)?
 }
 
-fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
-    allow_error_tokens: bool, flags: u64, feature_version: i32) -> LexResult
+priv fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
+    allow_error_tokens: bool, flags: u64, feature_version: i32,
+    eval_mode: bool) -> LexResult
     needs { Sys } fails { PyErr } {
     if lex_has_nul(src) {
         fail comp_syntax_error(w, mut t, T_SYNTAX_ERROR,
             "source code string cannot contain null bytes", filename,
             span_empty(), "")
     }
-    let (norm, lines) = lex_normalize_and_split(src)
+    let (norm, lines, ends) = lex_normalize_and_split(src)
     let lx = Lexer {
         src: move norm,
         pos: 0,
@@ -2625,14 +2961,19 @@ fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
         line_start: 0,
         filename: filename.clone(),
         lines: move lines,
+        line_ends: move ends,
         tokens: [],
         type_ignores: [],
         indstack: [0],
         altindstack: [0],
         atbol: true,
         has_logical_tokens: false,
+        suite_expected: false,
+        seen_line: false,
+        eval_mode,
         paren_stack: [],
         fstr_stack: [],
+        fstr_owed: 0,
         allow_error_tokens,
         flags,
         barry_as_bdfl: (flags & CO_FUTURE_BARRY_AS_BDFL) != 0,
@@ -2644,6 +2985,7 @@ fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
     }
     let deferred_exc: Val = NULL
     while !lex_at_end(lx) {
+        let tok_before = lx.tokens.len()
         if lex_in_fstr_text(lx) {
             lex_step_fstr_text(w, mut t, mut lx)?
         } else if lx.allow_error_tokens {
@@ -2673,13 +3015,53 @@ fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
                     && lex_at_end(lx)
                     && err_is(w, t, T_SYNTAX_ERROR) {
                     deferred_exc = err_take(mut t)
-                    let eof_col = lex_col(lx)
-                    let eof_span = span_new(lx.lineno, eof_col, lx.lineno,
-                        eof_col)
-                    lx.tokens.push(tok_new(TokKind.EndMarker, "", eof_span))
+                    // ENDMARKER sits at the next line when the source has no
+    // trailing newline (CPython).
+    let em_line = if lx.allow_error_tokens && lx.src.len() > 0
+        && lx.src.byte(lx.src.len() - 1) != '\n' {
+        lx.lineno + 1
+    } else { lx.lineno }
+    lx.tokens.push(tok_new(TokKind.EndMarker, "",
+        span_new(em_line, 0, em_line, 0)))
                     break
                 }
                 fail PyErr {}
+            }
+        }
+        // Mark the open f-string expression as having real content
+        // when a token other than !, : or = is lexed in it.
+        if lx.tokens.len() > tok_before
+            && lx.fstr_stack.len() > 0 {
+            let fi = lx.fstr_stack.len() - 1
+            if lx.fstr_stack[fi].exprs.len() > 0 {
+                let ei = lx.fstr_stack[fi].exprs.len() - 1
+                if !lx.fstr_stack[fi].exprs[ei].in_format_spec {
+                    let k = lx.tokens[lx.tokens.len() - 1].kind
+                    let prev_bang = lx.tokens.len() >= 2
+                        && lx.tokens[lx.tokens.len() - 2].kind
+                            == TokKind.Bang
+                    // has_expr: the first token of the expression
+                    // can start a valid expression (not !, :, =, {,
+                    // middle, or a conversion name after !).
+                    if k == TokKind.Bang || k == TokKind.Colon
+                        || k == TokKind.Assign {
+                        lx.fstr_stack[fi].exprs[ei].has_marker = true
+                    }
+                    if prev_bang && k == TokKind.Name {
+                        lx.fstr_stack[fi].exprs[ei].has_conv = true
+                    }
+                    // A `{` after the field's own brace opens a dict
+                    // or set display, which is a real expression.
+                    let nested_brace = k == TokKind.LBrace
+                        && lx.tokens.len() - 1 > lx.fstr_stack[fi].exprs[ei].tok_start
+                    if (nested_brace || (k != TokKind.Bang
+                        && k != TokKind.Colon && k != TokKind.Assign
+                        && k != TokKind.LBrace
+                        && k != TokKind.FStringMiddle && !prev_bang
+                        && lex_is_expr_start_kind(k))) {
+                        lx.fstr_stack[fi].exprs[ei].has_expr = true
+                    }
+                }
             }
         }
     }
@@ -2687,11 +3069,31 @@ fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
         return LexResult {
             tokens: move lx.tokens,
             lines: move lx.lines,
+        line_ends: move lx.line_ends,
             type_ignores: move lx.type_ignores,
             deferred_exc,
         }
     }
     // Check for unterminated f-string or unclosed delimiter at EOF
+    // EOF with an open, content-free expression: emit FStringEnd so
+    // the parser reports the missing piece (e.g. `f'{!`).
+    if lx.fstr_stack.len() > 0 {
+        let fr = lx.fstr_stack[lx.fstr_stack.len() - 1]
+        if fr.exprs.len() > 0
+            && !fr.exprs[fr.exprs.len() - 1].has_expr
+            && fr.exprs[fr.exprs.len() - 1].has_marker {
+            let fspan = span_new(fr.start_lineno, fr.start_col, lx.lineno,
+                lex_col(lx))
+            let ftok = tok_new(TokKind.FStringEnd, "", fspan)
+            ftok.fstr_raw = fr.raw
+            lx.tokens.push(move ftok)
+            let pb = fr.exprs[0].paren_base
+            if pb > 0 && lx.paren_stack.len() >= pb {
+                lx.paren_stack.truncate(pb - 1)
+            }
+            lx.fstr_stack.truncate(lx.fstr_stack.len() - 1)
+        }
+    }
     if lex_in_fstr_text(lx) {
         let fr = lx.fstr_stack[lx.fstr_stack.len() - 1]
         let span = span_new(fr.start_lineno, fr.start_col, fr.start_lineno,
@@ -2714,6 +3116,7 @@ fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
             return LexResult {
                 tokens: move lx.tokens,
                 lines: move lx.lines,
+        line_ends: move lx.line_ends,
                 type_ignores: move lx.type_ignores,
                 deferred_exc: exc,
             }
@@ -2730,6 +3133,7 @@ fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
             return LexResult {
                 tokens: move lx.tokens,
                 lines: move lx.lines,
+        line_ends: move lx.line_ends,
                 type_ignores: move lx.type_ignores,
                 deferred_exc: exc,
             }
@@ -2743,7 +3147,7 @@ fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
         } else {
             "'$open_s' was never closed"
         }
-        if lx.fstr_stack.len() > 1 {
+        if lx.fstr_stack.len() > 1 || (lx.flags & 0x4000) != 0 {
             let _ = lex_err(w, mut t, lx, T_SYNTAX_ERROR, msg, span)
             let exc = err_take(mut t)
             let eof_col = lex_col(lx)
@@ -2752,6 +3156,7 @@ fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
             return LexResult {
                 tokens: move lx.tokens,
                 lines: move lx.lines,
+        line_ends: move lx.line_ends,
                 type_ignores: move lx.type_ignores,
                 deferred_exc: exc,
             }
@@ -2761,7 +3166,7 @@ fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
     // Emit synthetic trailing Newline (or NL for trailing comment/spaces in
     // tokenize mode), pending Dedents, and EndMarker
     let eof_col = lex_col(lx)
-    let eof_span = span_new(lx.lineno, eof_col, lx.lineno, eof_col)
+    let eof_span = span_new(lx.lineno, eof_col, lx.lineno, eof_col + 1)
     if lx.has_logical_tokens {
         lx.tokens.push(tok_new(TokKind.Newline, "", eof_span))
     } else if lx.allow_error_tokens && lx.src.len() > 0
@@ -2777,16 +3182,33 @@ fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
         emit_eof_dedent = slen > 0 && lx.src.byte(slen - 1) == '\n'
     }
     if emit_eof_dedent {
+        // CPython places EOF DEDENTs at column 0 of the next line
+        // when the source has no trailing newline, else this line.
+        let dline = if lx.allow_error_tokens {
+            if lx.src.len() > 0 && lx.src.byte(lx.src.len() - 1) != '\n' {
+                lx.lineno + 1
+            } else { lx.lineno }
+        } else if lx.src.len() > 0
+            && lx.src.byte(lx.src.len() - 1) == '\n' {
+            lx.lineno - 1
+        } else { lx.lineno }
+        let dspan = span_new(dline, 0, dline, 0)
         while lx.indstack.len() > 1 {
             lx.indstack.truncate(lx.indstack.len() - 1)
             lx.altindstack.truncate(lx.altindstack.len() - 1)
-            lx.tokens.push(tok_new(TokKind.Dedent, "", eof_span))
+            lx.tokens.push(tok_new(TokKind.Dedent, "", dspan))
         }
     }
-    lx.tokens.push(tok_new(TokKind.EndMarker, "", eof_span))
+    let em_line = if lx.allow_error_tokens && lx.src.len() > 0
+        && lx.src.byte(lx.src.len() - 1) != '\n' {
+        lx.lineno + 1
+    } else { lx.lineno }
+    lx.tokens.push(tok_new(TokKind.EndMarker, "",
+        span_new(em_line, 0, em_line, 0)))
     LexResult {
         tokens: move lx.tokens,
         lines: move lx.lines,
+        line_ends: move lx.line_ends,
         type_ignores: move lx.type_ignores,
         deferred_exc: NULL,
     }
