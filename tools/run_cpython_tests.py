@@ -176,6 +176,7 @@ DEFAULT_SUITES = [
     "test.test_graphlib",
     "test.test_grp",
     "test.test_gzip",
+    "test.test_hash",
     "test.test_hashlib",
     "test.test_heapq",
     "test.test_hmac",
