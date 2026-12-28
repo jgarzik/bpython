@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -502,15 +503,16 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
     )
     t0 = time.monotonic()
     try:
-        proc = subprocess.run(
-            [str(bpython), "-B", "-c", runner, mod],
-            cwd=str(ROOT),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout,
-        )
+        with tempfile.TemporaryDirectory(prefix="bpython-test-") as workdir:
+            proc = subprocess.run(
+                [str(bpython), "-B", "-c", runner, mod],
+                cwd=workdir,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout,
+            )
         elapsed = time.monotonic() - t0
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
         matches = list(RAN_RE.finditer(out))
