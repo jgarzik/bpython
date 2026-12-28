@@ -54,6 +54,7 @@ DEFAULT_SUITES = [
     "test.test_asyncio.test_unix_events",
     "test.test_asyncio.test_waitfor",
     "test.test_atexit",
+    "test.test_audit",
     "test.test_augassign",
     "test.test_base64",
     "test.test_baseexception",
@@ -435,6 +436,9 @@ LOCAL_BIGMEM_SUITES = [
 # modifying `stdlib/` and never shipping fake C-API modules in `bpython`) so
 # the remaining pure-Python tests in these suites stay regression-gated.
 CAPI_SKIP_TESTS: dict[str, list[str]] = {
+    "test.test_audit": [
+        "test.test_audit.AuditTest.test_unraisablehook",
+    ],
     "test.test_cmd_line": [
         "test.test_cmd_line.CmdLineTest.test_pythonmalloc",
     ],
