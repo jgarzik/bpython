@@ -1033,3 +1033,89 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   trashcan/GC use-after-free, and added **+23 curated CPython 3.12 suites**
   (`360 → 383`, **382 / 383** 100% OK, **+2,281** passing cases to
   **30,053** total).
+
+## Milestone 15: SipHash-1-3, PEP 688, asyncio Tasks, descriptors, and introspection burn-down (`383 → 394` suites, **31,854** passing cases)
+
+- **Hypothesis:** Burning down the highest-ROI remaining in-scope CPython
+  3.12 suites (`test_hash`, `test_buffer`, `test_asyncio.test_{tasks,taskgroups,eager_task_factory}`,
+  `test_exceptions`, `test_type_comments`, `test_pydoc`, `test_inspect`,
+  `test_descr`, and `test_long`) closes major semantic gaps across hashing,
+  PEP 688 buffers, asyncio tasks, compiler version gating, descriptors/MRO,
+  and introspection while keeping 0 regressions.
+- **Method:** Implement each subsystem cleanly in bisectable commits on
+  `updates`, run a 3-way fresh-eyes self-review across `16d8b01..HEAD`
+  (Core VM/Object Model, Compiler/Lexer/Parser, Modules/Main/Tools), fix
+  all 22 findings, and validate with `blood lint`, `blood test`, all 7
+  codegen checks, C11 signed/unsigned-char lint, `difftest.py` (both
+  `--no-pyc` and `.pyc`), the full 394-suite `run_cpython_tests.py` sweep,
+  and un-niced `tools/bench.py --rounds 7`.
+- **Key deliverables (`a2c06f6`..`9bdee13`):**
+  - **SipHash-1-3 & `lcg_urandom` (`a2c06f6`):** added 16-byte seed
+    derivation (`G_HASH_SEED1`) and word-aligned CPython 3.12 SipHash-1-3
+    over UCS-1/2/4 `str`, `bytes`, and `memoryview`, clearing
+    `test.test_hash` (30/30 OK) and unlocking `tests/test_siphash_tuplehash.py`.
+  - **PEP 688 buffer protocol (`351904a`):** wired `WK_BUFFER` directly to
+    the defining type's native `bf_getbuffer` (avoiding `super().__buffer__`
+    recursion), added `WK_RELEASE_BUFFER` wrapper descriptors and
+    `MVF_NO_COPY` temporary release views (`memoryview_for_release`), and
+    cleared `test.test_buffer` (15/15 OK).
+  - **Asyncio `Task` & live frame GC tracking (`2e70423`):** gated
+    `eager_start` on `loop.is_running()`, cleared `TASK_CORO` on eager
+    completion, tracked caught `CancelledError` (`TASK_CANCELLED_EXC`),
+    logged pending-destroyed tasks in `fut_finalize`, and stopped
+    GC-tracking `FS_RUNNING` frames (matching CPython 3.12), clearing
+    `test_asyncio.test_tasks` (951/951), `test_taskgroups` (86/86), and
+    `test_eager_task_factory` (44/44) — **27 of 28** non-Windows
+    `test_asyncio` submodules now 100% OK.
+  - **`SyntaxError` offsets & `_feature_version` (`12020e5`, `8d41549`):**
+    routed `SyntaxError` in `sys.excepthook` through native `excprint`,
+    fixed decimal underscore / continuation / UTF-8-in-string / f-string
+    and list missing-comma spans (`test.test_exceptions` 89/89 OK), and
+    wired `compile(..., _feature_version=...)` through lexer and parser
+    plus duplicate def type-comment checks (`test.test_type_comments`
+    16/16 OK).
+  - **`__text_signature__`, `member_descriptor`, & raw tokenize (`d3b8bdc`):**
+    emitted unmatched/mismatched closing delimiters in raw `_tokenize`
+    mode, replaced `T_STRUCTSEQ_DESCR` with standard `T_MEMBER_DESCR`,
+    installed `timedelta.{days,seconds,microseconds}` as `MB_I64_RO`
+    `member_descriptor`s, fixed reassigned `wrapper_descriptor` slot
+    dispatch, and populated `__doc__`/`__text_signature__` metadata
+    (`test.test_pydoc` 94/94 OK, `test.test_inspect` 296/296 OK).
+  - **Descriptors, MRO safety, slot layouts, & `int.__sizeof__` (`0df391b`,
+    `123adb8`):** enforced Carlo Verre's `object.__setattr__` check on
+    types, `type_lookup_mut` for `DK_GENERAL` class dicts, `mro_check`
+    solid-base validation (preventing crafted-MRO OOB writes), sorted
+    `__slots__` / `compatible_for_assignment`, issue #5283 `subtype_dealloc`
+    `tp` reload, `subtype_clear` `PRE_DICT` clearing, `property`
+    `member_descriptor`s, `int.__sizeof__` basicsize alignment, and PEP 669
+    `mon_seed_active_lines` (`test.test_descr` 143/143 OK, `test.test_long`
+    37/37 OK, `test.test_monitoring` 46/66 → 61/66).
+  - **3-way fresh-eyes self-review (`9bdee13`):** fixed all 22 findings
+    across `typeslots`, `buffer`, `descr`, `typeobj`, `typenew`, `eval`
+    (`do_yield` GC tracking), `memoryview`, `monitoring_mod`, `asyncio_mod`,
+    `lex`, `parse`, and `driver`.
+- **Conformance (`9bdee13`):**
+  - `blood lint`: **0 warnings**; `blood test`: **451 / 451** passed;
+    all 7 codegen checks & C11 signed/unsigned-char checks clean;
+    `tools/check_stdlib_compile.py`: **755 / 755**.
+  - `tools/difftest.py`: **1,326 / 1,409** passed (**94.1%**, 0 regressions);
+    `tools/difftest.py --no-pyc`: **1,326 / 1,409** passed (**94.1%**, 0
+    regressions).
+  - `tools/run_cpython_tests.py`: **31,854** passing cases across **394**
+    unmodified CPython `Lib/test/` suites (**393 / 394** 100% OK, **0**
+    failures, 0 crashes/timeouts; only `test_sqlite3` has 6 `_testcapi`
+    import errors).
+- **Performance (`python3.12 tools/bench.py --rounds 7`, Linux x86-64,
+  24 CPUs, Blood 0.0.25, Python 3.12.3, commit `9bdee13`, median of 7 runs):**
+  - `startup_py` 12.46 ms (`0.80x`), `startup_pyc` 11.55 ms (`1.10x`),
+    `compile_100fn` 13.17 ms (`1.04x`), `mt_4threads` 33.09 ms (`1.09x`),
+    `dict_list` 19.83 ms (`0.94x`), `str_fmt` 20.54 ms (`0.83x`),
+    `gen_itertools` 17.54 ms (`0.97x`), `int_loop` 35.30 ms (`1.33x`),
+    `oop_dispatch` 22.26 ms (`0.72x`), `float_math` 25.41 ms (`0.89x`),
+    `fib_rec` 30.55 ms (`0.61x`), **7-workload single-threaded compute
+    geomean `0.88x`**.
+- **Conclusion:** Added **+11 major CPython 3.12 suites** (`383 → 394`,
+  **393 / 394** 100% OK, **+1,801** passing cases to **31,854** total),
+  brought `difftest.py` and `difftest.py --no-pyc` into full parity at
+  **1,326 / 1,409 (94.1%, 0 regressions)**, and verified zero lint warnings
+  and zero memory/refcount regressions.

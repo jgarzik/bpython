@@ -15,40 +15,44 @@ bytecode directly, provides a native interactive REPL, runs CPython's
 unmodified `stdlib/` modules across multiple OS threads with no GIL,
 bootstraps CPython's own `importlib._bootstrap`, `site`, `venv`, and
 `ensurepip`/`pip` (supporting offline/online pure-Python third-party wheel
-installation), and passes **1,326 / 1,410** differential tests against
-CPython 3.12 (**94.0%**, 0 regressions) and **1,325 / 1,409** under
-`--no-pyc` (**94.0%**, 0 regressions, both modes gated in CI; **755 / 755**
-non-test stdlib `.py` modules compile under bpython's own compiler;
-**30,053** passing cases across **383** unmodified CPython `Lib/test/`
-suites via `tools/run_cpython_tests.py`, with **382 / 383** suites at
-100% OK, **0** failures, and 0 crashes/timeouts, including
-`test_argparse`, `test_array`, `test_asyncgen`, `test_asyncio` (24
-submodules including `test_events`, `test_futures`, `test_unix_events`,
-`test_base_events`), `test_audit`, `test_builtin`,
-`test_c_locale_coercion`, `test_cmd_line`, `test_cmd_line_script`,
-`test_code`, `test_codecs`, `test_codecencodings_{cn,hk,iso2022,jp,kr,tw}`,
-`test_collections`, `test_compileall`, `test_concurrent_futures`,
-`test_contextlib`, `test_cprofile`, `test_dataclasses`, `test_dbm`,
-`test_dbm_gnu`, `test_dbm_ndbm`, `test_email`, `test_enum`, `test_epoll`,
-`test_fcntl`, `test_fork1`, `test_frozen`, `test_ftplib`, `test_functools`,
-`test_future_stmt`, `test_gc`, `test_generators`, `test_grammar`,
-`test_httplib`, `test_imaplib`, `test_importlib`, `test_int`,
+installation), and passes **1,326 / 1,409** differential tests against
+CPython 3.12 (**94.1%**, 0 regressions) in both `.pyc` and `--no-pyc`
+modes (both gated in CI; **755 / 755** non-test stdlib `.py` modules
+compile under bpython's own compiler; **31,854** passing cases across
+**394** unmodified CPython `Lib/test/` suites via
+`tools/run_cpython_tests.py`, with **393 / 394** suites at 100% OK, **0**
+failures, and 0 crashes/timeouts, including `test_argparse`, `test_array`,
+`test_asyncgen`, `test_asyncio` (27 of 28 non-Windows submodules including
+`test_tasks`, `test_taskgroups`, `test_eager_task_factory`, `test_events`,
+`test_futures`, `test_unix_events`, `test_base_events`), `test_audit`,
+`test_buffer`, `test_builtin`, `test_c_locale_coercion`, `test_cmd_line`,
+`test_cmd_line_script`, `test_code`, `test_codecs`,
+`test_codecencodings_{cn,hk,iso2022,jp,kr,tw}`, `test_collections`,
+`test_compileall`, `test_concurrent_futures`, `test_contextlib`,
+`test_cprofile`, `test_dataclasses`, `test_dbm`, `test_dbm_gnu`,
+`test_dbm_ndbm`, `test_descr`, `test_email`, `test_enum`, `test_epoll`,
+`test_exceptions`, `test_fcntl`, `test_fork1`, `test_frozen`,
+`test_ftplib`, `test_functools`, `test_future_stmt`, `test_gc`,
+`test_generators`, `test_grammar`, `test_hash`, `test_httplib`,
+`test_imaplib`, `test_importlib`, `test_inspect`, `test_int`,
 `test_isinstance`, `test_itertools`, `test_json`, `test_lib2to3` (all 7
-submodules), `test_listcomps`, `test_mailbox`, `test_math`, `test_mmap`,
-`test_multiprocessing_fork`, `test_multiprocessing_forkserver`,
-`test_multiprocessing_spawn`, `test_opcodes`, `test_ordered_dict`,
-`test_os`, `test_pathlib`, `test_patma`, `test_pdb`, `test_poll`,
-`test_posix`, `test_print`, `test_profile`, `test_pyexpat`, `test_queue`,
-`test_re`, `test_readline`, `test_repl`, `test_sax`, `test_sched`,
-`test_select`, `test_selectors`, `test_shelve`, `test_signal`, `test_site`,
+submodules), `test_listcomps`, `test_long`, `test_mailbox`, `test_math`,
+`test_mmap`, `test_multiprocessing_fork`,
+`test_multiprocessing_forkserver`, `test_multiprocessing_spawn`,
+`test_opcodes`, `test_ordered_dict`, `test_os`, `test_pathlib`,
+`test_patma`, `test_pdb`, `test_poll`, `test_posix`, `test_print`,
+`test_profile`, `test_pydoc`, `test_pyexpat`, `test_queue`, `test_re`,
+`test_readline`, `test_repl`, `test_sax`, `test_sched`, `test_select`,
+`test_selectors`, `test_shelve`, `test_signal`, `test_site`,
 `test_source_encoding`, `test_ssl`, `test_statistics`, `test_struct`,
 `test_super`, `test_support`, `test_sys`, `test_syslog`, `test_tarfile`,
 `test_tempfile`, `test_termios`, `test_thread`, `test_threading`,
 `test_threading_local`, `test_threadsignals`, `test_trace`,
-`test_traceback`, `test_tracemalloc`, `test_type_params`, `test_typing`,
-`test_unicodedata`, `test_unittest`, `test_urllib`, `test_utf8_mode`,
-`test_venv`, `test_warnings`, `test_xml_etree`, `test_xml_etree_c`,
-`test_zipfile`, `test_zlib`, and `test_zoneinfo`).
+`test_traceback`, `test_tracemalloc`, `test_type_comments`,
+`test_type_params`, `test_typing`, `test_unicodedata`, `test_unittest`,
+`test_urllib`, `test_utf8_mode`, `test_venv`, `test_warnings`,
+`test_xml_etree`, `test_xml_etree_c`, `test_zipfile`, `test_zlib`, and
+`test_zoneinfo`).
 See [doc/roadmap.md](doc/roadmap.md) for remaining work and platform limits.
 
 ## Conformance and benchmarks
@@ -66,30 +70,30 @@ and history.
 | Blood lint (`blood lint`) | **0 warnings** (gated in CI) |
 | Blood unit tests (`blood test`) | **451 / 451** passed |
 | Stdlib source compile (`tools/check_stdlib_compile.py`) | **755 / 755** `.py` files |
-| Differential suite (`tools/difftest.py`) | **1,326 / 1,410** passed (94.0%, 0 regressions) |
-| Differential suite, source-only (`tools/difftest.py --no-pyc`) | **1,325 / 1,409** passed (94.0%, 0 regressions, gated in CI) |
-| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **30,053** passing cases across **383** suites (**382 / 383** 100% OK, **0** failures, 0 crashes/timeouts) |
+| Differential suite (`tools/difftest.py`) | **1,326 / 1,409** passed (94.1%, 0 regressions) |
+| Differential suite, source-only (`tools/difftest.py --no-pyc`) | **1,326 / 1,409** passed (94.1%, 0 regressions, gated in CI) |
+| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **31,854** passing cases across **394** suites (**393 / 394** 100% OK, **0** failures, 0 crashes/timeouts) |
 | 3rd-party packaging (`tests/test_venv_pip_wheel.py`) | `venv` + `ensurepip` + `pip install` wheel + `.pyc` + `importlib.metadata` OK |
 
 ### Performance vs CPython 3.12
 
 End-to-end subprocess timings including full `import site` startup on both
-interpreters (commit `517a3a1`):
+interpreters (commit `9bdee13`):
 
 | Workload | bpython | CPython 3.12 | Speedup |
 |----------|---------|--------------|---------|
-| `startup_py` (direct `.py`, full `importlib` + `site` + `TextIOWrapper`) | 10.34 ms | 9.28 ms | 0.90x |
-| `startup_pyc` (`.pyc`) | 13.10 ms | 11.02 ms | 0.84x |
-| `compile_100fn` (compile + run 100 funcs) | 12.40 ms | 13.15 ms | **1.06x** |
-| `mt_4threads` (4 pure-Python OS threads, 300k iters/thread) | 22.41 ms | 34.14 ms | **1.52x** |
-| `dict_list` (50k dict/list comprehension) | 20.08 ms | 17.27 ms | 0.86x |
-| `str_fmt` (25k f-string formatting) | 17.57 ms | 16.51 ms | 0.94x |
-| `gen_itertools` (200k generator + `islice`) | 19.71 ms | 19.25 ms | 0.98x |
-| `int_loop` (1M integer loop) | 33.61 ms | 44.04 ms | **1.31x** |
-| `oop_dispatch` (150k method calls) | 21.73 ms | 16.26 ms | 0.75x |
-| `float_math` (150k `sin` + `sqrt`) | 23.63 ms | 23.73 ms | **1.00x** |
-| `fib_rec` (`fib(26)` recursive) | 29.25 ms | 18.45 ms | 0.63x |
-| **7-workload single-threaded compute geomean** | — | — | **0.90x** |
+| `startup_py` (direct `.py`, full `importlib` + `site` + `TextIOWrapper`) | 12.46 ms | 9.95 ms | 0.80x |
+| `startup_pyc` (`.pyc`) | 11.55 ms | 12.69 ms | **1.10x** |
+| `compile_100fn` (compile + run 100 funcs) | 13.17 ms | 13.72 ms | **1.04x** |
+| `mt_4threads` (4 pure-Python OS threads, 300k iters/thread) | 33.09 ms | 35.90 ms | **1.09x** |
+| `dict_list` (50k dict/list comprehension) | 19.83 ms | 18.66 ms | 0.94x |
+| `str_fmt` (25k f-string formatting) | 20.54 ms | 17.04 ms | 0.83x |
+| `gen_itertools` (200k generator + `islice`) | 17.54 ms | 16.97 ms | 0.97x |
+| `int_loop` (1M integer loop) | 35.30 ms | 46.83 ms | **1.33x** |
+| `oop_dispatch` (150k method calls) | 22.26 ms | 15.93 ms | 0.72x |
+| `float_math` (150k `sin` + `sqrt`) | 25.41 ms | 22.50 ms | 0.89x |
+| `fib_rec` (`fib(26)` recursive) | 30.55 ms | 18.57 ms | 0.61x |
+| **7-workload single-threaded compute geomean** | — | — | **0.88x** |
 
 ## Goals
 
