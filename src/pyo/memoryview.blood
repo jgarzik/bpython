@@ -16,10 +16,12 @@ pub const MBUF_OFF: u64 = 6
 pub const MBUF_LEN: u64 = 7
 pub const MBUF_EXPORTS: u64 = 8
 pub const MBUF_FLAGS: u64 = 9
-pub const MBUF_WORDS: u64 = 10
+pub const MBUF_REL_FN: u64 = 10
+pub const MBUF_WORDS: u64 = 11
 
 const MBF_RELEASED: u64 = 1 << 0
 const MBF_READONLY: u64 = 1 << 1
+const MBUF_NO_REL: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
 // ---- memoryview layout -------------------------------------------------
 
@@ -42,6 +44,7 @@ const MVF_READONLY: u64 = 1 << 1
 pub const MVF_C: u64 = 1 << 2
 pub const MVF_F: u64 = 1 << 3
 const MVF_HASHED: u64 = 1 << 4
+const MVF_NO_COPY: u64 = 1 << 5
 
 // ---- memory_iterator layout --------------------------------------------
 
@@ -58,7 +61,8 @@ pub fn memoryview_setup(w: World) {
 
 // ---- ManagedBuffer lifecycle -------------------------------------------
 
-fn mbuf_new(w: World, mut t: Thread, buf: PyBuf) -> u64 needs { Sys } {
+fn mbuf_new_rel(w: World, mut t: Thread, buf: PyBuf, rel_fn: u64) -> u64
+    needs { Sys } {
     let mb = type_alloc(w, mut t, T_MANAGED_BUFFER, 0)
     st(w, mb + MBUF_OBJ, buf.obj.bits)
     st(w, mb + MBUF_INTERNAL, buf.internal.bits)
@@ -68,7 +72,12 @@ fn mbuf_new(w: World, mut t: Thread, buf: PyBuf) -> u64 needs { Sys } {
     st(w, mb + MBUF_EXPORTS, 1)
     let fl: u64 = if buf.readonly { MBF_READONLY } else { 0 }
     st(w, mb + MBUF_FLAGS, fl)
+    st(w, mb + MBUF_REL_FN, rel_fn)
     mb
+}
+
+fn mbuf_new(w: World, mut t: Thread, buf: PyBuf) -> u64 needs { Sys } {
+    mbuf_new_rel(w, mut t, buf, 0)
 }
 
 fn mbuf_add_export(w: World, mb: u64) {
@@ -88,11 +97,18 @@ fn mbuf_release_master(w: World, mut t: Thread, mb: u64) needs { Sys } {
     let base = ld(w, mb + MBUF_BASE)
     let off = ldi(w, mb + MBUF_OFF)
     let len = ld(w, mb + MBUF_LEN)
+    let rel_override = ld(w, mb + MBUF_REL_FN)
     st(w, mb + MBUF_OBJ, 0)
     st(w, mb + MBUF_INTERNAL, 0)
     obj_unlock(w, mut t, mb, lk)
     if obj.bits != 0 {
-        let rel = ld(w, type_of(w, obj) + BF_RELEASEBUFFER)
+        let rel = if rel_override == 0 {
+            ld(w, type_of(w, obj) + BF_RELEASEBUFFER)
+        } else if rel_override == MBUF_NO_REL {
+            0
+        } else {
+            rel_override
+        }
         if rel != 0 {
             let tmp = pybuf_empty()
             tmp.obj = obj
@@ -100,6 +116,7 @@ fn mbuf_release_master(w: World, mut t: Thread, mb: u64) needs { Sys } {
             tmp.base = base
             tmp.off = off
             tmp.len = len
+            tmp.readonly = (fl & MBF_READONLY) != 0
             call_releasebuffer(w, mut t, rel, obj, tmp)
         }
         decref(w, mut t, internal)
@@ -217,6 +234,97 @@ pub fn memoryview_from_buffer(w: World, mut t: Thread, buf: PyBuf) -> Val
     ptr(mv)
 }
 
+/// Like `memoryview_from_buffer`, pinning the release callback to `rel_fn`
+/// (or `MBUF_NO_REL` when `rel_fn == 0`) so `base.__buffer__` never recurses
+/// into a subclass's `__release_buffer__`.
+pub fn memoryview_from_buffer_rel(w: World, mut t: Thread, buf: PyBuf,
+    rel_fn: u64) -> Val needs { Sys } {
+    let eff_rel = if rel_fn == 0 { MBUF_NO_REL } else { rel_fn }
+    let mb = mbuf_new_rel(w, mut t, buf, eff_rel)
+    let mv = mv_alloc_view(w, mut t, mb, buf.base, buf.off, buf.len,
+        buf.itemsize, buf.ndim, buf.format, buf.readonly, buf.shape,
+        buf.strides)
+    decref(w, mut t, buf.format)
+    ptr(mv)
+}
+
+/// Creates a temporary non-copyable `memoryview` wrapping `buf` for passing
+/// into a Python `__release_buffer__` override when the buffer came from a
+/// C/native `bf_getbuffer` slot.
+pub fn memoryview_for_release(w: World, mut t: Thread, buf: PyBuf,
+    base_rel_fn: u64) -> Val needs { Sys } {
+    let tmp = pybuf_empty()
+    tmp.obj = newref(w, t, buf.obj)
+    tmp.base = buf.base
+    tmp.off = buf.off
+    tmp.len = buf.len
+    tmp.itemsize = if buf.itemsize == 0 { 1 } else { buf.itemsize }
+    tmp.ndim = if buf.ndim == 0 && buf.len > 0 { 1 } else { buf.ndim }
+    tmp.readonly = buf.readonly
+    let sh: Vec<i64> = if buf.shape.len() > 0 {
+        let out: Vec<i64> = Vec.with_capacity(buf.shape.len())
+        for x in buf.shape { out.push(x) }
+        out
+    } else if tmp.ndim == 1 {
+        [buf.len.to_i64()]
+    } else {
+        []
+    }
+    let st_v: Vec<i64> = if buf.strides.len() > 0 {
+        let out: Vec<i64> = Vec.with_capacity(buf.strides.len())
+        for x in buf.strides { out.push(x) }
+        out
+    } else if tmp.ndim == 1 {
+        [tmp.itemsize.to_i64()]
+    } else {
+        []
+    }
+    let eff_rel = if base_rel_fn == 0 { MBUF_NO_REL } else { base_rel_fn }
+    let mb = mbuf_new_rel(w, mut t, tmp, eff_rel)
+    let mv = mv_alloc_view(w, mut t, mb, tmp.base, tmp.off, tmp.len,
+        tmp.itemsize, tmp.ndim, NULL, tmp.readonly, sh, st_v)
+    st(w, mv + MV_FLAGS, ld(w, mv + MV_FLAGS) | MVF_NO_COPY)
+    ptr(mv)
+}
+
+fn mv_check_no_copy(w: World, mut t: Thread, a: u64)
+    needs { Sys } fails { PyErr } {
+    if (ld(w, a + MV_FLAGS) & MVF_NO_COPY) != 0 {
+        fail value_error(w, mut t,
+            "cannot copy or re-export temporary memoryview during __release_buffer__")
+    }
+}
+
+/// Implements built-in `obj.__release_buffer__(mv)` (PEP 688).
+pub fn mv_release_by_owner(w: World, mut t: Thread, mv: Val, owner: Val)
+    needs { Sys } fails { PyErr } {
+    if !is_exact(w, mv, T_MEMORYVIEW) {
+        fail type_error(w, mut t,
+            "__release_buffer__() argument must be memoryview, not ${tname(w, mv)}")
+    }
+    mv_check_released(w, mut t, mv.bits)?
+    let mb = ld(w, mv.bits + MV_MBUF)
+    if mb == 0 || ld(w, mb + MBUF_OBJ) != owner.bits {
+        fail value_error(w, mut t,
+            "memoryview does not refer to this object")
+    }
+    mv_do_release(w, mut t, mv.bits, true)?
+}
+
+/// True when `mv` is live and its managed buffer's exporter is `owner`.
+pub fn mv_owner_is(w: World, mv: u64, owner: u64) -> bool {
+    if mv_is_released(w, mv) { return false }
+    let mb = ld(w, mv + MV_MBUF)
+    mb != 0 && ld(w, mb + MBUF_OBJ) == owner
+}
+
+/// Releases `mv` without failing on errors (used on exit from `slot_bf_releasebuffer`).
+pub fn mv_force_release(w: World, mut t: Thread, mv: u64) needs { Sys } {
+    try { mv_do_release(w, mut t, mv, false)? } catch {
+        PyErr { .. } => { err_clear(w, mut t) }
+    }
+}
+
 /// Clones `src` sharing its managed buffer, optionally overriding fields.
 fn mv_clone_from(w: World, mut t: Thread, src: u64, off: i64, len: u64,
     itemsize: u64, ndim: u64, fmt: Val, readonly: bool, shape: [i64],
@@ -259,6 +367,7 @@ fn mv_from_object(w: World, mut t: Thread, obj: Val, flags: u64,
     explicit_flags: bool) -> Val needs { Sys } fails { PyErr } {
     if !explicit_flags && is_exact(w, obj, T_MEMORYVIEW) {
         mv_check_released(w, mut t, obj.bits)?
+        mv_check_no_copy(w, mut t, obj.bits)?
         let shape = mv_shape_vec(w, obj.bits)
         let strides = mv_strides_vec(w, obj.bits)
         let ro = (ld(w, obj.bits + MV_FLAGS) & MVF_READONLY) != 0
@@ -331,6 +440,7 @@ pub fn mv_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
 pub fn memoryview_bf_getbuffer(w: World, mut t: Thread, a: Val,
     mut buf: PyBuf, flags: u64) needs { Sys } fails { PyErr } {
     mv_check_released(w, mut t, a.bits)?
+    mv_check_no_copy(w, mut t, a.bits)?
     let fl = ld(w, a.bits + MV_FLAGS)
     let ro = (fl & MVF_READONLY) != 0
     if ro && (flags & PYBUF_WRITABLE) != 0 {
@@ -506,6 +616,7 @@ pub fn mv_exit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn mv_toreadonly(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     mv_check_released(w, mut t, slf.bits)?
+    mv_check_no_copy(w, mut t, slf.bits)?
     let a = slf.bits
     let shape = mv_shape_vec(w, a)
     let strides = mv_strides_vec(w, a)
@@ -686,6 +797,7 @@ fn mv_parse_cast_shape(w: World, mut t: Thread, v: Val, itemsize: u64,
 pub fn mv_cast(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     mv_check_released(w, mut t, slf.bits)?
+    mv_check_no_copy(w, mut t, slf.bits)?
     let names: Vec<u64> = [S_FORMAT, S_SHAPE]
     let got: Vec<Val> = [NULL, NULL]
     unpack_args(w, mut t, args, "cast", names, 0, 2, 1, mut got)?
@@ -1004,7 +1116,10 @@ pub fn mv_mp_subscript(w: World, mut t: Thread, v: Val, key: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = v.bits
     mv_check_released(w, mut t, a)?
-    if is_exact(w, key, T_SLICE) { return mv_slice_1d(w, mut t, a, key)? }
+    if is_exact(w, key, T_SLICE) {
+        mv_check_no_copy(w, mut t, a)?
+        return mv_slice_1d(w, mut t, a, key)?
+    }
     if is_exact(w, key, T_TUPLE) {
         let off = mv_tuple_offset(w, mut t, a, key)?
         let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))

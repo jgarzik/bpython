@@ -65,6 +65,7 @@ DEFAULT_SUITES = [
     "test.test_binop",
     "test.test_bisect",
     "test.test_bool",
+    "test.test_buffer",
     "test.test_bufio",
     "test.test_builtin",
     "test.test_bz2",
