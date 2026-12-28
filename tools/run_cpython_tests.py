@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -516,19 +517,42 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
         "unittest.main(module=None, argv=['unittest', sys.argv[1]])\n"
     )
     t0 = time.monotonic()
-    try:
-        with tempfile.TemporaryDirectory(prefix="bpython-test-") as workdir:
-            proc = subprocess.run(
-                [str(bpython), "-B", "-c", runner, mod],
-                cwd=workdir,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout,
-            )
+    with tempfile.TemporaryDirectory(
+        prefix="bpython-test-", ignore_cleanup_errors=True
+    ) as workdir:
+        proc = subprocess.Popen(
+            [str(bpython), "-B", "-c", runner, mod],
+            cwd=workdir,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            return {
+                "mod": mod,
+                "status": "TIMEOUT",
+                "ran": 0,
+                "passed": 0,
+                "skipped": 0,
+                "failures": 0,
+                "errors": 0,
+                "elapsed": float(timeout),
+                "note": f"timed out after {timeout}s",
+            }
         elapsed = time.monotonic() - t0
-        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        out = (stdout or "") + "\n" + (stderr or "")
         matches = list(RAN_RE.finditer(out))
         if not matches:
             tail = [ln for ln in out.strip().splitlines() if ln.strip()][-3:]
@@ -562,18 +586,6 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
             "elapsed": elapsed,
             "note": "",
         }
-    except subprocess.TimeoutExpired:
-        return {
-            "mod": mod,
-            "status": "TIMEOUT",
-            "ran": 0,
-            "passed": 0,
-            "skipped": 0,
-            "failures": 0,
-            "errors": 0,
-            "elapsed": float(timeout),
-            "note": f"timed out after {timeout}s",
-        }
 
 
 def main() -> int:
@@ -586,6 +598,7 @@ def main() -> int:
     ap.add_argument("--network", action="store_true", help="Run opt-in local live-network suites")
     ap.add_argument("--bigmem", action="store_true", help="Run opt-in local largefile/bigmem suites")
     args = ap.parse_args()
+    args.bpython = args.bpython.resolve()
 
     resources = ["cpu"]
     if args.network:
