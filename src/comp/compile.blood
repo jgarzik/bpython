@@ -62,6 +62,9 @@ struct CompCtx {
     // Compiling the last statement of a function/class body: `if`
     // branches get their own implicit RETURN_CONST (CPython).
     tail: bool
+    // Inside a finally exception-path copy: `if` branches end
+    // with RERAISE instead of falling through.
+    fin_reraise: bool
 }
 
 fn comp_enter(w: World, mut t: Thread, mut c: CompCtx)
@@ -1353,6 +1356,7 @@ fn compile_for(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     target: u32, iter: u32, body: [u32], orelse: [u32], sp: Span)
     needs { Sys } fails { PyErr } {
     c.tail = false
+    c.fin_reraise = false
     let ui = cur_unit_idx(c)
     let start_lbl = emit_new_label(mut c.units[ui].em)
     let cleanup_lbl = emit_new_label(mut c.units[ui].em)
@@ -1434,6 +1438,7 @@ fn compile_while(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     cond: u32, body: [u32], orelse: [u32], sp: Span)
     needs { Sys } fails { PyErr } {
     c.tail = false
+    c.fin_reraise = false
     let ui = cur_unit_idx(c)
     let loop_lbl = emit_new_label(mut c.units[ui].em)
     let anchor_lbl = emit_new_label(mut c.units[ui].em)
@@ -1479,15 +1484,26 @@ fn compile_if(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             emit_jump(mut c.units[ui].em, OP_POP_JUMP_IF_FALSE, end_lbl,
                 cond_sp)
             compile_stmts_tail(w, mut t, arena, mut c, cur_body)?
-            // Label before the fallthrough return so POP_JUMP_IF_FALSE
-            // lands on it, not past it.
+            if c.fin_reraise {
+                emit_op(mut c.units[ui].em, OP_RERAISE, 0,
+                    emit_last_span(c.units[ui].em))
+                emit_label(mut c.units[ui].em, end_lbl)
+                emit_op(mut c.units[ui].em, OP_RERAISE, 0, cond_sp)
+                break
+            }
+            // Taken branch returns at its last line; the false path
+            // returns at the current if/elif line (CPython).
+            if c.tail && c.units[ui].fblocks.len() == 0
+                && !last_is_return(c.units[ui].em) {
+                let rsp = emit_last_span(c.units[ui].em)
+                if rsp.lineno > 0 {
+                    emit_return_none(w, mut t, mut c, rsp)
+                }
+            }
             emit_label(mut c.units[ui].em, end_lbl)
             if c.tail && c.units[ui].fblocks.len() == 0 {
-                // Fallthrough return takes the if's own span (CPython).
-                // Always emit: the POP_JUMP_IF_FALSE target needs it even
-                // when the branch ends in a return of its own.
-                if sp.lineno > 0 {
-                    emit_return_none(w, mut t, mut c, sp)
+                if cond_sp.lineno > 0 {
+                    emit_return_none(w, mut t, mut c, cond_sp)
                 }
             }
             break
@@ -1496,7 +1512,10 @@ fn compile_if(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         compile_expr(w, mut t, arena, mut c, cur_cond)?
         emit_jump(mut c.units[ui].em, OP_POP_JUMP_IF_FALSE, next_lbl, cond_sp)
         compile_stmts_tail(w, mut t, arena, mut c, cur_body)?
-        if c.tail && c.units[ui].fblocks.len() == 0
+        if c.fin_reraise {
+            emit_op(mut c.units[ui].em, OP_RERAISE, 0,
+                emit_last_span(c.units[ui].em))
+        } else if c.tail && c.units[ui].fblocks.len() == 0
             && !last_is_return(c.units[ui].em) {
             let rsp = emit_last_span(c.units[ui].em)
             if rsp.lineno > 0 {
@@ -1527,10 +1546,11 @@ fn compile_if(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             if is_elif { continue }
         }
         compile_stmts_tail(w, mut t, arena, mut c, cur_orelse)?
-        // Label before the orelse fallthrough return so JUMP_FORWARD
-        // lands on it, not past it.
         emit_label(mut c.units[ui].em, end_lbl)
-        if c.tail && c.units[ui].fblocks.len() == 0
+        if c.fin_reraise {
+            emit_op(mut c.units[ui].em, OP_RERAISE, 0,
+                emit_last_span(c.units[ui].em))
+        } else if c.tail && c.units[ui].fblocks.len() == 0
             && !last_is_return(c.units[ui].em) {
             let rsp = emit_last_span(c.units[ui].em)
             if rsp.lineno > 0 {
@@ -1547,14 +1567,17 @@ fn compile_if(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
 fn compile_stmts_tail(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     stmts: [u32]) needs { Sys } fails { PyErr } {
     let saved_tail = c.tail
+    let saved_fin = c.fin_reraise
     for i in 0..stmts.len() {
         // Only the last statement of a branch in tail position is itself
         // in tail position; other statements (and all statements of a
         // branch of a non-tail if) compile with tail off.
         c.tail = saved_tail && i + 1 == stmts.len()
+        c.fin_reraise = saved_fin && i + 1 == stmts.len()
         compile_stmt(w, mut t, arena, mut c, stmts[i])?
     }
     c.tail = saved_tail
+    c.fin_reraise = saved_fin
 }
 
 fn last_is_return(em: Emitter) -> bool {
@@ -2174,12 +2197,22 @@ fn compile_try_finally(w: World, mut t: Thread, arena: AstArena,
             span: span_none(),
     }, sp)?
     c.tail = false
-    compile_stmts(w, mut t, arena, mut c, finalbody)?
+    c.fin_reraise = true
+    compile_stmts_tail(w, mut t, arena, mut c, finalbody)?
+    c.fin_reraise = false
     pop_fblock(mut c)
-    // RERAISE takes the last emitted span (the finally body's last
-    // line), not the last statement's span (which may be an `if`).
-    let fin_end_sp = emit_last_span(c.units[ui].em)
-    emit_op(mut c.units[ui].em, OP_RERAISE, 0, fin_end_sp)
+    // RERAISE takes the last emitted span, except when the last
+    // finally statement is an `if`: a skipped body would report
+    // a line that never ran, so use the condition's span.
+    let fin_sp = if finalbody.len() > 0 {
+        let last = arena.stmts[(finalbody[finalbody.len() - 1] - 1).to_u64()]
+        match last.kind {
+            StmtKind.If { cond, .. } =>
+                arena.exprs[(cond - 1).to_u64()].span,
+            _ => emit_last_span(c.units[ui].em),
+        }
+    } else { span_none() }
+    emit_op(mut c.units[ui].em, OP_RERAISE, 0, fin_sp)
     let _ = emit_exc_pop(mut c.units[ui].em)
 
     emit_label(mut c.units[ui].em, cleanup_lbl)
@@ -2896,8 +2929,12 @@ fn compile_classdef(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     }
     let start_i: u64 = if has_doc { 1 } else { 0 }
     let ok = true
+    let cls_needs_epilogue = c.st.blocks[cbid.to_u64()].needs_classdict
+        || c.st.blocks[cbid.to_u64()].needs_class_closure
     for i in start_i..body.len() {
-        c.tail = i + 1 == body.len()
+        // Tail-position only when no __classcell__/__classdictcell__
+        // epilogue must run after the body.
+        c.tail = !cls_needs_epilogue && i + 1 == body.len()
         let step = try {
             compile_stmt(w, mut t, arena, mut c, body[i])?
             true
@@ -5223,7 +5260,7 @@ fn ast_validate(w: World, mut t: Thread, arena: AstArena)
                 if sid == AST_NONE {
                     fail value_error(w, mut t, "None disallowed")
                 }
-                ast_validate_stmt(w, mut t, arena, sid)?
+                ast_validate_stmt(w, mut t, arena, sid, 0)?
             }
         },
         AstMod.Interactive { body, .. } => {
@@ -5231,31 +5268,31 @@ fn ast_validate(w: World, mut t: Thread, arena: AstArena)
                 if sid == AST_NONE {
                     fail value_error(w, mut t, "None disallowed")
                 }
-                ast_validate_stmt(w, mut t, arena, sid)?
+                ast_validate_stmt(w, mut t, arena, sid, 0)?
             }
         },
         AstMod.Expression { body } => {
             if body == AST_NONE {
                 fail value_error(w, mut t, "None disallowed")
             }
-            ast_validate_expr(w, mut t, arena, body, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, body, ExprCtx.Load, 0)?
         },
         AstMod.FunctionType { argtypes, returns } => {
             for a in argtypes {
                 if a == AST_NONE {
                     fail value_error(w, mut t, "None disallowed")
                 }
-                ast_validate_expr(w, mut t, arena, a, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, a, ExprCtx.Load, 0)?
             }
             if returns != AST_NONE {
-                ast_validate_expr(w, mut t, arena, returns, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, returns, ExprCtx.Load, 0)?
             }
         },
     }
 }
 
 fn ast_validate_exprs(w: World, mut t: Thread, arena: AstArena,
-    ids: Vec<u32>, null_ok: bool, ctx: ExprCtx)
+    ids: Vec<u32>, null_ok: bool, ctx: ExprCtx, depth: u32)
     needs { Sys } fails { PyErr } {
     for id in ids {
         if id == AST_NONE {
@@ -5263,32 +5300,32 @@ fn ast_validate_exprs(w: World, mut t: Thread, arena: AstArena,
                 fail value_error(w, mut t, "None disallowed")
             }
         } else {
-            ast_validate_expr(w, mut t, arena, id, ctx)?
+            ast_validate_expr(w, mut t, arena, id, ctx, depth + 1)?
         }
     }
 }
 
 fn ast_validate_args(w: World, mut t: Thread, arena: AstArena,
-    args: AstArguments) needs { Sys } fails { PyErr } {
+    args: AstArguments, depth: u32) needs { Sys } fails { PyErr } {
     for aid in args.posonlyargs {
         let ann = arena.args[(aid - 1).to_u64()].annotation
-        if ann != AST_NONE { ast_validate_expr(w, mut t, arena, ann, ExprCtx.Load)? }
+        if ann != AST_NONE { ast_validate_expr(w, mut t, arena, ann, ExprCtx.Load, depth + 1)? }
     }
     for aid in args.args {
         let ann = arena.args[(aid - 1).to_u64()].annotation
-        if ann != AST_NONE { ast_validate_expr(w, mut t, arena, ann, ExprCtx.Load)? }
+        if ann != AST_NONE { ast_validate_expr(w, mut t, arena, ann, ExprCtx.Load, depth + 1)? }
     }
     if args.vararg != AST_NONE {
         let ann = arena.args[(args.vararg - 1).to_u64()].annotation
-        if ann != AST_NONE { ast_validate_expr(w, mut t, arena, ann, ExprCtx.Load)? }
+        if ann != AST_NONE { ast_validate_expr(w, mut t, arena, ann, ExprCtx.Load, depth + 1)? }
     }
     for aid in args.kwonlyargs {
         let ann = arena.args[(aid - 1).to_u64()].annotation
-        if ann != AST_NONE { ast_validate_expr(w, mut t, arena, ann, ExprCtx.Load)? }
+        if ann != AST_NONE { ast_validate_expr(w, mut t, arena, ann, ExprCtx.Load, depth + 1)? }
     }
     if args.kwarg != AST_NONE {
         let ann = arena.args[(args.kwarg - 1).to_u64()].annotation
-        if ann != AST_NONE { ast_validate_expr(w, mut t, arena, ann, ExprCtx.Load)? }
+        if ann != AST_NONE { ast_validate_expr(w, mut t, arena, ann, ExprCtx.Load, depth + 1)? }
     }
     if args.defaults.len() > args.posonlyargs.len() + args.args.len() {
         fail value_error(w, mut t,
@@ -5298,8 +5335,8 @@ fn ast_validate_args(w: World, mut t: Thread, arena: AstArena,
         fail value_error(w, mut t,
             "length of kwonlyargs is not the same as kw_defaults on arguments")
     }
-    ast_validate_exprs(w, mut t, arena, args.defaults, false, ExprCtx.Load)?
-    ast_validate_exprs(w, mut t, arena, args.kw_defaults, true, ExprCtx.Load)?
+    ast_validate_exprs(w, mut t, arena, args.defaults, false, ExprCtx.Load, depth + 1)?
+    ast_validate_exprs(w, mut t, arena, args.kw_defaults, true, ExprCtx.Load, depth + 1)?
 }
 
 fn ast_validate_ctx(w: World, mut t: Thread, want: ExprCtx, got: ExprCtx)
@@ -5340,7 +5377,10 @@ fn ast_validate_span(w: World, mut t: Thread, sp: Span)
 }
 
 fn ast_validate_expr(w: World, mut t: Thread, arena: AstArena, eid: u32,
-    ctx: ExprCtx) needs { Sys } fails { PyErr } {
+    ctx: ExprCtx, depth: u32) needs { Sys } fails { PyErr } {
+    if depth >= COMP_MAX_DEPTH {
+        fail recursion_error(w, mut t, " during compilation")
+    }
     let e = arena.exprs[(eid - 1).to_u64()]
     ast_validate_span(w, mut t, e.span)?
     match e.kind {
@@ -5348,66 +5388,66 @@ fn ast_validate_expr(w: World, mut t: Thread, arena: AstArena, eid: u32,
             if values.len() < 2 {
                 fail value_error(w, mut t, "BoolOp with less than 2 values")
             }
-            ast_validate_exprs(w, mut t, arena, values, false, ExprCtx.Load)?
+            ast_validate_exprs(w, mut t, arena, values, false, ExprCtx.Load, depth + 1)?
         },
         ExprKind.NamedExpr { target, value } => {
-            ast_validate_expr(w, mut t, arena, target, ExprCtx.Store)?
-            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, target, ExprCtx.Store, depth + 1)?
+            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load, depth + 1)?
         },
         ExprKind.BinOp { left, right, .. } => {
-            ast_validate_expr(w, mut t, arena, left, ExprCtx.Load)?
-            ast_validate_expr(w, mut t, arena, right, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, left, ExprCtx.Load, depth + 1)?
+            ast_validate_expr(w, mut t, arena, right, ExprCtx.Load, depth + 1)?
         },
         ExprKind.UnaryOp { operand, .. } => {
-            ast_validate_expr(w, mut t, arena, operand, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, operand, ExprCtx.Load, depth + 1)?
         },
         ExprKind.Lambda { args, body } => {
-            ast_validate_args(w, mut t, arena, args)?
-            ast_validate_expr(w, mut t, arena, body, ExprCtx.Load)?
+            ast_validate_args(w, mut t, arena, args, depth + 1)?
+            ast_validate_expr(w, mut t, arena, body, ExprCtx.Load, depth + 1)?
         },
         ExprKind.IfExp { cond, body, orelse } => {
-            ast_validate_expr(w, mut t, arena, cond, ExprCtx.Load)?
-            ast_validate_expr(w, mut t, arena, body, ExprCtx.Load)?
-            ast_validate_expr(w, mut t, arena, orelse, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, cond, ExprCtx.Load, depth + 1)?
+            ast_validate_expr(w, mut t, arena, body, ExprCtx.Load, depth + 1)?
+            ast_validate_expr(w, mut t, arena, orelse, ExprCtx.Load, depth + 1)?
         },
         ExprKind.Dict { keys, values } => {
             if keys.len() != values.len() {
                 fail value_error(w, mut t,
                     "Dict doesn't have the same number of keys as values")
             }
-            ast_validate_exprs(w, mut t, arena, keys, true, ExprCtx.Load)?
-            ast_validate_exprs(w, mut t, arena, values, false, ExprCtx.Load)?
+            ast_validate_exprs(w, mut t, arena, keys, true, ExprCtx.Load, depth + 1)?
+            ast_validate_exprs(w, mut t, arena, values, false, ExprCtx.Load, depth + 1)?
         },
         ExprKind.Set { elts } => {
-            ast_validate_exprs(w, mut t, arena, elts, false, ExprCtx.Load)?
+            ast_validate_exprs(w, mut t, arena, elts, false, ExprCtx.Load, depth + 1)?
         },
         ExprKind.ListComp { elt, generators } => {
-            ast_validate_gens(w, mut t, arena, generators)?
-            ast_validate_expr(w, mut t, arena, elt, ExprCtx.Load)?
+            ast_validate_gens(w, mut t, arena, generators, depth + 1)?
+            ast_validate_expr(w, mut t, arena, elt, ExprCtx.Load, depth + 1)?
         },
         ExprKind.SetComp { elt, generators } => {
-            ast_validate_gens(w, mut t, arena, generators)?
-            ast_validate_expr(w, mut t, arena, elt, ExprCtx.Load)?
+            ast_validate_gens(w, mut t, arena, generators, depth + 1)?
+            ast_validate_expr(w, mut t, arena, elt, ExprCtx.Load, depth + 1)?
         },
         ExprKind.DictComp { key, value, generators } => {
-            ast_validate_gens(w, mut t, arena, generators)?
-            ast_validate_expr(w, mut t, arena, key, ExprCtx.Load)?
-            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load)?
+            ast_validate_gens(w, mut t, arena, generators, depth + 1)?
+            ast_validate_expr(w, mut t, arena, key, ExprCtx.Load, depth + 1)?
+            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load, depth + 1)?
         },
         ExprKind.GeneratorExp { elt, generators } => {
-            ast_validate_gens(w, mut t, arena, generators)?
-            ast_validate_expr(w, mut t, arena, elt, ExprCtx.Load)?
+            ast_validate_gens(w, mut t, arena, generators, depth + 1)?
+            ast_validate_expr(w, mut t, arena, elt, ExprCtx.Load, depth + 1)?
         },
         ExprKind.Await { value } => {
-            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load, depth + 1)?
         },
         ExprKind.Yield { value } => {
             if value != AST_NONE {
-                ast_validate_expr(w, mut t, arena, value, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, value, ExprCtx.Load, depth + 1)?
             }
         },
         ExprKind.YieldFrom { value } => {
-            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load, depth + 1)?
         },
         ExprKind.Compare { left, comparators, ops } => {
             if comparators.len() == 0 {
@@ -5417,202 +5457,205 @@ fn ast_validate_expr(w: World, mut t: Thread, arena: AstArena, eid: u32,
                 fail value_error(w, mut t,
                     "Compare has a different number of comparators and operands")
             }
-            ast_validate_expr(w, mut t, arena, left, ExprCtx.Load)?
-            ast_validate_exprs(w, mut t, arena, comparators, false, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, left, ExprCtx.Load, depth + 1)?
+            ast_validate_exprs(w, mut t, arena, comparators, false, ExprCtx.Load, depth + 1)?
         },
         ExprKind.Call { func, args, keywords } => {
-            ast_validate_expr(w, mut t, arena, func, ExprCtx.Load)?
-            ast_validate_exprs(w, mut t, arena, args, false, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, func, ExprCtx.Load, depth + 1)?
+            ast_validate_exprs(w, mut t, arena, args, false, ExprCtx.Load, depth + 1)?
             for kw in keywords {
-                ast_validate_expr(w, mut t, arena, kw.value, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, kw.value, ExprCtx.Load, depth + 1)?
             }
         },
         ExprKind.FormattedValue { value, format_spec, .. } => {
-            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load, depth + 1)?
             if format_spec != AST_NONE {
-                ast_validate_expr(w, mut t, arena, format_spec, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, format_spec, ExprCtx.Load, depth + 1)?
             }
         },
         ExprKind.JoinedStr { values } => {
-            ast_validate_exprs(w, mut t, arena, values, false, ExprCtx.Load)?
+            ast_validate_exprs(w, mut t, arena, values, false, ExprCtx.Load, depth + 1)?
         },
         ExprKind.Constant { .. } => {},
         ExprKind.Attribute { value, ctx: ac, .. } => {
             ast_validate_ctx(w, mut t, ctx, ac)?
-            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load, depth + 1)?
         },
         ExprKind.Subscript { value, slice, ctx: sc, .. } => {
             ast_validate_ctx(w, mut t, ctx, sc)?
-            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load)?
-            ast_validate_expr(w, mut t, arena, slice, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load, depth + 1)?
+            ast_validate_expr(w, mut t, arena, slice, ExprCtx.Load, depth + 1)?
         },
         ExprKind.Starred { value, ctx: stc } => {
             ast_validate_ctx(w, mut t, ctx, stc)?
-            ast_validate_expr(w, mut t, arena, value, ctx)?
+            ast_validate_expr(w, mut t, arena, value, ctx, depth + 1)?
         },
         ExprKind.Name { ctx: nc, .. } => {
             ast_validate_ctx(w, mut t, ctx, nc)?
         },
         ExprKind.List { elts, ctx: lc } => {
             ast_validate_ctx(w, mut t, ctx, lc)?
-            ast_validate_exprs(w, mut t, arena, elts, false, lc)?
+            ast_validate_exprs(w, mut t, arena, elts, false, lc, depth + 1)?
         },
         ExprKind.Tuple { elts, ctx: tc } => {
             ast_validate_ctx(w, mut t, ctx, tc)?
-            ast_validate_exprs(w, mut t, arena, elts, false, tc)?
+            ast_validate_exprs(w, mut t, arena, elts, false, tc, depth + 1)?
         },
         ExprKind.Slice { lower, upper, step } => {
             if lower != AST_NONE {
-                ast_validate_expr(w, mut t, arena, lower, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, lower, ExprCtx.Load, depth + 1)?
             }
             if upper != AST_NONE {
-                ast_validate_expr(w, mut t, arena, upper, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, upper, ExprCtx.Load, depth + 1)?
             }
             if step != AST_NONE {
-                ast_validate_expr(w, mut t, arena, step, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, step, ExprCtx.Load, depth + 1)?
             }
         },
     }
 }
 
 fn ast_validate_gens(w: World, mut t: Thread, arena: AstArena,
-    gens: Vec<AstComp>) needs { Sys } fails { PyErr } {
+    gens: Vec<AstComp>, depth: u32) needs { Sys } fails { PyErr } {
     if gens.len() == 0 {
         fail value_error(w, mut t, "comprehension with no generators")
     }
     for g in gens {
-        ast_validate_expr(w, mut t, arena, g.target, ExprCtx.Store)?
-        ast_validate_expr(w, mut t, arena, g.iter, ExprCtx.Load)?
-        ast_validate_exprs(w, mut t, arena, g.ifs, false, ExprCtx.Load)?
+        ast_validate_expr(w, mut t, arena, g.target, ExprCtx.Store, depth + 1)?
+        ast_validate_expr(w, mut t, arena, g.iter, ExprCtx.Load, depth + 1)?
+        ast_validate_exprs(w, mut t, arena, g.ifs, false, ExprCtx.Load, depth + 1)?
     }
 }
 
 fn ast_validate_body(w: World, mut t: Thread, arena: AstArena,
-    ids: Vec<u32>, owner: str) needs { Sys } fails { PyErr } {
+    ids: Vec<u32>, owner: str, depth: u32) needs { Sys } fails { PyErr } {
     if ids.len() == 0 {
         fail value_error(w, mut t, "empty body on $owner")
     }
-    ast_validate_stmts(w, mut t, arena, ids)?
+    ast_validate_stmts(w, mut t, arena, ids, depth + 1)?
 }
 
 fn ast_validate_stmts(w: World, mut t: Thread, arena: AstArena,
-    ids: Vec<u32>) needs { Sys } fails { PyErr } {
+    ids: Vec<u32>, depth: u32) needs { Sys } fails { PyErr } {
     for sid in ids {
         if sid == AST_NONE {
             fail value_error(w, mut t, "None disallowed")
         }
-        ast_validate_stmt(w, mut t, arena, sid)?
+        ast_validate_stmt(w, mut t, arena, sid, depth + 1)?
     }
 }
 
-fn ast_validate_stmt(w: World, mut t: Thread, arena: AstArena, sid: u32)
-    needs { Sys } fails { PyErr } {
+fn ast_validate_stmt(w: World, mut t: Thread, arena: AstArena, sid: u32,
+    depth: u32) needs { Sys } fails { PyErr } {
+    if depth >= COMP_MAX_DEPTH {
+        fail recursion_error(w, mut t, " during compilation")
+    }
     let s = arena.stmts[(sid - 1).to_u64()]
     ast_validate_span(w, mut t, s.span)?
     match s.kind {
         StmtKind.FunctionDef { args, body, decorators, returns, .. } => {
-            ast_validate_args(w, mut t, arena, args)?
-            ast_validate_exprs(w, mut t, arena, decorators, false, ExprCtx.Load)?
-            ast_validate_body(w, mut t, arena, body, "FunctionDef")?
+            ast_validate_args(w, mut t, arena, args, depth + 1)?
+            ast_validate_exprs(w, mut t, arena, decorators, false, ExprCtx.Load, depth + 1)?
+            ast_validate_body(w, mut t, arena, body, "FunctionDef", depth + 1)?
             if returns != AST_NONE {
-                ast_validate_expr(w, mut t, arena, returns, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, returns, ExprCtx.Load, depth + 1)?
             }
         },
         StmtKind.ClassDef { bases, keywords, body, decorators, .. } => {
-            ast_validate_exprs(w, mut t, arena, bases, false, ExprCtx.Load)?
+            ast_validate_exprs(w, mut t, arena, bases, false, ExprCtx.Load, depth + 1)?
             for kw in keywords {
-                ast_validate_expr(w, mut t, arena, kw.value, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, kw.value, ExprCtx.Load, depth + 1)?
             }
-            ast_validate_exprs(w, mut t, arena, decorators, false, ExprCtx.Load)?
-            ast_validate_body(w, mut t, arena, body, "ClassDef")?
+            ast_validate_exprs(w, mut t, arena, decorators, false, ExprCtx.Load, depth + 1)?
+            ast_validate_body(w, mut t, arena, body, "ClassDef", depth + 1)?
         },
         StmtKind.Return { value } => {
             if value != AST_NONE {
-                ast_validate_expr(w, mut t, arena, value, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, value, ExprCtx.Load, depth + 1)?
             }
         },
         StmtKind.Delete { targets } => {
             if targets.len() == 0 {
                 fail value_error(w, mut t, "empty targets on Delete")
             }
-            ast_validate_exprs(w, mut t, arena, targets, false, ExprCtx.Del)?
+            ast_validate_exprs(w, mut t, arena, targets, false, ExprCtx.Del, depth + 1)?
         },
         StmtKind.Assign { targets, value, .. } => {
             if targets.len() == 0 {
                 fail value_error(w, mut t, "empty targets on Assign")
             }
-            ast_validate_exprs(w, mut t, arena, targets, false, ExprCtx.Store)?
-            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load)?
+            ast_validate_exprs(w, mut t, arena, targets, false, ExprCtx.Store, depth + 1)?
+            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load, depth + 1)?
         },
         StmtKind.TypeAlias { name, value, .. } => {
-            ast_validate_expr(w, mut t, arena, name, ExprCtx.Store)?
-            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, name, ExprCtx.Store, depth + 1)?
+            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load, depth + 1)?
         },
         StmtKind.AugAssign { target, value, .. } => {
-            ast_validate_expr(w, mut t, arena, target, ExprCtx.Store)?
-            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, target, ExprCtx.Store, depth + 1)?
+            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load, depth + 1)?
         },
         StmtKind.AnnAssign { target, annotation, value, .. } => {
-            ast_validate_expr(w, mut t, arena, target, ExprCtx.Store)?
-            ast_validate_expr(w, mut t, arena, annotation, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, target, ExprCtx.Store, depth + 1)?
+            ast_validate_expr(w, mut t, arena, annotation, ExprCtx.Load, depth + 1)?
             if value != AST_NONE {
-                ast_validate_expr(w, mut t, arena, value, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, value, ExprCtx.Load, depth + 1)?
             }
         },
         StmtKind.For { target, iter, body, orelse, .. } => {
-            ast_validate_expr(w, mut t, arena, target, ExprCtx.Store)?
-            ast_validate_expr(w, mut t, arena, iter, ExprCtx.Load)?
-            ast_validate_body(w, mut t, arena, body, "For")?
-            ast_validate_stmts(w, mut t, arena, orelse)?
+            ast_validate_expr(w, mut t, arena, target, ExprCtx.Store, depth + 1)?
+            ast_validate_expr(w, mut t, arena, iter, ExprCtx.Load, depth + 1)?
+            ast_validate_body(w, mut t, arena, body, "For", depth + 1)?
+            ast_validate_stmts(w, mut t, arena, orelse, depth + 1)?
         },
         StmtKind.While { cond, body, orelse } => {
-            ast_validate_expr(w, mut t, arena, cond, ExprCtx.Load)?
-            ast_validate_body(w, mut t, arena, body, "While")?
-            ast_validate_stmts(w, mut t, arena, orelse)?
+            ast_validate_expr(w, mut t, arena, cond, ExprCtx.Load, depth + 1)?
+            ast_validate_body(w, mut t, arena, body, "While", depth + 1)?
+            ast_validate_stmts(w, mut t, arena, orelse, depth + 1)?
         },
         StmtKind.If { cond, body, orelse } => {
-            ast_validate_expr(w, mut t, arena, cond, ExprCtx.Load)?
-            ast_validate_body(w, mut t, arena, body, "If")?
-            ast_validate_stmts(w, mut t, arena, orelse)?
+            ast_validate_expr(w, mut t, arena, cond, ExprCtx.Load, depth + 1)?
+            ast_validate_body(w, mut t, arena, body, "If", depth + 1)?
+            ast_validate_stmts(w, mut t, arena, orelse, depth + 1)?
         },
         StmtKind.With { items, body, .. } => {
             if items.len() == 0 {
                 fail value_error(w, mut t, "empty items on With")
             }
             for it in items {
-                ast_validate_expr(w, mut t, arena, it.context_expr, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, it.context_expr, ExprCtx.Load, depth + 1)?
                 if it.optional_vars != AST_NONE {
-                    ast_validate_expr(w, mut t, arena, it.optional_vars, ExprCtx.Store)?
+                    ast_validate_expr(w, mut t, arena, it.optional_vars, ExprCtx.Store, depth + 1)?
                 }
             }
-            ast_validate_body(w, mut t, arena, body, "With")?
+            ast_validate_body(w, mut t, arena, body, "With", depth + 1)?
         },
         StmtKind.Match { subject, cases } => {
             if cases.len() == 0 {
                 fail value_error(w, mut t, "empty cases on Match")
             }
-            ast_validate_expr(w, mut t, arena, subject, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, subject, ExprCtx.Load, depth + 1)?
             for c in cases {
                 if c.pattern == AST_NONE {
                     fail value_error(w, mut t, "None disallowed")
                 }
-                ast_validate_pat(w, mut t, arena, c.pattern, false)?
+                ast_validate_pat(w, mut t, arena, c.pattern, false, 0)?
                 if c.guard != AST_NONE {
-                    ast_validate_expr(w, mut t, arena, c.guard, ExprCtx.Load)?
+                    ast_validate_expr(w, mut t, arena, c.guard, ExprCtx.Load, depth + 1)?
                 }
-                ast_validate_body(w, mut t, arena, c.body, "match_case")?
+                ast_validate_body(w, mut t, arena, c.body, "match_case", depth + 1)?
             }
         },
         StmtKind.Raise { exc, cause } => {
             if exc != AST_NONE {
-                ast_validate_expr(w, mut t, arena, exc, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, exc, ExprCtx.Load, depth + 1)?
             }
             if cause != AST_NONE {
                 if exc == AST_NONE {
                     fail value_error(w, mut t,
                         "Raise with cause but no exception")
                 }
-                ast_validate_expr(w, mut t, arena, cause, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, cause, ExprCtx.Load, depth + 1)?
             }
         },
         StmtKind.Try { is_star, body, handlers, orelse, finalbody } => {
@@ -5633,21 +5676,21 @@ fn ast_validate_stmt(w: World, mut t: Thread, arena: AstArena, sid: u32)
                 fail value_error(w, mut t, msg)
             }
             ast_validate_body(w, mut t, arena, body,
-                if is_star { "TryStar" } else { "Try" })?
+                if is_star { "TryStar" } else { "Try" }, depth + 1)?
             for h in handlers {
-                ast_validate_body(w, mut t, arena, h.body, "ExceptHandler")?
+                ast_validate_body(w, mut t, arena, h.body, "ExceptHandler", depth + 1)?
                 if h.typ != AST_NONE {
-                    ast_validate_expr(w, mut t, arena, h.typ, ExprCtx.Load)?
+                    ast_validate_expr(w, mut t, arena, h.typ, ExprCtx.Load, depth + 1)?
                 }
-                ast_validate_stmts(w, mut t, arena, h.body)?
+                ast_validate_stmts(w, mut t, arena, h.body, depth + 1)?
             }
-            ast_validate_stmts(w, mut t, arena, orelse)?
-            ast_validate_stmts(w, mut t, arena, finalbody)?
+            ast_validate_stmts(w, mut t, arena, orelse, depth + 1)?
+            ast_validate_stmts(w, mut t, arena, finalbody, depth + 1)?
         },
         StmtKind.Assert { cond, msg } => {
-            ast_validate_expr(w, mut t, arena, cond, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, cond, ExprCtx.Load, depth + 1)?
             if msg != AST_NONE {
-                ast_validate_expr(w, mut t, arena, msg, ExprCtx.Load)?
+                ast_validate_expr(w, mut t, arena, msg, ExprCtx.Load, depth + 1)?
             }
         },
         StmtKind.Import { names } => {
@@ -5674,7 +5717,7 @@ fn ast_validate_stmt(w: World, mut t: Thread, arena: AstArena, sid: u32)
             }
         },
         StmtKind.ExprStmt { value } => {
-            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, value, ExprCtx.Load, depth + 1)?
         },
         StmtKind.Pass => {},
         StmtKind.Break => {},
@@ -5718,7 +5761,7 @@ fn ast_is_num_const(arena: AstArena, eid: u32) -> bool {
 fn ast_validate_literal(w: World, mut t: Thread, arena: AstArena, eid: u32,
     allow_singleton: bool)
     needs { Sys } fails { PyErr } {
-    ast_validate_expr(w, mut t, arena, eid, ExprCtx.Load)?
+    ast_validate_expr(w, mut t, arena, eid, ExprCtx.Load, 0)?
     match arena.exprs[(eid - 1).to_u64()].kind {
         ExprKind.Constant { val, .. } => {
             match val {
@@ -5726,6 +5769,7 @@ fn ast_validate_literal(w: World, mut t: Thread, arena: AstArena, eid: u32,
                 AstConst.FloatVal { .. } => {},
                 AstConst.BytesVal { .. } => {},
                 AstConst.ComplexVal { .. } => {},
+                AstConst.ImagVal { .. } => {},
                 AstConst.StrVal { .. } => {},
                 // None/bool keys are singletons in CPython, but only
                 // as mapping keys, not as MatchValue.
@@ -5771,7 +5815,10 @@ fn ast_validate_literal(w: World, mut t: Thread, arena: AstArena, eid: u32,
 }
 
 fn ast_validate_pat(w: World, mut t: Thread, arena: AstArena, pid: u32,
-    star_ok: bool) needs { Sys } fails { PyErr } {
+    star_ok: bool, depth: u32) needs { Sys } fails { PyErr } {
+    if depth >= COMP_MAX_DEPTH {
+        fail recursion_error(w, mut t, " during compilation")
+    }
     let p = arena.pats[(pid - 1).to_u64()]
     ast_validate_span(w, mut t, p.span)?
     match p.kind {
@@ -5792,7 +5839,7 @@ fn ast_validate_pat(w: World, mut t: Thread, arena: AstArena, pid: u32,
                 if q == AST_NONE {
                     fail value_error(w, mut t, "None disallowed")
                 }
-                ast_validate_pat(w, mut t, arena, q, true)?
+                ast_validate_pat(w, mut t, arena, q, true, depth + 1)?
             }
         },
         PatKind.MatchMapping { keys, patterns, has_rest, rest } => {
@@ -5806,7 +5853,7 @@ fn ast_validate_pat(w: World, mut t: Thread, arena: AstArena, pid: u32,
                 if q == AST_NONE {
                     fail value_error(w, mut t, "None disallowed")
                 }
-                ast_validate_pat(w, mut t, arena, q, false)?
+                ast_validate_pat(w, mut t, arena, q, false, depth + 1)?
             }
             if has_rest {
                 ast_validate_capture(w, mut t, rest)?
@@ -5817,7 +5864,7 @@ fn ast_validate_pat(w: World, mut t: Thread, arena: AstArena, pid: u32,
                 fail value_error(w, mut t,
                     "MatchClass doesn't have the same number of keyword attributes as patterns")
             }
-            ast_validate_expr(w, mut t, arena, cls, ExprCtx.Load)?
+            ast_validate_expr(w, mut t, arena, cls, ExprCtx.Load, depth + 1)?
             let cur = cls
             loop {
                 match arena.exprs[(cur - 1).to_u64()].kind {
@@ -5834,13 +5881,13 @@ fn ast_validate_pat(w: World, mut t: Thread, arena: AstArena, pid: u32,
                 if q == AST_NONE {
                     fail value_error(w, mut t, "None disallowed")
                 }
-                ast_validate_pat(w, mut t, arena, q, false)?
+                ast_validate_pat(w, mut t, arena, q, false, depth + 1)?
             }
             for q in kwd_patterns {
                 if q == AST_NONE {
                     fail value_error(w, mut t, "None disallowed")
                 }
-                ast_validate_pat(w, mut t, arena, q, false)?
+                ast_validate_pat(w, mut t, arena, q, false, depth + 1)?
             }
         },
         PatKind.MatchStar { has_name, name } => {
@@ -5857,7 +5904,7 @@ fn ast_validate_pat(w: World, mut t: Thread, arena: AstArena, pid: u32,
                     fail value_error(w, mut t,
                         "MatchAs must specify a target name if a pattern is given")
                 }
-                ast_validate_pat(w, mut t, arena, pattern, false)?
+                ast_validate_pat(w, mut t, arena, pattern, false, depth + 1)?
             }
             if has_name {
                 ast_validate_capture(w, mut t, name)?
@@ -5872,7 +5919,7 @@ fn ast_validate_pat(w: World, mut t: Thread, arena: AstArena, pid: u32,
                 if q == AST_NONE {
                     fail value_error(w, mut t, "None disallowed")
                 }
-                ast_validate_pat(w, mut t, arena, q, false)?
+                ast_validate_pat(w, mut t, arena, q, false, depth + 1)?
             }
         },
     }
@@ -5890,6 +5937,7 @@ pub fn compile_ast(w: World, mut t: Thread, arena: AstArena, optimize: i64,
         depth: 0,
         vdepth: 0,
         tail: false,
+        fin_reraise: false,
     }
 
     match arena.root {
