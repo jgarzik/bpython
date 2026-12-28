@@ -144,6 +144,7 @@ DEFAULT_SUITES = [
     "test.test_exception_group",
     "test.test_exception_hierarchy",
     "test.test_exception_variations",
+    "test.test_exceptions",
     "test.test_extcall",
     "test.test_fcntl",
     "test.test_file",
@@ -447,6 +448,9 @@ CAPI_SKIP_TESTS: dict[str, list[str]] = {
     ],
     "test.test_cmd_line": [
         "test.test_cmd_line.CmdLineTest.test_pythonmalloc",
+    ],
+    "test.test_exceptions": [
+        "test.test_exceptions.ExceptionTests.test_memory_error_in_subinterp",
     ],
     "test.test_int": [
         "test.test_int.IntStrDigitLimitsTests.test_int_max_str_digits_is_per_interpreter",
