@@ -15,36 +15,40 @@ bytecode directly, provides a native interactive REPL, runs CPython's
 unmodified `stdlib/` modules across multiple OS threads with no GIL,
 bootstraps CPython's own `importlib._bootstrap`, `site`, `venv`, and
 `ensurepip`/`pip` (supporting offline/online pure-Python third-party wheel
-installation), and passes **1,324 / 1,410** differential tests against
-CPython 3.12 (**93.9%**, 0 regressions; **755 / 755** non-test stdlib
-`.py` modules compile under bpython's own compiler; **27,772** passing
-cases across **360** unmodified CPython `Lib/test/` suites via
-`tools/run_cpython_tests.py`, with **359 / 360** suites at 100% OK,
-**0** failures, and 0 crashes/timeouts, including `test_argparse`,
-`test_array`, `test_asyncgen`, `test_asyncio` (23 submodules including
-`test_events`, `test_unix_events`, `test_base_events`),
-`test_c_locale_coercion`, `test_cmd_line_script`, `test_codecs`,
-`test_codecencodings_{cn,hk,iso2022,jp,kr,tw}`, `test_collections`,
-`test_concurrent_futures`, `test_contextlib`, `test_cprofile`,
-`test_dataclasses`, `test_dbm`, `test_dbm_gnu`, `test_dbm_ndbm`,
-`test_email`, `test_enum`, `test_epoll`, `test_fcntl`, `test_fork1`,
-`test_frozen`, `test_ftplib`, `test_functools`, `test_future_stmt`,
-`test_gc`, `test_generators`, `test_grammar`, `test_httplib`,
-`test_imaplib`, `test_importlib`, `test_isinstance`, `test_itertools`,
-`test_json`, `test_mailbox`, `test_math`, `test_mmap`,
+installation), and passes **1,326 / 1,410** differential tests against
+CPython 3.12 (**94.0%**, 0 regressions) and **1,325 / 1,409** under
+`--no-pyc` (**94.0%**, 0 regressions, both modes gated in CI; **755 / 755**
+non-test stdlib `.py` modules compile under bpython's own compiler;
+**30,053** passing cases across **383** unmodified CPython `Lib/test/`
+suites via `tools/run_cpython_tests.py`, with **382 / 383** suites at
+100% OK, **0** failures, and 0 crashes/timeouts, including
+`test_argparse`, `test_array`, `test_asyncgen`, `test_asyncio` (24
+submodules including `test_events`, `test_futures`, `test_unix_events`,
+`test_base_events`), `test_audit`, `test_builtin`,
+`test_c_locale_coercion`, `test_cmd_line`, `test_cmd_line_script`,
+`test_code`, `test_codecs`, `test_codecencodings_{cn,hk,iso2022,jp,kr,tw}`,
+`test_collections`, `test_compileall`, `test_concurrent_futures`,
+`test_contextlib`, `test_cprofile`, `test_dataclasses`, `test_dbm`,
+`test_dbm_gnu`, `test_dbm_ndbm`, `test_email`, `test_enum`, `test_epoll`,
+`test_fcntl`, `test_fork1`, `test_frozen`, `test_ftplib`, `test_functools`,
+`test_future_stmt`, `test_gc`, `test_generators`, `test_grammar`,
+`test_httplib`, `test_imaplib`, `test_importlib`, `test_int`,
+`test_isinstance`, `test_itertools`, `test_json`, `test_lib2to3` (all 7
+submodules), `test_listcomps`, `test_mailbox`, `test_math`, `test_mmap`,
 `test_multiprocessing_fork`, `test_multiprocessing_forkserver`,
 `test_multiprocessing_spawn`, `test_opcodes`, `test_ordered_dict`,
-`test_pathlib`, `test_patma`, `test_poll`, `test_print`, `test_profile`,
-`test_pyexpat`, `test_queue`, `test_re`, `test_readline`, `test_repl`,
-`test_sax`, `test_sched`, `test_select`, `test_selectors`, `test_shelve`,
-`test_signal`, `test_site`, `test_source_encoding`, `test_ssl`,
-`test_statistics`, `test_struct`, `test_super`, `test_support`,
-`test_tarfile`, `test_tempfile`, `test_termios`, `test_thread`,
+`test_os`, `test_pathlib`, `test_patma`, `test_pdb`, `test_poll`,
+`test_posix`, `test_print`, `test_profile`, `test_pyexpat`, `test_queue`,
+`test_re`, `test_readline`, `test_repl`, `test_sax`, `test_sched`,
+`test_select`, `test_selectors`, `test_shelve`, `test_signal`, `test_site`,
+`test_source_encoding`, `test_ssl`, `test_statistics`, `test_struct`,
+`test_super`, `test_support`, `test_sys`, `test_syslog`, `test_tarfile`,
+`test_tempfile`, `test_termios`, `test_thread`, `test_threading`,
 `test_threading_local`, `test_threadsignals`, `test_trace`,
-`test_tracemalloc`, `test_typing`, `test_unicodedata`, `test_unittest`,
-`test_urllib`, `test_utf8_mode`, `test_venv`, `test_warnings`,
-`test_xml_etree`, `test_xml_etree_c`, `test_zipfile`, `test_zlib`, and
-`test_zoneinfo`).
+`test_traceback`, `test_tracemalloc`, `test_type_params`, `test_typing`,
+`test_unicodedata`, `test_unittest`, `test_urllib`, `test_utf8_mode`,
+`test_venv`, `test_warnings`, `test_xml_etree`, `test_xml_etree_c`,
+`test_zipfile`, `test_zlib`, and `test_zoneinfo`).
 See [doc/roadmap.md](doc/roadmap.md) for remaining work and platform limits.
 
 ## Conformance and benchmarks
@@ -62,31 +66,30 @@ and history.
 | Blood lint (`blood lint`) | **0 warnings** (gated in CI) |
 | Blood unit tests (`blood test`) | **451 / 451** passed |
 | Stdlib source compile (`tools/check_stdlib_compile.py`) | **755 / 755** `.py` files |
-| Differential suite (`tools/difftest.py`) | **1,324 / 1,410** passed (93.9%, 0 regressions) |
-| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **27,772** passing cases across **360** suites (**359 / 360** 100% OK, **0** failures, 0 crashes/timeouts) |
+| Differential suite (`tools/difftest.py`) | **1,326 / 1,410** passed (94.0%, 0 regressions) |
+| Differential suite, source-only (`tools/difftest.py --no-pyc`) | **1,325 / 1,409** passed (94.0%, 0 regressions, gated in CI) |
+| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **30,053** passing cases across **383** suites (**382 / 383** 100% OK, **0** failures, 0 crashes/timeouts) |
 | 3rd-party packaging (`tests/test_venv_pip_wheel.py`) | `venv` + `ensurepip` + `pip install` wheel + `.pyc` + `importlib.metadata` OK |
 
 ### Performance vs CPython 3.12
 
 End-to-end subprocess timings including full `import site` startup on both
-interpreters (commit `7cf938c`; measured on a busy shared 24-CPU host,
-load avg ~21 — quiet-host baseline on `main` was `1.01x` compute geomean /
-`1.48x` `mt_4threads` / `1.31x` `startup_py`):
+interpreters (commit `517a3a1`):
 
 | Workload | bpython | CPython 3.12 | Speedup |
 |----------|---------|--------------|---------|
-| `startup_py` (direct `.py`, full `importlib` + `site` + `TextIOWrapper`) | 11.33 ms | 13.35 ms | **1.18x** |
-| `startup_pyc` (`.pyc`) | 11.81 ms | 10.90 ms | 0.92x |
-| `compile_100fn` (compile + run 100 funcs) | 12.31 ms | 11.41 ms | 0.93x |
-| `mt_4threads` (4 pure-Python OS threads, 300k iters/thread) | 27.61 ms | 35.72 ms | **1.29x** |
-| `dict_list` (50k dict/list comprehension) | 17.10 ms | 20.59 ms | **1.20x** |
-| `str_fmt` (25k f-string formatting) | 18.06 ms | 16.40 ms | 0.91x |
-| `gen_itertools` (200k generator + `islice`) | 20.33 ms | 18.28 ms | 0.90x |
-| `int_loop` (1M integer loop) | 36.24 ms | 43.70 ms | **1.21x** |
-| `oop_dispatch` (150k method calls) | 22.08 ms | 17.38 ms | 0.79x |
-| `float_math` (150k `sin` + `sqrt`) | 25.78 ms | 23.77 ms | 0.92x |
-| `fib_rec` (`fib(26)` recursive) | 28.83 ms | 17.99 ms | 0.62x |
-| **7-workload single-threaded compute geomean** | — | — | **0.91x** |
+| `startup_py` (direct `.py`, full `importlib` + `site` + `TextIOWrapper`) | 10.34 ms | 9.28 ms | 0.90x |
+| `startup_pyc` (`.pyc`) | 13.10 ms | 11.02 ms | 0.84x |
+| `compile_100fn` (compile + run 100 funcs) | 12.40 ms | 13.15 ms | **1.06x** |
+| `mt_4threads` (4 pure-Python OS threads, 300k iters/thread) | 22.41 ms | 34.14 ms | **1.52x** |
+| `dict_list` (50k dict/list comprehension) | 20.08 ms | 17.27 ms | 0.86x |
+| `str_fmt` (25k f-string formatting) | 17.57 ms | 16.51 ms | 0.94x |
+| `gen_itertools` (200k generator + `islice`) | 19.71 ms | 19.25 ms | 0.98x |
+| `int_loop` (1M integer loop) | 33.61 ms | 44.04 ms | **1.31x** |
+| `oop_dispatch` (150k method calls) | 21.73 ms | 16.26 ms | 0.75x |
+| `float_math` (150k `sin` + `sqrt`) | 23.63 ms | 23.73 ms | **1.00x** |
+| `fib_rec` (`fib(26)` recursive) | 29.25 ms | 18.45 ms | 0.63x |
+| **7-workload single-threaded compute geomean** | — | — | **0.90x** |
 
 ## Goals
 

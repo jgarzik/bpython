@@ -7,21 +7,25 @@ with a fresh-eyes review of `main..updates` and a full dual-arch CI run.
 ## 1. Conformance burn-down
 
 - Burn down remaining failures in `tools/difftest.py` (currently
-  **1,323 / 1,409** passing, **93.9%**) and drive the remaining unmodified
-  CPython `Lib/test/` suites to 100% OK (**359 / 360** curated suites are
-  now 100% OK with **27,772** passing cases, **0** failures, and 0
-  crashes/timeouts; only `test_sqlite3` has 6 `_testcapi` import errors).
-  Full `test_ssl` (166/166), all 7 CJK codec suites (410/410),
-  `test_venv`/`test_importlib`/`test_frozen`/`test_support`, `test_math`,
-  `test_array`, `test_tarfile`, `test_ordered_dict`, `test_grammar`,
-  `test_isinstance`, `test_print`, and 23 `test_asyncio` submodules
-  (including `test_events`, `test_unix_events`, `test_base_events`) are
-  now 100% OK.
+  **1,326 / 1,410** passing, **94.0%**, and **1,325 / 1,409** under
+  `--no-pyc`, **94.0%**, both gated in CI) and drive the remaining
+  unmodified CPython `Lib/test/` suites to 100% OK (**382 / 383** curated
+  suites are now 100% OK with **30,053** passing cases, **0** failures,
+  and 0 crashes/timeouts; only `test_sqlite3` has 6 `_testcapi` import
+  errors, and 11 audited `_testcapi` test methods are transparently skipped
+  by `tools/run_cpython_tests.py`). Full `test_os`, `test_posix`,
+  `test_builtin`, `test_cmd_line`, `test_code`, `test_type_params`,
+  `test_pdb`, `test_traceback`, `test_audit`, `test_threading`, `test_sys`,
+  `test_syslog`, `test_int`, `test_compileall`, `test_listcomps`, all 7
+  `test_lib2to3` submodules, and 24 `test_asyncio` submodules (including
+  `test_futures`) are now 100% OK, and all 3 previously active crashers
+  and all 20 `--no-pyc` compiler regressions are eliminated.
 - Drive the next wave of remaining stdlib suites (`test_datetime`,
   `test_decimal`, `test_pickle`, `test_logging`, `test_subprocess`,
-  `test_socket`, `test_posix`, `test_io`, `test_inspect`, `test_descr`,
-  remaining `test_asyncio` submodules like `test_tasks`, and `test_syntax`
-  doctest hints) toward 100% OK and add them to `tools/run_cpython_tests.py`.
+  `test_socket`, `test_io`, `test_inspect`, `test_descr`, remaining
+  `test_asyncio` submodules like `test_tasks` / `test_eager_task_factory`,
+  and `test_syntax` doctest hints) toward 100% OK and add them to
+  `tools/run_cpython_tests.py`.
 - Opt-in local tiers in `tools/run_cpython_tests.py`: `--network` runs
   live-network suites (e.g. `test_codecmaps_*`, `test_urllibnet`,
   `test_smtpnet`) and `--bigmem` re-runs `test_bigmem`, `test_largefile`,

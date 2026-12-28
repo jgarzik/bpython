@@ -953,3 +953,83 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   failures across all 360 suites), with full `test_ssl`, all 7 CJK codec
   suites, and end-to-end `venv` + `pip` pure-Python wheel installation
   working cleanly.
+
+## Milestone 14: Crashers, `--no-pyc` compiler parity, C-API runner filter, and core conformance wave
+
+- **Goal:** Eliminate all 3 remaining active crashers, achieve 0 regressions
+  under `tools/difftest.py --no-pyc` (gating both default and `--no-pyc`
+  modes in CI), add an audited `_testcapi`-only method filter in
+  `tools/run_cpython_tests.py` (never touching `stdlib/` or shipping fake
+  C-API modules), and burn down high-ROI near-zero-failure core CPython
+  suites.
+- **Changes (`3d9ab60`..`517a3a1`):**
+  - **Audited C-API runner filter & curation (`3d9ab60`, `517a3a1`):**
+    added `CAPI_SKIP_TESTS` (11 audited `_testcapi`-only test methods),
+    `has_no_debug_ranges = lambda: False`, and per-worker
+    `tempfile.TemporaryDirectory()` isolation in `tools/run_cpython_tests.py`,
+    immediately curating 12 newly 100%-OK suites (`360 → 372`:
+    `test_compileall`, `test_int`, all 7 `test_lib2to3.*`, `test_sys`,
+    `test_syslog`, `test_threading`).
+  - **All 3 active crashers eliminated (`2a4105f`):** fixed
+    `classmethod_descr_get` (`src/pyo/descr.blood`), reentrant
+    `type_set_bases` (`src/pyo/typenew.blood`), and iterative expression
+    spine unwinding & virtual depth guards across `src/comp/{parse,symtable,compile}.blood`.
+  - **Full `--no-pyc` compiler parity & CI gate (`0d5c0b0`, `234adb6`,
+    `5e1ef41`, `d91602a`):** fixed all 20 `--no-pyc` compiler regressions
+    — PEP 563/649 annotations, `AnnAssign` targets, unparse/raw f-strings,
+    PEP 695 `__classdict__` scoping & `LOAD_FROM_DICT_OR_*`, nested and
+    class-body inlined comprehensions, dead bare-constant stripping, exact
+    numeric constant folding, `in`-RHS `frozenset`/`tuple` folding,
+    constant default folding & qualnames, `reorder_fast_locals`, `OP_NOP`
+    line-table parity, `FB_WITH` spans, cold comprehension cleanup, PEP 709
+    async comprehension inlining, and `OP_RETURN_CONST` jump threading.
+    Unlocked `test_pep695_scoping` (`tests/passing.txt`) and
+    `test.test_listcomps` (`372 → 373`); added `tools/difftest.py --no-pyc`
+    to `.github/workflows/ci.yml`.
+  - **High-ROI core CPython suites (`1e03dbd`..`2d5ae13`, `373 → 383`):**
+    cleared 10 more major core suites to 100% OK:
+    * `test_code` (20/20), `test_type_params` (90/90), `test_posix`
+      (132/132, priority-101 `bp_record_closed_stdio` /
+      `bp_restore_closed_stdio`), `test_os` (285/285, cached `readdir`
+      `d_ino`, `ScandirIterator.tp_finalize`, `HAVE_GETRANDOM`).
+    * `test_cmd_line` (43/43, `-R`, `PYTHONDEBUG`/`PYTHONVERBOSE`,
+      `-X int_max_str_digits`, `sys.displayhook` backslashreplace) and
+      `test_builtin` (108/108, `inherit_slots`, `type` name/doc validation,
+      `dict_merge`, `_locale.getencoding()`).
+    * `test_asyncio.test_futures` (181/181), `test_pdb` (88/88, preserving
+      `f_trace` on generator resume & seeding `F_TRACE_LINE`),
+      `test_traceback` (156/156, PEP 442 weakref-staged module shutdown,
+      multiline `attr_load_span`, assertion/binop/unindent/multiline
+      `SyntaxError` carets), and `test_audit` (19/19, PEP 578 hooks &
+      `__cantrace__` tracing suppression; also unlocked
+      `test_posix_select_fcntl_syslog_gaps` in `tests/passing.txt`).
+  - **3-way fresh-eyes self-review & GC/trashcan UAF fix (`865f43c`,
+    `05701ca`, `4b9ad73`, `e3d9cb1`):** resolved all 19 review findings
+    across VM/CLI/object model, compiler, and FFI/modules; fixed
+    `sys.meta_path = None` shutdown ordering (`test_shutdown_gc_modules`),
+    comprehension iterator spans (gh-119704), daemon-thread-safe Stage 3
+    shutdown (`test_threading`), and a real trashcan/GC use-after-free in
+    `obj_dealloc`/`gc_delete_garbage` uncovered by `test_lib2to3.test_fixers`.
+- **Conformance (`517a3a1`):**
+  - `blood lint`: **0 warnings**; `blood test`: **451 / 451** passed.
+  - `tools/difftest.py`: **1,326 / 1,410** passed (**94.0%**, 0 regressions);
+    `tools/difftest.py --no-pyc`: **1,325 / 1,409** passed (**94.0%**, 0
+    regressions).
+  - `tools/run_cpython_tests.py`: **30,053** passing cases across **383**
+    unmodified CPython `Lib/test/` suites (**382 / 383** 100% OK, **0**
+    failures, 0 crashes/timeouts; only `test_sqlite3` has 6 `_testcapi`
+    import errors).
+- **Performance (`python3.12 tools/bench.py --rounds 7`, Linux x86-64,
+  24 CPUs, Blood 0.0.25, Python 3.12.3, commit `517a3a1`, median of 7 runs):**
+  - `startup_py` 10.34 ms (`0.90x`), `startup_pyc` 13.10 ms (`0.84x`),
+    `compile_100fn` 12.40 ms (`1.06x`), `mt_4threads` 22.41 ms (`1.52x`),
+    `dict_list` 20.08 ms (`0.86x`), `str_fmt` 17.57 ms (`0.94x`),
+    `gen_itertools` 19.71 ms (`0.98x`), `int_loop` 33.61 ms (`1.31x`),
+    `oop_dispatch` 21.73 ms (`0.75x`), `float_math` 23.63 ms (`1.00x`),
+    `fib_rec` 29.25 ms (`0.63x`), **7-workload single-threaded compute
+    geomean `0.90x`**.
+- **Conclusion:** Eliminated all 3 active crashers and all 20 `--no-pyc`
+  compiler regressions (gating both difftest modes in CI), fixed a real
+  trashcan/GC use-after-free, and added **+23 curated CPython 3.12 suites**
+  (`360 → 383`, **382 / 383** 100% OK, **+2,281** passing cases to
+  **30,053** total).
