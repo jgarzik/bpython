@@ -1731,9 +1731,41 @@ int32_t bp_mknodat(int32_t dirfd, const uint8_t *path, size_t plen,
     return (rc < 0) ? -1 : 0;
 }
 
+/* Record any standard fds (0, 1, 2) that were closed at exec time before the
+ * Rust/Blood CRT startup opens /dev/null onto them (sanitize_standard_fds). */
+static unsigned int bp_closed_stdio_mask = 0;
+
+__attribute__((constructor(101)))
+static void bp_record_closed_stdio(void) {
+    int saved = errno;
+    for (int fd = 0; fd < 3; fd++) {
+        errno = 0;
+        if (fcntl(fd, F_GETFD) < 0 && errno == EBADF) {
+            bp_closed_stdio_mask |= (1u << (unsigned int)fd);
+        }
+    }
+    errno = saved;
+}
+
+void bp_restore_closed_stdio(void) {
+    unsigned int mask = bp_closed_stdio_mask;
+    if (mask == 0) { return; }
+    bp_closed_stdio_mask = 0;
+    struct stat null_st;
+    if (stat("/dev/null", &null_st) != 0) { return; }
+    for (int fd = 0; fd < 3; fd++) {
+        if ((mask & (1u << (unsigned int)fd)) == 0) { continue; }
+        struct stat fd_st;
+        if (fstat(fd, &fd_st) == 0 && fd_st.st_dev == null_st.st_dev
+            && fd_st.st_ino == null_st.st_ino) {
+            close(fd);
+        }
+    }
+}
+
 int32_t bp_scandir(const uint8_t *path, size_t plen, int32_t fd,
     uint8_t *out, size_t ocap, uint8_t *kinds, size_t kcap,
-    uint64_t *need_out, size_t ncap) {
+    uint64_t *inos, size_t icap, uint64_t *need_out, size_t ncap) {
     DIR *d = NULL;
     if (fd >= 0) {
         int dfd = fcntl((int)fd, F_DUPFD_CLOEXEC, 0);
@@ -1788,6 +1820,9 @@ int32_t bp_scandir(const uint8_t *path, size_t plen, int32_t fd,
         else if (ent->d_type != DT_UNKNOWN) { k = 4; }
         if (kinds != NULL && count < kcap) {
             kinds[count] = k;
+        }
+        if (inos != NULL && count < icap) {
+            inos[count] = (uint64_t)ent->d_ino;
         }
         total += len + 1;
         count++;
