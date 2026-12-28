@@ -17,6 +17,7 @@ struct Parser {
     pub arena: AstArena
     pub depth: u32
     pub fstr_depth: u32
+    pub fstr_field_start: bool
     pub allow_incomplete: bool
     pub deferred_exc: Val
     pub feature_version: i32
@@ -398,7 +399,7 @@ fn p_str_const(mut p: Parser, move chars: Vec<u32>, has_kind: bool,
 /// and pushes either 1 (`FormattedValue`) or 2 (`Constant(debug)`,
 /// `FormattedValue`) nodes into `out`.
 fn parse_fstr_field(w: World, mut t: Thread, mut p: Parser,
-    mut out: Vec<u32>) needs { Sys } fails { PyErr } {
+    mut out: Vec<u32>, in_spec: bool) needs { Sys } fails { PyErr } {
     p_enter(w, mut t, mut p)?
     defer p_leave(mut p)
     let lb_span = p_expect(w, mut t, mut p, TokKind.LBrace,
@@ -419,8 +420,23 @@ fn parse_fstr_field(w: World, mut t: Thread, mut p: Parser,
         fail p_err_here(w, mut t, p,
             "f-string: valid expression required before '}'")
     }
-    let expr = if p_at(p, TokKind.KwYield) {
+    if !p_is_expr_start(p_kind(p)) && !p_at(p, TokKind.FStringEnd)
+        && !p_at(p, TokKind.EndMarker) {
+        fail p_err_here(w, mut t, p,
+            "f-string: expecting a valid expression after '{'")
+    }
+    let saved_field_start = p.fstr_field_start
+    p.fstr_field_start = true
+    let expr = if p_at(p, TokKind.KwLambda) {
+        parse_lambda_flag(w, mut t, mut p, true)?
+    } else if p_at(p, TokKind.KwYield) {
         parse_yield_expr(w, mut t, mut p)?
+    } else if in_spec && p_at(p, TokKind.LBrace) {
+        // Nested replacement field in a format spec.
+        let nested: Vec<u32> = []
+        parse_fstr_field(w, mut t, mut p, mut nested, true)?
+        p_add_expr(mut p, ExprKind.JoinedStr { values: move nested },
+            p_prev_span(p))
     } else {
         let p_before = p.pos
         try { parse_star_expressions(w, mut t, mut p)? } catch {
@@ -431,8 +447,13 @@ fn parse_fstr_field(w: World, mut t: Thread, mut p: Parser,
                     err_clear(w, mut t)
                     fail raise_obj(w, mut t, e)
                 }
-                if p.pos == p_before && err_is(w, t, T_SYNTAX_ERROR) {
+                if err_is(w, t, T_SYNTAX_ERROR)
+                    && (p.pos == p_before || p_at(p, TokKind.Semi)) {
                     err_clear(w, mut t)
+                    if p_at(p, TokKind.FStringEnd) {
+                        fail p_err_here(w, mut t, p,
+                            "f-string: expecting '}'")
+                    }
                     fail p_err_here(w, mut t, p,
                         "f-string: expecting a valid expression after '{'")
                 }
@@ -441,6 +462,22 @@ fn parse_fstr_field(w: World, mut t: Thread, mut p: Parser,
         }
     }
 
+    p.fstr_field_start = saved_field_start
+    // `+ lambda:body` in an f-string: the `:` reads as a format
+    // spec, so CPython reports a missing expression.
+    let is_unary_lambda = match p.arena.exprs[(expr - 1).to_u64()].kind {
+        ExprKind.UnaryOp { operand, .. } => {
+            match p.arena.exprs[(operand - 1).to_u64()].kind {
+                ExprKind.Lambda { .. } => true,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+    if is_unary_lambda {
+        fail p_err_here(w, mut t, p,
+            "f-string: expecting a valid expression after '{'")
+    }
     let has_debug = false
     let debug_chars: Vec<u32> = []
     if p_at(p, TokKind.Assign) {
@@ -454,6 +491,9 @@ fn parse_fstr_field(w: World, mut t: Thread, mut p: Parser,
     if p_at(p, TokKind.Bang) {
         let bang_sp = p_span(p)
         let _ = p_bump(mut p)
+        if p_at(p, TokKind.FStringEnd) {
+            fail p_err_here(w, mut t, p, "f-string: expecting '}'")
+        }
         if p_at(p, TokKind.Colon) || p_at(p, TokKind.RBrace) {
             fail p_err_here(w, mut t, p,
                 "f-string: missing conversion character")
@@ -470,6 +510,9 @@ fn parse_fstr_field(w: World, mut t: Thread, mut p: Parser,
         let cname_idx = p_bump(mut p)
         let cname = p.tokens[cname_idx].text
         let csp = p.tokens[cname_idx].span
+        if p_at(p, TokKind.FStringEnd) {
+            fail p_err_here(w, mut t, p, "f-string: expecting '}'")
+        }
         if bang_sp.lineno != csp.lineno || bang_sp.end_col != csp.col {
             let m = "f-string: conversion type must come right after the "
             fail p_err(w, mut t, p, T_SYNTAX_ERROR,
@@ -502,7 +545,7 @@ fn parse_fstr_field(w: World, mut t: Thread, mut p: Parser,
                 let cid = p_str_const(mut p, move ch, false, "", sp)
                 spec_parts.push(cid)
             } else if p_at(p, TokKind.LBrace) {
-                parse_fstr_field(w, mut t, mut p, mut spec_parts)?
+                parse_fstr_field(w, mut t, mut p, mut spec_parts, true)?
             } else {
                 fail p_err_here(w, mut t, p,
                     "f-string: expecting '}', or format specs")
@@ -527,8 +570,13 @@ fn parse_fstr_field(w: World, mut t: Thread, mut p: Parser,
                 "invalid syntax. Perhaps you forgot a comma?",
                 span_merge(p_expr_span(p, expr), p_span(p)))
         }
-        let msg = if has_conv && format_spec == AST_NONE {
+        let msg = if p_at(p, TokKind.FStringEnd) {
+            "f-string: expecting '}'"
+        } else if has_conv && format_spec == AST_NONE {
             "f-string: expecting ':' or '}'"
+        } else if !has_conv && format_spec == AST_NONE
+            && !p_at(p, TokKind.EndMarker) {
+            "f-string: expecting '=', or '!', or ':', or '}'"
         } else {
             "f-string: expecting '}'"
         }
@@ -620,7 +668,7 @@ fn parse_one_fstring(w: World, mut t: Thread, mut p: Parser,
                 parts.push(cid)
             }
         } else if p_at(p, TokKind.LBrace) {
-            parse_fstr_field(w, mut t, mut p, mut parts)?
+            parse_fstr_field(w, mut t, mut p, mut parts, false)?
         } else {
             fail p_err_here(w, mut t, p, "invalid syntax")
         }
@@ -864,6 +912,11 @@ fn parse_yield_expr(w: World, mut t: Thread, mut p: Parser) -> u32
 
 fn parse_lambda(w: World, mut t: Thread, mut p: Parser) -> u32
     needs { Sys } fails { PyErr } {
+    parse_lambda_flag(w, mut t, mut p, false)?
+}
+
+fn parse_lambda_flag(w: World, mut t: Thread, mut p: Parser,
+    fstr_start: bool) -> u32 needs { Sys } fails { PyErr } {
     let start_sp = p_expect(w, mut t, mut p, TokKind.KwLambda,
         "invalid syntax")?
     let args = if p_at(p, TokKind.Colon) {
@@ -875,10 +928,15 @@ fn parse_lambda(w: World, mut t: Thread, mut p: Parser) -> u32
         fail p_err_here(w, mut t, p, "invalid syntax")
     }
     let col_sp = p_expect(w, mut t, mut p, TokKind.Colon, "expected ':'")?
-    if p_at(p, TokKind.FStringMiddle) || p_at(p, TokKind.RBrace) {
+    if p.fstr_field_start && (p_at(p, TokKind.FStringMiddle)
+        || p_at(p, TokKind.RBrace)) {
         let m = "f-string: lambda expressions are not allowed without "
         fail p_err(w, mut t, p, T_SYNTAX_ERROR, "${m}parentheses",
             span_merge(start_sp, col_sp))
+    }
+    if p_at(p, TokKind.FStringMiddle) && !p.fstr_field_start {
+        fail p_err_here(w, mut t, p,
+            "f-string: expecting a valid expression after '{'")
     }
     let body = parse_expression(w, mut t, mut p)?
     let end_sp = if p.pos > 0 && p.tokens[p.pos - 1].kind == TokKind.RParen {
@@ -1125,6 +1183,7 @@ fn parse_factor(w: World, mut t: Thread, mut p: Parser) -> u32
         defer p_leave(mut p)
         let sp = p_span(p)
         let _ = p_bump(mut p)
+        p.fstr_field_start = false
         let op = if k == TokKind.Plus {
             UnaryOpKind.UAdd
         } else if k == TokKind.Minus {
@@ -1184,6 +1243,10 @@ fn parse_primary(w: World, mut t: Thread, mut p: Parser) -> u32
         } else if p_at(p, TokKind.LBrack) {
             let _ = p_bump(mut p)
             let sl = parse_slices(w, mut t, mut p)?
+            if p_at(p, TokKind.RBrace) {
+                fail p_err_here(w, mut t, p,
+                    "closing parenthesis '}' does not match opening parenthesis '['")
+            }
             let rb = p_expect(w, mut t, mut p, TokKind.RBrack,
                 "invalid syntax")?
             let sp = span_merge(start_sp, rb)
@@ -1463,6 +1526,9 @@ fn parse_slices(w: World, mut t: Thread, mut p: Parser) -> u32
 fn parse_atom(w: World, mut t: Thread, mut p: Parser) -> u32
     needs { Sys } fails { PyErr } {
     let k = p_kind(p)
+    if k == TokKind.KwLambda {
+        return parse_lambda(w, mut t, mut p)?
+    }
     if k == TokKind.Name {
         let idx = p_bump(mut p)
         let id = p.tokens[idx].text.clone()
@@ -4006,6 +4072,7 @@ pub fn parse_source_flags_fv(w: World, mut t: Thread, src: str, filename: str,
         arena: move arena,
         depth: 0,
         fstr_depth: 0,
+        fstr_field_start: false,
         allow_incomplete: (flags & 0x4000) != 0,
         deferred_exc: lex.deferred_exc,
         feature_version,
