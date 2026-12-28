@@ -301,13 +301,15 @@ fn intern_if_ident(w: World, mut t: Thread, v: Val) -> Val needs { Sys } {
 }
 
 fn fold_is_num(w: World, v: Val) -> bool {
-    is_int(w, v) || is_float(w, v) || is_exact(w, v, T_COMPLEX)
+    v.is_int() || v.is_float() || is_bool(v)
+        || is_exact(w, v, T_INT) || is_exact(w, v, T_FLOAT)
+        || is_exact(w, v, T_COMPLEX)
 }
 
 fn fold_int_bits(w: World, v: Val) -> u64 {
     if v.is_int() { return 64 }
     if is_exact(w, v, T_INT) {
-        return int_big(w, v).mag.len() * 32
+        return int_big(w, v).mag.len() * 64
     }
     64
 }
@@ -315,7 +317,7 @@ fn fold_int_bits(w: World, v: Val) -> u64 {
 fn fold_check_size(w: World, mut t: Thread, v: Val) -> Val needs { Sys } {
     if v.bits == 0 { return NULL }
     if !v.is_int() && is_exact(w, v, T_INT) {
-        if int_big(w, v).mag.len() > 128 {
+        if int_big(w, v).mag.len() > 64 {
             decref(w, mut t, v)
             return NULL
         }
@@ -346,9 +348,13 @@ fn try_fold_const(w: World, mut t: Thread, arena: AstArena, eid: u32,
                 UnaryOpKind.UAdd => try {
                     number_unary(w, mut t, ov, NB_POS, "unary +")?
                 } catch { PyErr { .. } => { err_clear(w, mut t); NULL } },
-                UnaryOpKind.Invert => try {
-                    number_unary(w, mut t, ov, NB_INVERT, "unary ~")?
-                } catch { PyErr { .. } => { err_clear(w, mut t); NULL } },
+                UnaryOpKind.Invert => if is_bool(ov) {
+                    NULL
+                } else {
+                    try {
+                        number_unary(w, mut t, ov, NB_INVERT, "unary ~")?
+                    } catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
+                },
                 _ => NULL,
             }
             return fold_check_size(w, mut t, r)
@@ -2059,8 +2065,16 @@ fn compile_try_finally(w: World, mut t: Thread, arena: AstArena,
         }
     }
     if handlers.len() == 0 && body_only_nops {
-        // A `try:` body containing only NOPs cannot raise; emit `finalbody`
-        // once while still enforcing CPython's CO_MAXBLOCKS depth.
+        // A `try:` body containing only NOPs cannot raise; restore those
+        // NOPs' exc_id to the enclosing handler so encode_exctable does not
+        // emit an entry targeting the unemitted `fin_lbl`, and emit
+        // `finalbody` once while still enforcing CPython's CO_MAXBLOCKS depth.
+        let parent_exc = if c.units[ui].em.exc_stack.len() > 0 {
+            c.units[ui].em.exc_stack[c.units[ui].em.exc_stack.len() - 1]
+        } else { -1i32 }
+        for bi in body_start..c.units[ui].em.insns.len() {
+            c.units[ui].em.insns[bi].exc_id = parent_exc
+        }
         push_fblock(w, mut t, arena, mut c, FBlock {
             kind: FB_EXCEPT_CLEANUP,
             start_lbl: NO_LABEL,
@@ -4345,15 +4359,17 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                     _ => break,
                 }
             }
+            let orig_vd = c.vdepth
             let added = spine.len().to_u32()
-            c.vdepth += added
-            defer { c.vdepth -= added }
+            defer { c.vdepth = orig_vd }
+            c.vdepth = orig_vd + added
             if !folded_base {
                 compile_expr_one(w, mut t, arena, mut c, cur)?
             }
             let si = spine.len()
             while si > 0 {
                 si -= 1
+                c.vdepth = orig_vd + si.to_u32() + 1
                 let node = arena.exprs[(spine[si] - 1).to_u64()]
                 match node.kind {
                     ExprKind.BinOp { op, right, .. } => {
@@ -4387,15 +4403,17 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                     _ => break,
                 }
             }
+            let orig_vd = c.vdepth
             let added = spine.len().to_u32()
-            c.vdepth += added
-            defer { c.vdepth -= added }
+            defer { c.vdepth = orig_vd }
+            c.vdepth = orig_vd + added
             if cur != AST_NONE {
                 compile_expr(w, mut t, arena, mut c, cur)?
             }
             let si = spine.len()
             while si > 0 {
                 si -= 1
+                c.vdepth = orig_vd + si.to_u32() + 1
                 let node = arena.exprs[(spine[si] - 1).to_u64()]
                 match node.kind {
                     ExprKind.Attribute { attr, .. } => {
@@ -4426,19 +4444,42 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                 }
             }
             if spine.len() > 1 {
-                let added = spine.len().to_u32()
-                c.vdepth += added
-                defer { c.vdepth -= added }
-                compile_expr(w, mut t, arena, mut c, cur)?
-                let si = spine.len()
+                let orig_vd = c.vdepth
+                let outer_len = spine.len() - 1
+                defer { c.vdepth = orig_vd }
+                // Compile the innermost Subscript via compile_expr_one so
+                // SyntaxWarnings, const folding, and OP_BINARY_SLICE apply.
+                c.vdepth = orig_vd + outer_len.to_u32()
+                compile_expr_one(w, mut t, arena, mut c, spine[outer_len])?
+                let si = outer_len
                 while si > 0 {
                     si -= 1
+                    c.vdepth = orig_vd + si.to_u32() + 1
                     let node = arena.exprs[(spine[si] - 1).to_u64()]
                     match node.kind {
                         ExprKind.Subscript { slice, .. } => {
-                            compile_expr(w, mut t, arena, mut c, slice)?
-                            emit_op(mut c.units[ui].em, OP_BINARY_SUBSCR, 0,
-                                node.span)
+                            let se = arena.exprs[(slice - 1).to_u64()]
+                            let is_bin_slice = match se.kind {
+                                ExprKind.Slice { lower, upper, step } => {
+                                    if step == AST_NONE {
+                                        compile_opt_none(w, mut t, arena, mut c,
+                                            lower, node.span)?
+                                        compile_opt_none(w, mut t, arena, mut c,
+                                            upper, node.span)?
+                                        emit_op(mut c.units[ui].em,
+                                            OP_BINARY_SLICE, 0, node.span)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                },
+                                _ => false,
+                            }
+                            if !is_bin_slice {
+                                compile_expr(w, mut t, arena, mut c, slice)?
+                                emit_op(mut c.units[ui].em, OP_BINARY_SUBSCR, 0,
+                                    node.span)
+                            }
                         },
                         _ => {},
                     }
@@ -4466,11 +4507,15 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                 }
             }
             if spine.len() > 1 {
-                let added = spine.len().to_u32()
-                c.vdepth += added
-                defer { c.vdepth -= added }
-                compile_expr(w, mut t, arena, mut c, cur)?
-                let si = spine.len()
+                let orig_vd = c.vdepth
+                let outer_len = spine.len() - 1
+                defer { c.vdepth = orig_vd }
+                // Compile the innermost Call via compile_expr_one so
+                // SyntaxWarnings and LOAD_ATTR/LOAD_SUPER_ATTR/LOAD_GLOBAL
+                // method-call fast paths still apply.
+                c.vdepth = orig_vd + outer_len.to_u32()
+                compile_expr_one(w, mut t, arena, mut c, spine[outer_len])?
+                let si = outer_len
                 while si > 0 {
                     si -= 1
                     let node = arena.exprs[(spine[si] - 1).to_u64()]
@@ -4759,7 +4804,8 @@ fn compile_expr_one(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             let cleanup_lbl = emit_new_label(mut c.units[ui].em)
             let end_lbl = emit_new_label(mut c.units[ui].em)
             for i in 0..n {
-                if ops[i] == CmpOpKind.In || ops[i] == CmpOpKind.NotIn {
+                if i + 1 == n
+                    && (ops[i] == CmpOpKind.In || ops[i] == CmpOpKind.NotIn) {
                     compile_in_rhs(w, mut t, arena, mut c, comparators[i], sp)?
                 } else {
                     compile_expr(w, mut t, arena, mut c, comparators[i])?

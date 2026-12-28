@@ -56,6 +56,7 @@ static pthread_mutex_t g_gr_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_syslog_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_locale_mu = PTHREAD_MUTEX_INITIALIZER;
 static char *g_syslog_ident = NULL;
+static int g_syslog_open = 0;
 
 /* ---- helpers for packing NUL-separated strings into caller buffer ---- */
 
@@ -320,8 +321,16 @@ void bp_openlog(const uint8_t *ident, size_t ilen, int32_t logopt,
     char *old = g_syslog_ident;
     g_syslog_ident = copy;
     openlog(g_syslog_ident, (int)logopt, (int)facility);
+    g_syslog_open = 1;
     pthread_mutex_unlock(&g_syslog_mu);
     free(old);
+}
+
+int32_t bp_syslog_is_open(void) {
+    pthread_mutex_lock(&g_syslog_mu);
+    int r = g_syslog_open;
+    pthread_mutex_unlock(&g_syslog_mu);
+    return (int32_t)r;
 }
 
 void bp_syslog(int32_t pri, const uint8_t *msg, size_t mlen) {
@@ -338,6 +347,7 @@ void bp_syslog(int32_t pri, const uint8_t *msg, size_t mlen) {
 void bp_closelog(void) {
     pthread_mutex_lock(&g_syslog_mu);
     closelog();
+    g_syslog_open = 0;
     char *old = g_syslog_ident;
     g_syslog_ident = NULL;
     pthread_mutex_unlock(&g_syslog_mu);
