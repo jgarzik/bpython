@@ -347,6 +347,7 @@ DEFAULT_SUITES = [
     "test.test_timeit",
     "test.test_tomllib",
     "test.test_trace",
+    "test.test_traceback",
     "test.test_tracemalloc",
     "test.test_tty",
     "test.test_tuple",
