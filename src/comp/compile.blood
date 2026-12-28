@@ -59,6 +59,9 @@ struct CompCtx {
     const_pool: Vec<Val>
     depth: u32
     vdepth: u32
+    // Compiling the last statement of a function/class body: `if`
+    // branches get their own implicit RETURN_CONST (CPython).
+    tail: bool
 }
 
 fn comp_enter(w: World, mut t: Thread, mut c: CompCtx)
@@ -1349,6 +1352,7 @@ fn compile_break_continue(w: World, mut t: Thread, arena: AstArena,
 fn compile_for(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     target: u32, iter: u32, body: [u32], orelse: [u32], sp: Span)
     needs { Sys } fails { PyErr } {
+    c.tail = false
     let ui = cur_unit_idx(c)
     let start_lbl = emit_new_label(mut c.units[ui].em)
     let cleanup_lbl = emit_new_label(mut c.units[ui].em)
@@ -1429,6 +1433,7 @@ fn compile_async_for(w: World, mut t: Thread, arena: AstArena,
 fn compile_while(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     cond: u32, body: [u32], orelse: [u32], sp: Span)
     needs { Sys } fails { PyErr } {
+    c.tail = false
     let ui = cur_unit_idx(c)
     let loop_lbl = emit_new_label(mut c.units[ui].em)
     let anchor_lbl = emit_new_label(mut c.units[ui].em)
@@ -1473,14 +1478,33 @@ fn compile_if(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             compile_expr(w, mut t, arena, mut c, cur_cond)?
             emit_jump(mut c.units[ui].em, OP_POP_JUMP_IF_FALSE, end_lbl,
                 cond_sp)
-            compile_stmts(w, mut t, arena, mut c, cur_body)?
+            compile_stmts_tail(w, mut t, arena, mut c, cur_body)?
+            // Label before the fallthrough return so POP_JUMP_IF_FALSE
+            // lands on it, not past it.
+            emit_label(mut c.units[ui].em, end_lbl)
+            if c.tail && c.units[ui].fblocks.len() == 0 {
+                // Fallthrough return takes the if's own span (CPython).
+                // Always emit: the POP_JUMP_IF_FALSE target needs it even
+                // when the branch ends in a return of its own.
+                if sp.lineno > 0 {
+                    emit_return_none(w, mut t, mut c, sp)
+                }
+            }
             break
         }
         let next_lbl = emit_new_label(mut c.units[ui].em)
         compile_expr(w, mut t, arena, mut c, cur_cond)?
         emit_jump(mut c.units[ui].em, OP_POP_JUMP_IF_FALSE, next_lbl, cond_sp)
-        compile_stmts(w, mut t, arena, mut c, cur_body)?
-        emit_jump(mut c.units[ui].em, OP_JUMP_FORWARD, end_lbl, span_none())
+        compile_stmts_tail(w, mut t, arena, mut c, cur_body)?
+        if c.tail && c.units[ui].fblocks.len() == 0
+            && !last_is_return(c.units[ui].em) {
+            let rsp = emit_last_span(c.units[ui].em)
+            if rsp.lineno > 0 {
+                emit_return_none(w, mut t, mut c, rsp)
+            }
+        } else if !last_is_return(c.units[ui].em) {
+            emit_jump(mut c.units[ui].em, OP_JUMP_FORWARD, end_lbl, span_none())
+        }
         emit_label(mut c.units[ui].em, next_lbl)
         if cur_orelse.len() == 1 {
             let next_st = arena.stmts[(cur_orelse[0] - 1).to_u64()]
@@ -1499,10 +1523,42 @@ fn compile_if(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             }
             if is_elif { continue }
         }
-        compile_stmts(w, mut t, arena, mut c, cur_orelse)?
+        compile_stmts_tail(w, mut t, arena, mut c, cur_orelse)?
+        // Label before the orelse fallthrough return so JUMP_FORWARD
+        // lands on it, not past it.
+        emit_label(mut c.units[ui].em, end_lbl)
+        if c.tail && c.units[ui].fblocks.len() == 0
+            && !last_is_return(c.units[ui].em) {
+            let rsp = emit_last_span(c.units[ui].em)
+            if rsp.lineno > 0 {
+                emit_return_none(w, mut t, mut c, rsp)
+            }
+        }
         break
     }
-    emit_label(mut c.units[ui].em, end_lbl)
+}
+
+// Compile a statement list with c.tail true only for the last statement,
+// restoring the entry value afterwards. Branches of an if need this so
+// tail returns fire only when the branch's last statement is itself.
+fn compile_stmts_tail(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
+    stmts: [u32]) needs { Sys } fails { PyErr } {
+    let saved_tail = c.tail
+    for i in 0..stmts.len() {
+        // Only the last statement of a branch in tail position is itself
+        // in tail position; other statements (and all statements of a
+        // branch of a non-tail if) compile with tail off.
+        c.tail = saved_tail && i + 1 == stmts.len()
+        compile_stmt(w, mut t, arena, mut c, stmts[i])?
+    }
+    c.tail = saved_tail
+}
+
+fn last_is_return(em: Emitter) -> bool {
+    let n = em.insns.len()
+    if n == 0 { return false }
+    let op = em.insns[n - 1].op
+    op == OP_RETURN_VALUE || op == OP_RETURN_CONST
 }
 
 fn inplace_bnb(op: BinOpKind) -> u64 {
@@ -1751,6 +1807,7 @@ fn compile_import_from(w: World, mut t: Thread, mut c: CompCtx,
 fn compile_try_except(w: World, mut t: Thread, arena: AstArena,
     mut c: CompCtx, body: [u32], handlers: [AstExceptHandler], orelse: [u32],
     sp: Span) needs { Sys } fails { PyErr } {
+    c.tail = false
     let ui = cur_unit_idx(c)
     let except_lbl = emit_new_label(mut c.units[ui].em)
     let end_lbl = emit_new_label(mut c.units[ui].em)
@@ -2091,6 +2148,8 @@ fn compile_try_finally(w: World, mut t: Thread, arena: AstArena,
         return
     }
 
+    // Inline finally copy: normal path runs it (with spans); the
+    // exception path runs the handler copy below instead.
     compile_stmts(w, mut t, arena, mut c, finalbody)?
     emit_jump(mut c.units[ui].em, OP_JUMP_FORWARD, exit_lbl, span_none())
 
@@ -2110,11 +2169,9 @@ fn compile_try_finally(w: World, mut t: Thread, arena: AstArena,
     }, sp)?
     compile_stmts(w, mut t, arena, mut c, finalbody)?
     pop_fblock(mut c)
-    let fin_end_sp = if finalbody.len() > 0 {
-        arena.stmts[(finalbody[finalbody.len() - 1] - 1).to_u64()].span
-    } else {
-        span_none()
-    }
+    // RERAISE takes the last emitted span (the finally body's last
+    // line), not the last statement's span (which may be an `if`).
+    let fin_end_sp = emit_last_span(c.units[ui].em)
     emit_op(mut c.units[ui].em, OP_RERAISE, 0, fin_end_sp)
     let _ = emit_exc_pop(mut c.units[ui].em)
 
@@ -2127,6 +2184,7 @@ fn compile_try_finally(w: World, mut t: Thread, arena: AstArena,
 fn compile_with(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     is_async: bool, items: [AstWithItem], pos: u64, body: [u32], sp: Span)
     needs { Sys } fails { PyErr } {
+    c.tail = false
     if pos >= items.len() {
         fail value_error(w, mut t, "empty items on With")
     }
@@ -2664,10 +2722,12 @@ fn compile_funcdef(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     let start_i: u64 = if has_doc { 1 } else { 0 }
     let ok = true
     for i in start_i..body.len() {
+        c.tail = i + 1 == body.len()
         let step = try {
             compile_stmt(w, mut t, arena, mut c, body[i])?
             true
         } catch { PyErr { .. } => false }
+        c.tail = false
         if !step {
             ok = false
             break
@@ -2820,18 +2880,22 @@ fn compile_classdef(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     }
     let (doc_v, has_doc) = docstring_val(w, mut t, arena, body, c.optimize)
     if has_doc && c.optimize < 2 {
-        emit_load_const_val(w, mut t, mut c, doc_v, lsp)
-        emit_name_op(w, mut t, mut c, "__doc__", ExprCtx.Store, lsp)
+        // __doc__ store takes the docstring statement's span.
+        let dsp = arena.stmts[(body[0] - 1).to_u64()].span
+        emit_load_const_val(w, mut t, mut c, doc_v, dsp)
+        emit_name_op(w, mut t, mut c, "__doc__", ExprCtx.Store, dsp)
     } else {
         decref(w, mut t, doc_v)
     }
     let start_i: u64 = if has_doc { 1 } else { 0 }
     let ok = true
     for i in start_i..body.len() {
+        c.tail = i + 1 == body.len()
         let step = try {
             compile_stmt(w, mut t, arena, mut c, body[i])?
             true
         } catch { PyErr { .. } => false }
+        c.tail = false
         if !step {
             ok = false
             break
@@ -2985,6 +3049,7 @@ fn pat_store_name(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
 fn compile_match(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     subject: u32, cases: [AstMatchCase], sp: Span)
     needs { Sys } fails { PyErr } {
+    c.tail = false
     let ui = cur_unit_idx(c)
     let nc = cases.len()
     if nc == 0 {
@@ -5153,6 +5218,7 @@ pub fn compile_ast(w: World, mut t: Thread, arena: AstArena, optimize: i64,
         const_pool: [],
         depth: 0,
         vdepth: 0,
+        tail: false,
     }
 
     match arena.root {
