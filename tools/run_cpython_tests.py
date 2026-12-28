@@ -604,13 +604,16 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
             }
         # First summary: suites like test_eintr run an inner unittest in a
         # subprocess and then print an outer "Ran 1 test" wrapper summary.
-        m = matches[0]
-        ran = int(m.group(1))
-        end = matches[1].start() if len(matches) > 1 else len(out)
-        tail_block = out[m.end():end]
-        fails = int(FAIL_RE.search(tail_block).group(1)) if FAIL_RE.search(tail_block) else 0
-        errs = int(ERR_RE.search(tail_block).group(1)) if ERR_RE.search(tail_block) else 0
-        skips = int(SKIP_RE.search(tail_block).group(1)) if SKIP_RE.search(tail_block) else 0
+        # Use the first summary's ran count, but merge failures/errors/
+        # skips across all summaries so an outer wrapper failure counts.
+        ran = int(matches[0].group(1))
+        fails = errs = skips = 0
+        for i, m in enumerate(matches):
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(out)
+            tail_block = out[m.end():end]
+            fails = max(fails, int(FAIL_RE.search(tail_block).group(1)) if FAIL_RE.search(tail_block) else 0)
+            errs = max(errs, int(ERR_RE.search(tail_block).group(1)) if ERR_RE.search(tail_block) else 0)
+            skips = max(skips, int(SKIP_RE.search(tail_block).group(1)) if SKIP_RE.search(tail_block) else 0)
         passed = max(0, ran - fails - errs - skips)
         status = "OK" if returncode == 0 else "FAIL"
         return {
