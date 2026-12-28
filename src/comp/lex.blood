@@ -246,6 +246,7 @@ pub fn lex_decode_source(w: World, mut t: Thread, raw: [u8], filename: str)
                 } else {
                     // Find offending byte and 1-based line number for PEP 263 message.
                     let b_idx: u64 = 0
+                    let line_start: u64 = 0
                     let err_ln: u32 = 1
                     let bad_byte: u8 = 0
                     let found_bad = false
@@ -253,7 +254,10 @@ pub fn lex_decode_source(w: World, mut t: Thread, raw: [u8], filename: str)
                     while b_idx < blen {
                         let b0 = body[b_idx]
                         if b0 < 0x80u8 {
-                            if b0 == '\n' { err_ln += 1 }
+                            if b0 == '\n' {
+                                err_ln += 1
+                                line_start = b_idx + 1
+                            }
                             b_idx += 1
                         } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
                             if b_idx + 1 < blen
@@ -309,9 +313,72 @@ pub fn lex_decode_source(w: World, mut t: Thread, raw: [u8], filename: str)
                         hbuf.push_byte(hd[(bad_byte & 0x0Fu8).to_u64()])
                         let hx = hbuf.to_str() ?? "00"
                         let m = "Non-UTF-8 code starting with '\\x$hx' in file $filename on line $err_ln, but no encoding declared; see https://peps.python.org/pep-0263/ for details"
+                        // If the invalid byte occurs inside a string literal on `err_ln`,
+                        // report the opening quote column as `offset` (matching CPython's
+                        // `test_exceptions.testSyntaxErrorOffset`).
+                        let err_col: u32 = 0xFFFF_FFFFu32
+                        let in_q: u8 = 0
+                        let in_q_len: u8 = 0
+                        let q_col: u32 = 0
+                        let cur_col: u32 = 0
+                        let si = line_start
+                        while si < b_idx {
+                            let sb = body[si]
+                            if sb < 0x80u8 {
+                                if in_q == 0 {
+                                    if sb == '#' { break }
+                                    if sb == '\'' || sb == '"' {
+                                        in_q = sb
+                                        q_col = cur_col
+                                        if si + 2 < b_idx && body[si + 1] == sb
+                                            && body[si + 2] == sb {
+                                            in_q_len = 3
+                                            si += 3
+                                            cur_col += 3
+                                            continue
+                                        }
+                                        in_q_len = 1
+                                    }
+                                } else if sb == '\\' {
+                                    si += 1
+                                    cur_col += 1
+                                    if si >= b_idx { break }
+                                    let eb = body[si]
+                                    if eb < 0x80u8 { si += 1 }
+                                    else if eb >= 0xF0u8 { si += 4 }
+                                    else if eb >= 0xE0u8 { si += 3 }
+                                    else { si += 2 }
+                                    cur_col += 1
+                                    continue
+                                } else if sb == in_q {
+                                    if in_q_len == 3 {
+                                        if si + 2 < b_idx && body[si + 1] == in_q
+                                            && body[si + 2] == in_q {
+                                            in_q = 0
+                                            in_q_len = 0
+                                            si += 3
+                                            cur_col += 3
+                                            continue
+                                        }
+                                    } else {
+                                        in_q = 0
+                                        in_q_len = 0
+                                    }
+                                }
+                                si += 1
+                                cur_col += 1
+                            } else {
+                                // Valid UTF-8 multibyte sequence before b_idx.
+                                if sb >= 0xF0u8 { si += 4 }
+                                else if sb >= 0xE0u8 { si += 3 }
+                                else { si += 2 }
+                                cur_col += 1
+                            }
+                        }
+                        if in_q != 0 { err_col = q_col }
                         err_clear(w, mut t)
                         fail comp_syntax_error(w, mut t, T_SYNTAX_ERROR, m,
-                            filename, span_new(err_ln, 0xFFFF_FFFFu32, err_ln, 0xFFFF_FFFFu32), "")
+                            filename, span_new(err_ln, err_col, err_ln, 0xFFFF_FFFFu32), "")
                     }
                     let why_v = ldv(w, t.exc.bits + EXC_X4)
                     let why = if has_flag(w, why_v, TPF_STR) {
@@ -390,6 +457,7 @@ struct Lexer {
     pub seen_docstring: bool
     pub seen_future: bool
     pub stmt_tok_start: u64
+    pub feature_version: i32
 }
 
 /// Normalizes `\r\n` and `\r` to `\n` and splits into lines without `\n`.
@@ -667,6 +735,7 @@ fn lex_line_continuation(w: World, mut t: Thread, mut lx: Lexer)
     let bs_col = lex_col(lx)
     let _ = lex_advance(mut lx) // consume '\'
     if lex_at_end(lx) {
+        if lx.fstr_stack.len() == 0 && lx.paren_stack.len() > 0 { return }
         let msg = if lx.fstr_stack.len() > 0 {
             "unexpected character after line continuation character"
         } else if (lx.flags & 0x4000) != 0 {
@@ -688,7 +757,7 @@ fn lex_line_continuation(w: World, mut t: Thread, mut lx: Lexer)
     }
     let _ = lex_advance(mut lx) // consume '\n'
     if lex_at_end(lx) {
-        if lx.fstr_stack.len() > 0 { return }
+        if lx.fstr_stack.len() > 0 || lx.paren_stack.len() > 0 { return }
         let msg = if (lx.flags & 0x4000) != 0 {
             "incomplete input"
         } else {
@@ -819,8 +888,20 @@ fn lex_handle_bol(w: World, mut t: Thread, mut lx: Lexer) -> bool
         }
         let now_idx = lx.indstack.len() - 1
         if eff_col != lx.indstack[now_idx] {
+            let ep = lx.pos
+            while ep < lx.src.len() && lx.src.byte(ep) != '\n'
+                && lx.src.byte(ep) != '\r' {
+                ep += 1
+            }
+            let line_end_col = (ep - lx.line_start).to_u32()
+            let uspan = Span {
+                lineno: lx.lineno,
+                col: line_end_col,
+                end_lineno: lx.lineno,
+                end_col: 0xFFFF_FFFEu32,
+            }
             fail lex_err(w, mut t, lx, T_INDENTATION_ERROR,
-                "unindent does not match any outer indentation level", span)
+                "unindent does not match any outer indentation level", uspan)
         }
         if eff_alt != lx.altindstack[now_idx] {
             fail lex_err(w, mut t, lx, T_TAB_ERROR,
@@ -900,11 +981,18 @@ fn lex_decimal_tail(w: World, mut t: Thread, mut lx: Lexer, start_col: u32)
             let _ = lex_advance(mut lx)
         }
         if lex_at_end(lx) || lex_peek(lx) != '_' { break }
+        let us_col = lex_col(lx)
         let _ = lex_advance(mut lx) // consume '_'
         if lex_at_end(lx) || !lex_is_digit(lex_peek(lx)) {
-            let span = span_new(lx.lineno, start_col, lx.lineno, lex_col(lx))
+            let span = span_new(lx.lineno, us_col, lx.lineno, lex_col(lx))
             fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
                 "invalid decimal literal", span)
+        }
+        if lx.feature_version < 6 {
+            let span = span_new(lx.lineno, us_col, lx.lineno, us_col + 1)
+            fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
+                "Underscores in numeric literals are only supported in Python 3.6 and greater",
+                span)
         }
     }
 }
@@ -914,7 +1002,11 @@ fn lex_number_radix(w: World, mut t: Thread, mut lx: Lexer, start: u64,
     let _ = lex_advance(mut lx) // consume x/o/b
     let first = true
     loop {
+        let saw_us = false
+        let us_col: u32 = 0
         if !lex_at_end(lx) && lex_peek(lx) == '_' {
+            saw_us = true
+            us_col = lex_col(lx)
             let _ = lex_advance(mut lx)
         } else if !first {
             break
@@ -941,6 +1033,12 @@ fn lex_number_radix(w: World, mut t: Thread, mut lx: Lexer, start: u64,
             let span = span_new(lx.lineno, err_c, lx.lineno, err_c)
             fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
                 "invalid $kind literal", span)
+        }
+        if saw_us && lx.feature_version < 6 {
+            let span = span_new(lx.lineno, us_col, lx.lineno, us_col + 1)
+            fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
+                "Underscores in numeric literals are only supported in Python 3.6 and greater",
+                span)
         }
         while !lex_at_end(lx) {
             let d = lex_peek(lx)
@@ -1076,12 +1174,19 @@ fn lex_number(w: World, mut t: Thread, mut lx: Lexer)
         let nonzero = false
         loop {
             if !lex_at_end(lx) && lex_peek(lx) == '_' {
+                let us_col = lex_col(lx)
                 let _ = lex_advance(mut lx)
                 if lex_at_end(lx) || !lex_is_digit(lex_peek(lx)) {
-                    let span = span_new(lx.lineno, start_col, lx.lineno,
+                    let span = span_new(lx.lineno, us_col, lx.lineno,
                         lex_col(lx))
                     fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
                         "invalid decimal literal", span)
+                }
+                if lx.feature_version < 6 {
+                    let span = span_new(lx.lineno, us_col, lx.lineno, us_col + 1)
+                    fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
+                        "Underscores in numeric literals are only supported in Python 3.6 and greater",
+                        span)
                 }
             }
             if !lex_at_end(lx) && lex_peek(lx) == '0' {
@@ -1774,6 +1879,9 @@ fn lex_step_fstr_text(w: World, mut t: Thread, mut lx: Lexer)
     }
 
     let unicode_escape = false
+    // CPython 3.12 (PEP 701): format specifiers in raw f-strings still decode
+    // backslash escapes (e.g. rf"{x:\n}" -> "\n").
+    let mid_raw = is_raw && !in_spec
     loop {
         if lex_at_end(lx) || (quote_size == 1 && lex_peek(lx) == '\n') {
             if lex_at_end(lx) && !lx.allow_error_tokens
@@ -1781,7 +1889,7 @@ fn lex_step_fstr_text(w: World, mut t: Thread, mut lx: Lexer)
                 if lx.pos > start {
                     lex_emit_fstr_middle(w, mut t, mut lx, start, lx.pos,
                         start_line, start_col, lx.lineno, lex_col(lx),
-                        is_raw)?
+                        mid_raw)?
                 }
                 return
             }
@@ -1789,7 +1897,7 @@ fn lex_step_fstr_text(w: World, mut t: Thread, mut lx: Lexer)
                 if lx.pos > start {
                     lex_emit_fstr_middle(w, mut t, mut lx, start, lx.pos,
                         start_line, start_col, lx.lineno, lex_col(lx),
-                        is_raw)?
+                        mid_raw)?
                 }
                 let ei = lx.fstr_stack[fi].exprs.len() - 1
                 lx.fstr_stack[fi].exprs[ei].in_format_spec = false
@@ -1814,7 +1922,7 @@ fn lex_step_fstr_text(w: World, mut t: Thread, mut lx: Lexer)
         if lex_fstr_matches_end(lx, quote, quote_size) {
             if lx.pos > start {
                 lex_emit_fstr_middle(w, mut t, mut lx, start, lx.pos,
-                    start_line, start_col, lx.lineno, lex_col(lx), is_raw)?
+                    start_line, start_col, lx.lineno, lex_col(lx), mid_raw)?
             }
             return
         }
@@ -1827,12 +1935,12 @@ fn lex_step_fstr_text(w: World, mut t: Thread, mut lx: Lexer)
                 let end_col = lex_col(lx)
                 let _ = lex_advance(mut lx) // second '{' consumed
                 lex_emit_fstr_middle(w, mut t, mut lx, start, body_end,
-                    start_line, start_col, end_line, end_col, is_raw)?
+                    start_line, start_col, end_line, end_col, mid_raw)?
                 return
             }
             if lx.pos > start {
                 lex_emit_fstr_middle(w, mut t, mut lx, start, lx.pos,
-                    start_line, start_col, lx.lineno, lex_col(lx), is_raw)?
+                    start_line, start_col, lx.lineno, lex_col(lx), mid_raw)?
             }
             lex_fstr_push_expr(w, mut t, mut lx)?
             return
@@ -1841,7 +1949,7 @@ fn lex_step_fstr_text(w: World, mut t: Thread, mut lx: Lexer)
             if unicode_escape {
                 let _ = lex_advance(mut lx)
                 lex_emit_fstr_middle(w, mut t, mut lx, start, lx.pos,
-                    start_line, start_col, lx.lineno, lex_col(lx), is_raw)?
+                    start_line, start_col, lx.lineno, lex_col(lx), mid_raw)?
                 return
             }
             if !in_spec {
@@ -1852,7 +1960,7 @@ fn lex_step_fstr_text(w: World, mut t: Thread, mut lx: Lexer)
                     let end_col = lex_col(lx)
                     let _ = lex_advance(mut lx) // second '}' consumed
                     lex_emit_fstr_middle(w, mut t, mut lx, start, body_end,
-                        start_line, start_col, end_line, end_col, is_raw)?
+                        start_line, start_col, end_line, end_col, mid_raw)?
                     return
                 }
                 fail lex_err_here(w, mut t, lx, T_SYNTAX_ERROR,
@@ -1860,7 +1968,7 @@ fn lex_step_fstr_text(w: World, mut t: Thread, mut lx: Lexer)
             }
             if lx.pos > start {
                 lex_emit_fstr_middle(w, mut t, mut lx, start, lx.pos,
-                    start_line, start_col, lx.lineno, lex_col(lx), is_raw)?
+                    start_line, start_col, lx.lineno, lex_col(lx), mid_raw)?
             }
             let ei = lx.fstr_stack[fi].exprs.len() - 1
             lx.fstr_stack[fi].exprs[ei].in_format_spec = false
@@ -2005,7 +2113,13 @@ fn lex_ident(mut lx: Lexer) {
     } else {
         "${lx.src[start..lx.pos]}"
     }
-    let kind = if non_ascii { TokKind.Name } else { lex_keyword_kind(text) }
+    let raw_kind = if non_ascii { TokKind.Name } else { lex_keyword_kind(text) }
+    let kind = if lx.feature_version < 7
+        && (raw_kind == TokKind.KwAsync || raw_kind == TokKind.KwAwait) {
+        TokKind.Name
+    } else {
+        raw_kind
+    }
     let span = span_new(lx.lineno, start_col, lx.lineno, lex_col(lx))
     lx.tokens.push(tok_new(kind, text, span))
     lx.has_logical_tokens = true
@@ -2033,6 +2147,13 @@ fn lex_close_paren(w: World, mut t: Thread, mut lx: Lexer, ch: u8,
     let close_s = "${lx.src[start..start + 1]}"
     let span = span_new(lx.lineno, start_col, lx.lineno, start_col + 1)
     if lx.paren_stack.len() == 0 {
+        if lx.allow_error_tokens {
+            let _ = lex_advance(mut lx)
+            let text = "${lx.src[start..lx.pos]}"
+            lx.tokens.push(tok_new(kind, text, span))
+            lx.has_logical_tokens = true
+            return
+        }
         fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
             "unmatched '$close_s'", span)
     }
@@ -2041,6 +2162,16 @@ fn lex_close_paren(w: World, mut t: Thread, mut lx: Lexer, ch: u8,
         || (top.ch == '[' && ch == ']')
         || (top.ch == '{' && ch == '}')
     if !matches {
+        if lx.allow_error_tokens {
+            let _ = lex_advance(mut lx)
+            if !lex_in_fstr_expr_top(lx) {
+                lx.paren_stack.truncate(lx.paren_stack.len() - 1)
+            }
+            let text = "${lx.src[start..lx.pos]}"
+            lx.tokens.push(tok_new(kind, text, span))
+            lx.has_logical_tokens = true
+            return
+        }
         if top.ch == '{' && lex_in_fstr_expr_top(lx) {
             fail lex_err(w, mut t, lx, T_SYNTAX_ERROR,
                 "f-string: unmatched '$close_s'", span)
@@ -2454,13 +2585,20 @@ fn lex_check_future_stmt(mut lx: Lexer) {
 /// `# type: ignore` entries.
 pub fn lex_tokenize(w: World, mut t: Thread, src: str, filename: str)
     -> LexResult needs { Sys } fails { PyErr } {
-    lex_tokenize_mode(w, mut t, src, filename, false, 0)?
+    lex_tokenize_mode(w, mut t, src, filename, false, 0, 12)?
 }
 
 /// Tokenizes Python 3.12 source text with compiler future `flags`.
 pub fn lex_tokenize_flags(w: World, mut t: Thread, src: str, filename: str,
     flags: u64) -> LexResult needs { Sys } fails { PyErr } {
-    lex_tokenize_mode(w, mut t, src, filename, false, flags)?
+    lex_tokenize_mode(w, mut t, src, filename, false, flags, 12)?
+}
+
+/// Tokenizes Python source text with compiler future `flags` and
+/// Python 3.`feature_version` grammar compatibility.
+pub fn lex_tokenize_flags_fv(w: World, mut t: Thread, src: str, filename: str,
+    flags: u64, feature_version: i32) -> LexResult needs { Sys } fails { PyErr } {
+    lex_tokenize_mode(w, mut t, src, filename, false, flags, feature_version)?
 }
 
 /// Tokenizes Python source for `_tokenize.TokenizerIter`, emitting
@@ -2468,11 +2606,11 @@ pub fn lex_tokenize_flags(w: World, mut t: Thread, src: str, filename: str,
 /// signatures) instead of raising `SyntaxError`.
 pub fn lex_tokenize_raw(w: World, mut t: Thread, src: str, filename: str)
     -> LexResult needs { Sys } fails { PyErr } {
-    lex_tokenize_mode(w, mut t, src, filename, true, 0)?
+    lex_tokenize_mode(w, mut t, src, filename, true, 0, 12)?
 }
 
 fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
-    allow_error_tokens: bool, flags: u64) -> LexResult
+    allow_error_tokens: bool, flags: u64, feature_version: i32) -> LexResult
     needs { Sys } fails { PyErr } {
     if lex_has_nul(src) {
         fail comp_syntax_error(w, mut t, T_SYNTAX_ERROR,
@@ -2502,6 +2640,7 @@ fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
         seen_docstring: false,
         seen_future: false,
         stmt_tok_start: 0,
+        feature_version,
     }
     let deferred_exc: Val = NULL
     while !lex_at_end(lx) {
@@ -2522,7 +2661,26 @@ fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
                 fail PyErr {}
             }
         } else {
-            lex_step_normal(w, mut t, mut lx)?
+            let ok = try {
+                lex_step_normal(w, mut t, mut lx)?
+                true
+            } catch {
+                PyErr { .. } => false
+            }
+            if !ok {
+                if lx.fstr_stack.len() > 0
+                    && lx.fstr_stack[lx.fstr_stack.len() - 1].quote_size == 3
+                    && lex_at_end(lx)
+                    && err_is(w, t, T_SYNTAX_ERROR) {
+                    deferred_exc = err_take(mut t)
+                    let eof_col = lex_col(lx)
+                    let eof_span = span_new(lx.lineno, eof_col, lx.lineno,
+                        eof_col)
+                    lx.tokens.push(tok_new(TokKind.EndMarker, "", eof_span))
+                    break
+                }
+                fail PyErr {}
+            }
         }
     }
     if deferred_exc.bits != 0 {

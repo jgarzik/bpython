@@ -91,6 +91,8 @@ pub struct ScopeBlock {
     pub node_id: u32
     pub name: str
     pub class_name: str
+    pub tp_mangle_cls: str
+    pub tp_mangle_names: Vec<str>
     pub lineno: u32
     pub is_async: bool
     pub is_generator: bool
@@ -147,6 +149,15 @@ pub fn mangle_name(cls_name: str, name: str) -> str {
     "_$stripped$name"
 }
 
+/// Name mangling within a scope block, applying selective PEP 695 class
+/// type-parameter mangling before falling back to enclosing `class_name`.
+pub fn mangle_for_block(blk: ScopeBlock, raw_name: str) -> str {
+    if blk.tp_mangle_cls.len() > 0 && sset_has(blk.tp_mangle_names, raw_name) {
+        return mangle_name(blk.tp_mangle_cls, raw_name)
+    }
+    mangle_name(blk.class_name, raw_name)
+}
+
 pub fn symtable_lookup(st: SymTable, node_kind: u8, node_id: u32) -> u32 {
     for i in 0..st.blocks.len() {
         if st.blocks[i].node_kind == node_kind
@@ -200,6 +211,9 @@ const TPCTX_TVAR_BOUND: u8 = 1
 const TPCTX_TYPE_ALIAS: u8 = 2
 const TPCTX_GENERIC_DEF: u8 = 3
 
+const ST_MAX_DEPTH: u32 = 10000
+const ST_MAX_NATIVE: u32 = 400
+
 struct StBuilder {
     st: SymTable
     cur: u32
@@ -212,6 +226,22 @@ struct StBuilder {
     skip_ann_syms: bool
     except_star_loops: Vec<u32>
     future_done: bool
+    depth: u32
+    vdepth: u32
+}
+
+fn st_enter(w: World, mut t: Thread, mut b: StBuilder)
+    needs { Sys } fails { PyErr } {
+    if b.depth >= ST_MAX_NATIVE || b.vdepth >= ST_MAX_DEPTH {
+        fail recursion_error(w, mut t, " during compilation")
+    }
+    b.depth += 1
+    b.vdepth += 1
+}
+
+fn st_leave(mut b: StBuilder) {
+    b.depth -= 1
+    b.vdepth -= 1
 }
 
 fn st_err(w: World, mut t: Thread, arena: AstArena, msg: str,
@@ -246,6 +276,8 @@ fn new_block(id: u32, parent: u32, kind: u8, node_kind: u8, node_id: u32,
         node_id,
         name: name.clone(),
         class_name: class_name.clone(),
+        tp_mangle_cls: "",
+        tp_mangle_names: [],
         lineno,
         is_async: false,
         is_generator: false,
@@ -279,14 +311,22 @@ fn enter_scope(mut b: StBuilder, kind: u8, node_kind: u8, node_id: u32,
     let id = b.st.blocks.len().to_u32()
     let nested = false
     let cls_name = ""
+    let tp_cls = ""
+    let tp_names: Vec<str> = []
     if parent != NO_PARENT {
         let pb = b.st.blocks[parent.to_u64()]
         nested = pb.is_nested || is_function_like(pb.kind)
         cls_name = pb.class_name.clone()
+        if kind != SC_CLASS {
+            tp_cls = pb.tp_mangle_cls.clone()
+            for tn in pb.tp_mangle_names { tp_names.push(tn.clone()) }
+        }
     }
     if has_cls_override { cls_name = cls_override.clone() }
     let blk = new_block(id, parent, kind, node_kind, node_id, name,
         cls_name, lineno, nested)
+    blk.tp_mangle_cls = tp_cls
+    blk.tp_mangle_names = move tp_names
     b.st.blocks.push(move blk)
     if parent != NO_PARENT {
         b.st.blocks[parent.to_u64()].children.push(id)
@@ -321,8 +361,7 @@ fn add_sym_raw(mut blk: ScopeBlock, name: str, flags: u32, span: Span) {
 fn add_def(mut b: StBuilder, raw_name: str, flags: u32, span: Span) {
     if b.skip_ann_syms { return }
     let ci = b.cur.to_u64()
-    let cname = b.st.blocks[ci].class_name.clone()
-    let name = mangle_name(cname, raw_name)
+    let name = mangle_for_block(b.st.blocks[ci], raw_name)
     let f = flags
     if b.st.blocks[ci].comp_iter_target && (flags & SYM_LOCAL) != 0 {
         f |= SYM_COMP_ITER
@@ -341,8 +380,7 @@ fn add_param(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
     raw_name: str, span: Span) needs { Sys } fails { PyErr } {
     check_not_debug_assign(w, mut t, arena, raw_name, span)?
     let ci = b.cur.to_u64()
-    let cname = b.st.blocks[ci].class_name.clone()
-    let name = mangle_name(cname, raw_name)
+    let name = mangle_for_block(b.st.blocks[ci], raw_name)
     let idx = scope_find_sym(b.st.blocks[ci], name)
     if idx >= 0 && (b.st.blocks[ci].syms[idx.to_u64()].flags & SYM_PARAM) != 0 {
         fail st_err(w, mut t, arena,
@@ -538,9 +576,16 @@ fn visit_type_params(w: World, mut t: Thread, arena: AstArena,
                 seen.push(name.clone())
                 add_def(mut b, name, SYM_LOCAL, tp.span)
                 if bound != AST_NONE {
+                    let p_idx = b.cur.to_u64()
+                    let sees_cls = b.st.blocks[p_idx].kind == SC_CLASS
+                        || (b.st.blocks[p_idx].kind == SC_TYPEPARAM
+                            && b.st.blocks[p_idx].can_see_class_scope)
                     let bid = enter_scope(mut b, SC_TYPEPARAM, NK_TPARAM, tid,
                         name, tp.span.lineno, "", false)
-                    b.st.blocks[bid.to_u64()].can_see_class_scope = true
+                    if sees_cls {
+                        b.st.blocks[bid.to_u64()].can_see_class_scope = true
+                        add_def(mut b, "__classdict__", SYM_USE, tp.span)
+                    }
                     let prev_ctx = b.tparam_ctx
                     b.tparam_ctx = TPCTX_TVAR_BOUND
                     let ok = try {
@@ -586,6 +631,8 @@ fn visit_type_params(w: World, mut t: Thread, arena: AstArena,
 
 fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
     sid: u32) needs { Sys } fails { PyErr } {
+    st_enter(w, mut t, mut b)?
+    defer st_leave(mut b)
     let st = arena.stmts[(sid - 1).to_u64()]
     let sp = st.span
     match st.kind {
@@ -599,9 +646,10 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
             if has_tp {
                 let parent_is_class = b.st.blocks[b.cur.to_u64()].kind == SC_CLASS
                 let tname = "<generic parameters of $name>"
-                let _ = enter_scope(mut b, SC_TYPEPARAM, NK_TPARAM_LIST, sid,
+                let tpid = enter_scope(mut b, SC_TYPEPARAM, NK_TPARAM_LIST, sid,
                     tname, sp.lineno, "", false)
                 if parent_is_class {
+                    b.st.blocks[tpid.to_u64()].can_see_class_scope = true
                     add_def(mut b, "__classdict__", SYM_USE, sp)
                 }
                 add_def(mut b, ".defaults", SYM_PARAM, sp)
@@ -652,9 +700,24 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
             visit_exprs(w, mut t, arena, mut b, decorators)?
             let has_tp = type_params.len() > 0
             if has_tp {
+                let parent_is_class = b.st.blocks[b.cur.to_u64()].kind == SC_CLASS
                 let tname = "<generic parameters of $name>"
-                let _ = enter_scope(mut b, SC_TYPEPARAM, NK_TPARAM_LIST, sid,
-                    tname, sp.lineno, name, true)
+                let tpid = enter_scope(mut b, SC_TYPEPARAM, NK_TPARAM_LIST, sid,
+                    tname, sp.lineno, "", false)
+                b.st.blocks[tpid.to_u64()].tp_mangle_cls = name.clone()
+                for tid in type_params {
+                    let tp = arena.type_params[(tid - 1).to_u64()]
+                    let tp_nm = match tp.kind {
+                        TypeParamKind.TypeVar { name: tn, .. } => tn.clone(),
+                        TypeParamKind.ParamSpec { name: tn } => tn.clone(),
+                        TypeParamKind.TypeVarTuple { name: tn } => tn.clone(),
+                    }
+                    b.st.blocks[tpid.to_u64()].tp_mangle_names.push(tp_nm)
+                }
+                if parent_is_class {
+                    b.st.blocks[tpid.to_u64()].can_see_class_scope = true
+                    add_def(mut b, "__classdict__", SYM_USE, sp)
+                }
                 add_def(mut b, ".type_params", SYM_LOCAL | SYM_USE, sp)
                 add_def(mut b, ".generic_base", SYM_LOCAL | SYM_USE, sp)
                 visit_type_params(w, mut t, arena, mut b, type_params)?
@@ -718,15 +781,23 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
                 _ => "<typealias>",
             }
             let has_tp = type_params.len() > 0
+            let parent_is_class = b.st.blocks[b.cur.to_u64()].kind == SC_CLASS
             if has_tp {
                 let tname = "<generic parameters of $aname>"
-                let _ = enter_scope(mut b, SC_TYPEPARAM, NK_TPARAM_LIST, sid,
+                let tpid = enter_scope(mut b, SC_TYPEPARAM, NK_TPARAM_LIST, sid,
                     tname, sp.lineno, "", false)
+                if parent_is_class {
+                    b.st.blocks[tpid.to_u64()].can_see_class_scope = true
+                    add_def(mut b, "__classdict__", SYM_USE, sp)
+                }
                 visit_type_params(w, mut t, arena, mut b, type_params)?
             }
             let vid = enter_scope(mut b, SC_TYPEPARAM, NK_STMT, sid, aname,
                 sp.lineno, "", false)
-            b.st.blocks[vid.to_u64()].can_see_class_scope = true
+            if parent_is_class {
+                b.st.blocks[vid.to_u64()].can_see_class_scope = true
+                add_def(mut b, "__classdict__", SYM_USE, sp)
+            }
             let prev_ctx = b.tparam_ctx
             b.tparam_ctx = TPCTX_TYPE_ALIAS
             let ta_ok = try {
@@ -746,12 +817,15 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
         },
         StmtKind.AnnAssign { target, annotation, value, simple } => {
             let ci = b.cur.to_u64()
+            if b.st.blocks[ci].kind == SC_MODULE
+                || b.st.blocks[ci].kind == SC_CLASS {
+                b.st.blocks[ci].has_annotations = true
+            }
             let texpr = arena.exprs[(target - 1).to_u64()]
             match texpr.kind {
                 ExprKind.Name { id, .. } => {
                     check_not_debug_assign(w, mut t, arena, id, texpr.span)?
-                    let cname = b.st.blocks[ci].class_name.clone()
-                    let m = mangle_name(cname, id)
+                    let m = mangle_for_block(b.st.blocks[ci], id)
                     let idx = scope_find_sym(b.st.blocks[ci], m)
                     if simple && idx >= 0 {
                         let efl = b.st.blocks[ci].syms[idx.to_u64()].flags
@@ -809,7 +883,24 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
         StmtKind.If { cond, body, orelse } => {
             visit_expr(w, mut t, arena, mut b, cond)?
             visit_stmts(w, mut t, arena, mut b, body)?
-            visit_stmts(w, mut t, arena, mut b, orelse)?
+            let cur_orelse: Vec<u32> = []
+            for s in orelse { cur_orelse.push(s) }
+            while cur_orelse.len() == 1 {
+                let next_st = arena.stmts[(cur_orelse[0] - 1).to_u64()]
+                let stepped = match next_st.kind {
+                    StmtKind.If { cond: nc, body: nb, orelse: no } => {
+                        visit_expr(w, mut t, arena, mut b, nc)?
+                        visit_stmts(w, mut t, arena, mut b, nb)?
+                        let nxt: Vec<u32> = []
+                        for s in no { nxt.push(s) }
+                        cur_orelse = move nxt
+                        true
+                    },
+                    _ => false,
+                }
+                if !stepped { break }
+            }
+            visit_stmts(w, mut t, arena, mut b, cur_orelse)?
         },
         StmtKind.With { is_async, items, body, .. } => {
             if is_async { check_async_ctx(w, mut t, arena, mut b,
@@ -906,8 +997,7 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
         StmtKind.Global { names } => {
             for nm_s in names {
                 let ci = b.cur.to_u64()
-                let cname = b.st.blocks[ci].class_name.clone()
-                let m = mangle_name(cname, nm_s)
+                let m = mangle_for_block(b.st.blocks[ci], nm_s)
                 let idx = scope_find_sym(b.st.blocks[ci], m)
                 if idx >= 0 {
                     let fl = b.st.blocks[ci].syms[idx.to_u64()].flags
@@ -944,8 +1034,7 @@ fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
         StmtKind.Nonlocal { names } => {
             let ci = b.cur.to_u64()
             for nm_s in names {
-                let cname = b.st.blocks[ci].class_name.clone()
-                let m = mangle_name(cname, nm_s)
+                let m = mangle_for_block(b.st.blocks[ci], nm_s)
                 let idx = scope_find_sym(b.st.blocks[ci], m)
                 if idx >= 0 {
                     let fl = b.st.blocks[ci].syms[idx.to_u64()].flags
@@ -1102,8 +1191,7 @@ fn visit_named_expr(w: World, mut t: Thread, arena: AstArena,
         // Walk up through any nested comprehension blocks.
         let anc = b.cur
         while anc != NO_PARENT && b.st.blocks[anc.to_u64()].kind == SC_COMP {
-            let cname = b.st.blocks[anc.to_u64()].class_name.clone()
-            let m = mangle_name(cname, raw)
+            let m = mangle_for_block(b.st.blocks[anc.to_u64()], raw)
             let idx = scope_find_sym(b.st.blocks[anc.to_u64()], m)
             if idx >= 0
                 && (b.st.blocks[anc.to_u64()].syms[idx.to_u64()].flags
@@ -1124,8 +1212,7 @@ fn visit_named_expr(w: World, mut t: Thread, arena: AstArena,
                     "assignment expression within a comprehension cannot ",
                     "be used in a class body", sp)
             }
-            let cname = b.st.blocks[anc.to_u64()].class_name.clone()
-            let m = mangle_name(cname, raw)
+            let m = mangle_for_block(b.st.blocks[anc.to_u64()], raw)
             let anc_idx = scope_find_sym(b.st.blocks[anc.to_u64()], m)
             let anc_is_global = b.st.blocks[anc.to_u64()].kind == SC_MODULE
                 || (anc_idx >= 0
@@ -1139,8 +1226,8 @@ fn visit_named_expr(w: World, mut t: Thread, arena: AstArena,
                 }
                 let cur_comp = b.cur
                 while cur_comp != anc {
-                    let cc = b.st.blocks[cur_comp.to_u64()].class_name.clone()
-                    let cm = mangle_name(cc, raw)
+                    let cm = mangle_for_block(b.st.blocks[cur_comp.to_u64()],
+                        raw)
                     let idx = scope_find_sym(b.st.blocks[cur_comp.to_u64()],
                         cm)
                     if idx >= 0 {
@@ -1164,6 +1251,12 @@ fn visit_named_expr(w: World, mut t: Thread, arena: AstArena,
 fn visit_comp(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
     eid: u32, comp_kind: u8, elt: u32, val: u32, gens: [AstComp],
     sp: Span) needs { Sys } fails { PyErr } {
+    let cur_blk = b.st.blocks[b.cur.to_u64()]
+    if cur_blk.kind == SC_TYPEPARAM && cur_blk.can_see_class_scope {
+        fail st_err(w, mut t, arena,
+            "Cannot use comprehension in annotation scope within class scope",
+            sp)
+    }
     if gens.len() == 0 {
         fail st_err(w, mut t, arena, "empty comprehension", sp)
     }
@@ -1230,6 +1323,61 @@ fn visit_comp(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
 
 fn visit_expr(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
     eid: u32) needs { Sys } fails { PyErr } {
+    // Iteratively unwind tall linear expression spines (BinOp, UnaryOp,
+    // Attribute, Subscript, Call) using O(1) native stack while enforcing
+    // CPython's C_RECURSION_LIMIT (1500) on virtual AST depth.
+    let spine: Vec<u32> = []
+    let cur = eid
+    loop {
+        if b.vdepth + spine.len().to_u32() >= ST_MAX_DEPTH {
+            fail recursion_error(w, mut t, " during compilation")
+        }
+        let ce = arena.exprs[(cur - 1).to_u64()]
+        match ce.kind {
+            ExprKind.BinOp { left, .. } => { spine.push(cur); cur = left },
+            ExprKind.UnaryOp { operand, .. } => { spine.push(cur); cur = operand },
+            ExprKind.Attribute { value, attr, ctx } => {
+                if ctx == ExprCtx.Store {
+                    check_not_debug_assign(w, mut t, arena, attr, ce.span)?
+                }
+                spine.push(cur)
+                cur = value
+            },
+            ExprKind.Subscript { value, .. } => { spine.push(cur); cur = value },
+            ExprKind.Call { func, .. } => { spine.push(cur); cur = func },
+            _ => break,
+        }
+    }
+    let orig_vd = b.vdepth
+    let added = spine.len().to_u32()
+    defer { b.vdepth = orig_vd }
+    b.vdepth = orig_vd + added
+    visit_expr_one(w, mut t, arena, mut b, cur)?
+    let si = spine.len()
+    while si > 0 {
+        si -= 1
+        b.vdepth = orig_vd + si.to_u32() + 1
+        let ne = arena.exprs[(spine[si] - 1).to_u64()]
+        match ne.kind {
+            ExprKind.BinOp { right, .. } => {
+                visit_expr(w, mut t, arena, mut b, right)?
+            },
+            ExprKind.Subscript { slice, .. } => {
+                visit_expr(w, mut t, arena, mut b, slice)?
+            },
+            ExprKind.Call { args, keywords, .. } => {
+                visit_exprs(w, mut t, arena, mut b, args)?
+                visit_keywords(w, mut t, arena, mut b, keywords)?
+            },
+            _ => {},
+        }
+    }
+}
+
+fn visit_expr_one(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
+    eid: u32) needs { Sys } fails { PyErr } {
+    st_enter(w, mut t, mut b)?
+    defer st_leave(mut b)
     let e = arena.exprs[(eid - 1).to_u64()]
     let sp = e.span
     match e.kind {
@@ -1247,6 +1395,12 @@ fn visit_expr(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
             visit_expr(w, mut t, arena, mut b, operand)?
         },
         ExprKind.Lambda { args, body } => {
+            let cur_blk = b.st.blocks[b.cur.to_u64()]
+            if cur_blk.kind == SC_TYPEPARAM && cur_blk.can_see_class_scope {
+                fail st_err(w, mut t, arena,
+                    "Cannot use lambda in annotation scope within class scope",
+                    sp)
+            }
             visit_args_defaults(w, mut t, arena, mut b, args)?
             let saved_loop = b.in_loop
             let saved_es = b.in_except_star
@@ -1419,8 +1573,7 @@ fn visit_expr(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
             if ctx == ExprCtx.Store {
                 let ci = b.cur.to_u64()
                 if b.st.blocks[ci].comp_iter_target {
-                    let cname = b.st.blocks[ci].class_name.clone()
-                    let m = mangle_name(cname, id)
+                    let m = mangle_for_block(b.st.blocks[ci], id)
                     let idx = scope_find_sym(b.st.blocks[ci], m)
                     if idx >= 0
                         && (b.st.blocks[ci].syms[idx.to_u64()].flags
@@ -1490,9 +1643,11 @@ fn sset_clone(src: [str]) -> Vec<str> {
 
 fn analyze_block(w: World, mut t: Thread, arena: AstArena, mut st: SymTable,
     bid: u32, bound: [str], has_bound: bool, globals_in: [str],
-    mut free_out: Vec<str>) needs { Sys } fails { PyErr } {
+    class_local: [str], class_global: [str], mut free_out: Vec<str>)
+    needs { Sys } fails { PyErr } {
     let bi = bid.to_u64()
     let kind = st.blocks[bi].kind
+    let sees_cls = kind == SC_TYPEPARAM && st.blocks[bi].can_see_class_scope
     let local: Vec<str> = []
     let global_set: Vec<str> = []
     let newbound: Vec<str> = []
@@ -1581,6 +1736,10 @@ fn analyze_block(w: World, mut t: Thread, arena: AstArena, mut st: SymTable,
         } else if (fl & SYM_BOUND) != 0 {
             st.blocks[bi].syms[i].scope = VAR_LOCAL
             sset_add(mut local, name)
+        } else if sees_cls && sset_has(class_local, name) {
+            st.blocks[bi].syms[i].scope = VAR_GLOBAL_IMPLICIT
+        } else if sees_cls && sset_has(class_global, name) {
+            st.blocks[bi].syms[i].scope = VAR_GLOBAL_EXPLICIT
         } else if has_bound && sset_has(bound, name) {
             st.blocks[bi].syms[i].scope = VAR_FREE
             sset_add(mut newfree, name)
@@ -1614,19 +1773,31 @@ fn analyze_block(w: World, mut t: Thread, arena: AstArena, mut st: SymTable,
     let children = st.blocks[bi].children.len()
     let child_ids: Vec<u32> = Vec.with_capacity(children)
     for ci in 0..children { child_ids.push(st.blocks[bi].children[ci]) }
+    let empty_cls: Vec<str> = []
 
     for cid in child_ids {
         let cidx = cid.to_u64()
         let ck = st.blocks[cidx].kind
-        // PEP 709: inline non-async ListComp/SetComp/DictComp that do not
-        // contain yield or await.
+        // PEP 709: inline ListComp/SetComp/DictComp (including async comps)
+        // that do not yield.
         let inline_comp = ck == SC_COMP
             && st.blocks[cidx].comp_kind != COMP_GENEXP
             && !st.blocks[cidx].is_generator
-            && !st.blocks[cidx].is_coroutine
         let child_free: Vec<str> = []
-        analyze_block(w, mut t, arena, mut st, cid, newbound,
-            child_has_bound, newglobal, mut child_free)?
+        let child_sees = st.blocks[cidx].can_see_class_scope
+        if kind == SC_CLASS && child_sees {
+            analyze_block(w, mut t, arena, mut st, cid, newbound,
+                child_has_bound, newglobal, local, global_set,
+                mut child_free)?
+        } else if sees_cls && child_sees {
+            analyze_block(w, mut t, arena, mut st, cid, newbound,
+                child_has_bound, newglobal, class_local, class_global,
+                mut child_free)?
+        } else {
+            analyze_block(w, mut t, arena, mut st, cid, newbound,
+                child_has_bound, newglobal, empty_cls, empty_cls,
+                mut child_free)?
+        }
 
         if inline_comp {
             st.blocks[cidx].comp_inlined = true
@@ -1662,7 +1833,7 @@ fn analyze_block(w: World, mut t: Thread, arena: AstArena, mut st: SymTable,
     for fvar in newfree {
         let idx = scope_find_sym(st.blocks[bi], fvar)
         if idx >= 0 {
-            if kind == SC_CLASS {
+            if kind == SC_CLASS || sees_cls {
                 st.blocks[bi].syms[idx.to_u64()].flags |= SYM_FREE_CLASS
             }
             continue
@@ -1715,11 +1886,15 @@ fn inline_comp_symbols(mut st: SymTable, parent_id: u32, comp_id: u32,
             continue
         }
         let pidx = scope_find_sym(st.blocks[pi], sym_name)
+        let is_inlined_iter = sym_sc == VAR_LOCAL || sym_sc == VAR_CELL
+            || (sym_fl & SYM_COMP_ITER) != 0
+        let is_inlined_cell = sym_sc == VAR_CELL
+            || (sym_fl & SYM_COMP_CELL) != 0
         if pidx < 0 {
             // Pull comprehension local/cell into parent's fast locals if
             // needed so inlined LOAD_FAST_AND_CLEAR / STORE_FAST has a slot.
-            if sym_sc == VAR_LOCAL || sym_sc == VAR_CELL {
-                let extra_fl = if sym_sc == VAR_CELL {
+            if is_inlined_iter {
+                let extra_fl = if is_inlined_cell {
                     SYM_COMP_CELL
                 } else {
                     0u32
@@ -1727,7 +1902,7 @@ fn inline_comp_symbols(mut st: SymTable, parent_id: u32, comp_id: u32,
                 st.blocks[pi].syms.push(SymEntry {
                     name: sym_name.clone(),
                     flags: SYM_COMP_ITER | extra_fl,
-                    scope: if sym_sc == VAR_CELL {
+                    scope: if is_inlined_cell {
                         VAR_CELL
                     } else {
                         VAR_LOCAL
@@ -1737,11 +1912,11 @@ fn inline_comp_symbols(mut st: SymTable, parent_id: u32, comp_id: u32,
             }
         } else {
             let psc = st.blocks[pi].syms[pidx.to_u64()].scope
-            if sym_sc == VAR_LOCAL {
+            if is_inlined_iter {
                 st.blocks[pi].syms[pidx.to_u64()].flags |= SYM_COMP_ITER
-            } else if sym_sc == VAR_CELL {
-                st.blocks[pi].syms[pidx.to_u64()].flags |=
-                    SYM_COMP_ITER | SYM_COMP_CELL
+            }
+            if is_inlined_cell {
+                st.blocks[pi].syms[pidx.to_u64()].flags |= SYM_COMP_CELL
             }
             // Only skip parent cell promotion when no child scope inside
             // this inlined comprehension captures `sym_name` as free.
@@ -1945,6 +2120,8 @@ pub fn symtable_build(w: World, mut t: Thread, arena: AstArena, flags: u64)
         skip_ann_syms: false,
         except_star_loops: [],
         future_done: false,
+        depth: 0,
+        vdepth: 0,
     }
     let _ = enter_scope(mut b, SC_MODULE, NK_MOD, 0, "<module>", 1, "", false)
 
@@ -1980,6 +2157,6 @@ pub fn symtable_build(w: World, mut t: Thread, arena: AstArena, flags: u64)
     let empty_glob: Vec<str> = []
     let root_free: Vec<str> = []
     analyze_block(w, mut t, arena, mut b.st, 0, empty_bound, false,
-        empty_glob, mut root_free)?
+        empty_glob, empty_bound, empty_glob, mut root_free)?
     b.st
 }

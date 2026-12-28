@@ -38,7 +38,7 @@ const TASK_WAITER: u64 = 16
 const TASK_MUST_CANCEL: u64 = 17  // raw 0/1
 const TASK_LOG_DESTROY: u64 = 18  // raw 0/1
 const TASK_NUM_CANCEL: u64 = 19   // raw i64
-const TASK_CANCEL_MSG: u64 = 20
+const TASK_CANCELLED_EXC: u64 = 20
 const TASK_WORDS: u64 = 21
 
 // @setup
@@ -331,15 +331,18 @@ pub fn asyncio_swap_current_task(w: World, mut t: Thread, slf: Val, args: Args)
     let d = asyncio_curr_dict(w, mut t)
     defer decref(w, mut t, d)
     let prev = dict_get(w, mut t, d.bits, out[0])?
-    if prev.bits == 0 {
-        fail key_error(w, mut t, out[0])
-    }
+    errdefer decref(w, mut t, prev)
     if out[1].bits == NONE.bits {
-        let _ = dict_del(w, mut t, d.bits, out[0])?
-    } else {
-        dict_set(w, mut t, d.bits, out[0], out[1])?
+        if prev.bits == 0 {
+            fail key_error(w, mut t, out[0])
+        }
+        if !dict_del(w, mut t, d.bits, out[0])? {
+            fail key_error(w, mut t, out[0])
+        }
+        return prev
     }
-    prev
+    dict_set(w, mut t, d.bits, out[0], out[1])?
+    if prev.bits == 0 { NONE } else { prev }
 }
 
 // @func _asyncio.current_task
@@ -380,6 +383,13 @@ fn fut_schedule_callbacks(w: World, mut t: Thread, slf: Val)
     }
 }
 
+fn fut_ensure_init(w: World, mut t: Thread, a: u64)
+    needs { Sys } fails { PyErr } {
+    if ld(w, a + FUT_LOOP) == 0 {
+        fail runtime_error(w, mut t, "Future object is not initialized.")
+    }
+}
+
 fn fut_init_fields(w: World, mut t: Thread, a: u64, loop_arg: Val)
     needs { Sys } fails { PyErr } {
     let loop_v = if loop_arg.bits == 0 || loop_arg.bits == NONE.bits {
@@ -397,6 +407,40 @@ fn fut_init_fields(w: World, mut t: Thread, a: u64, loop_arg: Val)
     st(w, a + FUT_BLOCKING, 0)
     st(w, a + FUT_LOG_TB, 0)
     clear_slot(w, mut t, a + FUT_SOURCE_TB)
+    // Capture source traceback when loop debugging is enabled.
+    let dbg = try {
+        let gk = str_new(w, mut t, "get_debug")
+        defer decref(w, mut t, gk)
+        let gm = obj_getattr(w, mut t, loop_v, gk)?
+        defer decref(w, mut t, gm)
+        let r = call0(w, mut t, gm)?
+        defer decref(w, mut t, r)
+        obj_truth(w, mut t, r)?
+    } catch {
+        PyErr { .. } => { err_clear(w, mut t); false }
+    }
+    if dbg {
+        let stb = try {
+            let ex = asyncio_import_attr(w, mut t, "asyncio.format_helpers",
+                "extract_stack")?
+            defer decref(w, mut t, ex)
+            let fr = if t.frame != 0 {
+                if !gc_is_tracked(w, t.frame) { gc_track(w, t.frame) }
+                newref(w, t, ptr(t.frame))
+            } else {
+                NONE
+            }
+            defer decref(w, mut t, fr)
+            call1(w, mut t, ex, fr)?
+        } catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        if stb.bits != 0 && stb.bits != NONE.bits {
+            set_slot(w, mut t, a + FUT_SOURCE_TB, stb)
+        } else {
+            decref(w, mut t, stb)
+        }
+    }
 }
 
 // @slot T_ASYNCIO_FUTURE.tp_new
@@ -443,6 +487,38 @@ fn fut_traverse_fields(w: World, a: u64, mut out: Vec<u64>) {
 // @slot T_ASYNCIO_FUTURE.tp_finalize
 // @slot T_ASYNCIO_TASK.tp_finalize
 pub fn fut_finalize(w: World, mut t: Thread, a: u64) needs { Sys } {
+    if type_is_subtype(w, obj_type(w, a), T_ASYNCIO_TASK)
+        && ld(w, a + FUT_STATE) == FUT_STATE_PENDING
+        && ld(w, a + TASK_LOG_DESTROY) != 0 {
+        let loop_v = newref(w, t, ldv(w, a + FUT_LOOP))
+        if loop_v.bits != 0 {
+            defer decref(w, mut t, loop_v)
+            st(w, a + TASK_LOG_DESTROY, 0)
+            let saved = err_take(mut t)
+            let ctx = dict_new(w, mut t)
+            let msg = str_new(w, mut t, "Task was destroyed but it is pending!")
+            dict_put_text(w, mut t, ctx.bits, "message", msg)
+            dict_put_text(w, mut t, ctx.bits, "task", newref(w, t, ptr(a)))
+            let stb = ldv(w, a + FUT_SOURCE_TB)
+            if stb.bits != 0 && stb.bits != NONE.bits {
+                dict_put_text(w, mut t, ctx.bits, "source_traceback",
+                    newref(w, t, stb))
+            }
+            let hk = str_new(w, mut t, "call_exception_handler")
+            let _ = try {
+                let hfn = obj_getattr(w, mut t, loop_v, hk)?
+                defer decref(w, mut t, hfn)
+                let r = call1(w, mut t, hfn, ctx)?
+                decref(w, mut t, r)
+            } catch {
+                PyErr { .. } => err_unraisable_obj(w, mut t,
+                    "in Task.__del__", true, loop_v)
+            }
+            decref(w, mut t, hk)
+            decref(w, mut t, ctx)
+            if saved.bits != 0 { let _ = err_restore(w, mut t, saved) }
+        }
+    }
     if ld(w, a + FUT_LOG_TB) == 0 { return }
     let exc = ldv(w, a + FUT_EXC)
     let loop_v = ldv(w, a + FUT_LOOP)
@@ -515,13 +591,23 @@ pub fn fut_repr(w: World, mut t: Thread, slf: Val) -> Val
 // @meth0 T_ASYNCIO_FUTURE._make_cancelled_error
 pub fn fut_make_cancelled_error(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
-    asyncio_make_cancelled_error(w, mut t, ldv(w, slf.bits + FUT_CANCEL_MSG))?
+    if type_is_subtype(w, type_of(w, slf), T_ASYNCIO_TASK) {
+        let ce = ldv(w, slf.bits + TASK_CANCELLED_EXC)
+        if ce.bits != 0 {
+            st(w, slf.bits + TASK_CANCELLED_EXC, 0)
+            return ce
+        }
+    }
+    let cmsg = newref(w, t, ldv(w, slf.bits + FUT_CANCEL_MSG))
+    defer decref(w, mut t, cmsg)
+    asyncio_make_cancelled_error(w, mut t, cmsg)?
 }
 
 // @meth0 T_ASYNCIO_FUTURE.get_loop
-pub fn fut_get_loop(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
-    let l = ldv(w, slf.bits + FUT_LOOP)
-    if l.bits == 0 { NONE } else { newref(w, t, l) }
+pub fn fut_get_loop(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    fut_ensure_init(w, mut t, slf.bits)?
+    newref(w, t, ldv(w, slf.bits + FUT_LOOP))
 }
 
 // @meth0 T_ASYNCIO_FUTURE.done
@@ -540,8 +626,7 @@ pub fn fut_result(w: World, mut t: Thread, slf: Val) -> Val
     let a = slf.bits
     let state = ld(w, a + FUT_STATE)
     if state == FUT_STATE_CANCELLED {
-        let ce = asyncio_make_cancelled_error(w, mut t,
-            ldv(w, a + FUT_CANCEL_MSG))?
+        let ce = fut_make_cancelled_error(w, mut t, slf)?
         fail raise_obj(w, mut t, ce)
     }
     if state != FUT_STATE_FINISHED {
@@ -566,8 +651,7 @@ pub fn fut_exception(w: World, mut t: Thread, slf: Val) -> Val
     let a = slf.bits
     let state = ld(w, a + FUT_STATE)
     if state == FUT_STATE_CANCELLED {
-        let ce = asyncio_make_cancelled_error(w, mut t,
-            ldv(w, a + FUT_CANCEL_MSG))?
+        let ce = fut_make_cancelled_error(w, mut t, slf)?
         fail raise_obj(w, mut t, ce)
     }
     if state != FUT_STATE_FINISHED {
@@ -581,6 +665,7 @@ pub fn fut_exception(w: World, mut t: Thread, slf: Val) -> Val
 fn fut_set_result_impl(w: World, mut t: Thread, slf: Val, res: Val)
     needs { Sys } fails { PyErr } {
     let a = slf.bits
+    fut_ensure_init(w, mut t, a)?
     if ld(w, a + FUT_STATE) != FUT_STATE_PENDING {
         fail asyncio_raise_invalid_state(w, mut t, "invalid state")
     }
@@ -599,6 +684,7 @@ pub fn fut_set_result(w: World, mut t: Thread, slf: Val, res: Val) -> Val
 fn fut_set_exception_impl(w: World, mut t: Thread, slf: Val, exc_in: Val)
     needs { Sys } fails { PyErr } {
     let a = slf.bits
+    fut_ensure_init(w, mut t, a)?
     if ld(w, a + FUT_STATE) != FUT_STATE_PENDING {
         fail asyncio_raise_invalid_state(w, mut t, "invalid state")
     }
@@ -611,12 +697,21 @@ fn fut_set_exception_impl(w: World, mut t: Thread, slf: Val, exc_in: Val)
     if !is_exc_instance(w, exc) {
         fail type_error(w, mut t, "exception must be a BaseException")
     }
-    if type_is_subtype(w, type_of(w, exc), T_STOP_ITERATION) {
-        fail type_error(w, mut t,
+    let stored_exc = if type_is_subtype(w, type_of(w, exc), T_STOP_ITERATION) {
+        let msg = str_new(w, mut t,
             "StopIteration interacts badly with generators and cannot be raised into a Future")
+        defer decref(w, mut t, msg)
+        let re = call1(w, mut t, ptr(T_RUNTIME_ERROR), msg)?
+        set_slot(w, mut t, re.bits + EXC_CAUSE, newref(w, t, exc))
+        set_slot(w, mut t, re.bits + EXC_CONTEXT, newref(w, t, exc))
+        st(w, re.bits + EXC_SUPPRESS, 1)
+        re
+    } else {
+        newref(w, t, exc)
     }
-    let tb = ldv(w, exc.bits + EXC_TB)
-    set_slot(w, mut t, a + FUT_EXC, newref(w, t, exc))
+    defer decref(w, mut t, stored_exc)
+    let tb = ldv(w, stored_exc.bits + EXC_TB)
+    set_slot(w, mut t, a + FUT_EXC, newref(w, t, stored_exc))
     if tb.bits != 0 {
         set_slot(w, mut t, a + FUT_EXC_TB, newref(w, t, tb))
     }
@@ -635,6 +730,7 @@ pub fn fut_set_exception(w: World, mut t: Thread, slf: Val, exc_in: Val) -> Val
 fn fut_cancel_impl(w: World, mut t: Thread, slf: Val, msg: Val) -> bool
     needs { Sys } fails { PyErr } {
     let a = slf.bits
+    fut_ensure_init(w, mut t, a)?
     st(w, a + FUT_LOG_TB, 0)
     if ld(w, a + FUT_STATE) != FUT_STATE_PENDING { return false }
     st(w, a + FUT_STATE, FUT_STATE_CANCELLED)
@@ -670,6 +766,7 @@ pub fn fut_add_done_callback(w: World, mut t: Thread, slf: Val, args: Args)
     }
     defer decref(w, mut t, ctx)
     let a = slf.bits
+    fut_ensure_init(w, mut t, a)?
     if ld(w, a + FUT_STATE) != FUT_STATE_PENDING {
         asyncio_call_soon(w, mut t, ldv(w, a + FUT_LOOP), cb, slf, ctx)?
         return NONE
@@ -691,6 +788,7 @@ pub fn fut_add_done_callback(w: World, mut t: Thread, slf: Val, args: Args)
 pub fn fut_remove_done_callback(w: World, mut t: Thread, slf: Val, fn_v: Val)
     -> Val needs { Sys } fails { PyErr } {
     let a = slf.bits
+    fut_ensure_init(w, mut t, a)?
     let cbs = ld(w, a + FUT_CBS)
     if cbs == 0 { return imm(0) }
     let cbs_v = newref(w, t, ptr(cbs))
@@ -757,7 +855,8 @@ pub fn fut_get_res_priv(w: World, mut t: Thread, slf: Val) -> Val
 // @getter T_ASYNCIO_FUTURE._loop
 pub fn fut_get_loop_priv(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } {
-    fut_get_loop(w, mut t, slf)
+    let l = ldv(w, slf.bits + FUT_LOOP)
+    if l.bits == 0 { NONE } else { newref(w, t, l) }
 }
 
 // @getter T_ASYNCIO_FUTURE._asyncio_future_blocking
@@ -820,7 +919,9 @@ pub fn fut_class_getitem(w: World, mut t: Thread, cls: Val, item: Val) -> Val
 
 // @slot T_ASYNCIO_FUTURE.am_await
 // @slot T_ASYNCIO_FUTURE.tp_iter
-pub fn fut_await(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+pub fn fut_await(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    fut_ensure_init(w, mut t, slf.bits)?
     let a = type_alloc(w, mut t, T_ASYNCIO_FUT_ITER, 0)
     stv(w, a + FI_FUTURE, newref(w, t, slf))
     gc_track(w, a)
@@ -889,18 +990,48 @@ pub fn fi_send(w: World, mut t: Thread, slf: Val, arg_v: Val) -> Val
 pub fn fi_throw(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "throw", 1, 3)?
-    clear_slot(w, mut t, slf.bits + FI_FUTURE)
+    if args.n > 1 {
+        warn_simple(w, mut t,
+            "the (type, exc, tb) signature of throw() is deprecated, use the single-arg signature instead.",
+            T_DEPRECATION_WARNING)?
+    }
     let typ = arg(w, args, 0)
     let val = arg_or_null(w, args, 1)
+    let tb = arg_or_null(w, args, 2)
+    if tb.bits != 0 && tb.bits != NONE.bits && !is_exact(w, tb, T_TRACEBACK) {
+        fail type_error(w, mut t, "throw() third argument must be a traceback object")
+    }
     let exc = if is_exc_instance(w, typ) {
+        if val.bits != 0 && val.bits != NONE.bits {
+            fail type_error(w, mut t,
+                "instance exception may not have a separate value")
+        }
         newref(w, t, typ)
     } else if is_exc_class(w, typ) {
-        if val.bits == 0 || val.bits == NONE.bits { call0(w, mut t, typ)? }
-        else { call1(w, mut t, typ, val)? }
+        let inst = if val.bits == 0 || val.bits == NONE.bits {
+            call0(w, mut t, typ)?
+        } else if is_instance_plain(w, val, typ.bits) {
+            newref(w, t, val)
+        } else if is_exact(w, val, T_TUPLE) {
+            call_tuple_dict(w, mut t, typ, val, NULL)?
+        } else {
+            call1(w, mut t, typ, val)?
+        }
+        if !is_exc_instance(w, inst) {
+            let inst_tp = tname(w, inst)
+            decref(w, mut t, inst)
+            fail type_error(w, mut t,
+                "calling ${type_name(w, typ.bits)} should have returned an instance of BaseException, not '$inst_tp'")
+        }
+        inst
     } else {
         fail type_error(w, mut t,
             "exceptions must be classes or instances deriving from BaseException")
     }
+    if tb.bits != 0 && tb.bits != NONE.bits {
+        set_slot(w, mut t, exc.bits + EXC_TB, newref(w, t, tb))
+    }
+    clear_slot(w, mut t, slf.bits + FI_FUTURE)
     fail raise_obj(w, mut t, exc)
 }
 
@@ -933,7 +1064,7 @@ pub fn task_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
     clear_slot(w, mut t, a + TASK_NAME)
     clear_slot(w, mut t, a + TASK_CTX)
     clear_slot(w, mut t, a + TASK_WAITER)
-    clear_slot(w, mut t, a + TASK_CANCEL_MSG)
+    clear_slot(w, mut t, a + TASK_CANCELLED_EXC)
     fut_clear_fields(w, mut t, a)
     obj_free(w, mut t, a)
 }
@@ -947,7 +1078,7 @@ pub fn task_traverse(w: World, a: u64, mut out: Vec<u64>) {
     out.push(ld(w, a + TASK_NAME))
     out.push(ld(w, a + TASK_CTX))
     out.push(ld(w, a + TASK_WAITER))
-    out.push(ld(w, a + TASK_CANCEL_MSG))
+    out.push(ld(w, a + TASK_CANCELLED_EXC))
 }
 
 // @slot T_ASYNCIO_TASK.tp_clear
@@ -956,7 +1087,7 @@ pub fn task_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
     clear_slot(w, mut t, a + TASK_NAME)
     clear_slot(w, mut t, a + TASK_CTX)
     clear_slot(w, mut t, a + TASK_WAITER)
-    clear_slot(w, mut t, a + TASK_CANCEL_MSG)
+    clear_slot(w, mut t, a + TASK_CANCELLED_EXC)
     fut_clear_fields(w, mut t, a)
 }
 
@@ -1003,20 +1134,31 @@ fn task_step_inner(w: World, mut t: Thread, slf: Val, exc_in: Val)
     needs { Sys } fails { PyErr } {
     let a = slf.bits
     if ld(w, a + FUT_STATE) != FUT_STATE_PENDING {
+        let s_rep = try { repr_text(w, mut t, slf)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); "<Task>" }
+        }
+        let e_rep = if exc_in.bits == 0 {
+            "None"
+        } else {
+            try { repr_text(w, mut t, exc_in)? } catch {
+                PyErr { .. } => { err_clear(w, mut t); "<exc>" }
+            }
+        }
         fail asyncio_raise_invalid_state(w, mut t,
-            "Invalid state: task is already done")
+            "_step(): already done: $s_rep, $e_rep")
     }
     let exc = exc_in
     let owned_exc = NULL
     defer decref(w, mut t, owned_exc)
     if ld(w, a + TASK_MUST_CANCEL) != 0 {
         if exc.bits == 0 || !asyncio_is_cancelled_error(w, mut t, exc) {
-            owned_exc = asyncio_make_cancelled_error(w, mut t,
-                ldv(w, a + TASK_CANCEL_MSG))?
+            let cmsg = newref(w, t, ldv(w, a + FUT_CANCEL_MSG))
+            defer decref(w, mut t, cmsg)
+            owned_exc = asyncio_make_cancelled_error(w, mut t, cmsg)?
             exc = owned_exc
         }
         st(w, a + TASK_MUST_CANCEL, 0)
-        clear_slot(w, mut t, a + TASK_CANCEL_MSG)
+        clear_slot(w, mut t, a + FUT_CANCEL_MSG)
     }
     clear_slot(w, mut t, a + TASK_WAITER)
     let coro = newref(w, t, ldv(w, a + TASK_CORO))
@@ -1039,9 +1181,9 @@ fn task_step_inner(w: World, mut t: Thread, slf: Val, exc_in: Val)
             if type_is_subtype(w, type_of(w, raised), T_STOP_ITERATION) {
                 if ld(w, a + TASK_MUST_CANCEL) != 0 {
                     st(w, a + TASK_MUST_CANCEL, 0)
-                    let cm = newref(w, t, ldv(w, a + TASK_CANCEL_MSG))
+                    let cm = newref(w, t, ldv(w, a + FUT_CANCEL_MSG))
                     defer decref(w, mut t, cm)
-                    clear_slot(w, mut t, a + TASK_CANCEL_MSG)
+                    clear_slot(w, mut t, a + FUT_CANCEL_MSG)
                     let _ = fut_cancel_impl(w, mut t, slf, cm)?
                 } else {
                     let val = try { getattr_id(w, mut t, raised, S_VALUE)? }
@@ -1053,6 +1195,8 @@ fn task_step_inner(w: World, mut t: Thread, slf: Val, exc_in: Val)
                 return
             }
             if asyncio_is_cancelled_error(w, mut t, raised) {
+                set_slot(w, mut t, a + TASK_CANCELLED_EXC,
+                    newref(w, t, raised))
                 let args_v = try { getattr_id(w, mut t, raised, S_ARGS)? }
                 catch { PyErr { .. } => { err_clear(w, mut t); NULL } }
                 defer decref(w, mut t, args_v)
@@ -1145,7 +1289,7 @@ fn task_step_inner(w: World, mut t: Thread, slf: Val, exc_in: Val)
         let ar = obj_call(w, mut t, add_fn, Args { base, n: 1, kw })?
         decref(w, mut t, ar)
         if ld(w, a + TASK_MUST_CANCEL) != 0 {
-            let cm = newref(w, t, ldv(w, a + TASK_CANCEL_MSG))
+            let cm = newref(w, t, ldv(w, a + FUT_CANCEL_MSG))
             defer decref(w, mut t, cm)
             let cr = if cm.bits != 0 && cm.bits != NONE.bits {
                 call_method1(w, mut t, res, S_CANCEL, cm)?
@@ -1156,7 +1300,7 @@ fn task_step_inner(w: World, mut t: Thread, slf: Val, exc_in: Val)
             let ok = obj_truth(w, mut t, cr)?
             if ok {
                 st(w, a + TASK_MUST_CANCEL, 0)
-                clear_slot(w, mut t, a + TASK_CANCEL_MSG)
+                clear_slot(w, mut t, a + FUT_CANCEL_MSG)
             }
         }
         return
@@ -1268,10 +1412,22 @@ pub fn task_init(w: World, mut t: Thread, slf: Val, args: Args)
     st(w, a + TASK_MUST_CANCEL, 0)
     st(w, a + TASK_LOG_DESTROY, 1)
     sti(w, a + TASK_NUM_CANCEL, 0)
-    clear_slot(w, mut t, a + TASK_CANCEL_MSG)
+    clear_slot(w, mut t, a + TASK_CANCELLED_EXC)
+    clear_slot(w, mut t, a + FUT_CANCEL_MSG)
     let eager = if out[4].bits == 0 { false } else { obj_truth(w, mut t, out[4])? }
-    let loop_v = ldv(w, a + FUT_LOOP)
+    let loop_v = newref(w, t, ldv(w, a + FUT_LOOP))
+    defer decref(w, mut t, loop_v)
+    let do_eager = false
     if eager {
+        let ir_k = str_new(w, mut t, "is_running")
+        defer decref(w, mut t, ir_k)
+        let ir_fn = obj_getattr(w, mut t, loop_v, ir_k)?
+        defer decref(w, mut t, ir_fn)
+        let ir_r = call0(w, mut t, ir_fn)?
+        defer decref(w, mut t, ir_r)
+        do_eager = obj_truth(w, mut t, ir_r)?
+    }
+    if do_eager {
         let es = asyncio_eager_set(w, mut t)
         defer decref(w, mut t, es)
         set_add(w, mut t, es.bits, slf)?
@@ -1297,6 +1453,9 @@ pub fn task_init(w: World, mut t: Thread, slf: Val, args: Args)
         let _ = try { set_discard(w, mut t, es.bits, slf)? } catch {
             PyErr { .. } => { err_clear(w, mut t); false }
         }
+        if ld(w, a + FUT_STATE) != FUT_STATE_PENDING {
+            clear_slot(w, mut t, a + TASK_CORO)
+        }
         if saved_err.bits != 0 {
             let _ = err_restore(w, mut t, saved_err)
         }
@@ -1311,13 +1470,13 @@ pub fn task_init(w: World, mut t: Thread, slf: Val, args: Args)
             decref(w, mut t, ar)
         }
     } else {
+        let step_m = getattr_id(w, mut t, slf, S__TASK__STEP)?
+        defer decref(w, mut t, step_m)
+        asyncio_call_soon(w, mut t, loop_v, step_m, NULL, ldv(w, a + TASK_CTX))?
         let ws = asyncio_sched_set(w, mut t)?
         defer decref(w, mut t, ws)
         let ar = call_method1(w, mut t, ws, S_ADD, slf)?
         decref(w, mut t, ar)
-        let step_m = getattr_id(w, mut t, slf, S__TASK__STEP)?
-        defer decref(w, mut t, step_m)
-        asyncio_call_soon(w, mut t, loop_v, step_m, NULL, ldv(w, a + TASK_CTX))?
     }
 }
 
@@ -1358,9 +1517,9 @@ pub fn task_cancel(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     }
     st(w, a + TASK_MUST_CANCEL, 1)
     if out[0].bits != 0 && out[0].bits != NONE.bits {
-        set_slot(w, mut t, a + TASK_CANCEL_MSG, newref(w, t, out[0]))
+        set_slot(w, mut t, a + FUT_CANCEL_MSG, newref(w, t, out[0]))
     } else {
-        clear_slot(w, mut t, a + TASK_CANCEL_MSG)
+        clear_slot(w, mut t, a + FUT_CANCEL_MSG)
     }
     TRUE
 }

@@ -10,7 +10,8 @@ const DE_LSTAT: u64 = 6
 const DE_STAT: u64 = 7
 const DE_STAT_TP: u64 = 8
 const DE_DIR_FD: u64 = 9     // raw i64: AT_FDCWD (-100) or scandir(fd)
-const DE_WORDS: u64 = 10
+const DE_INO: u64 = 10       // raw u64: d_ino from readdir() (0 if unknown)
+const DE_WORDS: u64 = 11
 
 const DE_K_UNKNOWN: u64 = 0
 const DE_K_FILE: u64 = 1
@@ -35,7 +36,7 @@ pub fn posix_scandir_setup(w: World) {
 // ---- DirEntry lifecycle ------------------------------------------------
 
 fn direntry_new(w: World, mut t: Thread, name: Val, path: Val, kind: u64,
-    stat_tp: Val, dirfd: i32) -> Val needs { Sys } {
+    ino: u64, stat_tp: Val, dirfd: i32) -> Val needs { Sys } {
     let a = type_alloc(w, mut t, T_DIR_ENTRY, 0)
     stv(w, a + DE_NAME, name)
     stv(w, a + DE_PATH, path)
@@ -44,6 +45,7 @@ fn direntry_new(w: World, mut t: Thread, name: Val, path: Val, kind: u64,
     st(w, a + DE_STAT, 0)
     stv(w, a + DE_STAT_TP, newref(w, t, stat_tp))
     sti(w, a + DE_DIR_FD, dirfd.to_i64())
+    st(w, a + DE_INO, ino)
     gc_track(w, a)
     ptr(a)
 }
@@ -231,6 +233,10 @@ pub fn direntry_is_junction(w: World, mut t: Thread, slf: Val) -> Val
 // @meth0 T_DIR_ENTRY.inode
 pub fn direntry_inode(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
+    let cached_ino = ld(w, slf.bits + DE_INO)
+    if cached_ino != 0 {
+        return int_from_u64(w, mut t, cached_ino)
+    }
     let s = direntry_get_lstat(w, mut t, slf)?
     defer decref(w, mut t, s)
     newref(w, t, tuple_get(w, s.bits, 1))
@@ -251,8 +257,24 @@ pub fn direntry_no_pickle(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 
 // ---- ScandirIterator ---------------------------------------------------
 
+// @slot T_SCANDIR_ITER.tp_finalize
+pub fn scandir_finalize(w: World, mut t: Thread, a: u64) needs { Sys } {
+    if ld(w, a + SC_ITEMS) == 0 { return }
+    let saved = err_take(mut t)
+    let r = try { repr_text(w, mut t, ptr(a))? } catch {
+        PyErr { .. } => { err_clear(w, mut t); "<posix.ScandirIterator>" }
+    }
+    warn_resource(w, mut t, "unclosed scandir iterator $r", ptr(a))
+    clear_slot(w, mut t, a + SC_ITEMS)
+    if saved.bits != 0 { let _ = err_restore(w, mut t, saved) }
+}
+
 // @slot T_SCANDIR_ITER.tp_dealloc
 pub fn scandir_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let tp = obj_type(w, a)
+    if ld(w, tp + TP_FINALIZE) != 0 && finalize_survives(w, mut t, a, tp) {
+        return
+    }
     gc_untrack(w, a)
     clear_slot(w, mut t, a + SC_ITEMS)
     obj_free(w, mut t, a)
@@ -358,13 +380,15 @@ pub fn posix_scandir(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     for _ in 0..bcap { buf.push(0u8) }
     let kinds: Vec<u8> = Vec.with_capacity(kcap)
     for _ in 0..kcap { kinds.push(0u8) }
+    let inos: Vec<u64> = Vec.with_capacity(kcap)
+    for _ in 0..kcap { inos.push(0u64) }
     let need: [u64; 2] = [0, 0]
     let total_bytes: u64 = 0
     let count: u64 = 0
     loop {
         let rc: Result<i32, std.os.Errno> = try {
             Result.Ok(PosixExtHost.scandir(base_bytes.view_of(), fd_val,
-                mut buf, mut kinds, mut need)?)
+                mut buf, mut kinds, mut inos, mut need)?)
         } catch { e => Result.Err(e) }
         match rc {
             Result.Err(std.os.Errno { code }) =>
@@ -373,7 +397,8 @@ pub fn posix_scandir(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         }
         total_bytes = need[0]
         count = need[1]
-        if total_bytes <= buf.len() && count <= kinds.len() { break }
+        if total_bytes <= buf.len() && count <= kinds.len()
+            && count <= inos.len() { break }
         if total_bytes > buf.len() {
             buf = Vec.with_capacity(total_bytes)
             for _ in 0..total_bytes { buf.push(0u8) }
@@ -381,6 +406,10 @@ pub fn posix_scandir(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         if count > kinds.len() {
             kinds = Vec.with_capacity(count)
             for _ in 0..count { kinds.push(0u8) }
+        }
+        if count > inos.len() {
+            inos = Vec.with_capacity(count)
+            for _ in 0..count { inos.push(0u64) }
         }
     }
     let stat_tp = posix_stat_type(w, mut t, slf)?
@@ -395,6 +424,7 @@ pub fn posix_scandir(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         let raw_name = buf[start..pos]
         if pos < total_bytes { pos += 1 }
         let k = kinds[idx].to_u64()
+        let ino = inos[idx]
         idx += 1
         let name_v = if want_bytes {
             bytes_new(w, mut t, raw_name)
@@ -421,7 +451,8 @@ pub fn posix_scandir(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             }
         }
         let de_dfd: i32 = if is_fd { fd_val } else { -100i32 }
-        let de = direntry_new(w, mut t, name_v, path_v, k, stat_tp, de_dfd)
+        let de = direntry_new(w, mut t, name_v, path_v, k, ino, stat_tp,
+            de_dfd)
         list_push(w, mut t, items.bits, de)
     }
     let it = type_alloc(w, mut t, T_SCANDIR_ITER, 0)

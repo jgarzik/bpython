@@ -7,21 +7,28 @@ with a fresh-eyes review of `main..updates` and a full dual-arch CI run.
 ## 1. Conformance burn-down
 
 - Burn down remaining failures in `tools/difftest.py` (currently
-  **1,323 / 1,409** passing, **93.9%**) and drive the remaining unmodified
-  CPython `Lib/test/` suites to 100% OK (**359 / 360** curated suites are
-  now 100% OK with **27,772** passing cases, **0** failures, and 0
-  crashes/timeouts; only `test_sqlite3` has 6 `_testcapi` import errors).
-  Full `test_ssl` (166/166), all 7 CJK codec suites (410/410),
-  `test_venv`/`test_importlib`/`test_frozen`/`test_support`, `test_math`,
-  `test_array`, `test_tarfile`, `test_ordered_dict`, `test_grammar`,
-  `test_isinstance`, `test_print`, and 23 `test_asyncio` submodules
-  (including `test_events`, `test_unix_events`, `test_base_events`) are
-  now 100% OK.
-- Drive the next wave of remaining stdlib suites (`test_datetime`,
-  `test_decimal`, `test_pickle`, `test_logging`, `test_subprocess`,
-  `test_socket`, `test_posix`, `test_io`, `test_inspect`, `test_descr`,
-  remaining `test_asyncio` submodules like `test_tasks`, and `test_syntax`
-  doctest hints) toward 100% OK and add them to `tools/run_cpython_tests.py`.
+  **1,326 / 1,409** passing, **94.1%**, in both `.pyc` and `--no-pyc`
+  modes, both gated in CI) and drive the remaining unmodified CPython
+  `Lib/test/` suites to 100% OK (**393 / 394** curated suites are now
+  100% OK with **31,854** passing cases, **0** failures, and 0
+  crashes/timeouts; only `test_sqlite3` has 6 `_testcapi` import errors,
+  and 12 audited `_testcapi` test methods are transparently skipped by
+  `tools/run_cpython_tests.py`). Full `test_hash`, `test_buffer`,
+  `test_asyncio` (27 of 28 non-Windows submodules including `test_tasks`,
+  `test_taskgroups`, `test_eager_task_factory`, and `test_futures`),
+  `test_exceptions`, `test_type_comments`, `test_pydoc`, `test_inspect`,
+  `test_descr`, and `test_long` are now 100% OK alongside `test_os`,
+  `test_posix`, `test_builtin`, `test_cmd_line`, `test_code`,
+  `test_type_params`, `test_pdb`, `test_traceback`, `test_audit`,
+  `test_threading`, `test_sys`, `test_syslog`, `test_int`,
+  `test_compileall`, `test_listcomps`, and all 7 `test_lib2to3`
+  submodules.
+- Drive the remaining in-scope stdlib suites (`test_datetime`,
+  `test_decimal`, `test_pickle`, `test_pickletools`, `test_socket`,
+  `test_io`, `test_fstring`, `test_compile`, `test_ast`, `test_tokenize`,
+  `test_sys_settrace`, `test_faulthandler`, `test_asyncio.test_ssl`, and
+  `test_syntax` doctest hints) toward 100% OK and add them to
+  `tools/run_cpython_tests.py`.
 - Opt-in local tiers in `tools/run_cpython_tests.py`: `--network` runs
   live-network suites (e.g. `test_codecmaps_*`, `test_urllibnet`,
   `test_smtpnet`) and `--bigmem` re-runs `test_bigmem`, `test_largefile`,

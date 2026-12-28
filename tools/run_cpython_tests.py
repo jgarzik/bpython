@@ -11,8 +11,11 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -31,7 +34,9 @@ DEFAULT_SUITES = [
     "test.test_asyncio.test_base_events",
     "test.test_asyncio.test_buffered_proto",
     "test.test_asyncio.test_context",
+    "test.test_asyncio.test_eager_task_factory",
     "test.test_asyncio.test_events",
+    "test.test_asyncio.test_futures",
     "test.test_asyncio.test_futures2",
     "test.test_asyncio.test_locks",
     "test.test_asyncio.test_pep492",
@@ -47,12 +52,15 @@ DEFAULT_SUITES = [
     "test.test_asyncio.test_staggered",
     "test.test_asyncio.test_streams",
     "test.test_asyncio.test_subprocess",
+    "test.test_asyncio.test_taskgroups",
+    "test.test_asyncio.test_tasks",
     "test.test_asyncio.test_threads",
     "test.test_asyncio.test_timeouts",
     "test.test_asyncio.test_transports",
     "test.test_asyncio.test_unix_events",
     "test.test_asyncio.test_waitfor",
     "test.test_atexit",
+    "test.test_audit",
     "test.test_augassign",
     "test.test_base64",
     "test.test_baseexception",
@@ -62,7 +70,9 @@ DEFAULT_SUITES = [
     "test.test_binop",
     "test.test_bisect",
     "test.test_bool",
+    "test.test_buffer",
     "test.test_bufio",
+    "test.test_builtin",
     "test.test_bz2",
     "test.test_c_locale_coercion",
     "test.test_calendar",
@@ -72,7 +82,9 @@ DEFAULT_SUITES = [
     "test.test_class",
     "test.test_cmath",
     "test.test_cmd",
+    "test.test_cmd_line",
     "test.test_cmd_line_script",
+    "test.test_code",
     "test.test_code_module",
     "test.test_codeccallbacks",
     "test.test_codecencodings_cn",
@@ -86,6 +98,7 @@ DEFAULT_SUITES = [
     "test.test_collections",
     "test.test_colorsys",
     "test.test_compare",
+    "test.test_compileall",
     "test.test_complex",
     "test.test_concurrent_futures.test_as_completed",
     "test.test_concurrent_futures.test_deadlock",
@@ -113,6 +126,7 @@ DEFAULT_SUITES = [
     "test.test_decorators",
     "test.test_defaultdict",
     "test.test_deque",
+    "test.test_descr",
     "test.test_descrtut",
     "test.test_dict",
     "test.test_dictcomps",
@@ -133,6 +147,7 @@ DEFAULT_SUITES = [
     "test.test_exception_group",
     "test.test_exception_hierarchy",
     "test.test_exception_variations",
+    "test.test_exceptions",
     "test.test_extcall",
     "test.test_fcntl",
     "test.test_file",
@@ -169,6 +184,7 @@ DEFAULT_SUITES = [
     "test.test_graphlib",
     "test.test_grp",
     "test.test_gzip",
+    "test.test_hash",
     "test.test_hashlib",
     "test.test_heapq",
     "test.test_hmac",
@@ -182,6 +198,8 @@ DEFAULT_SUITES = [
     "test.test_imghdr",
     "test.test_importlib",
     "test.test_index",
+    "test.test_inspect",
+    "test.test_int",
     "test.test_int_literal",
     "test.test_ioctl",
     "test.test_ipaddress",
@@ -193,10 +211,19 @@ DEFAULT_SUITES = [
     "test.test_keyword",
     "test.test_keywordonlyarg",
     "test.test_largefile",
+    "test.test_lib2to3.test_all_fixers",
+    "test.test_lib2to3.test_fixers",
+    "test.test_lib2to3.test_main",
+    "test.test_lib2to3.test_parser",
+    "test.test_lib2to3.test_pytree",
+    "test.test_lib2to3.test_refactor",
+    "test.test_lib2to3.test_util",
     "test.test_linecache",
     "test.test_list",
+    "test.test_listcomps",
     "test.test_locale",
     "test.test_logging",
+    "test.test_long",
     "test.test_longexp",
     "test.test_lzma",
     "test.test_mailbox",
@@ -235,8 +262,10 @@ DEFAULT_SUITES = [
     "test.test_operator",
     "test.test_optparse",
     "test.test_ordered_dict",
+    "test.test_os",
     "test.test_pathlib",
     "test.test_patma",
+    "test.test_pdb",
     "test.test_pep646_syntax",
     "test.test_picklebuffer",
     "test.test_pipes",
@@ -248,6 +277,7 @@ DEFAULT_SUITES = [
     "test.test_popen",
     "test.test_poplib",
     "test.test_positional_only_arg",
+    "test.test_posix",
     "test.test_posixpath",
     "test.test_pow",
     "test.test_pprint",
@@ -260,6 +290,7 @@ DEFAULT_SUITES = [
     "test.test_pwd",
     "test.test_py_compile",
     "test.test_pyclbr",
+    "test.test_pydoc",
     "test.test_pyexpat",
     "test.test_queue",
     "test.test_quopri",
@@ -312,7 +343,9 @@ DEFAULT_SUITES = [
     "test.test_super",
     "test.test_support",
     "test.test_symtable",
+    "test.test_sys",
     "test.test_sys_setprofile",
+    "test.test_syslog",
     "test.test_tabnanny",
     "test.test_tarfile",
     "test.test_telnetlib",
@@ -321,17 +354,21 @@ DEFAULT_SUITES = [
     "test.test_textwrap",
     "test.test_thread",
     "test.test_threadedtempfile",
+    "test.test_threading",
     "test.test_threading_local",
     "test.test_threadsignals",
     "test.test_time",
     "test.test_timeit",
     "test.test_tomllib",
     "test.test_trace",
+    "test.test_traceback",
     "test.test_tracemalloc",
     "test.test_tty",
     "test.test_tuple",
     "test.test_type_aliases",
     "test.test_type_annotations",
+    "test.test_type_comments",
+    "test.test_type_params",
     "test.test_typechecks",
     "test.test_typing",
     "test.test_ucn",
@@ -408,6 +445,41 @@ LOCAL_BIGMEM_SUITES = [
     "test.test_zipfile64",
 ]
 
+# Audited individual test methods that directly import CPython's excluded
+# C-API harness `_testcapi`. Skipped transparently in the runner (never
+# modifying `stdlib/` and never shipping fake C-API modules in `bpython`) so
+# the remaining pure-Python tests in these suites stay regression-gated.
+CAPI_SKIP_TESTS: dict[str, list[str]] = {
+    "test.test_audit": [
+        "test.test_audit.AuditTest.test_unraisablehook",
+    ],
+    "test.test_cmd_line": [
+        "test.test_cmd_line.CmdLineTest.test_pythonmalloc",
+    ],
+    "test.test_exceptions": [
+        "test.test_exceptions.ExceptionTests.test_memory_error_in_subinterp",
+    ],
+    "test.test_int": [
+        "test.test_int.IntStrDigitLimitsTests.test_int_max_str_digits_is_per_interpreter",
+        "test.test_int.IntSubclassStrDigitLimitsTests.test_int_max_str_digits_is_per_interpreter",
+    ],
+    "test.test_os": [
+        "test.test_os.ForkTests.test_fork_warns_when_non_python_thread_exists",
+    ],
+    "test.test_sys": [
+        "test.test_sys.SysModuleTest.test_getallocatedblocks",
+    ],
+    "test.test_syslog": [
+        "test.test_syslog.Test.test_subinterpreter_closelog",
+        "test.test_syslog.Test.test_subinterpreter_openlog",
+        "test.test_syslog.Test.test_subinterpreter_syslog",
+    ],
+    "test.test_threading": [
+        "test.test_threading.SubinterpThreadingTests.test_threads_join",
+        "test.test_threading.SubinterpThreadingTests.test_threads_join_2",
+    ],
+}
+
 RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s", re.MULTILINE)
 FAIL_RE = re.compile(r"(?<!expected )failures=(\d+)")
 ERR_RE = re.compile(r"errors=(\d+)")
@@ -424,30 +496,79 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT / "stdlib")
     res_list = resources if resources is not None else ["cpu"]
+    skip_ids = CAPI_SKIP_TESTS.get(mod, [])
     runner = (
-        "import sys, test.support as _s, unittest; "
-        f"_s.use_resources = {res_list!r}; "
-        "unittest.main(module=None, argv=['unittest', sys.argv[1]])"
+        "import sys, test.support as _s, unittest\n"
+        f"_s.use_resources = {res_list!r}\n"
+        "_s.has_no_debug_ranges = lambda: False\n"
+        f"_skip_ids = set({skip_ids!r})\n"
+        "if _skip_ids:\n"
+        "    _orig_load = unittest.TestLoader.loadTestsFromName\n"
+        "    def _mark(suite):\n"
+        "        for t in suite:\n"
+        "            if isinstance(t, unittest.TestSuite):\n"
+        "                _mark(t)\n"
+        "            elif t.id() in _skip_ids:\n"
+        "                setattr(t, t._testMethodName, unittest.skip('requires _testcapi (excluded C-API)')(getattr(t, t._testMethodName)))\n"
+        "    def _patched_load(self, name, module=None):\n"
+        "        s = _orig_load(self, name, module)\n"
+        "        _mark(s)\n"
+        "        return s\n"
+        "    unittest.TestLoader.loadTestsFromName = _patched_load\n"
+        "unittest.main(module=None, argv=['unittest', sys.argv[1]])\n"
     )
     t0 = time.monotonic()
-    try:
-        proc = subprocess.run(
+    with tempfile.TemporaryDirectory(
+        prefix="bpython-test-", ignore_cleanup_errors=True
+    ) as workdir:
+        with subprocess.Popen(
             [str(bpython), "-B", "-c", runner, mod],
-            cwd=str(ROOT),
+            cwd=workdir,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
-        )
+            start_new_session=True,
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except BaseException as exc:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    try:
+                        proc.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        for stream in (proc.stdout, proc.stderr):
+                            if stream is not None:
+                                stream.close()
+                        proc.wait()
+                    return {
+                        "mod": mod,
+                        "status": "TIMEOUT",
+                        "ran": 0,
+                        "passed": 0,
+                        "skipped": 0,
+                        "failures": 0,
+                        "errors": 0,
+                        "elapsed": float(timeout),
+                        "note": f"timed out after {timeout}s",
+                    }
+                proc.kill()
+                proc.wait()
+                raise
+            returncode = proc.returncode
         elapsed = time.monotonic() - t0
-        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        out = (stdout or "") + "\n" + (stderr or "")
         matches = list(RAN_RE.finditer(out))
         if not matches:
             tail = [ln for ln in out.strip().splitlines() if ln.strip()][-3:]
             return {
                 "mod": mod,
-                "status": f"CRASH({proc.returncode})",
+                "status": f"CRASH({returncode})",
                 "ran": 0,
                 "passed": 0,
                 "skipped": 0,
@@ -463,7 +584,7 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
         errs = int(ERR_RE.search(tail_block).group(1)) if ERR_RE.search(tail_block) else 0
         skips = int(SKIP_RE.search(tail_block).group(1)) if SKIP_RE.search(tail_block) else 0
         passed = max(0, ran - fails - errs - skips)
-        status = "OK" if proc.returncode == 0 else "FAIL"
+        status = "OK" if returncode == 0 else "FAIL"
         return {
             "mod": mod,
             "status": status,
@@ -474,18 +595,6 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
             "errors": errs,
             "elapsed": elapsed,
             "note": "",
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            "mod": mod,
-            "status": "TIMEOUT",
-            "ran": 0,
-            "passed": 0,
-            "skipped": 0,
-            "failures": 0,
-            "errors": 0,
-            "elapsed": float(timeout),
-            "note": f"timed out after {timeout}s",
         }
 
 
@@ -499,6 +608,13 @@ def main() -> int:
     ap.add_argument("--network", action="store_true", help="Run opt-in local live-network suites")
     ap.add_argument("--bigmem", action="store_true", help="Run opt-in local largefile/bigmem suites")
     args = ap.parse_args()
+    bp_str = str(args.bpython)
+    if os.sep in bp_str or (os.altsep and os.altsep in bp_str) or args.bpython.exists():
+        args.bpython = args.bpython.resolve()
+    else:
+        found = shutil.which(bp_str)
+        if found:
+            args.bpython = Path(found).resolve()
 
     resources = ["cpu"]
     if args.network:

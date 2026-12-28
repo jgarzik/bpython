@@ -806,6 +806,18 @@ fn is_uncond_jump(op: u64) -> bool {
         || op == OP_JUMP_BACKWARD_NO_INTERRUPT
 }
 
+fn is_no_line(sp: Span) -> bool {
+    sp.lineno == 0 && sp.end_col == 0
+}
+
+fn line_only_span(sp: Span) -> Span {
+    if sp.lineno == 0 && sp.end_col == 1 {
+        span_line_zero()
+    } else {
+        span_new(sp.lineno, 0, sp.lineno, 0)
+    }
+}
+
 /// Relocates cold exception-handler blocks after the hot path, threads
 /// chained unconditional jumps (preserving source spans), and removes
 /// zero-offset fall-through jumps.
@@ -866,25 +878,75 @@ fn optimize_cfg(mut em: Emitter) {
         em.insns = move reordered
     }
 
-    // 2. Thread unconditional jumps through chained unconditional jumps
-    // within the same exception region.
+    // 2. Thread unconditional jumps through chained no-line unconditional
+    // jumps within the same exception region, and thread conditional jumps
+    // through forward no-line unconditional jumps. Iterating backward resolves
+    // arbitrarily deep chains (e.g. >8 nested if/else) in one pass without
+    // losing source lines on lined jumps (`break`/`continue`) or lined returns.
     let n2 = em.insns.len()
-    for i in 0..n2 {
+    let i = n2
+    while i > 0 {
+        i -= 1
         if !em.insns[i].has_target || !is_uncond_jump(em.insns[i].op) {
             continue
         }
         let eid = em.insns[i].exc_id
-        for _ in 0..8 {
+        for _ in 0..n2 {
             let tpos = em.labels[em.insns[i].target.to_u64()]
             if tpos < 0 || tpos.to_u64() >= n2 { break }
             let ti = tpos.to_u64()
             if ti == i { break }
+            if (em.insns[ti].op == OP_RETURN_CONST
+                || em.insns[ti].op == OP_RETURN_VALUE)
+                && !(ti == i + 1 && em.insns[ti].exc_id == eid) {
+                if !is_no_line(em.insns[i].span)
+                    && !is_no_line(em.insns[ti].span)
+                    && em.insns[i].span.lineno != em.insns[ti].span.lineno {
+                    break
+                }
+                em.insns[i].op = em.insns[ti].op
+                em.insns[i].arg = em.insns[ti].arg
+                em.insns[i].exc_id = em.insns[ti].exc_id
+                em.insns[i].has_target = false
+                em.insns[i].target = NO_LABEL
+                if !is_no_line(em.insns[ti].span) {
+                    em.insns[i].span = em.insns[ti].span
+                }
+                break
+            }
             if !em.insns[ti].has_target || !is_uncond_jump(em.insns[ti].op)
                 || em.insns[ti].exc_id != eid {
                 break
             }
+            let same_or_noline = is_no_line(em.insns[ti].span)
+                || (!is_no_line(em.insns[i].span)
+                    && em.insns[i].span.lineno == em.insns[ti].span.lineno)
+            if !same_or_noline { break }
             em.insns[i].op = em.insns[ti].op
             em.insns[i].target = em.insns[ti].target
+        }
+    }
+    let ci = n2
+    while ci > 0 {
+        ci -= 1
+        if !em.insns[ci].has_target || is_uncond_jump(em.insns[ci].op) {
+            continue
+        }
+        let eid = em.insns[ci].exc_id
+        for _ in 0..n2 {
+            let tpos = em.labels[em.insns[ci].target.to_u64()]
+            if tpos < 0 || tpos.to_u64() >= n2 { break }
+            let ti = tpos.to_u64()
+            if ti == ci { break }
+            if !em.insns[ti].has_target || !is_uncond_jump(em.insns[ti].op)
+                || !is_no_line(em.insns[ti].span)
+                || em.insns[ti].exc_id != eid {
+                break
+            }
+            let next_lbl = em.insns[ti].target
+            let t2 = em.labels[next_lbl.to_u64()]
+            if t2 <= ci.to_i64() || t2.to_u64() >= n2 { break }
+            em.insns[ci].target = next_lbl
         }
     }
 
@@ -917,10 +979,246 @@ fn optimize_cfg(mut em: Emitter) {
         }
         em.insns = move kept
     }
+
+    // 3b. Prune unreachable no-line RETURN_CONST / RETURN_VALUE instructions
+    // left behind after jump-to-return threading (after label compaction so
+    // live targets of deleted zero-offset jumps are accurately counted).
+    let n2b = em.insns.len()
+    if n2b > 1 {
+        let targ_cnt: Vec<u64> = Vec.with_capacity(n2b)
+        for _ in 0..n2b { targ_cnt.push(0) }
+        for i in 0..n2b {
+            if em.insns[i].has_target && em.insns[i].target != NO_LABEL {
+                let tpos = em.labels[em.insns[i].target.to_u64()]
+                if tpos >= 0 && tpos.to_u64() < n2b {
+                    targ_cnt[tpos.to_u64()] += 1
+                }
+            }
+        }
+        for r in 0..em.exc_regions.len() {
+            let tpos = em.labels[em.exc_regions[r].target.to_u64()]
+            if tpos >= 0 && tpos.to_u64() < n2b {
+                targ_cnt[tpos.to_u64()] += 1
+            }
+        }
+        let dead_ret: Vec<bool> = Vec.with_capacity(n2b)
+        dead_ret.push(false)
+        let any_dr = false
+        for i in 1..n2b {
+            let is_dr = (em.insns[i].op == OP_RETURN_CONST
+                || em.insns[i].op == OP_RETURN_VALUE)
+                && is_no_line(em.insns[i].span) && targ_cnt[i] == 0
+                && op_terminates(em.insns[i - 1].op)
+            dead_ret.push(is_dr)
+            if is_dr { any_dr = true }
+        }
+        if any_dr {
+            let keep_idx: Vec<u64> = Vec.with_capacity(n2b + 1)
+            let kept: Vec<Ins> = Vec.with_capacity(n2b)
+            for i in 0..n2b {
+                keep_idx.push(kept.len())
+                if !dead_ret[i] { kept.push(em.insns[i]) }
+            }
+            keep_idx.push(kept.len())
+            for l in 0..em.labels.len() {
+                let p = em.labels[l]
+                if p >= 0 && p.to_u64() <= n2b {
+                    em.labels[l] = keep_idx[p.to_u64()].to_i64()
+                }
+            }
+            for r in 0..em.exc_regions.len() {
+                let s = em.exc_regions[r].start_ins
+                if s <= n2b { em.exc_regions[r].start_ins = keep_idx[s] }
+            }
+            em.insns = move kept
+        }
+    }
+
+    // 4. Duplicate short (1..=4 op) no-line unwind+return exit tails reached
+    // by multiple CFG edges (CPython 3.12's `duplicate_exits_without_lineno`),
+    // so branches jumping into a shared implicit or unwound return get their
+    // own return line instead of inheriting a skipped branch's line or `None`.
+    let n3 = em.insns.len()
+    if n3 == 0 { return }
+    let in_deg: Vec<u64> = Vec.with_capacity(n3)
+    for k in 0..n3 {
+        let d: u64 = if k == 0 {
+            1
+        } else if !op_terminates(em.insns[k - 1].op) {
+            1
+        } else {
+            0
+        }
+        in_deg.push(d)
+    }
+    for i in 0..n3 {
+        if em.insns[i].has_target && em.insns[i].target != NO_LABEL {
+            let tpos = em.labels[em.insns[i].target.to_u64()]
+            if tpos >= 0 && tpos.to_u64() < n3 {
+                in_deg[tpos.to_u64()] += 1
+            }
+        }
+    }
+    for i in 0..n3 {
+        if !em.insns[i].has_target || em.insns[i].target == NO_LABEL {
+            continue
+        }
+        let tpos = em.labels[em.insns[i].target.to_u64()]
+        if tpos < 0 || tpos.to_u64() >= n3 { continue }
+        let ti = tpos.to_u64()
+        if in_deg[ti] <= 1 { continue }
+        let tail_end: i64 = -1
+        let eid0 = em.insns[ti].exc_id
+        for step in 0..4u64 {
+            let k = ti + step
+            if k >= n3 { break }
+            if step > 0 && in_deg[k] != 1 { break }
+            if !is_no_line(em.insns[k].span) || em.insns[k].exc_id != eid0 {
+                break
+            }
+            let op = em.insns[k].op
+            if op == OP_RETURN_CONST || op == OP_RETURN_VALUE {
+                tail_end = k.to_i64()
+                break
+            }
+            if op != OP_SWAP && op != OP_POP_TOP && op != OP_POP_EXCEPT {
+                break
+            }
+        }
+        if tail_end >= 0 {
+            let dup_start = em.insns.len()
+            let end_u = tail_end.to_u64()
+            for k in ti..end_u + 1 {
+                em.insns.push(em.insns[k])
+                in_deg.push(1)
+            }
+            let new_lbl = em.labels.len().to_u32()
+            em.labels.push(dup_start.to_i64())
+            em.label_cold.push(em.insns[ti].cold)
+            em.insns[i].target = new_lbl
+            in_deg[ti] -= 1
+        }
+    }
+
+    // 5. Propagate source line numbers forward along single-predecessor CFG
+    // edges into an auxiliary table, then apply only to no-line returns and
+    // loop back-edges (keeping synthetic no-line instructions such as
+    // `RETURN_GENERATOR; POP_TOP` and `except*` epilogues intact).
+    let n4 = em.insns.len()
+    let eff_span: Vec<Span> = Vec.with_capacity(n4)
+    let wl: Vec<u64> = []
+    for k in 0..n4 {
+        let sp = em.insns[k].span
+        eff_span.push(sp)
+        if !is_no_line(sp) { wl.push(k) }
+    }
+    let head: u64 = 0
+    while head < wl.len() {
+        let k = wl[head]
+        head += 1
+        let ls = line_only_span(eff_span[k])
+        if !op_terminates(em.insns[k].op) && k + 1 < n4
+            && is_no_line(eff_span[k + 1]) && in_deg[k + 1] == 1 {
+            eff_span[k + 1] = ls
+            wl.push(k + 1)
+        }
+        if em.insns[k].has_target && em.insns[k].target != NO_LABEL {
+            let tpos = em.labels[em.insns[k].target.to_u64()]
+            if tpos >= 0 && tpos.to_u64() < n4 {
+                let ti = tpos.to_u64()
+                if is_no_line(eff_span[ti]) && in_deg[ti] == 1 {
+                    eff_span[ti] = ls
+                    wl.push(ti)
+                }
+            }
+        }
+    }
+    for k in 0..n4 {
+        let op = em.insns[k].op
+        let want_line = op == OP_RETURN_CONST || op == OP_RETURN_VALUE
+            || op == OP_JUMP_FORWARD || op == OP_JUMP_BACKWARD
+            || op == OP_JUMP_BACKWARD_NO_INTERRUPT
+        if want_line && is_no_line(em.insns[k].span)
+            && !is_no_line(eff_span[k]) {
+            em.insns[k].span = eff_span[k]
+        }
+    }
+}
+
+fn is_fast_local_op(op: u64) -> bool {
+    op == OP_LOAD_FAST || op == OP_LOAD_FAST_CHECK
+        || op == OP_LOAD_FAST_AND_CLEAR || op == OP_STORE_FAST
+        || op == OP_DELETE_FAST
+}
+
+fn is_localsplus_op(op: u64) -> bool {
+    is_fast_local_op(op) || op == OP_LOAD_DEREF || op == OP_STORE_DEREF
+        || op == OP_DELETE_DEREF || op == OP_LOAD_CLOSURE
+        || op == OP_MAKE_CELL || op == OP_LOAD_FROM_DICT_OR_DEREF
+}
+
+/// Reorders non-parameter, non-cell/free fast locals in `CO_OPTIMIZED` frames
+/// to match CPython 3.12's first-bytecode-use order and prunes unreferenced
+/// pure locals (such as bare `x: int` annotations inside a function).
+fn reorder_fast_locals(mut em: Emitter) {
+    if (em.flags & CO_OPTIMIZED) == 0 { return }
+    let total = em.lpnames.len()
+    if total == 0 { return }
+    let nparams = em.argcount + em.kwonly
+        + (if (em.flags & CO_VARARGS) != 0 { 1u64 } else { 0u64 })
+        + (if (em.flags & CO_VARKEYWORDS) != 0 { 1u64 } else { 0u64 })
+    if nparams > total { nparams = total }
+
+    let remap: Vec<i64> = Vec.with_capacity(total)
+    for _ in 0..total { remap.push(-1) }
+    let new_names: Vec<str> = Vec.with_capacity(total)
+    let new_kinds: Vec<u8> = Vec.with_capacity(total)
+
+    // 1. Keep parameter slots fixed in signature order.
+    for i in 0..nparams {
+        remap[i] = new_names.len().to_i64()
+        new_names.push(em.lpnames[i].clone())
+        new_kinds.push(em.lpkinds[i])
+    }
+
+    // 2. Add non-parameter pure locals in first bytecode-reference order.
+    for ins in em.insns {
+        if !is_fast_local_op(ins.op) { continue }
+        let idx = ins.arg
+        if idx >= nparams && idx < total && remap[idx] < 0
+            && (em.lpkinds[idx] & (CO_FAST_CELL | CO_FAST_FREE)) == 0 {
+            remap[idx] = new_names.len().to_i64()
+            new_names.push(em.lpnames[idx].clone())
+            new_kinds.push(em.lpkinds[idx])
+        }
+    }
+
+    // 3. Keep non-parameter cell and free slots in their existing sorted order.
+    for i in nparams..total {
+        if remap[i] < 0
+            && (em.lpkinds[i] & (CO_FAST_CELL | CO_FAST_FREE)) != 0 {
+            remap[i] = new_names.len().to_i64()
+            new_names.push(em.lpnames[i].clone())
+            new_kinds.push(em.lpkinds[i])
+        }
+    }
+
+    // 4. Rewrite all localsplus-indexed instruction operands.
+    for i in 0..em.insns.len() {
+        if is_localsplus_op(em.insns[i].op) {
+            let old_idx = em.insns[i].arg
+            if old_idx < total && remap[old_idx] >= 0 {
+                em.insns[i].arg = remap[old_idx].to_u64()
+            }
+        }
+    }
+    em.lpnames = move new_names
+    em.lpkinds = move new_kinds
 }
 
 pub fn emitter_assemble_pooled(w: World, mut t: Thread, mut em: Emitter,
     mut pool: Vec<Val>, use_pool: bool) -> Val needs { Sys } {
+    reorder_fast_locals(mut em)
     optimize_cfg(mut em)
     let (stacksize, exc_depths) = compute_stack_and_exc(em)
     let (ins_cu, exts, total_cu) = resolve_layout(mut em)

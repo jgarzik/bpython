@@ -170,6 +170,9 @@ pub fn object_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64)
     if op != CMP_NE { return NOTIMPL }
     // `!=` inverts whatever the type's `==` says.
     let f = ld(w, type_of(w, a) + TP_RICHCMP)
+    if f == 0 {
+        return if a.bits == b.bits { FALSE } else { NOTIMPL }
+    }
     let r = call_richcmp(w, mut t, f, a, b, CMP_EQ)?
     if r.bits == NOTIMPL.bits { return r }
     defer decref(w, mut t, r)
@@ -180,6 +183,56 @@ pub fn object_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64)
 pub fn object_get_class(w: World, mut t: Thread, v: Val) -> Val
     needs { Sys } {
     newref(w, t, ptr(type_of(w, v)))
+}
+
+fn str_less_raw(w: World, a: u64, b: u64) -> bool {
+    let la = str_len(w, a)
+    let lb = str_len(w, b)
+    let n = if la < lb { la } else { lb }
+    for i in 0..n {
+        let ca = str_char(w, a, i)
+        let cb = str_char(w, b, i)
+        if ca != cb { return ca < cb }
+    }
+    la < lb
+}
+
+fn same_slots_added(w: World, a: u64, b: u64) -> bool {
+    let na = ld(w, a + TP_NMEMBERS)
+    let nb = ld(w, b + TP_NMEMBERS)
+    if na != nb { return false }
+    if na == 0 { return true }
+    let sa = ld(w, a + TP_SLOTS_OBJ)
+    let sb = ld(w, b + TP_SLOTS_OBJ)
+    if sa == 0 || sb == 0 { return false }
+    if tuple_len(w, sa) != na || tuple_len(w, sb) != nb { return false }
+    for i in 0..na {
+        let ka = tuple_get(w, sa, i).bits
+        let kb = tuple_get(w, sb, i).bits
+        if ka != kb && !str_eq(w, ka, kb) { return false }
+    }
+    true
+}
+
+fn compatible_for_assignment(w: World, old: u64, new: u64) -> bool {
+    if ld(w, old + TP_BASICSIZE) != ld(w, new + TP_BASICSIZE)
+        || ld(w, old + TP_PRE) != ld(w, new + TP_PRE)
+        || static_base(w, old) != static_base(w, new) {
+        return false
+    }
+    let mask = TPF_MANAGED_DICT | TPF_WEAKREFABLE
+    if (type_flags(w, old) & mask) != (type_flags(w, new) & mask) {
+        return false
+    }
+    let ob = solid_base(w, old)
+    let nb = solid_base(w, new)
+    if ob == nb { return true }
+    if !type_is_heap(w, ob) || !type_is_heap(w, nb) { return false }
+    let oba = ld(w, ob + TP_BASE)
+    let nba = ld(w, nb + TP_BASE)
+    if oba == 0 || nba == 0 { return false }
+    if solid_base(w, oba) != solid_base(w, nba) { return false }
+    same_slots_added(w, ob, nb)
 }
 
 /// `obj.__class__ = cls`, allowed between heap classes whose instances
@@ -206,10 +259,7 @@ pub fn object_set_class(w: World, mut t: Thread, v: Val, cls: Val)
         fail type_error2(w, mut t, "__class__ assignment only supported ",
             "for mutable types or ModuleType subclasses")
     }
-    if ld(w, old + TP_BASICSIZE) != ld(w, new + TP_BASICSIZE)
-        || ld(w, old + TP_PRE) != ld(w, new + TP_PRE)
-        || solid_base(w, old) != solid_base(w, new)
-        || static_base(w, old) != static_base(w, new) {
+    if !compatible_for_assignment(w, old, new) {
         fail type_error3(w, mut t, "__class__ assignment: ",
             "'${type_name(w, new)}' object layout differs from ",
             "'${type_name(w, old)}'")
@@ -223,10 +273,7 @@ pub fn object_set_class(w: World, mut t: Thread, v: Val, cls: Val)
         let cur_mut = type_is_heap(w, cur)
             && (type_flags(w, cur) & TPF_IMMUTABLE) == 0
         if (!cur_both_mod && !cur_mut)
-            || ld(w, cur + TP_BASICSIZE) != ld(w, new + TP_BASICSIZE)
-            || ld(w, cur + TP_PRE) != ld(w, new + TP_PRE)
-            || solid_base(w, cur) != solid_base(w, new)
-            || static_base(w, cur) != static_base(w, new) {
+            || !compatible_for_assignment(w, cur, new) {
             obj_unlock_leaf(w, v.bits, lk)
             fail type_error3(w, mut t, "__class__ assignment: ",
                 "'${type_name(w, new)}' object layout differs from ",
@@ -364,22 +411,32 @@ pub fn mangle(w: World, mut t: Thread, class_name: u64, name: Val) -> Val
     needs { Sys } {
     let s = str_text(w, name.bits)
     if !s.starts_with("__") || s.ends_with("__") || s.contains(".") {
-        return newref(w, t, name)
+        return if is_exact(w, name, T_STR) {
+            newref(w, t, name)
+        } else {
+            str_new(w, mut t, s)
+        }
     }
     let c = str_text(w, class_name)
     let skip: u64 = 0
     let raw: [u8] = c
     while skip < raw.len() && raw[skip] == '_' { skip += 1 }
-    if skip == raw.len() { return newref(w, t, name) }
+    if skip == raw.len() {
+        return if is_exact(w, name, T_STR) {
+            newref(w, t, name)
+        } else {
+            str_new(w, mut t, s)
+        }
+    }
     let stripped: view str = c[skip..]
     str_new(w, mut t, "_$stripped$s")
 }
 
 struct SlotPlan {
-    names: Vec<u64>     // member names, borrowed from the slots tuple
+    names: Vec<u64>     // sorted mangled exact-str member names, borrowed from tuple
     want_dict: bool
     want_weak: bool
-    tuple: Val          // the normalized __slots__ tuple, owned, or NULL
+    tuple: Val          // sorted normalized __slots__ tuple, owned, or NULL
 }
 
 /// Reads `__slots__` from a class namespace.
@@ -402,8 +459,11 @@ fn slots_plan(w: World, mut t: Thread, cls_name: u64, ns: u64, base: u64)
     } else {
         seq_to_tuple(w, mut t, spec)?
     }
-    errdefer decref(w, mut t, items)
-    plan.tuple = items
+    defer decref(w, mut t, items)
+    let mangled: Vec<Val> = []
+    errdefer {
+        for mi in 0..mangled.len() { decref(w, mut t, mangled[mi]) }
+    }
     for i in 0..tuple_len(w, items.bits) {
         let s = tuple_get(w, items.bits, i)
         if !has_flag(w, s, TPF_STR) {
@@ -427,23 +487,56 @@ fn slots_plan(w: World, mut t: Thread, cls_name: u64, ns: u64, base: u64)
             plan.want_weak = true
         } else {
             let ms = mangle(w, mut t, cls_name, s)
-            defer decref(w, mut t, ms)
-            if dict_contains(w, mut t, ns, ms)? {
-                fail value_error2(w, mut t, "'${str_text(w, ms.bits)}' in ",
+            mangled.push(ms)
+            let special_pop = str_is(w, ms.bits, "__classcell__")
+                || str_is(w, ms.bits, "__classdictcell__")
+                || str_is(w, ms.bits, "__qualname__")
+            if !special_pop && dict_contains(w, mut t, ns, ms)? {
+                let txt = str_text(w, ms.bits)
+                fail value_error2(w, mut t, "'$txt' in ",
                     "__slots__ conflicts with class variable")
             }
-            plan.names.push(s.bits)
         }
     }
-    if plan.names.len() > 0 && (base_flags & TPF_VARSIZE) != 0
+    if mangled.len() > 0 && (base_flags & TPF_VARSIZE) != 0
         && (base_flags & TPF_STR) == 0 {
         fail type_error2(w, mut t, "nonempty __slots__ not supported for ",
             "subtype of '${type_name(w, base)}'")
+    }
+    // Sort slot names lexicographically (matching CPython's `type_new`) so
+    // classes with the same slot set in different order get identical layouts.
+    for i in 1..mangled.len() {
+        let cur = mangled[i]
+        let j = i
+        while j > 0 && str_less_raw(w, cur.bits, mangled[j - 1].bits) {
+            mangled[j] = mangled[j - 1]
+            j -= 1
+        }
+        mangled[j] = cur
+    }
+    if mangled.len() > 0 {
+        let tup = tuple_alloc(w, mut t, mangled.len())
+        for i in 0..mangled.len() {
+            tuple_put(w, tup, i, mangled[i])
+            plan.names.push(mangled[i].bits)
+        }
+        plan.tuple = ptr(tup)
     }
     plan
 }
 
 // ---- type.__new__ ------------------------------------------------------
+
+fn type_check_name_str(w: World, mut t: Thread, v: Val)
+    needs { Sys } fails { PyErr } {
+    codec_check_text(w, mut t, v.bits)?
+    for i in 0..str_len(w, v.bits) {
+        if str_char(w, v.bits, i) == 0 {
+            fail value_error(w, mut t,
+                "type name must not contain null characters")
+        }
+    }
+}
 
 fn type_new_check(w: World, mut t: Thread, args: Args)
     needs { Sys } fails { PyErr } {
@@ -455,6 +548,7 @@ fn type_new_check(w: World, mut t: Thread, args: Args)
         fail bad_arg(w, mut t, "type.__new__", "argument 1", "str",
             arg(w, args, 0))
     }
+    type_check_name_str(w, mut t, arg(w, args, 0))?
     if !has_flag(w, arg(w, args, 1), TPF_TUPLE) {
         fail bad_arg(w, mut t, "type.__new__", "argument 2", "tuple",
             arg(w, args, 1))
@@ -511,8 +605,7 @@ fn type_new_dict(w: World, mut t: Thread, tp: u64, plan: SlotPlan)
     let is_str_sub = (type_flags(w, base) & TPF_STR) != 0
     let at = ld(w, base + TP_BASICSIZE)
     for i in 0..plan.names.len() {
-        let key = mangle(w, mut t, ld(w, tp + TP_NAME), ptr(plan.names[i]))
-        defer decref(w, mut t, key)
+        let key = ptr(plan.names[i])
         let off = if is_str_sub {
             (at - STR_DATA + i) | MB_STR_TAIL
         } else {
@@ -532,8 +625,14 @@ fn type_new_dict(w: World, mut t: Thread, tp: u64, plan: SlotPlan)
                 N_INSTANCE_GET_WEAKREF, 0)
         }
     }
-    if !dict_contains(w, mut t, dict, nm(w, SD_DOC))? {
+    let doc_v = dict_get(w, mut t, dict, nm(w, SD_DOC))?
+    if doc_v.bits == 0 {
         dict_set(w, mut t, dict, nm(w, SD_DOC), NONE)?
+    } else {
+        defer decref(w, mut t, doc_v)
+        if is_str(w, doc_v) {
+            codec_check_text(w, mut t, doc_v.bits)?
+        }
     }
 }
 
@@ -560,6 +659,8 @@ fn type_new_classcell(w: World, mut t: Thread, tp: u64)
             fail type_error(w, mut t,
                 "__classdictcell__ must be a nonlocal cell, not $tr")
         }
+        set_slot(w, mut t, dcell.bits + CELL_VALUE,
+            newref(w, t, ptr(ld(w, tp + TP_DICT))))
     }
 }
 
@@ -614,8 +715,20 @@ fn type_new_set_names(w: World, mut t: Thread, tp: u64)
 fn type_new_init_subclass(w: World, mut t: Thread, tp: u64, args: Args)
     needs { Sys } fails { PyErr } {
     let mro = ld(w, tp + TP_MRO)
+    let mlen = tuple_len(w, mro)
+    let start: u64 = mlen
+    for i in 0..mlen {
+        if ld(w, mro + TUPLE_ITEMS + i) == tp {
+            start = i + 1
+            break
+        }
+    }
+    if start >= mlen && (mlen == 0 || ld(w, mro + TUPLE_ITEMS + (mlen - 1)) != tp) {
+        fail type_error(w, mut t,
+            "super(type, obj): obj must be an instance or subtype of type")
+    }
     let name = nm(w, SD_INIT_SUBCLASS)
-    for i in 1..tuple_len(w, mro) {
+    for i in start..mlen {
         let owner = ld(w, mro + TUPLE_ITEMS + i)
         let f = dict_get_str(w, t, ld(w, owner + TP_DICT), name)
         if f.bits == 0 { continue }
@@ -651,11 +764,25 @@ fn type_compute_mro(w: World, mut t: Thread, tp: u64, meta: u64) -> Val
     let r = call_method0(w, mut t, ptr(tp), S_MRO)?
     defer decref(w, mut t, r)
     let order = seq_to_tuple(w, mut t, r)?
+    let tp_solid = solid_base(w, tp)
     for i in 0..tuple_len(w, order.bits) {
-        if !is_type(w, tuple_get(w, order.bits, i)) {
+        let item = tuple_get(w, order.bits, i)
+        if !is_type(w, item) {
             decref(w, mut t, order)
             fail type_error(w, mut t,
                 "mro() returned a non-class")
+        }
+        let item_solid = solid_base(w, item.bits)
+        let cur = tp_solid
+        let ok_solid = false
+        while cur != 0 {
+            if cur == item_solid { ok_solid = true; break }
+            cur = ld(w, cur + TP_BASE)
+        }
+        if !ok_solid {
+            decref(w, mut t, order)
+            fail type_error(w, mut t,
+                "mro() returned base with unsuitable layout ('${type_name(w, item.bits)}')")
         }
     }
     st(w, tp + TP_FLAGS, ld(w, tp + TP_FLAGS) | TPF_NO_VERSION)
@@ -665,10 +792,19 @@ fn type_compute_mro(w: World, mut t: Thread, tp: u64, meta: u64) -> Val
 
 /// Builds the method resolution order, through the metaclass's `mro`
 /// method when it overrides `type.mro`.
+fn type_swap_mro(w: World, mut t: Thread, tp: u64, order: Val)
+    needs { Sys } {
+    let lk = obj_lock_leaf(w, tp)
+    let old = ldv(w, tp + TP_MRO)
+    stv(w, tp + TP_MRO, order)
+    obj_unlock_leaf(w, tp, lk)
+    decref(w, mut t, old)
+}
+
 fn type_new_mro(w: World, mut t: Thread, tp: u64, meta: u64)
     needs { Sys } fails { PyErr } {
     let order = type_compute_mro(w, mut t, tp, meta)?
-    stv(w, tp + TP_MRO, order)
+    type_swap_mro(w, mut t, tp, order)
 }
 
 // @slot T_TYPE.tp_new
@@ -755,7 +891,15 @@ fn type_new_fill(w: World, mut t: Thread, tp: u64, meta: u64, base: u64,
         pre = PRE_GC
     }
     st(w, tp + TP_PRE, pre)
-    stv(w, tp + TP_DICT, dict_copy(w, mut t, ns.bits))
+    let tp_dict = if is_exact(w, ns, T_DICT) {
+        dict_copy(w, mut t, ns.bits)
+    } else {
+        let d = dict_new(w, mut t)
+        errdefer decref(w, mut t, d)
+        dict_merge(w, mut t, d.bits, ns)?
+        d
+    }
+    stv(w, tp + TP_DICT, tp_dict)
     type_new_classcell(w, mut t, tp)?
 
     type_new_mro(w, mut t, tp, meta)?
@@ -830,13 +974,18 @@ pub fn finalize_survives(w: World, mut t: Thread, a: u64, tp: u64) -> bool
     let _ = mem_or(w, a + OB_SHARED, OBF_FINALIZED)
     st_rel(w, a + OB_REF, 1)
     call_clear(w, mut t, ld(w, tp + TP_FINALIZE), a)
-    if ld(w, G_THREADED) == 0 {
+    let survived = if ld(w, G_THREADED) == 0 {
         let r = ld(w, a + OB_REF)
         st(w, a + OB_REF, r - 1)
-        return r > 1
+        r > 1
+    } else {
+        let before = mem_add(w, a + OB_REF, 0xFFFF_FFFF_FFFF_FFFF)
+        before > 1
     }
-    let before = mem_add(w, a + OB_REF, 0xFFFF_FFFF_FFFF_FFFF)
-    before > 1
+    if survived && (type_flags(w, tp) & TPF_HAVE_GC) != 0 {
+        gc_track_uncounted(w, a)
+    }
+    survived
 }
 
 fn subtype_slot_range(w: World, a: u64, tp: u64, base: u64) -> (u64, u64) {
@@ -856,6 +1005,8 @@ pub fn subtype_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
     if ld(w, tp + TP_FINALIZE) != 0 && finalize_survives(w, mut t, a, tp) {
         return
     }
+    // Re-read `tp`: `__del__` may have reassigned `self.__class__` (issue #5283).
+    tp = obj_type(w, a)
     gc_untrack(w, a)
     weakrefs_clear(w, mut t, a)
     let base = static_base(w, tp)
@@ -905,8 +1056,7 @@ pub fn subtype_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
         clear_slot(w, mut t, a + at)
     }
     if (type_flags(w, tp) & TPF_MANAGED_DICT) != 0 {
-        let d = ld(w, a - PRE_DICT)
-        if d != 0 { dict_clear(w, mut t, d) }
+        clear_slot(w, mut t, a - PRE_DICT)
     }
     let f = ld(w, base + TP_CLEAR)
     if f != 0 { call_clear(w, mut t, f, a) }
@@ -915,6 +1065,9 @@ pub fn subtype_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
 // @native unary
 pub fn instance_get_dict(w: World, mut t: Thread, v: Val) -> Val
     needs { Sys } fails { PyErr } {
+    if is_type(w, v) {
+        return mappingproxy_new(w, mut t, ldv(w, v.bits + TP_DICT))
+    }
     let slot = dict_slot(w, v)
     if slot == 0 {
         fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
@@ -931,12 +1084,19 @@ pub fn instance_get_dict(w: World, mut t: Thread, v: Val) -> Val
 // @native setter
 pub fn instance_set_dict(w: World, mut t: Thread, v: Val, d: Val)
     needs { Sys } fails { PyErr } {
+    if is_type(w, v) || type_is_subtype(w, type_of(w, v), T_MODULE) {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+            "attribute '__dict__' of '${tname(w, v)}' objects is not writable")
+    }
     let slot = dict_slot(w, v)
     if slot == 0 {
         fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
             "'${tname(w, v)}' object has no attribute '__dict__'")
     }
     if d.bits == 0 {
+        if is_exc_instance(w, v) {
+            fail type_error(w, mut t, "cannot delete __dict__")
+        }
         dict_slot_set(w, mut t, v.bits, slot, NULL)
         return
     }
@@ -1033,6 +1193,7 @@ pub fn type_set_name(w: World, mut t: Thread, tv: Val, v: Val)
         fail type_error2(w, mut t, "can only assign string to ",
             "${type_name(w, tv.bits)}.__name__, not '${tname(w, v)}'")
     }
+    type_check_name_str(w, mut t, v)?
     audit_obj_setattr(w, mut t, tv, "__name__", v)?
     set_slot(w, mut t, tv.bits + TP_NAME, newref(w, t, v))
 }
@@ -1077,9 +1238,6 @@ pub fn type_set_type_params(w: World, mut t: Thread, tv: Val, v: Val)
     type_mutable(w, mut t, tv.bits, "__type_params__")?
     if v.bits == 0 {
         fail type_error(w, mut t, "cannot delete '__type_params__' attribute")
-    }
-    if !has_flag(w, v, TPF_TUPLE) {
-        fail type_error(w, mut t, "__type_params__ must be set to a tuple")
     }
     audit_obj_setattr(w, mut t, tv, "__type_params__", v)?
     dict_set_str(w, mut t, ld(w, tv.bits + TP_DICT), nm(w, SD_TYPE_PARAMS), v)
@@ -1219,6 +1377,24 @@ fn type_topo_sort_desc(w: World, raw: Vec<u64>) -> Vec<u64> {
     ordered
 }
 
+/// Unlinks `tp` from any base in `old_bases` that is no longer present in
+/// `tp`'s current `TP_BASES` tuple (used when a reentrant `__bases__`
+/// assignment won during `mro()` computation).
+fn type_unlink_stale_bases(w: World, tp: u64, old_bases: u64) {
+    let cur_b = ld(w, tp + TP_BASES)
+    for i in 0..tuple_len(w, old_bases) {
+        let ob = ld(w, old_bases + TUPLE_ITEMS + i)
+        let still = false
+        for j in 0..tuple_len(w, cur_b) {
+            if ld(w, cur_b + TUPLE_ITEMS + j) == ob {
+                still = true
+                break
+            }
+        }
+        if !still { type_remove_subclass(w, ob, tp) }
+    }
+}
+
 // @setter T_TYPE.__bases__
 pub fn type_set_bases(w: World, mut t: Thread, tv: Val, v: Val)
     needs { Sys } fails { PyErr } {
@@ -1316,26 +1492,43 @@ pub fn type_set_bases(w: World, mut t: Thread, tv: Val, v: Val)
         for di in 0..desc.len() { decref(w, mut t, ptr(desc[di])) }
     }
 
-    let old_bases = ldv(w, tp + TP_BASES)
-    let old_mro = ldv(w, tp + TP_MRO)
+    let old_bases = newref(w, t, ldv(w, tp + TP_BASES))
+    let old_mro = newref(w, t, ldv(w, tp + TP_MRO))
+    let new_bases = newref(w, t, v)
+    defer {
+        decref(w, mut t, old_bases)
+        decref(w, mut t, old_mro)
+        decref(w, mut t, new_bases)
+    }
     let old_flags = ld(w, tp + TP_FLAGS)
     let saved_mros: Vec<Val> = []
     let saved_flags: Vec<u64> = []
     st(w, tp + TP_BASE, new_base)
-    stv(w, tp + TP_BASES, newref(w, t, v))
+    set_slot(w, mut t, tp + TP_BASES, newref(w, t, new_bases))
     let new_mro = try { type_compute_mro(w, mut t, tp, meta)? } catch {
         PyErr { .. } => {
-            let nb = ldv(w, tp + TP_BASES)
-            st(w, tp + TP_BASE, old_base)
-            stv(w, tp + TP_BASES, old_bases)
-            st(w, tp + TP_FLAGS, old_flags)
-            decref(w, mut t, nb)
+            if ld(w, tp + TP_BASES) == new_bases.bits {
+                st(w, tp + TP_BASE, old_base)
+                set_slot(w, mut t, tp + TP_BASES, newref(w, t, old_bases))
+                st(w, tp + TP_FLAGS, old_flags)
+            } else {
+                type_unlink_stale_bases(w, tp, old_bases.bits)
+            }
             fail PyErr {}
         }
     }
-    stv(w, tp + TP_MRO, new_mro)
+    if ld(w, tp + TP_BASES) != new_bases.bits {
+        // Reentrant __bases__ assignment inside mro() already won and
+        // updated tp's bases/MRO/subclasses. Do not overwrite it; only
+        // unlink old_bases entries absent from the current bases.
+        decref(w, mut t, new_mro)
+        type_unlink_stale_bases(w, tp, old_bases.bits)
+        return
+    }
+    type_swap_mro(w, mut t, tp, new_mro)
 
     let ok = true
+    let reentered = false
     for i in 0..desc.len() {
         let sub = desc[i]
         let sf = ld(w, sub + TP_FLAGS)
@@ -1347,34 +1540,40 @@ pub fn type_set_bases(w: World, mut t: Thread, tv: Val, v: Val)
                 NULL
             }
         }
+        if ld(w, tp + TP_BASES) != new_bases.bits {
+            if sub_mro.bits != 0 { decref(w, mut t, sub_mro) }
+            reentered = true
+            break
+        }
         if !ok { break }
-        saved_mros.push(ldv(w, sub + TP_MRO))
+        saved_mros.push(newref(w, t, ldv(w, sub + TP_MRO)))
         saved_flags.push(sf)
-        stv(w, sub + TP_MRO, sub_mro)
+        type_swap_mro(w, mut t, sub, sub_mro)
+    }
+    if reentered {
+        for om in saved_mros { decref(w, mut t, om) }
+        type_unlink_stale_bases(w, tp, old_bases.bits)
+        if !ok { fail PyErr {} }
+        return
     }
     if !ok {
         // Roll back tp and any updated descendants.
         for i in 0..saved_mros.len() {
             let sub = desc[i]
-            let bad = ldv(w, sub + TP_MRO)
-            stv(w, sub + TP_MRO, saved_mros[i])
+            type_swap_mro(w, mut t, sub, saved_mros[i])
             st(w, sub + TP_FLAGS, saved_flags[i])
-            decref(w, mut t, bad)
         }
-        let nb = ldv(w, tp + TP_BASES)
         st(w, tp + TP_BASE, old_base)
-        stv(w, tp + TP_BASES, old_bases)
-        stv(w, tp + TP_MRO, old_mro)
+        set_slot(w, mut t, tp + TP_BASES, newref(w, t, old_bases))
+        type_swap_mro(w, mut t, tp, newref(w, t, old_mro))
         st(w, tp + TP_FLAGS, old_flags)
-        decref(w, mut t, nb)
-        decref(w, mut t, new_mro)
         fail PyErr {}
     }
 
     // Propagate TPF_NO_VERSION to descendants if tp or any base carries it.
     let inherit_nv = (ld(w, tp + TP_FLAGS) & TPF_NO_VERSION) != 0
     for i in 0..n {
-        if (type_flags(w, ld(w, v.bits + TUPLE_ITEMS + i)) & TPF_NO_VERSION) != 0 {
+        if (type_flags(w, ld(w, new_bases.bits + TUPLE_ITEMS + i)) & TPF_NO_VERSION) != 0 {
             inherit_nv = true
         }
     }
@@ -1390,7 +1589,7 @@ pub fn type_set_bases(w: World, mut t: Thread, tv: Val, v: Val)
         type_remove_subclass(w, ld(w, old_bases.bits + TUPLE_ITEMS + i), tp)
     }
     for i in 0..n {
-        type_add_subclass(w, mut t, ld(w, v.bits + TUPLE_ITEMS + i), tp)
+        type_add_subclass(w, mut t, ld(w, new_bases.bits + TUPLE_ITEMS + i), tp)
     }
     type_resync_slots(w, mut t, tp)
     for di in 0..desc.len() {
@@ -1398,8 +1597,6 @@ pub fn type_set_bases(w: World, mut t: Thread, tv: Val, v: Val)
     }
     type_modified(w, tp)
 
-    decref(w, mut t, old_bases)
-    decref(w, mut t, old_mro)
     for om in saved_mros { decref(w, mut t, om) }
 }
 
@@ -1414,7 +1611,9 @@ pub fn type_get_base(w: World, mut t: Thread, tv: Val) -> Val
 // @getter T_TYPE.__mro__
 pub fn type_get_mro(w: World, mut t: Thread, tv: Val) -> Val
     needs { Sys } {
-    newref(w, t, ldv(w, tv.bits + TP_MRO))
+    let m = ldv(w, tv.bits + TP_MRO)
+    if m.bits == 0 { return NONE }
+    newref(w, t, m)
 }
 
 /// A read-only view, so a class namespace changes only through
@@ -1486,7 +1685,14 @@ pub fn type_set_annotations(w: World, mut t: Thread, tv: Val, v: Val)
 // @getter T_TYPE.__basicsize__
 pub fn type_get_basicsize(w: World, mut t: Thread, tv: Val) -> Val
     needs { Sys } {
-    imm((ld(w, tv.bits + TP_BASICSIZE) * 8).to_i64())
+    let tp = tv.bits
+    let sz = ld(w, tp + TP_BASICSIZE) * 8
+    // Report CPython's public 24-byte `int` header (plus any subclass slots)
+    // so `int.__basicsize__` and `int.__sizeof__` match CPython 3.12.
+    if type_is_subtype(w, tp, T_INT) && sz >= 32 {
+        return imm((sz - 8).to_i64())
+    }
+    imm(sz.to_i64())
 }
 
 // @getter T_TYPE.__itemsize__
@@ -1550,6 +1756,9 @@ fn static_type_doc(tp: u64) -> str {
     }
     if tp == T_MODULE {
         return "module(name, doc=None)\n--\n\nCreate a module object.\n\nThe name must be a string; the optional doc argument can have any type."
+    }
+    if tp == T_PICKLER {
+        return "Pickler(file, protocol=None, fix_imports=True, buffer_callback=None)\n--\n\nThis takes a binary file for writing a pickle data stream."
     }
     ""
 }
@@ -1626,10 +1835,13 @@ pub fn type_get_text_signature(w: World, mut t: Thread, tv: Val) -> Val
 // @setter T_TYPE.__doc__
 pub fn type_set_doc(w: World, mut t: Thread, tv: Val, v: Val)
     needs { Sys } fails { PyErr } {
+    if v.bits == 0 {
+        fail type_error3(w, mut t, "cannot delete '__doc__' attribute of ",
+            "immutable type '", "${type_name(w, tv.bits)}'")
+    }
     type_mutable(w, mut t, tv.bits, "__doc__")?
     audit_obj_setattr(w, mut t, tv, "__doc__", v)?
-    let value = if v.bits == 0 { NONE } else { v }
-    dict_set_str(w, mut t, ld(w, tv.bits + TP_DICT), nm(w, SD_DOC), value)
+    dict_set_str(w, mut t, ld(w, tv.bits + TP_DICT), nm(w, SD_DOC), v)
     type_modified(w, tv.bits)
 }
 
