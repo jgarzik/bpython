@@ -32,6 +32,7 @@ DEFAULT_SUITES = [
     "test.test_asyncio.test_buffered_proto",
     "test.test_asyncio.test_context",
     "test.test_asyncio.test_events",
+    "test.test_asyncio.test_futures",
     "test.test_asyncio.test_futures2",
     "test.test_asyncio.test_locks",
     "test.test_asyncio.test_pep492",
