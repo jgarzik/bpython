@@ -1039,8 +1039,9 @@ uint64_t bp_ssl_ctx_new(int32_t protocol) {
     if (vparam) {
         X509_VERIFY_PARAM_set_flags(vparam, X509_V_FLAG_TRUSTED_FIRST);
     }
-    SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY | SSL_MODE_RELEASE_BUFFERS |
-                          SSL_MODE_ENABLE_PARTIAL_WRITE);
+    /* No SSL_MODE_ENABLE_PARTIAL_WRITE: a single SSL_write must loop
+       internally over TLS records, matching CPython _ssl.c. */
+    SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY | SSL_MODE_RELEASE_BUFFERS);
     SSL_CTX_set_session_id_context(ctx, (const unsigned char *)"bpython", 7);
 
     if (protocol == PY_PROTO_TLS_CLIENT) {
@@ -2319,6 +2320,15 @@ int32_t bp_ssl_read(uint64_t soh, uint8_t *dst, size_t cap,
         return BP_SSL_OK;
     }
     so->last_rc = bp_ssl_classify_err(so, r);
+    /* Zero-return is a clean EOF only once the peer's close_notify has
+       arrived and ours has not been sent yet; once SSL_SENT_SHUTDOWN is
+       set, CPython raises SSLZeroReturnError (_ssl.c). */
+    if (so->last_rc == BP_SSL_ZERO_RETURN
+        && (SSL_get_shutdown(so->ssl) & SSL_RECEIVED_SHUTDOWN)
+        && !(SSL_get_shutdown(so->ssl) & SSL_SENT_SHUTDOWN)) {
+        if (out_n) *out_n = 0;
+        return BP_SSL_OK;
+    }
     return so->last_rc;
 }
 

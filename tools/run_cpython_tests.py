@@ -48,6 +48,7 @@ DEFAULT_SUITES = [
     "test.test_asyncio.test_sendfile",
     "test.test_asyncio.test_server",
     "test.test_asyncio.test_sock_lowlevel",
+    "test.test_asyncio.test_ssl",
     "test.test_asyncio.test_sslproto",
     "test.test_asyncio.test_staggered",
     "test.test_asyncio.test_streams",
@@ -141,6 +142,7 @@ DEFAULT_SUITES = [
     "test.test_enum",
     "test.test_enumerate",
     "test.test_eof",
+    "test.test_eintr",
     "test.test_epoll",
     "test.test_errno",
     "test.test_except_star",
@@ -323,6 +325,7 @@ DEFAULT_SUITES = [
     "test.test_slice",
     "test.test_smtplib",
     "test.test_sndhdr",
+    "test.test_socketserver",
     "test.test_sort",
     "test.test_source_encoding",
     "test.test_sqlite3",
@@ -480,6 +483,14 @@ CAPI_SKIP_TESTS: dict[str, list[str]] = {
     ],
 }
 
+# Extra test.support resources required by individual suites, on top of
+# the global resources selected by --network / --bigmem.
+SUITE_RESOURCES = {
+    "test.test_eintr": ["walltime"],
+    "test.test_socketserver": ["network"],
+    "test.test_curses": ["curses"],
+}
+
 RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s", re.MULTILINE)
 FAIL_RE = re.compile(r"(?<!expected )failures=(\d+)")
 ERR_RE = re.compile(r"errors=(\d+)")
@@ -495,7 +506,12 @@ def normalize_name(name: str) -> str:
 def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None = None) -> dict:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT / "stdlib")
+    if mod == "test.test_curses":
+        env["TERM"] = "xterm-256color"
     res_list = resources if resources is not None else ["cpu"]
+    for extra in SUITE_RESOURCES.get(mod, []):
+        if extra not in res_list:
+            res_list = res_list + [extra]
     skip_ids = CAPI_SKIP_TESTS.get(mod, [])
     runner = (
         "import sys, test.support as _s, unittest\n"
@@ -577,9 +593,12 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
                 "elapsed": elapsed,
                 "note": " | ".join(tail)[:140],
             }
-        m = matches[-1]
+        # First summary: suites like test_eintr run an inner unittest in a
+        # subprocess and then print an outer "Ran 1 test" wrapper summary.
+        m = matches[0]
         ran = int(m.group(1))
-        tail_block = out[m.end():]
+        end = matches[1].start() if len(matches) > 1 else len(out)
+        tail_block = out[m.end():end]
         fails = int(FAIL_RE.search(tail_block).group(1)) if FAIL_RE.search(tail_block) else 0
         errs = int(ERR_RE.search(tail_block).group(1)) if ERR_RE.search(tail_block) else 0
         skips = int(SKIP_RE.search(tail_block).group(1)) if SKIP_RE.search(tail_block) else 0
