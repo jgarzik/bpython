@@ -221,6 +221,7 @@ DEFAULT_SUITES = [
     "test.test_listcomps",
     "test.test_locale",
     "test.test_logging",
+    "test.test_long",
     "test.test_longexp",
     "test.test_lzma",
     "test.test_mailbox",
