@@ -98,6 +98,7 @@ DEFAULT_SUITES = [
     "test.test_codeop",
     "test.test_collections",
     "test.test_colorsys",
+    "test.test_curses",
     "test.test_compare",
     "test.test_compileall",
     "test.test_complex",
