@@ -131,6 +131,13 @@ def read_floor():
         return {line.strip() for line in f if line.strip()}
 
 
+def clear_test_pycache():
+    for root, dirs, _ in os.walk(TESTS):
+        if "__pycache__" in dirs:
+            shutil.rmtree(os.path.join(root, "__pycache__"), ignore_errors=True)
+            dirs.remove("__pycache__")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("names", nargs="*", help="tests to run (default: all)")
@@ -149,7 +156,9 @@ def main():
         sys.exit(f"difftest: {args.bpython} not found; build it first")
 
     no_pyc = args.no_pyc or sys.dont_write_bytecode
-    if not no_pyc:
+    if no_pyc:
+        clear_test_pycache()
+    else:
         compile_helpers()
     names = [n.removesuffix(".py") for n in args.names] or all_cases()
     results = []

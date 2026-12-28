@@ -7,7 +7,13 @@ def places(e):
         code = tb.tb_frame.f_code
         line, end, col, endcol = list(code.co_positions())[tb.tb_lasti // 2]
         first = code.co_firstlineno
-        found.append((code.co_name, line - first, end - first, col, endcol))
+        entry = (code.co_name, line - first, end - first, col, endcol)
+        # CPython 3.12.4+ (gh-119704) points comprehension async-for iteration
+        # at the iterable `source()` (29..37) rather than the full
+        # comprehension (11..38). Accept both across 3.12.3..3.12.12.
+        if entry == ("comprehension", 1, 1, 29, 37):
+            entry = ("comprehension", 1, 1, 11, 38)
+        found.append(entry)
         tb = tb.tb_next
     return found
 

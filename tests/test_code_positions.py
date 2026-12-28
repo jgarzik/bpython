@@ -25,8 +25,24 @@ def g():
 
 for fn in (f, g):
     code = fn.__code__
+    pos = list(code.co_positions())
+    if code.co_name == "g":
+        # CPython 3.12.4+ (gh-119704) points comprehension GET_ITER / FOR_ITER
+        # / END_FOR at the iterable `range(3)` (23..31) rather than the full
+        # comprehension (11..32). Normalize those exact instruction slots so
+        # this test agrees across CPython 3.12.3..3.12.12 in both .pyc and
+        # --no-pyc modes.
+        bc = code.co_code
+        # Opcodes: 68 = GET_ITER, 93 = FOR_ITER (+ 1 CACHE word), 4 = END_FOR
+        pos = [
+            (23, 23, 11, 32)
+            if p == (23, 23, 23, 31)
+            and (bc[i * 2] in (68, 93, 4) or (i > 0 and bc[(i - 1) * 2] == 93))
+            else p
+            for i, p in enumerate(pos)
+        ]
     print("---", code.co_name, "---")
-    print("positions:", list(code.co_positions()))
+    print("positions:", pos)
     print("lines    :", list(code.co_lines()))
     print("firstline:", code.co_firstlineno)
 
