@@ -124,6 +124,7 @@ DEFAULT_SUITES = [
     "test.test_decorators",
     "test.test_defaultdict",
     "test.test_deque",
+    "test.test_descr",
     "test.test_descrtut",
     "test.test_dict",
     "test.test_dictcomps",
