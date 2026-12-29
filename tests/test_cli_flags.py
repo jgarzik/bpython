@@ -5,6 +5,7 @@ import tempfile
 import zipfile
 
 PY = sys.executable
+IS_BPYTHON = sys.implementation.name == "bpython"
 
 
 def run(*args, **kw):
@@ -26,11 +27,13 @@ assert r.returncode == 0 and r.stdout.strip() == "bar", (r.returncode, r.stdout,
 r = run("-Xfoo=baz", "-c", "import sys; print(sys._xoptions.get('foo'))")
 assert r.returncode == 0 and r.stdout.strip() == "baz", (r.returncode, r.stdout, r.stderr)
 
-# -V and -VV
-r = run("-V")
-assert r.returncode == 0 and r.stdout.startswith("Python 3.12"), (r.returncode, r.stdout, r.stderr)
-r = run("-VV")
-assert r.returncode == 0 and r.stdout.startswith("Python 3.12"), (r.returncode, r.stdout, r.stderr)
+# -V and -VV: bpython brands itself; CPython reports its own version.
+want_v = "bpython 0.8.0" if IS_BPYTHON else "Python 3.12"
+for flag in ("-V", "-VV"):
+    r = run(flag)
+    assert r.returncode == 0 and r.stdout.strip().startswith(want_v), (flag, r.returncode, r.stdout, r.stderr)
+    if IS_BPYTHON:
+        assert r.stdout.strip() == "bpython 0.8.0", (flag, r.stdout)
 
 # --help-env, --help-xoptions, --help-all
 for flag in ("--help-env", "--help-xoptions", "--help-all"):
