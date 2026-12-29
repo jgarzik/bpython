@@ -126,6 +126,150 @@ assert s > 0.0
 assert fib(26) == 121393
 """,
     ),
+    # Function-level variants: the same loops inside a function, where
+    # CPython specializes name/attribute lookups (review finding 4).
+    "dict_list_fn": (
+        "50k dict/list comprehension, in function",
+        """def run():
+    d = {i: i * 2 for i in range(50_000)}
+    xs = [d[i] for i in range(50_000) if (i & 1) == 0]
+    assert len(xs) == 25_000
+run()
+""",
+    ),
+    "str_fmt_fn": (
+        "25k f-string formatting, in function",
+        """def run():
+    s = 0
+    for i in range(25_000):
+        t = f"item-{i:05d}:{i * 3}"
+        s += len(t)
+    assert s > 0
+run()
+""",
+    ),
+    "int_loop_fn": (
+        "1M integer loop, in function",
+        """def run():
+    s = 0
+    for i in range(1_000_000):
+        s += i
+    assert s == 499_999_500_000
+run()
+""",
+    ),
+    "oop_dispatch_fn": (
+        "150k method calls, in function",
+        """class Counter:
+    def __init__(self):
+        self.n = 0
+    def bump(self, d):
+        self.n += d
+def run():
+    c = Counter()
+    for i in range(150_000):
+        c.bump(1)
+    assert c.n == 150_000
+run()
+""",
+    ),
+    "float_math_fn": (
+        "150k sin + sqrt, in function",
+        """import math
+def run():
+    sin = math.sin
+    sqrt = math.sqrt
+    s = 0.0
+    for i in range(1, 150_001):
+        s += sin(i * 0.001) + sqrt(i)
+    assert s > 0.0
+run()
+""",
+    ),
+    # Single-operation costs (review finding 2 table).
+    "op_swap": (
+        "500k tuple swap",
+        """def run():
+    a, b = 1, 2
+    for _ in range(500_000):
+        a, b = b, a
+    assert (a, b) == (1, 2)
+run()
+""",
+    ),
+    "op_slots": (
+        "300k __slots__ reads",
+        """class P:
+    __slots__ = ("x",)
+def run():
+    ps = [P() for _ in range(1000)]
+    for p in ps:
+        p.x = 1
+    s = 0
+    for _ in range(300):
+        for p in ps:
+            s += p.x
+    assert s == 300_000
+run()
+""",
+    ),
+    "op_append": (
+        "500k list.append",
+        """def run():
+    xs = []
+    ap = xs.append
+    for i in range(500_000):
+        ap(i)
+    assert len(xs) == 500_000
+run()
+""",
+    ),
+    "op_subscript": (
+        "500k list subscript",
+        """def run():
+    xs = list(range(1000))
+    s = 0
+    for _ in range(500):
+        for i in range(1000):
+            s += xs[i]
+    assert s == 500 * 499_500
+run()
+""",
+    ),
+    "op_dictget": (
+        "500k dict subscript",
+        """def run():
+    d = {i: i * 2 for i in range(1000)}
+    s = 0
+    for _ in range(500):
+        for i in range(1000):
+            s += d[i]
+    assert s == 500 * 999_000
+run()
+""",
+    ),
+    "op_call": (
+        "300k plain function calls",
+        """def f(x):
+    return x + 1
+def run():
+    s = 0
+    for i in range(300_000):
+        s += f(i)
+    assert s == 300_000 * 300_001 // 2
+run()
+""",
+    ),
+    "op_intadd": (
+        "1M integer adds",
+        """def run():
+    s = 0
+    for i in range(1_000_000):
+        s = s + i + 1
+    assert s > 0
+run()
+""",
+    ),
 }
 
 
@@ -238,11 +382,21 @@ def main():
                 "speedup": round(speedup, 2),
             })
 
-    compute_speedups = [r["speedup"] for r in rows if r["name"] in COMPUTE_WORKLOADS]
-    geomean = math.exp(sum(math.log(x) for x in compute_speedups) / len(compute_speedups))
+    def geomean_of(names):
+        vals = [r["speedup"] for r in rows if r["name"] in names]
+        return math.exp(sum(math.log(x) for x in vals) / len(vals))
+
+    geomean = geomean_of(COMPUTE_WORKLOADS)
+    fn_names = [n for n in WORKLOADS if n.endswith("_fn")]
+    op_names = [n for n in WORKLOADS if n.startswith("op_")]
+    fn_geomean = geomean_of(fn_names)
+    op_geomean = geomean_of(op_names)
 
     if args.as_json:
-        print(json.dumps({"meta": meta, "rows": rows, "compute_geomean": round(geomean, 2)}, indent=2))
+        print(json.dumps({"meta": meta, "rows": rows,
+                          "compute_geomean": round(geomean, 2),
+                          "fn_geomean": round(fn_geomean, 2),
+                          "op_geomean": round(op_geomean, 2)}, indent=2))
         return
 
     print(
@@ -260,6 +414,8 @@ def main():
             f"{r['cpython_ms']:.2f} ms | {sp} |"
         )
     print(f"| **7-workload single-threaded compute geomean** | — | — | **{geomean:.2f}x** |")
+    print(f"| **function-level geomean** | — | — | **{fn_geomean:.2f}x** |")
+    print(f"| **single-operation geomean** | — | — | **{op_geomean:.2f}x** |")
 
 
 if __name__ == "__main__":
