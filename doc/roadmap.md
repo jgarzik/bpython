@@ -62,7 +62,7 @@ heavy multi-threaded workloads.
 
 ## 4. Blood toolchain follow-up
 
-Pinned at Blood `0.0.25` (`package.blood`):
+Pinned at Blood `0.0.26` (`package.blood`):
 
 - Run `blood rewrite --pass explicit-visibility` (or a scripted
   sweep) for explicit `pub`/`priv` before bare visibility flips to
