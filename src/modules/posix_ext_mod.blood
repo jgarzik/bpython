@@ -1239,20 +1239,59 @@ pub layer PosixExtHost.Live: PosixExtHost needs { PosixExtRaw } {
     }
 }
 
+fn posix_as_uid_gid(w: World, mut t: Thread, v: Val, name: str) -> i64
+    needs { Sys } fails { PyErr } {
+    let iv = if v.is_int() { v } else if is_type(w, v) {
+        fail type_error(w, mut t,
+            "$name should be integer, not ${tname(w, v)}")
+    } else {
+        let idx = lookup_special(w, mut t, v, SD_INDEX)?
+        if idx.bits == 0 {
+            fail type_error(w, mut t,
+                "$name should be integer, not ${tname(w, v)}")
+        }
+        decref(w, mut t, idx)
+        try { number_index(w, mut t, v)? } catch { PyErr { .. } => {
+            err_clear(w, mut t)
+            fail type_error(w, mut t,
+                "$name should be integer, not ${tname(w, v)}")
+        } }
+    }
+    let (n, fits) = int_as_i64(w, iv)
+    if !v.is_int() { decref(w, mut t, iv) }
+    if !fits {
+        // CPython truncates through C int and reports the sign.
+        if int_sign(w, iv) < 0 {
+            fail overflow_error(w, mut t, "$name is less than minimum")
+        }
+        fail overflow_error(w, mut t, "$name is greater than maximum")
+    }
+    // CPython truncates through C int: a wrapped negative uid is
+    // "less than minimum", a value past 0xFFFFFFFF is "greater".
+    if n < -1 {
+        fail overflow_error(w, mut t, "$name is less than minimum")
+    }
+    if n > 0xFFFF_FFFF {
+        if n >> 33 == 0 {
+            fail overflow_error(w, mut t, "$name is less than minimum")
+        }
+        fail overflow_error(w, mut t, "$name is greater than maximum")
+    }
+    n
+}
+
 // @func posix.chown
 pub fn posix_chown_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     let params: Vec<Val> = [NULL, NULL, NULL, NULL, NULL]
     let names: Vec<u64> = [S_PATH, S_UID, S_GID, S_DIR_FD, S_FOLLOW_SYMLINKS]
     unpack_args(w, mut t, args, "chown", names, 0, 3, 3, mut params)?
-    let uid = mod_as_ssize(w, mut t, params[1])?
-    let gid = mod_as_ssize(w, mut t, params[2])?
-    if uid < -1 || uid > 0xFFFF_FFFF {
-        fail overflow_error(w, mut t, "uid is out of range")
+    // CPython converts the path before the ids.
+    if !is_int(w, params[0]) {
+        let _ = posix_path_to_bytes(w, mut t, params[0], "chown")?
     }
-    if gid < -1 || gid > 0xFFFF_FFFF {
-        fail overflow_error(w, mut t, "gid is out of range")
-    }
+    let uid = posix_as_uid_gid(w, mut t, params[1], "uid")?
+    let gid = posix_as_uid_gid(w, mut t, params[2], "gid")?
     let dirfd: i32 = if params[3].bits == 0 || params[3].bits == NONE.bits {
         -100i32
     } else {
@@ -1293,6 +1332,27 @@ pub fn posix_chown_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     }
 }
 
+// @func posix.lchown
+pub fn posix_lchown_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let params: Vec<Val> = [NULL, NULL, NULL]
+    let names: Vec<u64> = [S_PATH, S_UID, S_GID]
+    unpack_args(w, mut t, args, "lchown", names, 0, 3, 3, mut params)?
+    let _ = posix_path_to_bytes(w, mut t, params[0], "lchown")?
+    let uid = posix_as_uid_gid(w, mut t, params[1], "uid")?
+    let gid = posix_as_uid_gid(w, mut t, params[2], "gid")?
+    let (pbs, _, orig) = posix_path_to_bytes(w, mut t, params[0], "lchown")?
+    defer decref(w, mut t, orig)
+    let r: Result<i32, std.os.Errno> = try {
+        Result.Ok(PosixExtHost.chown(-100i32, pbs.view_of(), uid, gid, 0i32)?)
+    } catch { e => Result.Err(e) }
+    match r {
+        Result.Ok(_) => NONE,
+        Result.Err(std.os.Errno { code }) =>
+            fail posix_raise_errno(w, mut t, code.to_i64(), orig, NULL),
+    }
+}
+
 // @func1 posix.device_encoding
 pub fn posix_device_encoding_f(w: World, mut t: Thread, slf: Val, fdv: Val)
     -> Val needs { Sys } fails { PyErr } {
@@ -1325,13 +1385,27 @@ fn pext_read_u32_le(buf: [u8], pos: u64) -> u32 {
         | (buf[pos + 3].to_u32() << 24)
 }
 
+fn pext_encode_no_nul(w: World, mut t: Thread, v: Val) -> Vec<u8>
+    needs { Sys } fails { PyErr } {
+    let out = std.bytes.Bytes.new()
+    utf8_encode(w, mut t, v.bits, nm(w, S_SURROGATEESCAPE), mut out)?
+    let raw = std.bytes.Bytes.into_vec(move out)
+    for b in raw.view_of() {
+        if b == 0 {
+            fail value_error(w, mut t, "embedded null character")
+        }
+    }
+    raw
+}
+
 fn pext_str_no_nul(w: World, mut t: Thread, v: Val, what: str) -> Vec<u8>
     needs { Sys } fails { PyErr } {
     if !has_flag(w, v, TPF_STR) {
-        fail type_error(w, mut t, "$what must be str, not ${tname(w, v)}")
+        fail type_error(w, mut t,
+            "$what must be str, not ${if v.bits == NONE.bits { "None" } else { tname(w, v) }}")
     }
     let out = std.bytes.Bytes.new()
-    utf8_encode(w, mut t, v.bits, nm(w, S_STRICT), mut out)?
+    utf8_encode(w, mut t, v.bits, nm(w, S_SURROGATEESCAPE), mut out)?
     let raw = std.bytes.Bytes.into_vec(move out)
     for b in raw.view_of() {
         if b == 0 {
@@ -1439,7 +1513,7 @@ pub fn pwd_getpwnam(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     no_kwargs(w, mut t, args, "getpwnam")?
     check_args(w, mut t, args, "getpwnam", 1, 1)?
     let nv = arg(w, args, 0)
-    let raw = pext_str_no_nul(w, mut t, nv, "getpwnam() argument 1")?
+    let raw = pext_str_no_nul(w, mut t, nv, "getpwnam() argument")?
     let cap: u64 = 8192
     let buf: Vec<u8> = std.Vec.zeroed_u8(cap)
     let ids: [u32; 2] = [0u32, 0u32]
