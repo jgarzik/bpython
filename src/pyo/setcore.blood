@@ -77,7 +77,6 @@ fn set_look_probe(w: World, mut t: Thread, s: u64, key: Val, h: u64,
             if eh == h && k != SET_DUMMY {
                 if k == key.bits { return (e, lk) }
                 let table = ld(w, s + SET_TABLE)
-                let gen = ld(w, s + SET_GEN)
                 let held = newref(w, t, ptr(k))
                 obj_unlock(w, mut t, s, lk)
                 let same = try { obj_eq(w, mut t, held, key)? } catch {
@@ -88,9 +87,10 @@ fn set_look_probe(w: World, mut t: Thread, s: u64, key: Val, h: u64,
                 }
                 decref(w, mut t, held)
                 lk = obj_lock(w, mut t, s)
-                if table != ld(w, s + SET_TABLE) || gen != ld(w, s + SET_GEN) {
-                    return (0, lk)
-                }
+                // Restart only if the table or the compared slot
+                // moved, as CPython does; a generation bump alone
+                // would restart forever when __eq__ mutates.
+                if table != ld(w, s + SET_TABLE) { return (0, lk) }
                 if ld(w, e + SE_KEY) != k { return (0, lk) }
                 if same { return (e, lk) }
                 mask = ld(w, s + SET_MASK)
@@ -147,7 +147,6 @@ fn set_add_probe(w: World, mut t: Thread, s: u64, key: Val, h: u64,
             } else if eh == h {
                 if k == key.bits { return (SET_PRESENT, lk) }
                 let table = ld(w, s + SET_TABLE)
-                let gen = ld(w, s + SET_GEN)
                 let held = newref(w, t, ptr(k))
                 obj_unlock(w, mut t, s, lk)
                 let same = try { obj_eq(w, mut t, held, key)? } catch {
@@ -161,8 +160,7 @@ fn set_add_probe(w: World, mut t: Thread, s: u64, key: Val, h: u64,
                 if same { return (SET_PRESENT, lk) }
                 // Restart after releasing the lock so `free` and earlier
                 // slots cannot be stale if another thread mutated `s`.
-                if gen != ld(w, s + SET_GEN)
-                    || table != ld(w, s + SET_TABLE)
+                if table != ld(w, s + SET_TABLE)
                     || ld(w, e + SE_KEY) != k
                     || (free != 0 && ld(w, free + SE_KEY) != SET_DUMMY) {
                     return (0, lk)
@@ -442,7 +440,7 @@ fn set_merge_clean(w: World, t: Thread, s: u64, other: u64) {
 }
 
 /// Snapshot `other`'s owned keys and stored hashes under its lock.
-fn set_snapshot(w: World, mut t: Thread, other: u64) -> Vec<(Val, i64)> {
+pub fn set_snapshot(w: World, mut t: Thread, other: u64) -> Vec<(Val, i64)> {
     let lk = obj_lock(w, mut t, other)
     let out: Vec<(Val, i64)> = []
     let i: u64 = 0
@@ -461,6 +459,32 @@ fn set_snapshot(w: World, mut t: Thread, other: u64) -> Vec<(Val, i64)> {
 pub fn set_merge(w: World, mut t: Thread, s: u64, other: u64)
     needs { Sys } fails { PyErr } {
     if other == s { return }
+    // Slot-for-slot copy when the destination is empty, the tables
+    // match in size, and the source has no dummies. Re-inserting
+    // would move collided keys and change iteration order.
+    let lk = obj_lock(w, mut t, s)
+    if ld(w, s + SET_FILL) == 0 {
+        let lk2 = obj_lock(w, mut t, other)
+        if ld(w, other + SET_MASK) == ld(w, s + SET_MASK)
+            && ld(w, other + SET_FILL) == ld(w, other + SET_USED) {
+            let n = (ld(w, s + SET_MASK) + 1) * SE_WORDS
+            mem_copy(w, ld(w, s + SET_TABLE), ld(w, other + SET_TABLE), n)
+            let i: u64 = 0
+            while i <= ld(w, s + SET_MASK) {
+                let k = ld(w, ld(w, s + SET_TABLE) + i * SE_WORDS + SE_KEY)
+                if set_slot_live(k) { incref(w, t, ptr(k)) }
+                i += 1
+            }
+            st(w, s + SET_GEN, ld(w, s + SET_GEN) + 1)
+            st(w, s + SET_FILL, ld(w, other + SET_FILL))
+            st(w, s + SET_USED, ld(w, other + SET_USED))
+            obj_unlock(w, mut t, other, lk2)
+            obj_unlock(w, mut t, s, lk)
+            return
+        }
+        obj_unlock(w, mut t, other, lk2)
+    }
+    obj_unlock(w, mut t, s, lk)
     let snap = set_snapshot(w, mut t, other)
     let n = snap.len()
     if n == 0 { return }
@@ -621,7 +645,15 @@ pub fn set_discard(w: World, mut t: Thread, s: u64, v: Val) -> bool
 
 /// Exchanges the contents of two sets. A cached hash survives only
 /// between two frozensets.
-pub fn set_swap_bodies(w: World, a: u64, b: u64) {
+pub fn set_swap_bodies(w: World, mut t: Thread, a: u64, b: u64)
+    needs { Sys } {
+    let (first, second) = if a < b { (a, b) } else { (b, a) }
+    let lk1 = obj_lock(w, mut t, first)
+    let lk2 = obj_lock(w, mut t, second)
+    defer obj_unlock(w, mut t, second, lk2)
+    defer obj_unlock(w, mut t, first, lk1)
+    let ga = ld(w, a + SET_GEN)
+    let gb = ld(w, b + SET_GEN)
     let keep = is_anyfrozenset_addr(w, a) && is_anyfrozenset_addr(w, b)
     let ha = ld(w, a + SET_HASH)
     let hb = ld(w, b + SET_HASH)
@@ -638,6 +670,11 @@ pub fn set_swap_bodies(w: World, a: u64, b: u64) {
     let none: u64 = 0xFFFF_FFFF_FFFF_FFFF
     st(w, a + SET_HASH, if keep { hb } else { none })
     st(w, b + SET_HASH, if keep { ha } else { none })
+    // Both sets take a generation above either old one, so a probe
+    // that released the lock before the swap still restarts.
+    let g = (if ga > gb { ga } else { gb }) + 1
+    st(w, a + SET_GEN, g)
+    st(w, b + SET_GEN, g)
     // Each set keeps its own search finger, as CPython's swap does.
     let fa = ld(w, a + SET_FINGER)
     st(w, a + SET_FINGER, ld(w, b + SET_FINGER))
