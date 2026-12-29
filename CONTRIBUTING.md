@@ -1,8 +1,10 @@
 # Contributing
 
-How to build, test, and extend bpython. Read [DESIGN.md](DESIGN.md) for the
-architecture and [doc/blood-notes.md](doc/blood-notes.md) for Blood idioms
-and limits relevant to this code base.
+Welcome. bpython is a free-threaded Python 3.12 interpreter in Blood.
+New contributors usually start with a differential test in `tests/`
+and the native function behind it. Read [DESIGN.md](DESIGN.md) for the
+architecture and [doc/blood-notes.md](doc/blood-notes.md) for Blood
+idioms and limits relevant to this code base.
 
 ## Prerequisites
 
@@ -24,7 +26,7 @@ sudo apt-get install -y \
 ```sh
 python3.12 tools/gen.py             # regenerate src/gen/ after adding a native
 blood check                         # type-check everything
-blood lint                          # lint (0 warnings required; gated in CI)
+blood lint                          # lint (exit 0 required; gated in CI)
 blood test                          # run the Blood unit tests
 blood build --release -o bpython    # build ./bpython
 ```
@@ -204,3 +206,13 @@ any test-bound `@native` helpers in `src/pyo/testsupport.blood` (not in
 - Write a concise first-line summary followed by a blank line and a body
   covering what changed, why, edge cases, and verification.
 - Update affected documentation in the same commit as the code change.
+
+## Pull requests
+
+- Push `updates` and open one PR from `updates` into `main`; never push
+  feature branches.
+- Before pushing, run `blood check`, `blood lint`, `blood test`,
+  `python3.12 tools/difftest.py`, and `python3.12
+  tools/run_cpython_tests.py`, then self-review the `main..updates`
+  diff and fix all fair findings.
+- Wait for CI to go green on both architectures before merging.

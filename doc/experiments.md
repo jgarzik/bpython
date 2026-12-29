@@ -2,7 +2,8 @@
 
 Measurements behind design decisions. Each entry states the hypothesis,
 what was measured, and what it showed. Host for all entries: Linux x86-64,
-24 cores, Blood 0.0.20, release builds unless noted.
+24 cores, release builds unless noted (Blood pinned at
+0.0.25; earlier entries used 0.0.20).
 
 ## Dispatch by `match` is fast enough for an eval loop
 

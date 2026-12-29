@@ -1,0 +1,67 @@
+# User guide
+
+Running bpython: the command line, the REPL, `.pyc` files, and
+environment variables. Build instructions are in
+[CONTRIBUTING.md](../CONTRIBUTING.md).
+
+## Running scripts
+
+```sh
+./bpython script.py                 # compile and run .py directly
+./bpython -c "print(1 + 2)"         # run a command string
+./bpython -m unittest test_dict     # run a module with -m
+./bpython -                        # read a program from stdin
+```
+
+With no arguments, bpython starts the interactive REPL. Use
+`-i script.py` to run a script and then enter the REPL.
+
+## Command-line options
+
+Options may be bundled (`-BS`), except those that take a value.
+
+| Option | Effect |
+|--------|--------|
+| `-B` | Do not write `__pycache__` bytecode files |
+| `-E` | Ignore `PYTHON*` environment variables |
+| `-I` | Isolated mode: `-E`, `-s`, `-P`, and no user site |
+| `-P` | Do not prepend the script directory to `sys.path` |
+| `-R` | Randomize hash seeds |
+| `-S` | Do not import `site` |
+| `-s` | Do not add the user site directory |
+| `-u` | Unbuffered stdout and stderr |
+| `-q` | Quiet import banner |
+| `-x` | Skip the first line of a script |
+| `-i` | Enter the REPL after running |
+| `-V`, `--version` | Print the version and exit |
+| `-h`, `--help` | Print usage and exit |
+| `--check-hash-based-pycs` | `default`, `always`, or `never` |
+
+`-O`, `-b`, `-v`, `-d`, `-W`, and `-X` are accepted for CPython
+compatibility; only `-x` and `-i` change behavior.
+
+## Bytecode
+
+bpython compiles `.py` files on the fly and also loads CPython 3.12
+`.pyc` files from `__pycache__/*.cpython-312.pyc`.
+Pass `-B` to keep `__pycache__` untouched. Hash-based `.pyc` files
+follow `--check-hash-based-pycs`.
+
+## Environment variables
+
+| Variable | Effect |
+|----------|--------|
+| `PYTHONHASHSEED` | Hash seed; `random` or unset draws OS randomness |
+| `PYTHONUTF8` | `1` enables UTF-8 mode, `0` disables it |
+| `PYTHONCOERCECLOCALE` | `0` disables C-locale coercion |
+| `PYTHONMALLOC` | Allocator selection (see `sys` docs) |
+| `PYTHONPATH` | Additional import paths |
+
+Use `-E` or `-I` to ignore all of them.
+
+## Threads
+
+Python threads are real OS threads; there is no GIL. Mutable
+containers take per-object locks, so sharing a list or dict between
+threads is safe, but iteration and bulk operations see a snapshot
+taken under the lock. `os.fork()` is safe from multiple threads.
