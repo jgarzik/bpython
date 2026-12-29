@@ -43,9 +43,9 @@ def run_one(py, out, fast):
 def medians(path):
     data = json.loads(Path(path).read_text())
     out = {}
-    for run in data["runs"]:
-        name = run["metadata"]["name"]
-        vals = [v["value"] for v in run["values"]]
+    for bench in data["benchmarks"]:
+        name = bench["metadata"]["name"]
+        vals = [v for run in bench["runs"] for v in run.get("values", [])]
         out[name] = statistics.median(vals)
     return out
 

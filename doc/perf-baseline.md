@@ -1,0 +1,34 @@
+# Performance baseline
+
+Measured 2026-12-29 on Intel Core Ultra 9 285K, Blood 0.0.26,
+CPython 3.12.3, pinned to core 0. pyperformance 1.14.0 / pyperf 2.11.
+Reproduce with `python3.12 tools/bench_perf.py` (pyperf subset) and
+`python3.12 tools/bench.py` (startup + op costs). Ratios are
+CPython time / bpython time; below 1.0x means bpython is slower.
+
+## pyperf subset (startup excluded)
+
+| Benchmark | CPython s | bpython s | Ratio |
+|---|---|---|---|
+| pidigits | 0.1129 | 0.1577 | 0.72x |
+| spectral_norm | 0.0414 | 0.0810 | 0.51x |
+| nbody | 0.0421 | 0.0991 | 0.43x |
+| richards | 0.0183 | 0.0531 | 0.34x |
+| fannkuch | 0.1462 | 0.5138 | 0.28x |
+| json_dumps | 0.0040 | 0.0160 | 0.25x |
+| raytrace | 0.1317 | 0.5025 | 0.26x |
+| deltablue | 0.0016 | 0.0066 | 0.24x |
+| telco | 0.0025 | 0.0124 | 0.20x |
+| **Geomean (41 variants)** | | | **0.29x** |
+
+## bench.py (whole process, includes startup)
+
+| Workload | Ratio |
+|---|---|
+| startup_py | 0.90x |
+| 7-workload compute geomean | 0.64x |
+| function-level geomean | 0.63x |
+| single-operation geomean | 0.56x |
+
+Startup is already close after embedding the bootstrap modules;
+the interpreter itself is the gap.
