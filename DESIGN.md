@@ -78,9 +78,9 @@ and signed integers in `[-2^50, 2^50)` are immediates. A `NaN` carries
 object identity and is heap-allocated.
 
 Equal immediate bit patterns share identity: two separately constructed
-equal small ints or floats compare `is` and `id()` equal, unlike CPython
-3.12, where each construction is a distinct object. This is a deliberate
-trade for immediate arithmetic.
+equal floats, or ints outside CPython's cached range (-5..256), compare
+`is` and `id()` equal, unlike CPython 3.12, where each construction is a
+distinct object. This is a deliberate trade for immediate arithmetic.
 
 ## Objects
 
