@@ -93,5 +93,4 @@ in [doc/experiments.md](doc/experiments.md).
 | [doc/roadmap.md](doc/roadmap.md) | Remaining work and platform limits |
 | [doc/experiments.md](doc/experiments.md) | Measurements behind design choices |
 | [doc/blood-notes.md](doc/blood-notes.md) | Blood idioms and limits |
-| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Community standards |
 | [.github/SECURITY.md](.github/SECURITY.md) | Security reporting policy |
