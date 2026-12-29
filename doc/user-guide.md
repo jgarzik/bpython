@@ -4,6 +4,19 @@ Running bpython: the command line, the REPL, `.pyc` files, and
 environment variables. Build instructions are in
 [CONTRIBUTING.md](../CONTRIBUTING.md).
 
+## Installing
+
+Prebuilt packages for Linux x86-64 and arm64 are attached to each
+GitHub release:
+
+- `.tar.gz` — a `usr/` tree to unpack under `/`.
+- `.deb` — `sudo apt install ./bpython_<version>-1_<arch>.deb`.
+- `.rpm` — `sudo dnf install ./bpython-<version>-1.<arch>.rpm`.
+
+All layouts install the binary at `/usr/bin/bpython` and the
+vendored standard library at `/usr/lib/bpython/stdlib`. Verify a
+download with the release's `SHA256SUMS.txt`.
+
 ## Running scripts
 
 ```sh

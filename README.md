@@ -40,6 +40,9 @@ blood build --release -o bpython
 ./bpython                       # interactive REPL
 ```
 
+Or install a prebuilt release (tarball, `.deb`, `.rpm`) from the
+[GitHub releases](https://github.com/jgarzik/bpython/releases) page.
+
 See [doc/user-guide.md](doc/user-guide.md) for the command line,
 [CONTRIBUTING.md](CONTRIBUTING.md) to build and test from source.
 
