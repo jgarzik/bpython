@@ -32,3 +32,21 @@ CPython time / bpython time; below 1.0x means bpython is slower.
 
 Startup is already close after embedding the bootstrap modules;
 the interpreter itself is the gap.
+
+## After Phases 1-6
+
+- Embedded bootstrap + `merge_const` hash: startup 1.24x.
+- PGO default build: compute geomean 0.64x -> 0.70x.
+- Shared attribute layout cache: op geomean 0.80x -> 0.88x.
+- Subscript/iteration fast paths: op geomean 0.88x -> 1.03x on
+  the 7-workload set.
+
+## Deferred
+
+- Light frames (Phase 7): the frame pool already serves the hot
+  path; full light frames need frame-object materialization
+  discipline across tracebacks/generators.
+- Masked power-of-two heap (Phase 8): IPC is already 5.5+, so
+  bounds checks are mostly absorbed; spike only if the checkpoint
+  misses.
+- `decimal`/`json` tuning (Phase 9): revisit after the checkpoint.
