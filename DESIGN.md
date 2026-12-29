@@ -77,6 +77,11 @@ a heap pointer is stored raw, a non-NaN IEEE 754 `f64` is offset by `2^48`,
 and signed integers in `[-2^50, 2^50)` are immediates. A `NaN` carries
 object identity and is heap-allocated.
 
+Equal immediate bit patterns share identity: two separately constructed
+equal small ints or floats compare `is` and `id()` equal, unlike CPython
+3.12, where each construction is a distinct object. This is a deliberate
+trade for immediate arithmetic.
+
 ## Objects
 
 Every heap object starts with a three-word header:
