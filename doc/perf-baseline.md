@@ -64,3 +64,10 @@ the interpreter itself is the gap.
 
 Below the 0.6x gate for richards and nbody: a JIT or heap
 redesign is on the table next.
+
+## Phase 7 verdict
+
+Borrowing `F_CODE` on pool-hit frames is unsafe: replacing
+`__code__` mid-call frees the code the frame still points at.
+The pool-hit path already avoids allocation; light frames need
+a snapshot-on-materialize design, not a borrow.
