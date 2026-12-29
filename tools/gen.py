@@ -89,6 +89,7 @@ SLOTS = {
     "tp_traverse": ("TP_TRAVERSE", "traverse"),
     "tp_clear": ("TP_CLEAR", "clear"),
     "tp_finalize": ("TP_FINALIZE", "clear"),
+    "tp_reduce": ("TP_REDUCE", "meth0"),
     "am_await": ("AM_AWAIT", "unary"),
     "am_aiter": ("AM_AITER", "unary"),
     "am_anext": ("AM_ANEXT", "unary"),
