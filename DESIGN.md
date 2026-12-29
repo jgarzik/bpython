@@ -38,14 +38,10 @@ remaining work; this document describes what exists today.
 Every Python-visible object lives in `World.mem`, one fixed array of atomic
 64-bit words. An address is a word index; address `0` is `NULL`.
 
-```text
-  word 0        never used (NULL)
-  1 .. 255      global variables (G_* in src/core/layout.blood)
-  256 ..        static region: singletons, then built-in types
-  HEAP_BASE ..  allocator-managed heap
-```
-
-Functions receive `w: World` as a shared borrow and read or write words
+Word 0 is `NULL`. Low addresses hold global variables (`G_*` in
+`src/core/layout.blood`) and the static region of singletons and
+built-in types; the allocator-managed heap follows. Functions
+receive `w: World` as a shared borrow and read or write words
 through relaxed atomic loads and stores (`ld`/`st`), which compile to plain
 moves. Safe Blood allows concurrent mutation across threads only through
 atomics and locks, which is why Python objects live in `World.mem` rather
@@ -62,13 +58,9 @@ Consequences:
 
 Per-thread state (`Thread`, `src/core/thread.blood`) is a linear Blood
 struct owned exclusively by its OS thread: pending exception, recursion
-counters, thread-local allocator freelists, held lock stack, deallocation
-trash queue, and an owned `WorldOwner` (`Shared<World>`, reaper handle
-slot, and signal-pump handle slot) used only on cold thread-spawn,
-signal-pump, and `os.fork()` paths. Each OS thread enters
-`Shared.with(owner.inner, { w => ... })` once at thread entry so every
-hot-path `ld(w, at)` / `st(w, at, x)` operates directly on `w.mem` with
-zero `Shared.with` overhead.
+counters, thread-local allocator freelists, held lock stack, and a
+deallocation trash queue. Each OS thread enters `Shared.with` once at
+thread entry, so hot-path `ld`/`st` operate directly on `w.mem`.
 
 ## Values
 
@@ -76,6 +68,11 @@ A Python value is one NaN-boxed 64-bit word (`Val`, `src/core/val.blood`):
 a heap pointer is stored raw, a non-NaN IEEE 754 `f64` is offset by `2^48`,
 and signed integers in `[-2^50, 2^50)` are immediates. A `NaN` carries
 object identity and is heap-allocated.
+
+Equal immediate bit patterns share identity: two separately constructed
+equal floats, or ints outside CPython's cached range (-5..256), compare
+`is` and `id()` equal, unlike CPython 3.12, where each construction is a
+distinct object. This is a deliberate trade for immediate arithmetic.
 
 ## Objects
 
@@ -104,21 +101,13 @@ global `G_THREADED` flag:
   `fetch_add` (`AcqRel`), and mutable containers synchronize via
   per-object spin-and-park locks in `OB_SHARED`.
 
-`G_THREADED` latches to `1` before `_thread.start_new_thread` spawns a
-dedicated OS thread via Blood `std.sys.Thread` (`G_LIVE_WORKERS += 1`
-under `G_STW_LOCK`) and unlatches back to `0` at a main-thread
-eval-breaker safepoint (`EB_UNLATCH`) once all worker threads have
-finished their final decrefs, allocator flushes, and detach. A lazily
-started background reaper thread (`bp-reaper`, blocking all signals)
-joins finished linear `Thread<()>` handles promptly via an unbounded
-channel, and a zero-fd futex-driven signal-pump thread (`bp-signal`,
-also blocking all signals) bridges C signal deliveries into
-`G_SIG_PENDING` / `EB_SIGNAL` and interrupts main-thread `Lock`/`RLock`
-waits (PEP 475) via a dedicated `MAIN_LOCK_SEM` semaphore. On `os.fork()`,
-parent reaper and signal-pump handles are detached into `orphaned` vectors
-without touching parent channels or dead pthreads, so forked children
-(including forks inside nested native callbacks) spawn threads freely.
-Refcount underflow traps loudly in both modes.
+`G_THREADED` latches to `1` when `_thread.start_new_thread` spawns a
+dedicated OS thread via Blood `std.sys.Thread`, and unlatches back to
+`0` at an eval-breaker safepoint once all workers have finished their
+final decrefs and detach. Background reaper and signal-pump threads
+join finished workers and bridge C signals into the eval breaker
+(PEP 475); `os.fork()` detaches their handles so children spawn threads
+freely. Refcount underflow traps loudly in both modes.
 
 Deallocation dispatches through `tp_dealloc`. Past `DEALLOC_DEPTH_MAX`,
 freed addresses queue onto `Thread.trash` so deep object graphs unwind
@@ -147,9 +136,8 @@ mark-and-sweep cycle collector modeled on CPython's `gc` module:
   and break cycles via `tp_clear`. Small tuples (lengths `1..=20`, capped
   per size) recycle through a single-threaded free list drained on
   generation-2 GC, matching CPython's GC scheduling behavior.
-- Managed `__dict__` slots use a three-state `G_DICT_REASSIGNED` barrier
-  (`0` never reassigned -> `1` transitioning -> `2` barrier complete via
-  STW) so lock-free `__dict__` reads remain sound under multi-threading.
+- Managed `__dict__` slots use a `G_DICT_REASSIGNED` barrier so
+  lock-free `__dict__` reads remain sound under multi-threading.
 
 ## Native functions and code generation
 
@@ -238,37 +226,24 @@ Code objects store CPython 3.12 bytecode alongside a predecoded word array
 padding, preserving CPython instruction offsets for jumps, exception
 tables, location tables, and `f_lasti`.
 
-When single-threaded (`G_THREADED == 0`), the VM populates versioned inline
-caches directly inside `CODE_INSTR`'s CPython `CACHE` slots for
-`LOAD_GLOBAL`, `LOAD_ATTR` (instance dict slots and bound methods), and
-`STORE_ATTR`, plus a lazy per-`Code` `CODE_NAME_CACHE` for module-level
-`LOAD_NAME` and `STORE_NAME`. Cache entries validate globally unique
-monotonic `DICT_VERSION` and `TP_VERSION` tags; structural dict mutations
-bump `DICT_VERSION`, type/MRO changes invalidate `TP_VERSION` across
-subclasses (`type_modified`), and types with custom metaclass `mro()`
-overrides carry `TPF_NO_VERSION` so they never cache. Under multi-threading
-(`G_THREADED != 0`), inline caches are bypassed and all lookups take
-per-object locks.
+When single-threaded, the VM populates versioned inline caches inside
+`CODE_INSTR`'s CPython `CACHE` slots for `LOAD_GLOBAL`, `LOAD_ATTR`,
+and `STORE_ATTR`. Cache entries validate monotonic `DICT_VERSION` and
+`TP_VERSION` tags, bumped on structural dict mutations and type/MRO
+changes. Under multi-threading, inline caches are bypassed and lookups
+take per-object locks.
 
-`eval_frame` (`src/vm/eval.blood`) executes Python-to-Python calls without
-native recursion by switching frames inside the loop. Simple positional
-calls move ownership of arguments directly into a recycled frame block from
-the thread's `frame_pool` (`frame_enter_fast` / `frame_finish`), avoiding
-heap churn and redundant `incref`/`decref` traffic. Cold hooks
-(`sys.monitoring`, `sys.settrace`, `_tracemalloc`) and slow paths are
-outlined with `@cold` so the hot dispatch loop stays compact, with inline
-fast paths for immediate-int/float arithmetic, fused compare-jump,
-built-in calls, formatting, and generator `sum()` loops. Native-to-Python
-callbacks start an entry frame (capped at `EVAL_NATIVE_MAX` nested native
-entries to raise `RecursionError` before exhausting the OS stack);
-returning or unwinding past an entry frame returns to native code. On
-failure, `eval_frame` consults the frame's exception table, records
-traceback entries, and checks `G_EVAL_BREAKER` for signals (`EB_SIGNAL`),
-GC (`EB_GC`), STW pauses (`EB_STOP_WORLD`), and single-thread unlatching
-(`EB_UNLATCH`). Native observability and async modules (`_asyncio`,
-`sys.monitoring`, `_lsprof`, `_tracemalloc`, `faulthandler`,
-`_collections.OrderedDict`) integrate directly with frames, GC, and
-allocation hooks.
+`eval_frame` (`src/vm/eval.blood`) executes Python-to-Python calls
+without native recursion by switching frames inside the loop. Cold
+hooks (`sys.monitoring`, `sys.settrace`, `_tracemalloc`) and slow
+paths are outlined with `@cold` so the hot dispatch loop stays
+compact, with inline fast paths for immediate arithmetic, fused
+compare-jump, built-in calls, formatting, and generator `sum()` loops.
+Native-to-Python callbacks start an entry frame, capped to raise
+`RecursionError` before exhausting the OS stack. On failure,
+`eval_frame` consults the frame's exception table, records traceback
+entries, and checks `G_EVAL_BREAKER` for signals, GC, STW pauses, and
+single-thread unlatching.
 
 Generators, coroutines, and async generators own a suspended heap frame
 and swap `Thread.handled` across resume/suspend boundaries.
