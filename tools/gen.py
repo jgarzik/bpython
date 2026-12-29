@@ -573,7 +573,9 @@ def gen_frozen():
         ("FROZEN_ZIPIMPORT", "stdlib/zipimport.py"),
     ):
         with tempfile.NamedTemporaryFile(suffix=".pyc") as tmp:
-            py_compile.compile(ROOT / rel, cfile=tmp.name, doraise=True)
+            py_compile.compile(
+                ROOT / rel, cfile=tmp.name, doraise=True,
+                invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
             data = Path(tmp.name).read_bytes()
         out.append(f"pub const {const}: [u8; {len(data)}] = [")
         for i in range(0, len(data), 16):
