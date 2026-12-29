@@ -50,3 +50,17 @@ the interpreter itself is the gap.
   bounds checks are mostly absorbed; spike only if the checkpoint
   misses.
 - `decimal`/`json` tuning (Phase 9): revisit after the checkpoint.
+
+## Checkpoint (after Phases 1-6)
+
+11-program subset, pinned core 0:
+
+| Benchmark | Baseline | Checkpoint |
+|---|---|---|
+| richards | 0.34x | 0.35x |
+| nbody | 0.43x | 0.53x |
+| fannkuch | 0.28x | 0.61x |
+| **Geomean (11)** | **0.29x** | **0.39x** |
+
+Below the 0.6x gate for richards and nbody: a JIT or heap
+redesign is on the table next.
