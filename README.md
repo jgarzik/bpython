@@ -33,7 +33,7 @@ threads with no GIL.
 Install the Blood toolchain pinned in `package.blood`, then build:
 
 ```sh
-blood toolchain install 0.0.26
+blood toolchain install 0.0.28
 blood build --release -o bpython
 ./bpython script.py
 ./bpython -c "import re; print(re.findall(r'\w+', 'hello bpython'))"
@@ -48,16 +48,17 @@ See [doc/user-guide.md](doc/user-guide.md) for the command line,
 
 ## Conformance
 
-Measured on Linux x86-64, Blood `0.0.25`, release build, Python 3.12.3.
+Measured on Linux x86-64, Blood `0.0.28` (CPython suite measured on
+`0.0.25`), release build, Python 3.12.3.
 Run `python3.12 tools/run_cpython_tests.py` and
 `python3.12 tools/difftest.py` to reproduce.
 
 | Check | Result |
 |-------|--------|
 | `blood lint` | clean (exit 0, gated in CI) |
-| `blood test` | 451 / 451 |
+| `blood test` | 452 / 452 |
 | Stdlib compile (`tools/check_stdlib_compile.py`) | 755 / 755 modules |
-| Differential (`tools/difftest.py`, `.pyc` and `--no-pyc`) | 1,328 / 1,410, 0 regressions |
+| Differential (`tools/difftest.py`, `.pyc` and `--no-pyc`) | 1,331 / 1,410 and 1,330 / 1,409, 0 regressions |
 | CPython `Lib/test/` (`tools/run_cpython_tests.py`) | 34,687 passing cases, 406 suites |
 
 The CPython run has one real failure (`test_builtin` pty test), six
