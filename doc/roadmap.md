@@ -74,6 +74,10 @@ Single-threaded compute geomean is **0.88x** (commit `9bdee13`);
 `--opt 3`, and PGO, and reduce per-object lock contention under
 heavy multi-threaded workloads.
 
+Socket calls that move much data take about twice as long as CPython's: a
+call zeroes a buffer, and copies between it and the heap. Let the shim read
+and write the words of a `bytes` object directly.
+
 ## 3. Code generation and structural cleanup
 
 - `@layout` annotation in `tools/gen.py` to generate field offsets,
