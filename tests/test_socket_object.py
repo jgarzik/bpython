@@ -288,6 +288,26 @@ def test_datagrams():
         print(c.getsockname() == name, a.recvfrom(3) == (b"k", name))
 
 
+def test_length_of_cut_datagram():
+    """With MSG_TRUNC the kernel gives the length that a datagram had. What
+    CPython has after the bytes that fit is not defined."""
+    a, b = _socket.socketpair(_socket.AF_UNIX, _socket.SOCK_DGRAM)
+    flag = _socket.MSG_TRUNC
+    for _ in range(6):
+        a.send(b"0123456789")
+    data = b.recv(4, flag)
+    print(len(data), data[:4])
+    data, sender = b.recvfrom(4, flag)
+    print(len(data), data[:4], sender)
+    into = bytearray(4)
+    print(b.recv_into(into, 0, flag), into)
+    into = bytearray(4)
+    print(b.recvfrom_into(into, 0, flag), into)
+    print(b.recvmsg(4, 0, flag))
+    parts = [bytearray(3), bytearray(1)]
+    print(b.recvmsg_into(parts, 0, flag), parts)
+
+
 def test_signals():
     hits = []
 
