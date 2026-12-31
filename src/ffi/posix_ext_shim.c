@@ -26,6 +26,8 @@
 #include <time.h>
 #include <dlfcn.h>
 #include <limits.h>
+#include <langinfo.h>
+#include <libintl.h>
 #include <locale.h>
 #include <sched.h>
 #include <semaphore.h>
@@ -1450,6 +1452,118 @@ int32_t bp_locale_consts(int32_t *out, size_t cap) {
     out[6] = (int32_t)LC_ALL;
     out[7] = (int32_t)CHAR_MAX;
     return 8;
+}
+
+static const struct { const char *name; nl_item item; } g_langinfo[] = {
+    {"DAY_1", DAY_1}, {"DAY_2", DAY_2}, {"DAY_3", DAY_3}, {"DAY_4", DAY_4},
+    {"DAY_5", DAY_5}, {"DAY_6", DAY_6}, {"DAY_7", DAY_7}, {"ABDAY_1", ABDAY_1},
+    {"ABDAY_2", ABDAY_2}, {"ABDAY_3", ABDAY_3}, {"ABDAY_4", ABDAY_4},
+    {"ABDAY_5", ABDAY_5}, {"ABDAY_6", ABDAY_6}, {"ABDAY_7", ABDAY_7},
+    {"MON_1", MON_1}, {"MON_2", MON_2}, {"MON_3", MON_3}, {"MON_4", MON_4},
+    {"MON_5", MON_5}, {"MON_6", MON_6}, {"MON_7", MON_7}, {"MON_8", MON_8},
+    {"MON_9", MON_9}, {"MON_10", MON_10}, {"MON_11", MON_11},
+    {"MON_12", MON_12}, {"ABMON_1", ABMON_1}, {"ABMON_2", ABMON_2},
+    {"ABMON_3", ABMON_3}, {"ABMON_4", ABMON_4}, {"ABMON_5", ABMON_5},
+    {"ABMON_6", ABMON_6}, {"ABMON_7", ABMON_7}, {"ABMON_8", ABMON_8},
+    {"ABMON_9", ABMON_9}, {"ABMON_10", ABMON_10}, {"ABMON_11", ABMON_11},
+    {"ABMON_12", ABMON_12}, {"RADIXCHAR", RADIXCHAR}, {"THOUSEP", THOUSEP},
+    {"CRNCYSTR", CRNCYSTR}, {"D_T_FMT", D_T_FMT}, {"D_FMT", D_FMT},
+    {"T_FMT", T_FMT}, {"AM_STR", AM_STR}, {"PM_STR", PM_STR},
+    {"CODESET", CODESET}, {"T_FMT_AMPM", T_FMT_AMPM}, {"ERA", ERA},
+    {"ERA_D_FMT", ERA_D_FMT}, {"ERA_D_T_FMT", ERA_D_T_FMT},
+    {"ERA_T_FMT", ERA_T_FMT}, {"ALT_DIGITS", ALT_DIGITS}, {"YESEXPR", YESEXPR},
+    {"NOEXPR", NOEXPR}, {"_DATE_FMT", _DATE_FMT},
+};
+
+/* Copies `s` without its NUL if it fits. Returns its length either way, so
+ * a caller with too little room can try again. */
+static int32_t bp_copy_text(const char *s, uint8_t *out, size_t cap) {
+    size_t len = strlen(s);
+    if (len <= cap) { memcpy(out, s, len); }
+    return (int32_t)len;
+}
+
+/* The name and value of the langinfo constant at `index`. Returns the
+ * length of the name, or -1 past the last one. */
+int32_t bp_langinfo_constant(uint32_t index, uint8_t *name, size_t cap,
+    int32_t *item) {
+    if (index >= sizeof(g_langinfo) / sizeof(g_langinfo[0])) { return -1; }
+    *item = (int32_t)g_langinfo[index].item;
+    return bp_copy_text(g_langinfo[index].name, name, cap);
+}
+
+/* Joins the NUL-separated strings that glibc returns for `item` with
+ * semicolons, as POSIX specifies the result. */
+static int32_t bp_join_langinfo(const char *s, size_t max_count, uint8_t *out,
+    size_t cap) {
+    size_t len = 0;
+    for (size_t count = 0; count < max_count && s[len] != '\0'; count++) {
+        len += strlen(s + len) + 1;
+    }
+    len -= 1;
+    if (len <= cap) {
+        for (size_t i = 0; i < len; i++) {
+            out[i] = s[i] != '\0' ? (uint8_t)s[i] : (uint8_t)';';
+        }
+    }
+    return (int32_t)len;
+}
+
+/* Returns the length of the value of `item`, written to `out` if it fits,
+ * or -1 for an item that is no known constant: glibc returns numbers in
+ * the pointer for some of those. */
+int32_t bp_nl_langinfo(int32_t item, uint8_t *out, size_t cap) {
+    size_t n = sizeof(g_langinfo) / sizeof(g_langinfo[0]);
+    size_t i = 0;
+    while (i < n && (int32_t)g_langinfo[i].item != item) { i++; }
+    if (i == n) { return -1; }
+    pthread_mutex_lock(&g_locale_mu);
+    const char *s = nl_langinfo((nl_item)item);
+    if (s == NULL) { s = ""; }
+    int32_t len;
+    if (item == ALT_DIGITS && *s != '\0') {
+        len = bp_join_langinfo(s, 100, out, cap);
+    } else if (item == ERA && *s != '\0') {
+        len = bp_join_langinfo(s, SIZE_MAX, out, cap);
+    } else {
+        len = bp_copy_text(s, out, cap);
+    }
+    pthread_mutex_unlock(&g_locale_mu);
+    return len;
+}
+
+/* The strings below end in a NUL that their length includes; a length of 0
+ * stands for NULL. */
+
+int32_t bp_dcgettext(const uint8_t *domain, size_t domain_len,
+    const uint8_t *msg, size_t msg_len, int32_t category, uint8_t *out,
+    size_t cap) {
+    (void)msg_len;
+    const char *d = domain_len > 0 ? (const char *)domain : NULL;
+    return bp_copy_text(dcgettext(d, (const char *)msg, category), out, cap);
+}
+
+int32_t bp_textdomain(const uint8_t *domain, size_t domain_len, uint8_t *out,
+    size_t cap) {
+    const char *s = textdomain(domain_len > 0 ? (const char *)domain : NULL);
+    return s != NULL ? bp_copy_text(s, out, cap) : -1;
+}
+
+int32_t bp_bindtextdomain(const uint8_t *domain, size_t domain_len,
+    const uint8_t *dir, size_t dir_len, uint8_t *out, size_t cap) {
+    (void)domain_len;
+    const char *s = bindtextdomain((const char *)domain,
+        dir_len > 0 ? (const char *)dir : NULL);
+    return s != NULL ? bp_copy_text(s, out, cap) : -1;
+}
+
+/* Returns -1 when no codeset is bound, which is not an error. */
+int32_t bp_bind_textdomain_codeset(const uint8_t *domain, size_t domain_len,
+    const uint8_t *codeset, size_t codeset_len, uint8_t *out, size_t cap) {
+    (void)domain_len;
+    const char *s = bind_textdomain_codeset((const char *)domain,
+        codeset_len > 0 ? (const char *)codeset : NULL);
+    return s != NULL ? bp_copy_text(s, out, cap) : -1;
 }
 
 int32_t bp_setlocale(int32_t cat, int32_t has_val, const uint8_t *val,

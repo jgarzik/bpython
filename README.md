@@ -56,7 +56,7 @@ Run `python3.12 tools/run_cpython_tests.py` and
 | `blood lint` | clean (exit 0, gated in CI) |
 | `blood test` | 452 / 452 |
 | Stdlib compile (`tools/check_stdlib_compile.py`) | 755 / 755 modules |
-| Differential (`tools/difftest.py`, `.pyc` and `--no-pyc`) | 1,350 / 1,412 and 1,348 / 1,410, 0 regressions |
+| Differential (`tools/difftest.py`, `.pyc` and `--no-pyc`) | 1,353 / 1,414 and 1,352 / 1,413, 0 regressions |
 | CPython `Lib/test/` (`tools/run_cpython_tests.py`) | 34,687 passing cases, 406 suites |
 
 The CPython run has one real failure (`test_builtin` pty test), six

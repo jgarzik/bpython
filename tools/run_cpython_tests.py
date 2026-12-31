@@ -228,6 +228,7 @@ DEFAULT_SUITES = [
     "test.test_linecache",
     "test.test_list",
     "test.test_listcomps",
+    "test.test__locale",
     "test.test_locale",
     "test.test_logging",
     "test.test_long",

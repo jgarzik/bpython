@@ -7,12 +7,12 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,350 / 1,412** (95.6%,
+Current state: `tools/difftest.py` passes **1,353 / 1,414** (95.7%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
 `tools/run_cpython_tests.py` passes **34,687** cases across **406**
 suites. Remaining:
 
-- 62 differential failures in `tests/passing.txt`'s complement.
+- 61 differential failures in `tests/passing.txt`'s complement.
 - Bytecode: about 40% of stdlib functions compile to exactly CPython's
   code. The largest gaps are `LOAD_FAST` for locals known to be assigned
   (bpython emits `LOAD_FAST_CHECK`), jumps on `not x` and `x is None`, and
@@ -37,7 +37,7 @@ suites. Remaining:
   `test_crashers`, `test_dict_version`, `test_type_cache`,
   `test_types`, `test_math_property`, `test_bytes`, `test_call`,
   `test_fileutils`, `test_devpoll`, `test_kqueue`, `test_launcher`,
-  `test_sysconfig`, `test__locale`, plus Windows and legacy suites.
+  `test_sysconfig`, plus Windows and legacy suites.
 - Opt-in local tiers: `--network` (live-network suites) and
   `--bigmem` (multi-GB `test_bigmem`, `test_largefile`,
   `test_bigaddrspace`, `test_zipfile64`), never enabled in CI.
