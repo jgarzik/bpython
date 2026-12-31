@@ -167,7 +167,7 @@ def stubs(functions, written):
 def read_data(path):
     rows = []
     for line in path.read_text().splitlines():
-        words = line.split("#")[0].split()
+        words = line.split("#")[0].split(maxsplit=2)
         if words:
             rows.append(words)
     return rows
@@ -186,6 +186,10 @@ def blood(functions, data, blood_header):
     out.append("pub fn capi_add_data(w: World, mut t: Thread) -> bool\n"
                "    needs { Sys } {")
     for name, kind, address in data:
+        if kind == "int":
+            out.append(f'    if !capi_add_int("{name}",\n'
+                       f"        {address.strip()}) {{ return false }}")
+            continue
         by_pointer = {"object": "false", "pointer": "true"}[kind]
         out.append(f'    if !capi_add_object(w, mut t, "{name}", {address},\n'
                    f"        {by_pointer}) {{ return false }}")

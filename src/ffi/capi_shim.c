@@ -74,13 +74,13 @@ static int add_symbol(const char *name, uint64_t address, int is_data) {
     return 1;
 }
 
-/* Adds a data symbol: the object at `address`, or a variable that points to
- * it. The name ends in a NUL that its length includes. */
+/* Adds a data symbol: the object at `address`, or a variable that has this
+ * value, be it a pointer or an int. The name ends in a NUL that its length includes. */
 int32_t bp_capi_add_data(const uint8_t *name, size_t len, uint64_t address,
-    uint32_t by_pointer) {
+    uint32_t variable) {
     char *copy = malloc(len);
-    uint64_t *cell = by_pointer ? malloc(sizeof(*cell)) : NULL;
-    if (copy == NULL || (by_pointer && cell == NULL)) {
+    uint64_t *cell = variable ? malloc(sizeof(*cell)) : NULL;
+    if (copy == NULL || (variable && cell == NULL)) {
         free(copy);
         free(cell);
         return 0;
