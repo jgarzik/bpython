@@ -572,7 +572,8 @@ def report_failures(results: list[dict], known: set[str]) -> int:
     if racy:
         print("lost a race that the GIL hides:", *racy, sep="\n  ")
     failed -= RACY_TESTS
-    suites = tuple(r["mod"] + "." for r in results)
+    # A suite that crashed says nothing about its tests.
+    suites = tuple(r["mod"] + "." for r in results if r["ran"] > 0)
     in_run = {k for k in known if (k + ".").startswith(suites)}
     fixed = sorted(in_run - failed)
     if fixed:
