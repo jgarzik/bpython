@@ -116,7 +116,7 @@ def compile_helpers():
                 try:
                     py_compile.compile(os.path.join(folder, f), doraise=True)
                 except (py_compile.PyCompileError, OSError):
-                    pass
+                    pass  # The tests that import it show what is wrong.
 
 
 def all_cases():

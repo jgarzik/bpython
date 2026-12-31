@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import shutil
@@ -535,6 +536,12 @@ def link_extensions(target: Path) -> None:
             (target / path.name).symlink_to(path)
 
 
+def kill_group(proc):
+    """Kills a test process and all that it started."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
 def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None = None) -> dict:
     env = os.environ.copy()
     if mod == "test.test_curses":
@@ -584,31 +591,29 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
         ) as proc:
             try:
                 stdout, stderr = proc.communicate(timeout=timeout)
-            except BaseException as exc:
+            except subprocess.TimeoutExpired:
+                kill_group(proc)
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                if isinstance(exc, subprocess.TimeoutExpired):
-                    try:
-                        proc.communicate(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        for stream in (proc.stdout, proc.stderr):
-                            if stream is not None:
-                                stream.close()
-                        proc.wait()
-                    return {
-                        "mod": mod,
-                        "status": "TIMEOUT",
-                        "ran": 0,
-                        "passed": 0,
-                        "skipped": 0,
-                        "failures": 0,
-                        "errors": 0,
-                        "elapsed": float(timeout),
-                        "note": f"timed out after {timeout}s",
-                    }
+                    proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    for stream in (proc.stdout, proc.stderr):
+                        if stream is not None:
+                            stream.close()
+                    proc.wait()
+                return {
+                    "mod": mod,
+                    "status": "TIMEOUT",
+                    "ran": 0,
+                    "passed": 0,
+                    "skipped": 0,
+                    "failures": 0,
+                    "errors": 0,
+                    "elapsed": float(timeout),
+                    "note": f"timed out after {timeout}s",
+                }
+            except BaseException:
+                kill_group(proc)
                 proc.kill()
                 proc.wait()
                 raise

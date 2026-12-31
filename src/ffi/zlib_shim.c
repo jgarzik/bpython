@@ -482,6 +482,9 @@ static int bp_zlib_inflate_run(bp_zlib_ctx_t *ctx, const uint8_t *in_ptr,
     return BP_ZLIB_OK;
 }
 
+/* Decompresses `data` into the output buffer of the context, up to
+ * `max_length` bytes if that is positive. Serves both decompressobj and
+ * _ZlibDecompressor, which differ in who keeps the input that is left. */
 int32_t bp_zlib_decomp_decompress(uint64_t handle, const uint8_t *data,
                                   size_t len, int64_t max_length) {
     bp_zlib_ctx_t *ctx = (bp_zlib_ctx_t *)(uintptr_t)handle;
@@ -500,6 +503,8 @@ int32_t bp_zlib_decomp_decompress(uint64_t handle, const uint8_t *data,
         return bp_zlib_unused_append(ctx, data, len);
     }
 
+    /* _ZlibDecompressor keeps unused input itself, and puts it in front of
+     * what the next call brings. */
     if (ctx->is_zdecomp) {
         if (max_length == 0) {
             const uint8_t *prev = ctx->tail_len > 0
@@ -530,6 +535,7 @@ int32_t bp_zlib_decomp_decompress(uint64_t handle, const uint8_t *data,
                                      Z_SYNC_FLUSH, &consumed, &hit_end);
         size_t rem = in_len - consumed;
         if (hit_end) {
+            /* What follows the end of the stream is unused_data. */
             ctx->eof = 1;
             ctx->needs_input = 0;
             if (rem > 0) {
