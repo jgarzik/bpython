@@ -7,7 +7,7 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,389 / 1,437** (96.7%,
+Current state: `tools/difftest.py` passes **1,394 / 1,442** (96.7%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
 `tools/run_cpython_tests.py` passes **34,687** cases across **406**
 suites. Remaining:
@@ -114,10 +114,6 @@ Pinned at Blood `0.0.28` (`package.blood`):
 An audit of the code against Blood's style guide found bugs and places
 where the type system could do work that is now done by care. In order:
 
-- Bugs with small fixes, each with a differential test first:
-  `atexit.unregister` runs finalizers under a spin lock and can hang;
-  `op_load_build_class` and two other `?? NULL` sites hide the user's
-  exception; the tokenizer leaks references when `readline` raises.
 - Startup: find a zipapp by its end-of-file directory, and never run the
   main script from an unchecked `__pycache__` file.
 - Limits: calls with more than about 65,000 arguments, the 1 GiB heap, and
