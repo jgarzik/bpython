@@ -9,8 +9,8 @@ run.
 
 Current state: `tools/difftest.py` passes **1,394 / 1,442** (96.7%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
-`tools/run_cpython_tests.py` passes **35,956** cases across **413**
-suites, with 48 failures and 16 errors. Remaining:
+`tools/run_cpython_tests.py` passes **35,937** cases across **413**
+suites, with 11 failures and 74 errors. Remaining:
 
 - 48 differential failures in `tests/passing.txt`'s complement.
 - Bytecode: about 40% of stdlib functions compile to exactly CPython's
@@ -20,9 +20,9 @@ suites, with 48 failures and 16 errors. Remaining:
 - Static type dicts: many attributes that CPython exposes as member
   descriptors are getset descriptors here, and most built-in types lack
   their `__doc__`. Extend `tools/members.txt` for the former.
-- `test_importlib`: 36 failures and 8 errors, all in `extension.test_loader`
-  and `extension.test_finder`. They load `_testsinglephase` and
-  `_testmultiphase`, which the runner does not provide.
+- `test_importlib`: 66 errors in `extension.test_loader`. The modules
+  `_testsinglephase` and `_testmultiphase` need 41 functions and variables
+  that the C API lacks, and types that an extension defines.
 - `test_zoneinfo`: five `test_folds_and_gaps` cases get `LMT` where `GMT`
   is expected.
 - `test_sys_settrace`: `test_try_in_try` sees other line events, in four

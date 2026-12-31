@@ -504,7 +504,7 @@ CAPI_SKIP_TESTS: dict[str, list[str]] = {
 
 # CPython's own extension modules for its test suite, which bpython loads as
 # they were compiled, and where Debian's libpython3.12-testsuite has them.
-TEST_EXTENSIONS = ["_ctypes_test"]
+TEST_EXTENSIONS = ["_ctypes_test", "_testmultiphase", "_testsinglephase"]
 EXTENSION_DIR = Path("/usr/lib/python3.12/lib-dynload")
 
 # Extra test.support resources required by individual suites, on top of
