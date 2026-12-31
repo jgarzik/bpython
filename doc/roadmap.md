@@ -28,7 +28,8 @@ suites, with 11 failures and 74 errors. Remaining:
 - `test_sys_settrace`: `test_try_in_try` sees other line events, in four
   classes.
 - `test_doctest`: `test_DocTestFinder.non_Python_modules` fails.
-- The runner exits 0 when suites fail, so its exit status gates nothing.
+- Two tests in `RACY_TESTS` of the runner fail now and then. They depend on
+  the GIL to order two threads, and CPython fails them too if one is delayed.
 - Six `test_sqlite3` errors, all `_testcapi` imports, and one `test_ioctl`
   crash needing `/dev/tty`.
 - 13 audited `_testcapi` methods skipped by the runner.

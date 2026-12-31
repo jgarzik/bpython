@@ -5,6 +5,10 @@ Usage:
     python3.12 tools/run_cpython_tests.py               # default curated suite
     python3.12 tools/run_cpython_tests.py test_bz2 test_lzma
     python3.12 tools/run_cpython_tests.py --timeout 60 --markdown
+    python3.12 tools/run_cpython_tests.py --update      # rewrite the known list
+
+tests/cpython_known_failures.txt lists the tests that are known to fail, and
+the suites that are known to crash. The exit status is 1 if any other fails.
 """
 from __future__ import annotations
 
@@ -22,6 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BPYTHON = ROOT / "bpython"
+KNOWN_FAILURES = ROOT / "tests" / "cpython_known_failures.txt"
 
 DEFAULT_SUITES = [
     "test.test___all__",
@@ -502,6 +507,16 @@ CAPI_SKIP_TESTS: dict[str, list[str]] = {
     ],
 }
 
+# Tests that depend on the GIL to order two threads: CPython fails them too if
+# the other thread is delayed. They pass most of the time here.
+RACY_TESTS = {
+    # The result wakes the caller before the pool counts the worker as idle.
+    "test.test_concurrent_futures.test_process_pool."
+    "ProcessPoolSpawnProcessPoolExecutorTest.test_idle_process_reuse_one",
+    # The server's cleanup closes the socket that the client still uses.
+    "test.test_socket.NetworkConnectionAttributesTest.testSourceAddress",
+}
+
 # CPython's own extension modules for its test suite, which bpython loads as
 # they were compiled, and where Debian's libpython3.12-testsuite has them.
 TEST_EXTENSIONS = ["_ctypes_test", "_testmultiphase", "_testsinglephase"]
@@ -519,12 +534,54 @@ RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s", re.MULTILINE)
 FAIL_RE = re.compile(r"(?<!expected )failures=(\d+)")
 ERR_RE = re.compile(r"errors=(\d+)")
 SKIP_RE = re.compile(r"skipped=(\d+)")
+# "FAIL: test_x (test.test_mod.Class.test_x) [subtest]"
+FAILED_ID_RE = re.compile(
+    r"^(?:FAIL|ERROR): [^(\n]*\(([^()\s]+)\)", re.MULTILINE)
 
 
 def normalize_name(name: str) -> str:
     if name.startswith("test."):
         return name
     return f"test.{name}"
+
+
+def failed_ids(mod: str, returncode: int, out: str) -> list[str]:
+    """The tests that failed, or the suite itself if it names none."""
+    if returncode == 0:
+        return []
+    ids = {i.removeprefix("unittest.loader._FailedTest.")
+           for i in FAILED_ID_RE.findall(out)}
+    return sorted(ids) or [mod]
+
+
+def remove_grammar_caches() -> None:
+    """Deletes what lib2to3 caches in the source tree."""
+    for path in (ROOT / "stdlib" / "lib2to3").glob("*Grammar3*.pickle"):
+        path.unlink()
+
+
+def read_known_failures() -> set[str]:
+    return set(KNOWN_FAILURES.read_text(encoding="utf-8").split())
+
+
+def report_failures(results: list[dict], known: set[str]) -> int:
+    """Prints how the failures differ from the known ones. Returns the exit
+    status."""
+    failed = {i for r in results for i in r["failed"]}
+    racy = sorted(failed & RACY_TESTS)
+    if racy:
+        print("lost a race that the GIL hides:", *racy, sep="\n  ")
+    failed -= RACY_TESTS
+    suites = tuple(r["mod"] + "." for r in results)
+    in_run = {k for k in known if (k + ".").startswith(suites)}
+    fixed = sorted(in_run - failed)
+    if fixed:
+        print("known to fail but did not:", *fixed, sep="\n  ")
+    new = sorted(failed - known)
+    if new:
+        print("NEW FAILURES:", *new, sep="\n  ")
+    print(f"{len(new)} new failure(s), {len(failed) - len(new)} known")
+    return 1 if new else 0
 
 
 def link_extensions(target: Path) -> None:
@@ -610,6 +667,7 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
                     "failures": 0,
                     "errors": 0,
                     "elapsed": float(timeout),
+                    "failed": [mod],
                     "note": f"timed out after {timeout}s",
                 }
             except BaseException:
@@ -632,6 +690,7 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
                 "failures": 0,
                 "errors": 0,
                 "elapsed": elapsed,
+                "failed": [mod],
                 "note": " | ".join(tail)[:140],
             }
         # First summary: suites like test_eintr run an inner unittest in a
@@ -657,6 +716,7 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
             "failures": fails,
             "errors": errs,
             "elapsed": elapsed,
+            "failed": failed_ids(mod, returncode, out),
             "note": "",
         }
 
@@ -670,7 +730,11 @@ def main() -> int:
     ap.add_argument("--markdown", action="store_true", help="Print a Markdown summary table")
     ap.add_argument("--network", action="store_true", help="Run opt-in local live-network suites")
     ap.add_argument("--bigmem", action="store_true", help="Run opt-in local largefile/bigmem suites")
+    ap.add_argument("--update", action="store_true",
+                    help="Rewrite the list of known failures from this run")
     args = ap.parse_args()
+    if args.update and (args.modules or args.network or args.bigmem):
+        ap.error("--update needs a run of the default suites")
     bp_str = str(args.bpython)
     if os.sep in bp_str or (os.altsep and os.altsep in bp_str) or args.bpython.exists():
         args.bpython = args.bpython.resolve()
@@ -701,6 +765,7 @@ def main() -> int:
         for f in as_completed(futs):
             r = f.result()
             results[r["mod"]] = r
+    remove_grammar_caches()
 
     ordered = [results[m] for m in suites]
     tot_ran = sum(r["ran"] for r in ordered)
@@ -737,7 +802,11 @@ def main() -> int:
             f"{'TOTAL':<24} {'':<10} {tot_pass:>6} {tot_skip:>6} "
             f"{tot_fail:>6} {tot_err:>6} ({tot_ran} ran)"
         )
-    return 0
+    if args.update:
+        failed = {i for r in ordered for i in r["failed"]} - RACY_TESTS
+        KNOWN_FAILURES.write_text("".join(f"{i}\n" for i in sorted(failed)),
+                                  encoding="utf-8")
+    return report_failures(ordered, read_known_failures())
 
 
 if __name__ == "__main__":

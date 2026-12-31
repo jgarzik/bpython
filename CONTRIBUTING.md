@@ -98,8 +98,15 @@ python3.12 tools/bench.py --rounds 5      # A/B release benchmarks vs CPython
 ```
 
 `tests/passing.txt` lists the tests that must pass. Any listed test that
-fails is a regression and fails the run. Never modify `stdlib/` to work
-around an interpreter bug; fix the interpreter instead.
+fails is a regression and fails the run.
+
+`tests/cpython_known_failures.txt` is the reverse for the CPython suites: it
+lists the tests that may fail, and any other failure fails the run.
+`run_cpython_tests.py --update` rewrites it. Use that to drop tests that
+pass now, or for a failure that the commit explains.
+
+Never modify `stdlib/` to work around an interpreter bug; fix the
+interpreter instead.
 
 ## Source layout
 
