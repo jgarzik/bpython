@@ -515,6 +515,8 @@ RACY_TESTS = {
     # The result wakes the caller before the pool counts the worker as idle.
     "test.test_concurrent_futures.test_process_pool."
     "ProcessPoolSpawnProcessPoolExecutorTest.test_idle_process_reuse_one",
+    "test.test_concurrent_futures.test_process_pool."
+    "ProcessPoolForkserverProcessPoolExecutorTest.test_idle_process_reuse_one",
     # The server's cleanup closes the socket that the client still uses.
     "test.test_socket.NetworkConnectionAttributesTest.testSourceAddress",
     # It looks at a thread that may not have raised its exception yet.
