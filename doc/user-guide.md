@@ -47,7 +47,8 @@ Options may be bundled (`-BS`), except those that take a value.
 | `-x` | Skip the first line of a script |
 | `-i` | Enter the REPL after running |
 | `-V`, `--version` | Print the version and exit |
-| `-h`, `--help` | Print usage and exit |
+| `-h`, `--help` | Print the options and exit |
+| `--help-env`, `--help-xoptions`, `--help-all` | Print the environment variables, the `-X` options, or everything |
 | `--check-hash-based-pycs` | `default`, `always`, or `never` |
 
 `-O`, `-b`, `-v`, `-d`, `-W`, and `-X` are accepted for CPython
