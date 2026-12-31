@@ -197,6 +197,7 @@ int32_t bp_nis_maps(const uint8_t *domain, size_t domain_len) {
     while (maps != NULL) {
         struct ypmaplist *next = maps->next;
         added = added && answer_add_item(maps->map, (int)strlen(maps->map));
+        free(maps->map);
         free(maps);
         maps = next;
     }
