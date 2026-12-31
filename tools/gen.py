@@ -7,6 +7,7 @@ calls it. The numbers, the arms, the static type addresses and the static
 name strings all come from here, so each is stated once:
 
     tools/types.txt   static built-in types, in address order
+    tools/type_layout.txt the size, offsets and flags of their C structs
     tools/names.txt   static names whose text is not derivable
     tools/members.txt member descriptors of static types
     tools/heap_types.txt static types that Python code sees as heap types
@@ -172,6 +173,19 @@ def read_types():
             const, pyname, base = line.split()
             types.append((const, pyname, base))
     return types
+
+
+def read_type_layout(types):
+    """The numbers of type_layout.txt for each type, 0 if it has none."""
+    rows = {}
+    for line in (ROOT / "tools/type_layout.txt").read_text().splitlines():
+        const, *numbers = line.split("#")[0].split() or [None]
+        if const:
+            rows[const] = [int(n, 0) for n in numbers]
+    unknown = rows.keys() - {const for const, _, _ in types}
+    if unknown:
+        die(f"type_layout.txt: unknown types {sorted(unknown)}")
+    return [rows.get(const, [0] * 5) for const, _, _ in types]
 
 
 def read_own_slots(slots, types):
@@ -489,7 +503,13 @@ def gen_types(types):
     out.append("pub fn static_type_base(i: u64) -> u64 {\n    match i {")
     for i, (_, _, base) in enumerate(types):
         out.append(f"        {i} => {'0' if base == '-' else base},")
-    out.append("        _ => 0,\n    }\n}")
+    out.append("        _ => 0,\n    }\n}\n")
+    rows = read_type_layout(types)
+    out.append("/// Basic size, item size, offsets of the dict and of the weak "
+               "references,\n/// and flags of each type in CPython.")
+    out.append(f"pub const STATIC_TYPE_LAYOUT: [i64; {len(rows) * 5}] = [")
+    out += [f"    {', '.join(map(str, row))}," for row in rows]
+    out.append("]")
     return "\n".join(out) + "\n"
 
 
