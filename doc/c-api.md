@@ -82,10 +82,36 @@ Content follows the type:
   and arguments and switches stacks. Functions that only read a twin stay in
   C. So do those with variable arguments, which take their arguments apart in
   C and call simpler functions.
-- **Slots.** A slot of an extension type calls the C function in the
-  `PyTypeObject` of the nearest base that has one. A slot of a built-in type
-  is a C function that runs the slot of the nearest built-in base, so
-  `PyLong_Type.tp_repr(self)` works in a C subclass of `int`.
+
+## Extension types
+
+A type that C defines is a type object in word memory, plus the `PyTypeObject`
+that C code reads and writes.
+
+- **Types from a spec** have the struct as their twin. The method tables that
+  it points to are blocks of their own, so it fits.
+- **Static types** lie in the data of the extension, not at the address of a
+  twin. The type object keeps their address, and the struct keeps the type
+  object in `tp_subclasses`, which only CPython itself may read. They are
+  immortal.
+- **Instances** get as many words as their C struct has, or as the built-in
+  base needs, whichever is more. The base has its fields in word memory and
+  the extension has its own in the twin, so the two layouts never meet. Such a
+  twin is made with the object and stays until the object is freed.
+- **The end of an instance** is up to C: the interpreter calls `tp_dealloc`,
+  and the memory goes when that calls `tp_free`.
+
+Slots connect both sides:
+
+- **From the interpreter to C.** For each slot that the struct defines, the
+  type object gets a native function that calls the C function in the struct
+  of the nearest base that has one.
+- **From C to the interpreter.** The struct of a built-in type has C functions
+  that run the slot of the nearest built-in base, for calls like
+  `PyList_Type.tp_init(self, ...)` in an override. The struct of a Python
+  class has others, which run the slot of the object's own type.
+
+`tools/gen_capi.py` makes both sets from the slot table of `tools/gen.py`.
 
 ## Threads
 
