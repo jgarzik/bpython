@@ -7,12 +7,19 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,328 / 1,410** (94.2%,
+Current state: `tools/difftest.py` passes **1,341 / 1,412** (95.0%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
 `tools/run_cpython_tests.py` passes **34,687** cases across **406**
 suites. Remaining:
 
-- 82 differential failures in `tests/passing.txt`'s complement.
+- 71 differential failures in `tests/passing.txt`'s complement.
+- Bytecode: about 40% of stdlib functions compile to exactly CPython's
+  code. The largest gaps are `LOAD_FAST` for locals known to be assigned
+  (bpython emits `LOAD_FAST_CHECK`), jumps on `not x` and `x is None`, and
+  the unreachable handler of `try: pass` with a `finally`.
+- Static type dicts: many attributes that CPython exposes as member
+  descriptors are getset descriptors here, and most built-in types lack
+  their `__doc__`. Extend `tools/members.txt` for the former.
 - One real CPython failure: `test_builtin`
   `PtyTests.test_input_no_stdout_fileno`.
 - Six `test_sqlite3` errors, all `_testcapi` imports (C-API
