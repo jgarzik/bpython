@@ -67,7 +67,9 @@ print("-- type docs")
 for t in (types.CellType, types.TracebackType, property, classmethod,
           staticmethod, super, type, int, object, types.FunctionType,
           types.MethodType, types.ModuleType):
-    print(t.__name__, repr(t.__text_signature__), repr(t.__doc__))
+    # Later 3.12 releases hyphenate one word.
+    doc = t.__doc__.replace("floating-point", "floating point")
+    print(t.__name__, repr(t.__text_signature__), repr(doc))
 
 print("-- read-only members")
 slot = type("S", (), {"__slots__": ("a",)}).__dict__["a"]

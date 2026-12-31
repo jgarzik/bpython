@@ -7,12 +7,12 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,342 / 1,412** (95.0%,
+Current state: `tools/difftest.py` passes **1,350 / 1,412** (95.6%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
 `tools/run_cpython_tests.py` passes **34,687** cases across **406**
 suites. Remaining:
 
-- 70 differential failures in `tests/passing.txt`'s complement.
+- 62 differential failures in `tests/passing.txt`'s complement.
 - Bytecode: about 40% of stdlib functions compile to exactly CPython's
   code. The largest gaps are `LOAD_FAST` for locals known to be assigned
   (bpython emits `LOAD_FAST_CHECK`), jumps on `not x` and `x is None`, and

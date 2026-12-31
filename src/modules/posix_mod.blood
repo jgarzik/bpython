@@ -275,7 +275,7 @@ pub fn posix_path_to_bytes(w: World, mut t: Thread, v: Val, fname: str)
                 || fname == "mknod" || fname == "realpath"
                 || fname == "lchown" || fname == "access" || fname == "chroot"
                 || fname == "readlink" || fname == "memfd_create"
-                || fname == "abspath"
+                || fname == "abspath" || fname == "execv"
             if fname == "memfd_create" {
                 fail type_error2(w, mut t,
                     "expected str, bytes or os.PathLike object, not ",
@@ -1954,6 +1954,10 @@ pub fn posix_waitstatus_to_exitcode(w: World, mut t: Thread, slf: Val, v: Val)
     if sig != 0x7f {
         return imm(-sig)
     }
+    if (s & 0xff) == 0x7f {
+        fail value_error(w, mut t,
+            "process stopped by delivery of signal ${(s >> 8) & 0xff}")
+    }
     fail value_error(w, mut t, "invalid wait status: $s")
 }
 
@@ -2202,7 +2206,7 @@ pub fn posix_mknod(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let _ = try { PosixExtHost.mknodat(dirfd, pbs.view_of(), mode, dev)? }
     catch {
         std.os.Errno { code } => fail posix_raise_errno(w, mut t,
-            code.to_i64(), orig, NULL),
+            code.to_i64(), NULL, NULL),
     }
     NONE
 }
@@ -2707,58 +2711,60 @@ pub fn posix_pack_argv(w: World, mut t: Thread, seq: Val, fname: str)
     (move buf, n.to_i32())
 }
 
+/// Packs an environment as `NAME=value` strings, each ended by a NUL, and
+/// counts them. Like CPython's `parse_envlist` it reads `keys()` and
+/// `values()`, whatever kind of mapping it is given.
 pub fn posix_pack_env(w: World, mut t: Thread, env_v: Val, fname: str)
     -> (std.bytes.Bytes, i32) needs { Sys } fails { PyErr } {
-    if !has_flag(w, env_v, TPF_DICT) {
-        if has_flag(w, env_v, TPF_LIST | TPF_TUPLE | TPF_STR | TPF_BYTES)
-            || is_int(w, env_v) || env_v.bits == NONE.bits {
-            fail type_error(w, mut t,
-                "$fname: environment must be a mapping object")
-        }
-        let has_gi = lookup_attr_id(w, mut t, env_v, SD_GETITEM) ?? NULL
-        if has_gi.bits == 0 {
-            err_clear(w, mut t)
-            fail type_error(w, mut t,
-                "$fname: environment must be a mapping object")
-        }
-        decref(w, mut t, has_gi)
+    if ld(w, type_of(w, env_v) + MP_SUBSCRIPT) == 0 {
+        fail type_error(w, mut t,
+            "$fname: environment must be a mapping object")
     }
-    let items_v = try { call_method0(w, mut t, env_v, S_ITEMS)? } catch {
-        PyErr { .. } => {
-            err_clear(w, mut t)
-            fail type_error(w, mut t,
-                "$fname: environment must be a mapping object")
-        }
-    }
-    defer decref(w, mut t, items_v)
-    let it = obj_iter(w, mut t, items_v)?
-    defer decref(w, mut t, it)
+    let keys = posix_env_column(w, mut t, env_v, S_KEYS)?
+    defer decref(w, mut t, keys)
+    let values = posix_env_column(w, mut t, env_v, S_VALUES)?
+    defer decref(w, mut t, values)
+
     let buf = std.bytes.Bytes.new()
-    let count: i32 = 0
-    loop {
-        let pair = iter_next(w, mut t, it)?
-        if pair.bits == 0 { break }
-        defer decref(w, mut t, pair)
-        let kv = seq_get_item(w, mut t, pair, 0)?
-        defer decref(w, mut t, kv)
-        let vv = seq_get_item(w, mut t, pair, 1)?
-        defer decref(w, mut t, vv)
-        let (kbs, _, ko) = posix_path_to_bytes(w, mut t, kv, fname)?
-        decref(w, mut t, ko)
-        let kv_raw = kbs.view_of()
-        if kv_raw.len() == 0
-            || std.bytes.find_byte(kv_raw, 0, kv_raw.len(), '=') < kv_raw.len() {
+    let count = list_len(w, keys.bits)
+    for i in 0..count {
+        let key = list_item(w, mut t, keys, i.to_i64())?
+        defer decref(w, mut t, key)
+        let value = list_item(w, mut t, values, i.to_i64())?
+        defer decref(w, mut t, value)
+        let (name, _, name_ref) = posix_path_to_bytes(w, mut t, key, fname)?
+        decref(w, mut t, name_ref)
+        let raw = name.view_of()
+        // A leading "=" is allowed: Windows hides such variables.
+        if raw.len() == 0
+            || std.bytes.find_byte(raw, 1, raw.len(), '=') < raw.len() {
             fail value_error(w, mut t, "illegal environment variable name")
         }
-        let (vbs, _, vo) = posix_path_to_bytes(w, mut t, vv, fname)?
-        decref(w, mut t, vo)
-        buf.push_bytes(kbs.view_of())
+        let (text, _, text_ref) = posix_path_to_bytes(w, mut t, value, fname)?
+        decref(w, mut t, text_ref)
+        buf.push_bytes(raw)
         buf.push_byte('=')
-        buf.push_bytes(vbs.view_of())
+        buf.push_bytes(text.view_of())
         buf.push_byte(0u8)
-        count += 1
     }
-    (move buf, count)
+    (move buf, count.to_i32())
+}
+
+/// The list that `keys()` or `values()` of an environment gives.
+fn posix_env_column(w: World, mut t: Thread, env_v: Val, method: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let view = call_method0(w, mut t, env_v, method)?
+    defer decref(w, mut t, view)
+    let it = obj_iter(w, mut t, view)?
+    defer decref(w, mut t, it)
+    let out = list_new(w, mut t)
+    errdefer decref(w, mut t, out)
+    loop {
+        let el = iter_next(w, mut t, it)?
+        if el.bits == 0 { break }
+        list_push(w, mut t, out.bits, el)
+    }
+    out
 }
 
 // @func posix.execv
@@ -2766,7 +2772,12 @@ pub fn posix_execv(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     no_kwargs(w, mut t, args, "execv")?
     check_args(w, mut t, args, "execv", 2, 2)?
-    let (pbs, _, orig) = posix_path_to_bytes(w, mut t, arg(w, args, 0), "execv")?
+    let path_v = arg(w, args, 0)
+    if is_int(w, path_v) {
+        fail type_error2(w, mut t, "execv: path should be string, bytes or ",
+            "os.PathLike, not ${tname(w, path_v)}")
+    }
+    let (pbs, _, orig) = posix_path_to_bytes(w, mut t, path_v, "execv")?
     defer decref(w, mut t, orig)
     let (abuf, argc) = posix_pack_argv(w, mut t, arg(w, args, 1), "execv")?
     audit3(w, mut t, "os.exec", orig, arg(w, args, 1), NONE)?
@@ -2776,7 +2787,7 @@ pub fn posix_execv(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             0i32, empty, 0i32)?
     } catch {
         std.os.Errno { code } => fail posix_raise_errno(w, mut t,
-            code.to_i64(), orig, NULL),
+            code.to_i64(), NULL, NULL),
     }
     NONE
 }
