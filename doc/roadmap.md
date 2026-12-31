@@ -7,12 +7,12 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,353 / 1,414** (95.7%,
+Current state: `tools/difftest.py` passes **1,367 / 1,417** (96.5%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
 `tools/run_cpython_tests.py` passes **34,687** cases across **406**
 suites. Remaining:
 
-- 61 differential failures in `tests/passing.txt`'s complement.
+- 50 differential failures in `tests/passing.txt`'s complement.
 - Bytecode: about 40% of stdlib functions compile to exactly CPython's
   code. The largest gaps are `LOAD_FAST` for locals known to be assigned
   (bpython emits `LOAD_FAST_CHECK`), jumps on `not x` and `x is None`, and
@@ -25,19 +25,24 @@ suites. Remaining:
 - Six `test_sqlite3` errors, all `_testcapi` imports, and one `test_ioctl`
   crash needing `/dev/tty`.
 - 13 audited `_testcapi` methods skipped by the runner.
-- Unrun `regrtest` candidates: `test_capi`, `test_ctypes`,
-  `test_cext`, `test_cppext`, `test_embed`, `test_xxlimited`,
-  `test_interpreters`, `test__xxsubinterpreters`,
-  `test__xxinterpchannels`, `test_decimal`, `test_io`,
-  `test_socket`, `test_import`, `test_dis`, `test_marshal`,
+- `test_ctypes`: 177 cases pass; 20 of its modules import `_ctypes_test`,
+  a C extension. `test_threading` needs `PyThreadState_SetAsyncExc` and
+  `PyGILState_Ensure` from `ctypes.pythonapi` for two cases.
+- `threading.active_count()` grows with every C thread that calls Python
+  back. CPython reuses thread idents, so a new `_DummyThread` replaces the
+  one of a finished thread; bpython idents are never reused.
+- Unrun `regrtest` candidates: `test_capi`, `test_cext`, `test_cppext`,
+  `test_embed`, `test_xxlimited`, `test_interpreters`,
+  `test__xxsubinterpreters`, `test__xxinterpchannels`, `test_decimal`,
+  `test_io`, `test_socket`, `test_import`, `test_dis`, `test_marshal`,
   `test_monitoring`, `test_faulthandler`, `test_gdb`, `test_idle`,
   `test_tkinter`, `test_ttk`, `test_turtle`, `test_dtrace`,
-  `test_lltrace`, `test_peepholer`, `test_perfmaps`,
-  `test_asdl_parser`, `test_peg_generator`, `test_regrtest`,
-  `test_crashers`, `test_dict_version`, `test_type_cache`,
-  `test_types`, `test_math_property`, `test_bytes`, `test_call`,
-  `test_fileutils`, `test_devpoll`, `test_kqueue`, `test_launcher`,
-  `test_sysconfig`, plus Windows and legacy suites.
+  `test_lltrace`, `test_peepholer`, `test_perfmaps`, `test_asdl_parser`,
+  `test_peg_generator`, `test_regrtest`, `test_crashers`,
+  `test_dict_version`, `test_type_cache`, `test_types`,
+  `test_math_property`, `test_bytes`, `test_call`, `test_fileutils`,
+  `test_devpoll`, `test_kqueue`, `test_launcher`, `test_sysconfig`, plus
+  Windows and legacy suites.
 - Opt-in local tiers: `--network` (live-network suites) and
   `--bigmem` (multi-GB `test_bigmem`, `test_largefile`,
   `test_bigaddrspace`, `test_zipfile64`), never enabled in CI.
@@ -49,17 +54,15 @@ suites. Remaining:
 Every one of these is part of Python 3.12 and wanted. In order:
 
 1. Small legacy modules: `audioop`, `ossaudiodev`, `nis`.
-2. `_socket`: `AF_ALG`, `AF_CAN`, `SOCK_RAW`.
-3. `_ctypes` over `libffi`. Foreign calls run on a second stack of the
-   calling thread, so that C can call Python back; a prototype works
-   ([experiments](experiments.md)).
-4. Subinterpreters: `_xxsubinterpreters`, `_xxinterpchannels`. All state
+2. `_socket`: `AF_ALG`, `AF_CAN`, `SOCK_RAW`, and name lookups through the
+   C library; `getservbyname` and `getnameinfo` only know a few names.
+3. Subinterpreters: `_xxsubinterpreters`, `_xxinterpchannels`. All state
    lives in one `World`, so an interpreter can be a second `World`; objects
    must not cross between them.
-5. The C API and extension modules: `Python.h`, `PyObject *` handles over
-   word-memory objects, `_testcapi`, `ctypes.pythonapi`. The callback and
-   handle work of `_ctypes` comes first and carries over.
-6. `_tkinter` with `tkinter` and `idlelib`.
+4. The C API and extension modules: `Python.h`, `PyObject *` handles over
+   word-memory objects, `_testcapi`, `_ctypes_test`, `ctypes.pythonapi`.
+   The callbacks and the second C stack of `_ctypes` carry over.
+5. `_tkinter` with `tkinter` and `idlelib`.
 
 ## 2. Performance
 

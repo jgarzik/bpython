@@ -11,9 +11,9 @@ remaining work; this document describes what exists today.
   use safe Blood with no `std.Unsafe`. Thin C11 shims in `src/ffi/` are
   classified into two categories:
   1. *Direct-linked permissive libraries* (`package.blood` `libs`):
-     `libssl`/`libcrypto`, `libsqlite3`, `libexpat`, `libz`, `libbz2`,
-     `liblzma`, `libncursesw`/`libpanelw`/`libtinfo`, `libm`, generated
-     CJK multibyte codec tables, and POSIX syscalls not yet exposed by
+     `libssl`/`libcrypto`, `libsqlite3`, `libexpat`, `libffi`, `libz`,
+     `libbz2`, `liblzma`, `libncursesw`/`libpanelw`/`libtinfo`, `libm`,
+     generated CJK multibyte codec tables, and POSIX syscalls not yet exposed by
      `std.sys` (`fcntl`, OS `mmap(2)`, `resource`, `posix` `*at`/fork/
      `posix_spawn*`/xattr/stat/uid/gid/sched/pty/eventfd/sendfile/exec
      ops, async-signal-safe `_posixsubprocess`, `pwd`/`grp`, `termios`,
@@ -193,6 +193,7 @@ isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 | `lzma_shim.c` | `LzmaHost` | `liblzma` streaming compression |
 | `hashlib_shim.c` | `HashlibHost` | OpenSSL 3 `libcrypto` digests, XOF, HMAC, PBKDF2, scrypt, and constant-time compare |
 | `credentials_shim.c` | `CredentialsHost` | `crypt_r` from a `dlopen`ed libcrypt, and the shadow password database |
+| `ctypes_shim.c` | `CtypesHost` | `libffi` calls and closures, `dlopen`, and C memory for `_ctypes` |
 | `expat_shim.c` | `ExpatHost` | `libexpat` XML parser with pthread callback bridge |
 | `sqlite3_shim.c` | `SqlHost` | `libsqlite3` DB-API 2.0 and callback bridge |
 | `ssl_shim.c` | `SslHost` | OpenSSL 3 `libssl`/`libcrypto` TLS sockets and certs |
@@ -202,6 +203,27 @@ isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 
 Every C11 shim compiles cleanly under `-std=c11 -Wall -Wextra -Wpedantic
 -Werror` (with and without `-funsigned-char`).
+
+## Foreign functions (`src/modules/ctypes_*.blood`)
+
+`_ctypes` calls C through `libffi`. C code cannot see the interpreter's
+word memory, so a C instance keeps its value in memory that the shim
+allocates, and holds the address.
+
+- **Calls.** Once a program has made a callback, a foreign call runs on a
+  second stack of the same thread. When C calls back, the shim switches to
+  the interpreter's stack, which runs the Python function, and then resumes
+  C. No C frame ever lies below running Blood code. The switch is a few
+  lines of assembly for x86-64 and arm64.
+- **Callbacks from other threads.** A thread that Python did not start has
+  no interpreter stack to switch to. The shim queues its callback and lets
+  it wait. A helper thread takes the queue and starts an interpreter thread
+  for each callback. The interpreter stays in multi-threaded mode while any
+  callback exists, because C may use it from any thread at any time.
+- **Shared buffers.** `from_buffer` needs a C address for the content of a
+  `bytearray`, an `array` or a `BytesIO`. The first such call stops all
+  threads, moves the content to C memory for good, and updates the
+  memoryviews that already refer to it.
 
 ## Types, calls, and errors
 

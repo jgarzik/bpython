@@ -1,0 +1,126 @@
+/// Callbacks from threads that Python did not start.
+///
+/// Such a thread cannot run the interpreter, so the C side queues its
+/// callback and lets it wait. A helper thread, the pump, takes callbacks from
+/// the queue and starts an interpreter thread for each: like CPython, which
+/// makes a new thread state for each, and so that they can wait for one
+/// another.
+namespace bpython
+
+/// Notes one more C function that any thread may call at any time. The
+/// interpreter then has to run as if a second thread existed.
+pub fn callbacks_expect(w: World, t: Thread) needs { Sys } {
+    let _ = mem_add(w, G_CT_CLOSURES, 1)
+    thread_enter_worker_spawn(w)
+    callback_pump_ensure(w, t)
+}
+
+pub fn callbacks_expect_less(w: World) {
+    let _ = mem_add(w, G_CT_CLOSURES, 0xFFFF_FFFF_FFFF_FFFF)
+    thread_rollback_worker_spawn(w)
+}
+
+/// Starts the pump if this process has none. A forked child needs its own.
+pub fn callback_pump_ensure(w: World, t: Thread) needs { Sys } {
+    let mark = ld(w, G_FORK_GEN) + 1
+    let cur = ld_acq(w, G_CT_PUMP)
+    if cur == mark || t.world_owner.len() == 0 { return }
+    if !mem_cas(w, G_CT_PUMP, cur, mark) { return }
+    std.sync.Shared.with(t.world_owner[0].sig_slot, { m =>
+        m.with { mut state =>
+            let opts = std.sys.Thread.Options {
+                name: .Some("bp-callbacks"),
+                stack_bytes: .Some(262_144u64),
+            }
+            let owner = WorldOwner.share(t.world_owner[0])
+            match std.sys.Thread.spawn(move owner, opts, callback_pump) {
+                // It runs until the process ends, so nobody joins it.
+                .Ok(th) => state.orphaned.push_linear(move th),
+                .Err(err) => {
+                    // The next call tries again.
+                    let std.sys.Thread.SpawnError { arg, .. } = move err
+                    WorldOwner.release(move arg)
+                    st_rel(w, G_CT_PUMP, cur)
+                }
+            }
+        }
+    })
+}
+
+fn callback_pump(move owner: WorldOwner) needs { Sys } {
+    FcntlHost.block_all_signals()
+    std.sync.Shared.with(owner.inner, { w =>
+        let request: Vec<u64> = Vec.filled(4, 0u64)
+        while CtypesHost.next_request(mut request) != 0 {
+            callback_dispatch(w, owner, request)
+        }
+    })
+    WorldOwner.release(move owner)
+}
+
+linear struct CallbackJob {
+    owner: WorldOwner
+    request: Vec<u64>
+}
+
+/// Starts a thread for a request. Without one the callback cannot run, and
+/// its caller gets a result of zero.
+fn callback_dispatch(w: World, owner: WorldOwner, request: [u64])
+    needs { Sys } {
+    let sink = match world_reap_ensure_sink(owner) {
+        .Ok(s) => move s,
+        .Err(_) => {
+            CtypesHost.finish_request(request[0])
+            return
+        }
+    }
+    thread_enter_worker_spawn(w)
+    let job = CallbackJob {
+        owner: WorldOwner.share(owner),
+        request: request.to_vec(),
+    }
+    let opts = std.sys.Thread.Options { name: .None, stack_bytes: .None }
+    match std.sys.Thread.spawn(move job, opts, callback_worker) {
+        .Ok(th) => thread_hand_to_reaper(w, sink, move th),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            let CallbackJob { owner: back, request: unserved } = move arg
+            WorldOwner.release(move back)
+            thread_rollback_worker_spawn(w)
+            CtypesHost.finish_request(unserved[0])
+        }
+    }
+    std.sync.Sink.release(move sink)
+}
+
+fn callback_worker(move job: CallbackJob) needs { Sys } {
+    let CallbackJob { owner, request } = move job
+    std.sync.Shared.with(owner.inner, { w =>
+        callback_serve(w, WorldOwner.share(owner), request)
+        w.reap_sem.release(1)
+    })
+    WorldOwner.release(move owner)
+}
+
+/// Serves one request on an interpreter thread of its own.
+fn callback_serve(w: World, move owner: WorldOwner, request: [u64])
+    needs { Sys } {
+    let t = Thread.new_with_owner(mem_add(w, G_NEXT_TID, 1), move owner)
+    defer Thread.release(move t)
+    t.attached = false
+    thread_attach(w, mut t)
+    thread_init(w, mut t)
+
+    CtypesHost.begin_request(request[0])
+    ct_serve_callback(w, mut t, request[1], request[2], request[3])
+    // A child process that the callback forked has no C caller to go to.
+    if is_main_thread(w, t) { PosixExtHost.exit_raw(0i32) }
+
+    thread_cleanup_locals(w, mut t)
+    drain_trash(w, mut t)
+    CtypesHost.finish_request(request[0])
+    thread_unregister_state(w, mut t)
+    drain_trash(w, mut t)
+    alloc_flush_thread(w, mut t)
+    thread_exit_worker(w, mut t)
+}

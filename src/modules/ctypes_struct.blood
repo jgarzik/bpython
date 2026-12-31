@@ -1,0 +1,587 @@
+/// Structures and unions: how `_fields_` becomes a layout, and the field
+/// descriptors (`Modules/_ctypes/stgdict.c`, `Modules/_ctypes/cfield.c`).
+namespace bpython
+
+// ---- field descriptors ------------------------------------------------
+
+const CF_OFFSET: u64 = 3
+const CF_SIZE: u64 = 4        // see ct_num_bits for bit fields
+const CF_INDEX: u64 = 5
+const CF_ACCESS: u64 = 6      // accessors that replace those of the type
+const CF_ANONYMOUS: u64 = 7
+const CF_PROTO: u64 = 8       // the field's type
+const CF_WORDS: u64 = 9
+
+// @setup
+pub fn ctypes_struct_setup(w: World) {
+    type_spec(w, T_CFIELD, CF_WORDS, PRE_GC, TPF_NO_INSTANCES | TPF_DOTTED)
+}
+
+// @slot T_CFIELD.tp_traverse
+pub fn cfield_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + CF_PROTO))
+}
+
+// @slot T_CFIELD.tp_clear
+pub fn cfield_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + CF_PROTO)
+}
+
+// @slot T_CFIELD.tp_dealloc
+pub fn cfield_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + CF_PROTO)
+    obj_free(w, mut t, a)
+}
+
+fn cfield_address(w: World, mut t: Thread, f: u64, obj: Val) -> u64
+    needs { Sys } fails { PyErr } {
+    if !is_cdata(w, obj) { fail type_error(w, mut t, "not a ctype instance") }
+    ld(w, obj.bits + CD_PTR) + ld(w, f + CF_OFFSET)
+}
+
+// @slot T_CFIELD.tp_descr_get
+pub fn cfield_get(w: World, mut t: Thread, f: Val, obj: Val, tp: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if obj.bits == 0 { return newref(w, t, f) }
+    let a = f.bits
+    let address = cfield_address(w, mut t, a, obj)?
+    cdata_get(w, mut t, ld(w, a + CF_PROTO), ld(w, a + CF_ACCESS), obj,
+        ldi(w, a + CF_INDEX), ld(w, a + CF_SIZE), address)?
+}
+
+// @slot T_CFIELD.tp_descr_set
+pub fn cfield_set(w: World, mut t: Thread, f: Val, obj: Val, value: Val)
+    needs { Sys } fails { PyErr } {
+    let a = f.bits
+    let address = cfield_address(w, mut t, a, obj)?
+    if value.bits == 0 { fail type_error(w, mut t, "can't delete attribute") }
+    cdata_set(w, mut t, obj, ld(w, a + CF_PROTO), ld(w, a + CF_ACCESS), value,
+        ldi(w, a + CF_INDEX), ld(w, a + CF_SIZE), address)?
+}
+
+// @getter T_CFIELD.offset
+pub fn cfield_get_offset(w: World, mut t: Thread, f: Val) -> Val
+    needs { Sys } {
+    int_from_u64(w, mut t, ld(w, f.bits + CF_OFFSET))
+}
+
+// @getter T_CFIELD.size
+pub fn cfield_get_size(w: World, mut t: Thread, f: Val) -> Val
+    needs { Sys } {
+    int_from_u64(w, mut t, ld(w, f.bits + CF_SIZE))
+}
+
+// @slot T_CFIELD.tp_repr
+pub fn cfield_repr(w: World, mut t: Thread, f: Val) -> Val needs { Sys } {
+    let name = type_name(w, ld(w, f.bits + CF_PROTO))
+    let offset = ld(w, f.bits + CF_OFFSET)
+    let size = ld(w, f.bits + CF_SIZE)
+    let bits = size >> 16
+    let low = size & 0xFFFF
+    str_new(w, mut t, if bits != 0 {
+        "<Field type=$name, ofs=$offset:$low, bits=$bits>"
+    } else {
+        "<Field type=$name, ofs=$offset, size=$low>"
+    })
+}
+
+// ---- layout -----------------------------------------------------------
+
+/// Where the next field goes. `open_bits` is the size of the bit field
+/// storage that is still open, and `used_bits` how much of it is taken.
+@derive(Copy)
+struct FieldCursor {
+    size: u64
+    offset: u64
+    align: u64
+    open_bits: u64
+    used_bits: u64
+    pack: u64
+    big_endian: bool
+}
+
+/// What C calls the value of a field: `starts` is false for a bit field
+/// that shares the storage of the one before it, and `grows` is true if it
+/// makes that storage larger.
+@derive(Copy)
+struct Placed { offset: u64, size: u64, starts: bool, grows: bool }
+
+fn field_bits(at: FieldCursor, bits: u64) -> u64 {
+    let low = if at.big_endian { at.open_bits - at.used_bits - bits }
+        else { at.used_bits }
+    (bits << 16) + low
+}
+
+/// Places a field of a type with the layout `stg`; `bits` is 0 for a plain
+/// field. These are the rules of GCC.
+fn field_place(w: World, mut at: FieldCursor, stg: u64, bits: u64) -> Placed {
+    let size = ld(w, stg + STG_SIZE)
+    let width = if bits != 0 { size * 8 } else { 0 }
+    let used = at.used_bits + bits
+    if bits != 0 && at.open_bits != 0 {
+        let fits = width <= at.open_bits && used <= at.open_bits
+        let grows = !fits && width >= at.open_bits && used <= width
+        if grows {
+            let more = size - at.open_bits / 8
+            at.offset += more
+            at.size += more
+            at.open_bits = width
+        }
+        if fits || grows {
+            let place = field_bits(at, bits)
+            at.used_bits = used
+            return Placed {
+                offset: at.offset - size, size: place, starts: false, grows,
+            }
+        }
+    }
+
+    at.open_bits = if bits != 0 { width } else { 0 }
+    at.used_bits = 0
+    let place = if bits != 0 { field_bits(at, bits) } else { size }
+    at.used_bits = bits
+    let align = ld(w, stg + STG_ALIGN)
+    if at.pack != 0 && at.pack < align { align = at.pack }
+    if align != 0 && at.offset % align != 0 {
+        let gap = align - at.offset % align
+        at.size += gap
+        at.offset += gap
+    }
+    let offset = at.offset
+    at.size += size
+    at.offset += size
+    at.align = align
+    Placed { offset, size: place, starts: true, grows: false }
+}
+
+/// Fields that are arrays of characters give and take Python strings.
+fn field_access(w: World, tp: Val) -> u64 {
+    if !is_ctype_of(w, tp, T_CT_ARRAY_TYPE) { return 0 }
+    let item = ld(w, ld(w, stg_of_type(w, tp) + STG_PROTO) + TP_STG)
+    let access = ld(w, item + STG_ACCESS)
+    if access == 'c' { 's' } else if access == 'u' { 'U' } else { 0 }
+}
+
+fn cfield_new(w: World, mut t: Thread, tp: Val, index: i64, offset: u64,
+    size: u64, access: u64) -> Val needs { Sys } {
+    let a = type_alloc(w, mut t, T_CFIELD, 0)
+    st(w, a + CF_OFFSET, offset)
+    st(w, a + CF_SIZE, size)
+    sti(w, a + CF_INDEX, index)
+    st(w, a + CF_ACCESS, access)
+    stv(w, a + CF_PROTO, newref(w, t, tp))
+    ptr(a)
+}
+
+/// One item of `_fields_`. The names and types are borrowed from `pair`,
+/// which the caller drops.
+@derive(Copy)
+struct FieldSpec { pair: Val, name: Val, tp: Val, bits: i64, has_bits: bool }
+
+fn field_spec(w: World, mut t: Thread, fields: Val, i: u64) -> FieldSpec
+    needs { Sys } fails { PyErr } {
+    let spec = try { field_spec_parse(w, mut t, fields, i)? } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            fail type_error2(w, mut t, "'_fields_' must be a sequence of ",
+                "(name, C type) pairs")
+        }
+    }
+    if stg_of_type(w, spec.tp) == 0 {
+        decref(w, mut t, spec.pair)
+        fail type_error2(w, mut t, "second item in _fields_ tuple ",
+            "(index $i) must be a C type")
+    }
+    spec
+}
+
+fn field_spec_parse(w: World, mut t: Thread, fields: Val, i: u64) -> FieldSpec
+    needs { Sys } fails { PyErr } {
+    let pair = obj_getitem(w, mut t, fields, imm(i.to_i64()))?
+    errdefer decref(w, mut t, pair)
+    let n = if has_flag(w, pair, TPF_TUPLE) { tuple_len(w, pair.bits) }
+        else { 0 }
+    if n < 2 || n > 3 || !is_str(w, tuple_get(w, pair.bits, 0)) {
+        fail type_error(w, mut t, "bad field")
+    }
+    let bits: i64 = if n == 3 {
+        mod_as_i32(w, mut t, tuple_get(w, pair.bits, 2))?.to_i64()
+    } else { 0 }
+    FieldSpec {
+        pair, name: tuple_get(w, pair.bits, 0), tp: tuple_get(w, pair.bits, 1),
+        bits, has_bits: n == 3,
+    }
+}
+
+/// Fails unless a field of this type can have that many bits.
+fn field_check_bits(w: World, mut t: Thread, spec: FieldSpec)
+    needs { Sys } fails { PyErr } {
+    let stg = stg_of_type(w, spec.tp)
+    let ok = match (ld(w, stg + STG_ACCESS) & 0xFF).to_u32() {
+        'b' | 'B' | 'h' | 'H' | 'i' | 'I' | 'l' | 'L' | 'q' | 'Q' | '?' | 'v'
+            => true,
+        _ => false,
+    }
+    if !ok {
+        fail type_error(w, mut t,
+            "bit fields not allowed for type ${type_name(w, spec.tp.bits)}")
+    }
+    if spec.bits <= 0 || spec.bits.to_u64() > ld(w, stg + STG_SIZE) * 8 {
+        fail value_error(w, mut t, "number of bits invalid for bit field")
+    }
+}
+
+fn ct_pack(w: World, mut t: Thread, tp: Val) -> u64
+    needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, tp, S_CT_PACK)?
+    if v.bits == 0 { return 0 }
+    defer decref(w, mut t, v)
+    let n = try { mod_as_i32(w, mut t, v)? } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            -1
+        }
+    }
+    if n < 0 {
+        fail value_error(w, mut t, "_pack_ must be a non-negative integer")
+    }
+    n.to_u64()
+}
+
+// ---- types for libffi -------------------------------------------------
+
+// The largest structure that some calling convention passes in registers.
+// Only up to there does libffi have to know the parts of an array.
+const SMALL_STRUCT: u64 = 32
+
+/// A structure type for libffi that lives as long as `stg`.
+fn ct_ffi_struct(w: World, mut t: Thread, stg: u64, elements: [u64], size: u64,
+    align: u64) -> u64 needs { Sys } fails { PyErr } {
+    let a = CtypesHost.struct_type(elements, size, align.to_u32())
+    if a == 0 { fail raise_bare(w, mut t, T_MEMORY_ERROR) }
+    let capsule = ct_capsule_of(w, mut t, a)
+    stg_keep(w, mut t, stg, capsule)
+    a
+}
+
+/// The libffi type of a field. An array is a pointer as an argument, but
+/// inside a structure it is its items.
+fn ct_ffi_field(w: World, mut t: Thread, stg: u64, tp: Val) -> u64
+    needs { Sys } fails { PyErr } {
+    let own = stg_of_type(w, tp)
+    if !is_ctype_of(w, tp, T_CT_ARRAY_TYPE)
+        || ld(w, own + STG_SIZE) > SMALL_STRUCT {
+        return ld(w, own + STG_FFI)
+    }
+    let item = ct_ffi_field(w, mut t, stg, ldv(w, own + STG_PROTO))?
+    let items: Vec<u64> = Vec.filled(ld(w, own + STG_LENGTH), item)
+    ct_ffi_struct(w, mut t, stg, items, ld(w, own + STG_SIZE),
+        ld(w, own + STG_ALIGN))?
+}
+
+// ---- _fields_ ---------------------------------------------------------
+
+fn round_up(n: u64, unit: u64) -> u64 { (n + unit - 1) / unit * unit }
+
+fn ct_padding(n: u64) -> str {
+    if n == 0 { "" } else if n == 1 { "x" } else { "${n}x" }
+}
+
+/// Lays out a structure or union anew from its `_fields_`.
+fn ct_struct_layout(w: World, mut t: Thread, tp: Val, fields: Val,
+    is_struct: bool) needs { Sys } fails { PyErr } {
+    let swapped = lookup_attr_id(w, mut t, tp, S_CT_SWAPPED)?
+    decref(w, mut t, swapped)
+    let pack = ct_pack(w, mut t, tp)?
+    let count = try { seq_size(w, mut t, fields)?.to_u64() } catch {
+        PyErr { .. } => {
+            if err_is(w, t, T_TYPE_ERROR) {
+                err_clear(w, mut t)
+                fail type_error(w, mut t,
+                    "'_fields_' must be a sequence of pairs")
+            }
+            fail PyErr {}
+        }
+    }
+    let stg = stg_of_type(w, tp)
+    if stg == 0 { fail type_error(w, mut t, "ctypes state is not initialized") }
+    if (ld(w, stg + STG_FLAGS) & STGF_FINAL) != 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR, "_fields_ is final")
+    }
+
+    let base = ld(w, ld(w, tp.bits + TP_BASE) + TP_STG)
+    let flags = ld(w, stg + STG_FLAGS)
+    if !is_struct { flags |= STGF_HASUNION }
+    let at = FieldCursor {
+        size: 0, offset: 0, align: 0, open_bits: 0, used_bits: 0, pack,
+        big_endian: swapped.bits != 0,
+    }
+    let total_align: u64 = 1
+    let before: u64 = 0
+    let elements: Vec<u64> = []
+    if base != 0 {
+        flags |= ld(w, base + STG_FLAGS) & (STGF_HASUNION | STGF_HASBITFIELD)
+        at.size = ld(w, base + STG_SIZE)
+        at.offset = at.size
+        before = ld(w, base + STG_LENGTH)
+        if ld(w, base + STG_ALIGN) > 1 { total_align = ld(w, base + STG_ALIGN) }
+        if at.size > 0 {
+            elements.push(ld(w, base + STG_FFI))
+            let held = newref(w, t, ptr(base))
+            stg_keep(w, mut t, stg, held)
+        }
+    }
+
+    let format = "T{"
+    let union_size: u64 = 0
+    for i in 0..count {
+        let spec = field_spec(w, mut t, fields, i)?
+        defer decref(w, mut t, spec.pair)
+        let own = stg_of_type(w, spec.tp)
+        let own_flags = mem_or(w, own + STG_FLAGS, STGF_FINAL)
+        if (own_flags & (STGF_ISPOINTER | STGF_HASPOINTER)) != 0 {
+            flags |= STGF_HASPOINTER
+        }
+        flags |= own_flags & (STGF_HASUNION | STGF_HASBITFIELD)
+        if spec.has_bits {
+            flags |= STGF_HASBITFIELD
+            field_check_bits(w, mut t, spec)?
+        }
+
+        if !is_struct {
+            // Every member starts at 0. CPython lets a bit field continue
+            // the one before it here too, at a negative offset.
+            at.size = 0
+            at.offset = 0
+            at.open_bits = 0
+        }
+        let end = at.size
+        let placed = field_place(w, mut at, own,
+            if spec.has_bits { spec.bits.to_u64() } else { 0 })
+        if is_struct {
+            let gap = if placed.offset > end { placed.offset - end } else { 0 }
+            let name = str_text(w, spec.name.bits)
+            format = "$format${ct_padding(gap)}${stg_shaped_format(w, own)}"
+            format = "$format:$name:"
+        } else if at.size > union_size {
+            union_size = at.size
+        }
+        if at.size > std.i64.MAX.to_u64() {
+            fail overflow_error(w, mut t, "structure too large")
+        }
+        if at.align > total_align { total_align = at.align }
+
+        if placed.grows && elements.len() > 0 {
+            elements.truncate(elements.len() - 1)
+        }
+        if (placed.starts || placed.grows) && ld(w, own + STG_SIZE) > 0 {
+            elements.push(ct_ffi_field(w, mut t, stg, spec.tp)?)
+            let held = newref(w, t, ptr(own))
+            stg_keep(w, mut t, stg, held)
+        }
+        let descr = cfield_new(w, mut t, spec.tp, i.to_i64(), placed.offset,
+            placed.size, field_access(w, spec.tp))
+        defer decref(w, mut t, descr)
+        obj_setattr(w, mut t, tp, spec.name, descr)?
+    }
+
+    let used = if is_struct { at.size } else { union_size }
+    let size = round_up(used, total_align)
+    if (ld(w, stg + STG_FLAGS) & STGF_FINAL) != 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+            "Structure or union cannot contain itself")
+    }
+    st(w, stg + STG_FFI,
+        ct_ffi_struct(w, mut t, stg, elements, size, total_align)?)
+    st(w, stg + STG_SIZE, size)
+    st(w, stg + STG_ALIGN, total_align)
+    st(w, stg + STG_LENGTH, before + count)
+    // PEP 3118 has no unions, so they are bytes there.
+    stg_set_format(w, mut t, stg,
+        if is_struct { "$format${ct_padding(size - used)}}" } else { "B" })
+    st(w, stg + STG_FLAGS, flags | STGF_FINAL)
+    ct_anonymous_fields(w, mut t, tp)?
+}
+
+/// Makes the fields of the `_anonymous_` ones fields of the type itself.
+fn ct_anonymous_fields(w: World, mut t: Thread, tp: Val)
+    needs { Sys } fails { PyErr } {
+    let anon = lookup_attr_id(w, mut t, tp, S_CT_ANONYMOUS)?
+    if anon.bits == 0 { return }
+    defer decref(w, mut t, anon)
+    let names = seq_fast(w, mut t, anon, "_anonymous_ must be a sequence")?
+    defer decref(w, mut t, names)
+    let (_, n) = seq_fast_items(w, names)
+    for i in 0..n {
+        let (at, _) = seq_fast_items(w, names)
+        let name = ldv(w, at + i)
+        let f = obj_getattr(w, mut t, tp, name)?
+        defer decref(w, mut t, f)
+        if !is_exact(w, f, T_CFIELD) {
+            fail raise_msg2(w, mut t, T_ATTRIBUTE_ERROR,
+                "'${str_text(w, name.bits)}' is specified in _anonymous_ but ",
+                "not in _fields_")
+        }
+        st(w, f.bits + CF_ANONYMOUS, 1)
+        ct_lift_fields(w, mut t, tp, f.bits, ldi(w, f.bits + CF_INDEX),
+            ld(w, f.bits + CF_OFFSET))?
+    }
+}
+
+/// Copies the fields of the type of field `f` to `tp`.
+fn ct_lift_fields(w: World, mut t: Thread, tp: Val, f: u64, index: i64,
+    offset: u64) needs { Sys } fails { PyErr } {
+    let proto = ldv(w, f + CF_PROTO)
+    let fields = getattr_id(w, mut t, proto, S_CT_FIELDS)?
+    defer decref(w, mut t, fields)
+    let list = seq_fast(w, mut t, fields, "_fields_ must be a sequence")?
+    defer decref(w, mut t, list)
+    let (_, n) = seq_fast_items(w, list)
+    for i in 0..n {
+        let spec = field_spec(w, mut t, list, i)?
+        defer decref(w, mut t, spec.pair)
+        let inner = obj_getattr(w, mut t, proto, spec.name)?
+        defer decref(w, mut t, inner)
+        if !is_exact(w, inner, T_CFIELD) {
+            fail type_error(w, mut t, "unexpected type")
+        }
+        let a = inner.bits
+        let at_index = ldi(w, a + CF_INDEX) + index
+        let at_offset = ld(w, a + CF_OFFSET) + offset
+        if ld(w, a + CF_ANONYMOUS) != 0 {
+            ct_lift_fields(w, mut t, tp, a, at_index, at_offset)?
+            continue
+        }
+        let lifted = cfield_new(w, mut t, ldv(w, a + CF_PROTO), at_index,
+            at_offset, ld(w, a + CF_SIZE), ld(w, a + CF_ACCESS))
+        defer decref(w, mut t, lifted)
+        obj_setattr(w, mut t, tp, spec.name, lifted)?
+    }
+}
+
+// ---- the metatypes ----------------------------------------------------
+
+/// Copies the layout of a base class to a class without own `_fields_`.
+fn stg_inherit(w: World, mut t: Thread, stg: u64, base: u64) needs { Sys } {
+    for i in STG_SIZE..STG_PROTO { st(w, stg + i, ld(w, base + i)) }
+    let old = mem_or(w, base + STG_FLAGS, STGF_FINAL)
+    st(w, stg + STG_FLAGS, old & ~STGF_FINAL)
+    stg_set_format(w, mut t, stg, stg_format(w, base))
+    let held = newref(w, t, ptr(base))
+    stg_keep(w, mut t, stg, held)
+}
+
+fn ct_struct_union_new(w: World, mut t: Thread, meta: Val, args: Args,
+    is_struct: bool) -> Val needs { Sys } fails { PyErr } {
+    let made = type_new(w, mut t, meta, args)?
+    errdefer decref(w, mut t, made)
+    let ns = ld(w, made.bits + TP_DICT)
+    if dict_contains(w, mut t, ns, nm(w, S_CT_ABSTRACT))? { return made }
+
+    let stg = stg_new(w, mut t)
+    ct_set_layout(w, made.bits, stg)
+    st(w, stg + STG_PARAM, PARAM_STRUCT)
+    st(w, stg + STG_FLAGS, if is_struct { 0 } else { STGF_HASUNION })
+    st(w, stg + STG_FFI, ct_ffi_struct(w, mut t, stg, [], 0, 1)?)
+    stg_set_format(w, mut t, stg, "B")
+
+    let fields = dict_get(w, mut t, ns, nm(w, S_CT_FIELDS))?
+    if fields.bits != 0 {
+        defer decref(w, mut t, fields)
+        setattr_id(w, mut t, made, S_CT_FIELDS, fields)?
+        return made
+    }
+    let base = ld(w, ld(w, made.bits + TP_BASE) + TP_STG)
+    if base != 0 { stg_inherit(w, mut t, stg, base) }
+    made
+}
+
+// @slot T_CT_STRUCT_TYPE.tp_new
+pub fn ct_struct_type_new(w: World, mut t: Thread, meta: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    ct_struct_union_new(w, mut t, meta, args, true)?
+}
+
+// @slot T_CT_UNION_TYPE.tp_new
+pub fn ct_union_type_new(w: World, mut t: Thread, meta: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    ct_struct_union_new(w, mut t, meta, args, false)?
+}
+
+fn ct_is_fields(w: World, name: Val) -> bool {
+    is_str(w, name) && str_eq(w, name.bits, nm(w, S_CT_FIELDS).bits)
+}
+
+// @slot T_CT_STRUCT_TYPE.tp_setattro
+pub fn ct_struct_setattro(w: World, mut t: Thread, tp: Val, name: Val,
+    value: Val) needs { Sys } fails { PyErr } {
+    type_setattro(w, mut t, tp, name, value)?
+    if value.bits != 0 && ct_is_fields(w, name) {
+        ct_struct_layout(w, mut t, tp, value, true)?
+    }
+}
+
+// @slot T_CT_UNION_TYPE.tp_setattro
+pub fn ct_union_setattro(w: World, mut t: Thread, tp: Val, name: Val,
+    value: Val) needs { Sys } fails { PyErr } {
+    type_setattro(w, mut t, tp, name, value)?
+    if value.bits != 0 && ct_is_fields(w, name) {
+        ct_struct_layout(w, mut t, tp, value, false)?
+    }
+}
+
+// ---- instances --------------------------------------------------------
+
+/// Sets fields from positional arguments, those of the base classes first.
+/// Returns the number of arguments that have a field so far.
+fn ct_init_fields(w: World, mut t: Thread, slf: Val, tp: u64, args: Args,
+    from: u64) -> u64 needs { Sys } fails { PyErr } {
+    let index = from
+    let base = ld(w, tp + TP_BASE)
+    if ld(w, base + TP_STG) != 0 {
+        index = ct_init_fields(w, mut t, slf, base, args, from)?
+    }
+    let fields = dict_get(w, mut t, ld(w, tp + TP_DICT), nm(w, S_CT_FIELDS))?
+    if fields.bits == 0 { return index }
+    defer decref(w, mut t, fields)
+
+    let total = ld(w, ld(w, tp + TP_STG) + STG_LENGTH)
+    let i = index
+    while i < total && i < args.n {
+        let pair = obj_getitem(w, mut t, fields, imm((i - index).to_i64()))?
+        defer decref(w, mut t, pair)
+        let name = obj_getitem(w, mut t, pair, imm(0))?
+        defer decref(w, mut t, name)
+        if ct_has_keyword(w, args, name) {
+            let shown = repr_text(w, mut t, name)?
+            fail type_error(w, mut t, "duplicate values for field $shown")
+        }
+        obj_setattr(w, mut t, slf, name, arg(w, args, i))?
+        i += 1
+    }
+    total
+}
+
+fn ct_has_keyword(w: World, args: Args, name: Val) -> bool {
+    for k in 0..args_nkw(w, args) {
+        if str_eq(w, tuple_get(w, args.kw.bits, k).bits, name.bits) {
+            return true
+        }
+    }
+    false
+}
+
+// @slot T_CT_STRUCTURE.tp_init
+// @slot T_CT_UNION.tp_init
+pub fn ct_struct_init(w: World, mut t: Thread, slf: Val, args: Args)
+    needs { Sys } fails { PyErr } {
+    if args.n > 0
+        && ct_init_fields(w, mut t, slf, type_of(w, slf), args, 0)? < args.n {
+        fail type_error(w, mut t, "too many initializers")
+    }
+    for k in 0..args_nkw(w, args) {
+        obj_setattr(w, mut t, slf, tuple_get(w, args.kw.bits, k),
+            arg(w, args, args.n + k))?
+    }
+}

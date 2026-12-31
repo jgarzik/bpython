@@ -1,0 +1,134 @@
+/// Python buffers as C memory, for `from_buffer`.
+///
+/// The content of a bytearray or an array lies in the interpreter's own
+/// memory, which has no C address. The first `from_buffer` on such an object
+/// moves the content to C memory for good. Views that exist already have to
+/// follow, so all other threads stand still meanwhile.
+namespace bpython
+
+/// Frees the storage of a bytearray or an array, wherever it is.
+pub fn storage_free(w: World, mut t: Thread, block: u64) needs { Sys } {
+    if (block & RAW_MEM_TAG) != 0 {
+        CtypesHost.free(block & ~RAW_MEM_TAG)
+    } else if block != 0 {
+        free_words(w, mut t, block)
+    }
+}
+
+/// Where an exporter keeps the address of its storage and the number of
+/// buffers taken from it. Both are 0 for an unknown exporter.
+@derive(Copy)
+struct Storage { slot: u64, exports: u64 }
+
+fn storage_of(w: World, v: Val) -> Storage {
+    let a = v.bits
+    let tp = type_of(w, v)
+    if type_is_subtype(w, tp, T_BYTEARRAY) {
+        return Storage { slot: a + BA_BUF, exports: a + BA_EXPORTS }
+    }
+    if type_is_subtype(w, tp, T_ARRAY) {
+        return Storage { slot: a + ARR_BUF, exports: a + ARR_EXPORTS }
+    }
+    if tp == T_BYTES_IO_BUFFER {
+        let content = ld(w, a + BIOB_BA)
+        return Storage { slot: content + BA_BUF, exports: content + BA_EXPORTS }
+    }
+    Storage { slot: 0, exports: 0 }
+}
+
+/// The storage behind a memoryview, also through `__buffer__` methods that
+/// return another memoryview.
+fn storage_behind(w: World, mv: u64) -> Storage {
+    let managed = ld(w, mv + MV_MBUF)
+    loop {
+        let inner = ldv(w, managed + MBUF_INTERNAL)
+        if inner.bits == 0 || !is_exact(w, inner, T_MEMORYVIEW) { break }
+        managed = ld(w, inner.bits + MV_MBUF)
+    }
+    let owner = ldv(w, managed + MBUF_OBJ)
+    if owner.bits == 0 { Storage { slot: 0, exports: 0 } }
+    else { storage_of(w, owner) }
+}
+
+/// The views of a block, and whether they are all that uses it.
+struct BlockViews { slots: Vec<u64>, complete: bool }
+
+/// Finds all views of `block`. Native code may hold a buffer that is no
+/// Python object; the export counts give that away.
+fn block_views(w: World, block: u64, exports: u64) -> BlockViews {
+    let slots: Vec<u64> = []
+    let taken = exports
+    let managed: u64 = 0
+    for g in 0..3u64 {
+        let head = ld(w, G_GC_GEN0 + g)
+        let cur = gc_next(w, head)
+        while cur != head {
+            let tp = obj_type(w, cur)
+            if tp == T_MEMORYVIEW && ld(w, cur + MV_BASE) == block {
+                slots.push(cur + MV_BASE)
+                taken += ld(w, cur + MV_EXPORTS)
+            } else if tp == T_MANAGED_BUFFER
+                && ld(w, cur + MBUF_BASE) == block {
+                slots.push(cur + MBUF_BASE)
+                if ld(w, cur + MBUF_OBJ) != 0 { managed += 1 }
+            }
+            cur = gc_next(w, cur)
+        }
+    }
+    BlockViews { slots, complete: taken <= managed }
+}
+
+/// Moves storage to C memory together with all views of it, unless it is
+/// there already.
+fn storage_pin(w: World, mut t: Thread, at: Storage)
+    needs { Sys } fails { PyErr } {
+    let stopped = stw_enter(w, mut t)
+    let moved = storage_move(w, mut t, at)
+    stw_leave(w, stopped)
+    if !moved {
+        fail raise_msg(w, mut t, T_BUFFER_ERROR,
+            "another buffer of this object is in use")
+    }
+}
+
+/// The move itself, while other threads stand still. Returns false if
+/// something else still uses the old address.
+fn storage_move(w: World, mut t: Thread, at: Storage) -> bool
+    needs { Sys } {
+    let block = ld(w, at.slot)
+    if block == 0 || (block & RAW_MEM_TAG) != 0 { return true }
+    let views = block_views(w, block, ld(w, at.exports))
+    if !views.complete { return false }
+    let size = block_capacity(w, block) * 8
+    let address = CtypesHost.alloc(size)
+    if address == 0 { return false }
+    let fresh = address | RAW_MEM_TAG
+    bytes_data_copy(w, fresh, 0, block, 0, size)
+    st(w, at.slot, fresh)
+    for slot in views.slots { st(w, slot, fresh) }
+    free_words(w, mut t, block)
+    true
+}
+
+/// The C address of the first byte of a memoryview.
+pub fn mv_c_address(w: World, mut t: Thread, mv: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    if ld(w, mv + MV_LEN) == 0 { return 0 }
+    if (ld(w, mv + MV_BASE) & RAW_MEM_TAG) == 0 {
+        let at = storage_behind(w, mv)
+        if at.slot == 0 {
+            fail raise_msg(w, mut t, T_BUFFER_ERROR,
+                "this object cannot share its memory with C code")
+        }
+        storage_pin(w, mut t, at)?
+    }
+    let address = ld(w, mv + MV_BASE) & ~RAW_MEM_TAG
+    address + ld(w, mv + MV_OFF)
+}
+
+/// The C address of the items of an array.
+pub fn array_c_address(w: World, mut t: Thread, a: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    storage_pin(w, mut t, storage_of(w, ptr(a)))?
+    ld(w, a + ARR_BUF) & ~RAW_MEM_TAG
+}

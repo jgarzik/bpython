@@ -23,8 +23,7 @@ threads with no GIL.
 - Run CPython's standard library unmodified.
 
 Everything in Python 3.12 is in scope. What is still missing, such as
-`ctypes`, subinterpreters and the C API, is on the
-[roadmap](doc/roadmap.md).
+subinterpreters and the C API, is on the [roadmap](doc/roadmap.md).
 
 ## Quick start
 
