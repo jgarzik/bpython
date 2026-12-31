@@ -192,6 +192,7 @@ isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 | `bz2_shim.c` | `Bz2Host` | `libbz2` streaming compression |
 | `lzma_shim.c` | `LzmaHost` | `liblzma` streaming compression |
 | `hashlib_shim.c` | `HashlibHost` | OpenSSL 3 `libcrypto` digests, XOF, HMAC, PBKDF2, scrypt, and constant-time compare |
+| `credentials_shim.c` | `CredentialsHost` | `crypt_r` from a `dlopen`ed libcrypt, and the shadow password database |
 | `expat_shim.c` | `ExpatHost` | `libexpat` XML parser with pthread callback bridge |
 | `sqlite3_shim.c` | `SqlHost` | `libsqlite3` DB-API 2.0 and callback bridge |
 | `ssl_shim.c` | `SslHost` | OpenSSL 3 `libssl`/`libcrypto` TLS sockets and certs |

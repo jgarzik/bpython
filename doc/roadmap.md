@@ -22,8 +22,8 @@ suites. Remaining:
   their `__doc__`. Extend `tools/members.txt` for the former.
 - One real CPython failure: `test_builtin`
   `PtyTests.test_input_no_stdout_fileno`.
-- Six `test_sqlite3` errors, all `_testcapi` imports (C-API
-  exclusion), and one `test_ioctl` crash needing `/dev/tty`.
+- Six `test_sqlite3` errors, all `_testcapi` imports, and one `test_ioctl`
+  crash needing `/dev/tty`.
 - 13 audited `_testcapi` methods skipped by the runner.
 - Unrun `regrtest` candidates: `test_capi`, `test_ctypes`,
   `test_cext`, `test_cppext`, `test_embed`, `test_xxlimited`,
@@ -43,6 +43,23 @@ suites. Remaining:
   `test_bigaddrspace`, `test_zipfile64`), never enabled in CI.
 - Unit tests for pure-Blood helpers (`Val`, allocator,
   `decimal_core`, `math_special`, `hashlib_core`).
+
+### Missing modules and subsystems
+
+Every one of these is part of Python 3.12 and wanted. In order:
+
+1. Small legacy modules: `audioop`, `ossaudiodev`, `nis`.
+2. `_socket`: `AF_ALG`, `AF_CAN`, `SOCK_RAW`.
+3. `_ctypes` over `libffi`. First prove a callback from C into Python on
+   the calling thread (`qsort`), since the callback bridge that sqlite and
+   expat use runs C on a helper thread.
+4. Subinterpreters: `_xxsubinterpreters`, `_xxinterpchannels`. All state
+   lives in one `World`, so an interpreter can be a second `World`; objects
+   must not cross between them.
+5. The C API and extension modules: `Python.h`, `PyObject *` handles over
+   word-memory objects, `_testcapi`, `ctypes.pythonapi`. The callback and
+   handle work of `_ctypes` comes first and carries over.
+6. `_tkinter` with `tkinter` and `idlelib`.
 
 ## 2. Performance
 
@@ -110,14 +127,9 @@ where the type system could do work that is now done by care. In order:
 - **Allocator page return:** freed blocks recycle across threads
   via `G_GLOBAL_FREE` and `G_BUMP_FREE`, but committed pages are
   not unmapped back to the OS.
-- **C-API-only / intentionally omitted modules:** `_testcapi`,
-  `ctypes`, `_tkinter`/`idlelib`, `_xxsubinterpreters`,
-  non-Linux platform modules (`winreg`, `msvcrt`, `_scproxy`,
-  `vms`), and deprecated-in-3.12 legacy modules (`audioop`,
-  `ossaudiodev`, `nis`, `spwd`, `_crypt`). Optional GPL-licensed
-  libraries (`_gdbm`, `_dbm`, `readline`) load via runtime
-  `dlopen` with zero link-time dependency.
-- **`_socket`:** omits `AF_ALG`, `AF_CAN`, and `SOCK_RAW`.
+- **Optional libraries:** `_gdbm`, `_dbm`, `readline` and `_crypt` load
+  their library with `dlopen` at import, so none is needed to build or
+  link.
 - **Process / OS / signals:** STW-safe multithreaded
   `os.fork()`/`forkpty()`, async-signal-safe C11
   `_posixsubprocess.fork_exec()` (including `preexec_fn`,

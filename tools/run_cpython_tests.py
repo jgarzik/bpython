@@ -99,6 +99,7 @@ DEFAULT_SUITES = [
     "test.test_codeop",
     "test.test_collections",
     "test.test_colorsys",
+    "test.test_crypt",
     "test.test_curses",
     "test.test_compare",
     "test.test_compileall",
@@ -334,6 +335,7 @@ DEFAULT_SUITES = [
     "test.test_socketserver",
     "test.test_sort",
     "test.test_source_encoding",
+    "test.test_spwd",
     "test.test_sqlite3",
     "test.test_ssl",
     "test.test_stat",
@@ -457,8 +459,8 @@ LOCAL_BIGMEM_SUITES = [
     "test.test_zipfile64",
 ]
 
-# Audited individual test methods that directly import CPython's excluded
-# C-API harness `_testcapi`. Skipped transparently in the runner (never
+# Audited individual test methods that need `_testcapi`, which bpython
+# lacks until it has a C API. Skipped transparently in the runner (never
 # modifying `stdlib/` and never shipping fake C-API modules in `bpython`) so
 # the remaining pure-Python tests in these suites stay regression-gated.
 CAPI_SKIP_TESTS: dict[str, list[str]] = {
@@ -534,7 +536,7 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
         "            if isinstance(t, unittest.TestSuite):\n"
         "                _mark(t)\n"
         "            elif t.id() in _skip_ids:\n"
-        "                setattr(t, t._testMethodName, unittest.skip('requires _testcapi (excluded C-API)')(getattr(t, t._testMethodName)))\n"
+        "                setattr(t, t._testMethodName, unittest.skip('requires _testcapi')(getattr(t, t._testMethodName)))\n"
         "    def _patched_load(self, name, module=None):\n"
         "        s = _orig_load(self, name, module)\n"
         "        _mark(s)\n"

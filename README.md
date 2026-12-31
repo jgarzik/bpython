@@ -22,11 +22,9 @@ threads with no GIL.
 - Fast on Linux x86-64, correct on Linux AArch64.
 - Run CPython's standard library unmodified.
 
-## Non-goals
-
-- The CPython C API and third-party C extension modules.
-- `ctypes`.
-- Matching CPython's object layout or internal bytecode offsets.
+Everything in Python 3.12 is in scope. What is still missing, such as
+`ctypes`, subinterpreters and the C API, is on the
+[roadmap](doc/roadmap.md).
 
 ## Quick start
 
