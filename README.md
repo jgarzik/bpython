@@ -54,8 +54,8 @@ Run `python3.12 tools/run_cpython_tests.py` and
 | `blood lint` | clean (exit 0, gated in CI) |
 | `blood test` | 456 / 456 |
 | Stdlib compile (`tools/check_stdlib_compile.py`) | 755 / 755 modules |
-| Differential (`tools/difftest.py`, `.pyc` and `--no-pyc`) | 1,406 / 1,454 and 1,405 / 1,453, 0 regressions |
-| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | 36,005 passing cases, 413 suites |
+| Differential (`tools/difftest.py`, `.pyc` and `--no-pyc`) | 1,407 / 1,455 and 1,406 / 1,454, 0 regressions |
+| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | 36,006 passing cases, 413 suites |
 
 The CPython run has 12 failures and 8 errors in seven suites. `test_ioctl`
 crashes where there is no `/dev/tty`. The runner skips 13 audited `_testcapi`

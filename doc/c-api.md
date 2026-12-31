@@ -28,8 +28,8 @@ Twin and object stay together until both die, so a borrowed reference is
 valid exactly as long as in CPython.
 
 The twin of an object is at the address that `id()` gives for it. The first
-use of the C API maps memory for the whole heap at the base of those
-addresses, and the system commits only the pages that twins touch. So
+use of the C API in an interpreter maps memory for its whole heap at the base
+of those addresses, and the system commits only the pages that twins touch. So
 `PyObject *` and object convert into each other by arithmetic, without a
 table, and `id(x)` is the pointer, as in CPython.
 
@@ -38,14 +38,15 @@ table, and `id(x)` is the pointer, as in CPython.
   that macros read, except for large ints and types, whose blocks have some
   words to spare for this. What has no fixed size, like the item array of a
   `list`, is allocated separately.
-- **Address range.** The base is far below the 16 TiB in which Linux places
-  libraries, stacks and mapped memory at random, so the range is free in
-  practice. If it is not, the first import of an extension fails with
+- **Address range.** The bases are far below the 16 TiB in which Linux places
+  libraries, stacks and mapped memory at random, so the ranges are free in
+  practice. If one is not, the first import of an extension fails with
   `ImportError`. Only addresses within the heap's size count as objects; any
   other is C memory, such as the struct of a number.
-- **Subinterpreters.** Each heap needs a base of its own. That does not exist
-  yet: the first interpreter that uses the C API is the only one that can, and
-  the import of an extension fails in any other with `ImportError`.
+- **Subinterpreters.** Each heap has a range of 4 GiB of its own. Static
+  objects, such as `None` and the built-in types, are at the same place in all
+  heaps. They have a range in common, and all interpreters see the same twins,
+  as in CPython. The first interpreter that uses the C API makes them all.
 
 An object has two counts. References from word memory count in the object,
 and those from C in the twin's `ob_refcnt`, because `Py_INCREF` is a macro. One
@@ -107,6 +108,22 @@ takes it from there.
 `PyState_FindModule` finds the module that was last made from a definition.
 That table belongs to the interpreter. The copy of the attributes is in
 `m_copy` of the definition, as in CPython.
+
+### More than one interpreter
+
+An extension that supports a GIL per interpreter keeps nothing in static
+variables. Others may, and an address from one interpreter means nothing in
+another. So:
+
+- Such an extension loads only in interpreters that share the GIL, unless
+  their import check is off.
+- The twins of an interpreter that loaded one stay mapped when it ends, so C
+  code can still drop the references that it kept.
+- A module with state size -1 whose `m_copy` belongs to a live interpreter
+  fails to load in another with `ImportError`. CPython copies the attributes
+  across.
+- C code that passes an object of another interpreter to the API stops the
+  process with a fatal error.
 
 ## Extension types
 

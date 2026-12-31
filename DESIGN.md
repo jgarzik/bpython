@@ -86,7 +86,9 @@ border. A second caller finds the table entry marked as running and gets
 "interpreter already running".
 
 An interpreter that ends joins its threads first. If daemon threads remain,
-its heap stays mapped, since they may still use it. Signals and the limits of
+its heap stays mapped, since they may still use it. The ids of objects come
+from a range of addresses per interpreter, so no two live objects have the same
+one. Signals and the limits of
 fork, exec and imports are tied to the interpreter id (`G_INTERP_ID`) and to
 flags (`G_INTERP_LIMITS`) in each heap.
 

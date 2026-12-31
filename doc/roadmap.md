@@ -7,10 +7,10 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,406 / 1,454** (96.7%,
+Current state: `tools/difftest.py` passes **1,407 / 1,455** (96.7%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
-`tools/run_cpython_tests.py` passes **36,005** cases across **413**
-suites, with 12 failures and 8 errors. Remaining:
+`tools/run_cpython_tests.py` passes **36,006** cases across **413**
+suites, with 11 failures and 8 errors. Remaining:
 
 - 48 differential failures in `tests/passing.txt`'s complement.
 - Bytecode: about 40% of stdlib functions compile to exactly CPython's
@@ -20,8 +20,6 @@ suites, with 12 failures and 8 errors. Remaining:
 - Static type dicts: many attributes that CPython exposes as member
   descriptors are getset descriptors here, and most built-in types lack
   their `__doc__`. Extend `tools/members.txt` for the former.
-- `test_importlib`: `test_incomplete_multi_phase_init_module` loads an
-  extension module in a second interpreter of the process.
 - `test_zoneinfo`: five `test_folds_and_gaps` cases get `LMT` where `GMT`
   is expected.
 - `test_sys_settrace`: `test_try_in_try` sees other line events, in four
@@ -73,7 +71,7 @@ Every one of these is part of Python 3.12 and wanted. In order:
    few functions exist: those that `_ctypes_test`, `_testsinglephase` and
    `_testmultiphase` import, and most of those for modules, dicts, errors and
    types. Missing are:
-   - extension modules in more than one interpreter of a process;
+   - a single-phase module with state size -1 in two interpreters at a time;
    - static types (`PyType_Ready`), and the slots of built-in types, which are
      NULL in their structs, with `PyType_GetSlot`;
    - `tp_alloc`, `tp_vectorcall_offset`, `am_send` and `bf_getbuffer` of a type

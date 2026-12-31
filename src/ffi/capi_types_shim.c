@@ -2,6 +2,7 @@
  * tp_free, and a visitor that notes what a tp_traverse shows it. */
 #include "capi.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -78,13 +79,15 @@ uint64_t bp_capi_slot_function(uint32_t which) {
 /* ---- tp_traverse --------------------------------------------------------- */
 
 /* The objects that a tp_traverse visited. The interpreter reads the fields
- * by their offsets. Only the collector uses this, one thread at a time. */
+ * by their offsets. The collectors of several interpreters take turns. */
 static struct visitor {
     int (*visit)(PyObject *v, void *arg);
     uint64_t count;
     PyObject **items;
     uint64_t room;
 } g_visitor;
+
+static pthread_mutex_t g_visitor_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Without memory an object is left out. The collector then takes it for one
  * that something else refers to, and keeps it. */
@@ -102,8 +105,12 @@ static int visit(PyObject *v, void *arg) {
     return 0;
 }
 
+/* Lends the visitor to a thread until bp_capi_visited(). */
 uint64_t bp_capi_visitor(void) {
+    pthread_mutex_lock(&g_visitor_lock);
     g_visitor.visit = visit;
     g_visitor.count = 0;
     return address_of(&g_visitor);
 }
+
+void bp_capi_visited(void) { pthread_mutex_unlock(&g_visitor_lock); }

@@ -8,18 +8,33 @@
 #include "c_stack.h"
 #include "capi_symbols.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 static void *ptr_of(uint64_t address) { return (void *)(uintptr_t)address; }
 static uint64_t address_of(const void *p) { return (uint64_t)(uintptr_t)p; }
 
 /* ---- memory of the twins ------------------------------------------------- */
 
-/* The interpreter's objects and their twins lie in this range. */
-static uint64_t g_heap_start, g_heap_end;
+/* From g_ranges_start on, each interpreter has a range of this many bytes for
+ * its twins. Other memory may lie between them, so this has the size of what
+ * is mapped in each. */
+#define RANGE_SHIFT 32
+#define MAX_RANGES 8192
+
+static uint64_t g_ranges_start;
+static _Atomic uint64_t g_mapped[MAX_RANGES];
+
+void bp_capi_set_ranges(uint64_t start) { g_ranges_start = start; }
+
+static void set_mapped(uint64_t start, uint64_t size) {
+    atomic_store(&g_mapped[(start - g_ranges_start) >> RANGE_SHIFT], size);
+}
 
 /* Maps memory for the twins of a heap. The system fills in the pages that
  * are used. Returns whether the range was free. */
@@ -33,14 +48,30 @@ int32_t bp_capi_map(uint64_t start, uint64_t size) {
         (void)munmap(got, (size_t)size);
         return 0;
     }
-    g_heap_start = start;
-    g_heap_end = start + size;
+    set_mapped(start, size);
     return 1;
 }
 
+/* Gives back the memory at `start`, except for the first `keep` bytes. */
+void bp_capi_unmap(uint64_t start, uint64_t size, uint64_t keep) {
+    uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+    keep = (keep + page - 1) / page * page;
+    if (keep >= size) { return; }
+    set_mapped(start, keep);
+    (void)munmap(ptr_of(start + keep), (size_t)(size - keep));
+}
+
 int capi_in_heap(const void *p) {
-    uint64_t at = address_of(p);
-    return at >= g_heap_start && at < g_heap_end;
+    /* An address below the start becomes a very large offset. */
+    uint64_t offset = address_of(p) - g_ranges_start;
+    uint64_t range = offset >> RANGE_SHIFT;
+    if (range >= MAX_RANGES) { return 0; }
+    return offset - (range << RANGE_SHIFT) < atomic_load_explicit(
+        &g_mapped[range], memory_order_relaxed);
+}
+
+int32_t bp_capi_in_heap(uint64_t address) {
+    return capi_in_heap(ptr_of(address));
 }
 
 /* ---- into the interpreter ------------------------------------------------ */
@@ -75,7 +106,8 @@ static int add_symbol(const char *name, uint64_t address, int is_data) {
 }
 
 /* Adds a data symbol: the object at `address`, or a variable that has this
- * value, be it a pointer or an int. The name ends in a NUL that its length includes. */
+ * value, be it a pointer or an int. The name ends in a NUL that its length
+ * includes. */
 int32_t bp_capi_add_data(const uint8_t *name, size_t len, uint64_t address,
     uint32_t variable) {
     char *copy = malloc(len);
@@ -99,9 +131,12 @@ int32_t bp_capi_add_data(const uint8_t *name, size_t len, uint64_t address,
     return 1;
 }
 
+static void make_small_numbers(uint64_t type);
+
 /* Offers all functions and the data symbols added before to the extensions
  * that are loaded from now on. */
-int32_t bp_capi_publish(void) {
+int32_t bp_capi_publish(uint64_t int_type) {
+    make_small_numbers(int_type);
     for (const struct capi_symbol *s = capi_function_symbols; s->name; s++) {
         if (!add_symbol(s->name, s->address, 0)) { return 0; }
     }
@@ -129,15 +164,18 @@ static void fill_number(struct number *n, uint64_t type, uint64_t refs,
     n->digits[1] = (uint32_t)(size >> 30);
 }
 
+/* Made at once, since interpreters share them. */
+static void make_small_numbers(uint64_t type) {
+    for (int64_t i = SMALL_MIN; i <= SMALL_MAX; i++) {
+        fill_number(&g_small[i - SMALL_MIN], type, CAPI_IMMORTAL, i);
+    }
+}
+
 /* The C struct of an int of up to 60 bits, with one reference for the
  * caller, or 0 without memory. Small ones live for ever. */
 uint64_t bp_capi_number(uint64_t type, int64_t value) {
     if (value >= SMALL_MIN && value <= SMALL_MAX) {
-        struct number *small = &g_small[value - SMALL_MIN];
-        if (small->head.refs == 0) {
-            fill_number(small, type, CAPI_IMMORTAL, value);
-        }
-        return address_of(small);
+        return address_of(&g_small[value - SMALL_MIN]);
     }
     struct number *n = malloc(sizeof(*n));
     if (n != NULL) { fill_number(n, type, 1, value); }
@@ -159,6 +197,29 @@ uint64_t bp_capi_real(uint64_t type, double value) {
         *r = (struct real){ { 1, ptr_of(type) }, value };
     }
     return address_of(r);
+}
+
+/* ---- module definitions -------------------------------------------------- */
+
+struct module_def {
+    PyObject head;
+    void *init;
+    int64_t number;
+};
+
+/* Marks a definition as an object of `type` and gives it a number, unless it
+ * has one. Interpreters may load the same module at the same time. */
+void bp_capi_def_start(uint64_t address, uint64_t type) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static int64_t last;
+    struct module_def *def = ptr_of(address);
+    pthread_mutex_lock(&lock);
+    if (def->number == 0) {
+        def->head.refs = 1;
+        def->head.type = ptr_of(type);
+        def->number = ++last;
+    }
+    pthread_mutex_unlock(&lock);
 }
 
 /* ---- the end of an object ------------------------------------------------ */

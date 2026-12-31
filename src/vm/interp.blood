@@ -218,16 +218,57 @@ fn interp_switch_out(w: World, mut t: Thread, cw: World, mut child: Thread) {
     thread_attach(w, mut t)
 }
 
+// ---- ranges of object ids --------------------------------------------------
+
+/// Reserves a range of ids for a new heap. If none is left, the ids are those
+/// behind the last range, where no twins can be.
+fn id_range_take(t: Thread) -> u64 {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            let range = ID_RANGE_FIRST
+            while range < ID_RANGES_END && tb.id_ranges.contains(range) {
+                range += ID_RANGE_BYTES
+            }
+            if range < ID_RANGES_END { tb.id_ranges.push(range) }
+            range
+        }
+    })
+}
+
+/// Called when the interpreter with this range has ended. Unless the range is
+/// `free` for others, C code may still have addresses in it.
+fn id_range_end(t: Thread, range: u64, free: bool) {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            if free {
+                tb.id_ranges = tb.id_ranges.filter { x => x != range }
+            } else {
+                tb.ended_ranges.push(range)
+            }
+        }
+    })
+}
+
+/// Whether `id` was that of an object of an interpreter that has ended.
+pub fn id_has_ended(t: Thread, id: u64) -> bool {
+    let range = id_range_of(id)
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb => tb.ended_ranges.contains(range) }
+    })
+}
+
 // ---- create ----------------------------------------------------------------
 
 /// The size of a new heap. A process with a limited address space gives each
-/// interpreter at most a quarter of what is left. Returns 0 if that is too
-/// little.
+/// interpreter about a quarter of what is left, half of it for the twins that
+/// C code sees. Returns 0 if there is no room for a small heap and as much
+/// again.
 fn interp_heap_words() -> u64 needs { Sys } {
-    let share = FcntlHost.address_room() / 32
+    let room = FcntlHost.address_room() / 8
+    if room < 4 * INTERP_MIN_HEAP_WORDS { return 0 }
     let words = HEAP_WORDS
-    while words > share { words /= 2 }
-    if words < INTERP_MIN_HEAP_WORDS { 0 } else { words }
+    while words > room / 8 && words > INTERP_MIN_HEAP_WORDS { words /= 2 }
+    words
 }
 
 /// Makes an interpreter with the limits `INTERP_*`. Returns its id.
@@ -252,6 +293,7 @@ pub fn interp_create(w: World, mut t: Thread, limits: u64) -> u64
         std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(),
             world_env_entries_bytes(w))?
     } catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    let range = id_range_take(t)
     let owner = WorldOwner.new_in(heap_words, move env,
         std.sync.Shared.share(t.world_owner[0].proc))
     let view = WorldOwner.share(owner)
@@ -262,6 +304,7 @@ pub fn interp_create(w: World, mut t: Thread, limits: u64) -> u64
     thread_detach(w, mut t)
     let ok = std.sync.Shared.with(view.inner, { cw =>
         std.sync.Shared.with(view.proc, { p =>
+            st(cw, G_ID_RANGE, range)
             interp_start(cw, mut child, p.config, id, limits)
         })
     })
@@ -460,7 +503,7 @@ pub fn interp_destroy(w: World, mut t: Thread, id: u64) -> bool
 fn interp_end(w: World, mut t: Thread, id: u64, move child: Thread)
     needs { Sys } {
     let view = WorldOwner.share(child.world_owner[0])
-    let quiet = std.sync.Shared.with(view.inner, { cw =>
+    let (quiet, range, free) = std.sync.Shared.with(view.inner, { cw =>
         interp_switch_in(w, mut t, cw, mut child)
         let builtins = ldv(cw, G_INIT_BUILTINS)
         st(cw, G_INIT_BUILTINS, 0)
@@ -468,14 +511,16 @@ fn interp_end(w: World, mut t: Thread, id: u64, move child: Thread)
         err_clear(cw, mut child)
         thread_detach(cw, mut child)
         let quiet = interp_wait_threads(cw)
+        let free = quiet && capi_end(cw)
         thread_attach(w, mut t)
-        quiet
+        (quiet, ld(cw, G_ID_RANGE), free)
     })
     WorldOwner.release(move view)
     channels_drop_interp(t, id)
     interp_forget(t, id)
     if quiet {
         gil_leave(t, id)
+        id_range_end(t, range, free)
         Thread.release(move child)
     } else {
         // Its other threads still use the heap.
