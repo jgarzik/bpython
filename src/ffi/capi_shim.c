@@ -91,7 +91,12 @@ int32_t bp_capi_add_data(const uint8_t *name, size_t len, uint64_t address,
         *cell = address;
         address = address_of(cell);
     }
-    return add_symbol(copy, address, 1);
+    if (!add_symbol(copy, address, 1)) {
+        free(copy);
+        free(cell);
+        return 0;
+    }
+    return 1;
 }
 
 /* Offers all functions and the data symbols added before to the extensions

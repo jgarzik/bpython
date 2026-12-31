@@ -2615,6 +2615,7 @@ int32_t bp_posix_spawn_full(const uint8_t *path, size_t plen,
     if (has_fa) {
         rc = posix_spawn_file_actions_init(&fa);
         if (rc != 0) { goto fail_env; }
+        /* The child does these in order, before it runs the program. */
         size_t n_act = fa_len / 5;
         for (size_t i = 0; i < n_act; i++) {
             int64_t kind = fa_ops[i * 5 + 0];
@@ -2653,6 +2654,7 @@ int32_t bp_posix_spawn_full(const uint8_t *path, size_t plen,
             if (has_fa) { posix_spawn_file_actions_destroy(&fa); }
             goto fail_env;
         }
+        /* An attribute has no effect unless its flag is set as well. */
         short flags = 0;
         if (opts[1]) {
             flags |= POSIX_SPAWN_SETPGROUP;
@@ -2694,6 +2696,7 @@ int32_t bp_posix_spawn_full(const uint8_t *path, size_t plen,
             struct sched_param sp;
             memset(&sp, 0, sizeof(sp));
             sp.sched_priority = (int)opts[12];
+            /* Without a policy, the child keeps that of the parent. */
             if (opts[10]) {
                 flags |= POSIX_SPAWN_SETSCHEDULER;
                 rc = posix_spawnattr_setschedpolicy(&attr, (int)opts[11]);
@@ -2715,6 +2718,7 @@ int32_t bp_posix_spawn_full(const uint8_t *path, size_t plen,
     }
     pid_t pid = 0;
     if (opts[0]) {
+        /* The search reads PATH, which another thread may change. */
         bp_env_lock();
         rc = posix_spawnp(&pid, cp, has_fa ? &fa : NULL,
             has_attr ? &attr : NULL, argv, envp);
@@ -2933,6 +2937,8 @@ static int bp_child_setup_core(const int64_t *fds10, const int64_t *opts8,
     int errpipe_write = (int)fds10[7];
     int restore_signals = (int)fds10[9];
 
+    /* The pipe that reports errors must survive the changes to 0, 1 and 2,
+     * and close when the program starts, which tells the parent of success. */
     if (errpipe_write >= 0) {
         if (errpipe_write <= 2) {
             int old_ep = errpipe_write;
@@ -2948,6 +2954,7 @@ static int bp_child_setup_core(const int64_t *fds10, const int64_t *opts8,
         }
     }
 
+    /* The parent's ends of the pipes. */
     if (p2cwrite != -1 && close(p2cwrite) != 0) {
         bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec");
         return -2;
@@ -2977,6 +2984,8 @@ static int bp_child_setup_core(const int64_t *fds10, const int64_t *opts8,
         errwrite = moved;
     }
 
+    /* dup2 makes the copy inheritable. A descriptor that is in place already
+     * needs that done by hand. */
     if (p2cread != -1) {
         if (p2cread == 0) {
             if (bp_make_inheritable(0) != 0) {
@@ -3045,6 +3054,8 @@ static int bp_child_setup_core(const int64_t *fds10, const int64_t *opts8,
             bp_errpipe_write_errno_msg(errpipe_write, errno, "noexec"); return -2;
         }
     }
+    /* The user comes last: after that the process may lack the right to
+     * change its groups. */
     if (opts8[6]) {
         gid_t *garr = NULL;
         /* groups is already uint32_t; on Linux gid_t is uint32_t. */

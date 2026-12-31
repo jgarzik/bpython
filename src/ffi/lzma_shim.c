@@ -352,6 +352,9 @@ int32_t bp_lzma_flush(uint64_t handle) {
     return bp_lzma_comp_run(ctx, NULL, 0, LZMA_FINISH);
 }
 
+/* LZMADecompressor.decompress: decompresses parked input and then `data`
+ * into the output buffer of the context, up to `max_length` bytes if that is
+ * not negative. Input that is left gets parked for the next call. */
 int32_t bp_lzma_decompress(uint64_t handle, const uint8_t *data, size_t len,
                            int64_t max_length) {
     if (!handle) return BP_LZMA_ERR_NOT_INIT;
@@ -379,6 +382,7 @@ int32_t bp_lzma_decompress(uint64_t handle, const uint8_t *data, size_t len,
         using_in_buf = 0;
     }
 
+    /* No output is wanted, so there is nothing to run. */
     if (max_length == 0) {
         if (!using_in_buf && src_len > 0) {
             int pr = bp_lzma_park_set(ctx, src, src_len, NULL, 0);
@@ -415,6 +419,7 @@ int32_t bp_lzma_decompress(uint64_t handle, const uint8_t *data, size_t len,
         lzma_ret r = lzma_code(&ctx->strm, LZMA_RUN);
         ctx->out_len += avail_out - ctx->strm.avail_out;
 
+        /* These only report the kind of integrity check, not an error. */
         if (r == LZMA_GET_CHECK || r == LZMA_NO_CHECK) {
             ctx->check = (int)lzma_get_check(&ctx->strm);
             r = LZMA_OK;

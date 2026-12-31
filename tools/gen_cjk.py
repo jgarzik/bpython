@@ -5,7 +5,6 @@
     python3.12 tools/gen_cjk.py --check   # exit 1 if out of date
 """
 
-import codecs
 import os
 import sys
 

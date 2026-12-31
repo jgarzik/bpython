@@ -1582,6 +1582,9 @@ int32_t bp_ssl_ctx_load_cert_chain(uint64_t ch,
     return 1;
 }
 
+/* SSLContext.load_verify_locations: trusts the certificates of a file, of a
+ * directory, and of `cad`, which is DER or PEM. Returns 1, 0 with the TLS
+ * error captured, or -2 with an errno. */
 int32_t bp_ssl_ctx_load_verify(uint64_t ch,
                                int32_t has_cafile, const uint8_t *caf, size_t caf_len,
                                int32_t has_capath, const uint8_t *cap, size_t cap_len,
@@ -1612,6 +1615,7 @@ int32_t bp_ssl_ctx_load_verify(uint64_t ch,
         int saved_errno = errno;
         free(zf); free(zp);
         if (ok != 1) {
+            /* A file that cannot be read is an OSError, not an SSLError. */
             unsigned long e = ERR_peek_error();
             if (ERR_GET_LIB(e) == ERR_LIB_SYS && saved_errno != 0) {
                 ERR_clear_error();
@@ -1643,6 +1647,7 @@ int32_t bp_ssl_ctx_load_verify(uint64_t ch,
                         g_tls_msg, sizeof(g_tls_msg));
                     return 0;
                 }
+                /* DER certificates follow each other without a separator. */
                 while (BIO_ctrl_pending(bio) > 0) {
                     X509 *x = d2i_X509_bio(bio, NULL);
                     if (!x) { err_flag = 1; break; }
@@ -1680,6 +1685,8 @@ int32_t bp_ssl_ctx_load_verify(uint64_t ch,
                 for (;;) {
                     X509 *x = PEM_read_bio_X509_AUX(bio, NULL, NULL, NULL);
                     if (!x) {
+                        /* After the last certificate, no further start line
+                         * is the normal end of the data. */
                         unsigned long pe = ERR_peek_last_error();
                         if (loaded > 0 && ERR_GET_LIB(pe) == ERR_LIB_PEM &&
                             ERR_GET_REASON(pe) == PEM_R_NO_START_LINE) {
@@ -2412,7 +2419,7 @@ int32_t bp_ssl_get_cert_chain(uint64_t soh, int32_t verified, uint8_t *buf,
             sbuf_put_i32(&sb, 0);
         }
     }
-    if (sb.data == NULL && total_certs > 0) {
+    if (sb.data == NULL) {
         return -1;
     }
     size_t need = sb.len;

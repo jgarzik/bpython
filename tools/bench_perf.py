@@ -12,7 +12,6 @@ pyperf pyperformance), perf, taskset.
 """
 import argparse
 import json
-import os
 import statistics
 import subprocess
 import sys

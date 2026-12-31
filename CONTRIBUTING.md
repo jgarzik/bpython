@@ -26,10 +26,14 @@ sudo apt-get install -y \
 ```sh
 python3.12 tools/gen.py             # regenerate src/gen/ after adding a native
 blood check                         # type-check everything
-blood lint                          # lint (exit 0 required; gated in CI)
+blood lint                          # lint (no findings; gated in CI)
 blood test                          # run the Blood unit tests
 blood build --release -o bpython    # build ./bpython
 ```
+
+CI also fails on lint advice, which leaves the exit status of `blood lint`
+at 0. Fix the finding; a type that must not be copied goes under `affine`
+in `blood-lint.json`.
 
 Run long builds and test suites under `nice`. Verify all generated tables
 and C11 shims before committing:

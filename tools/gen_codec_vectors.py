@@ -504,12 +504,13 @@ def charmap_cases(rng, scale, full):
 
 
 def charmap_failing(text, mapping):
+    """Whether `mapping` lacks a character. Other errors do not count."""
     try:
         codecs.charmap_encode(text, "strict", mapping)
     except UnicodeEncodeError:
         return True
     except Exception:
-        pass
+        return False
     return False
 
 

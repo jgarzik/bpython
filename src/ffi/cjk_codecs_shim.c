@@ -660,7 +660,7 @@ int32_t bp_cjk_decode_step(int32_t cid, uint64_t *state, size_t scap,
                 ip += 1; continue;
             }
             if (active == ISO_JISX0201_K) {
-                if (b0 >= 0x21 && b0 <= 0x5F) {
+                if (b0 <= 0x5F) {
                     out[op++] = 0xFF61u + (uint32_t)(b0 - 0x21);
                     ip += 1; continue;
                 }

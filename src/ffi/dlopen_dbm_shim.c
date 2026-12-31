@@ -490,7 +490,7 @@ int32_t bp_gdbm_nonempty(uint64_t hid) {
     }
     bp_datum k = p_gdbm_firstkey(h->dbf);
     int res = (k.dptr != NULL) ? 1 : 0;
-    if (k.dptr != NULL) { free(k.dptr); }
+    free(k.dptr);
     pthread_mutex_unlock(&h->mu);
     return res;
 }

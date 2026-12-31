@@ -15,11 +15,14 @@ maintainer directly. Include:
 
 ## Scope and project status
 
-bpython is an active, pre-1.0 Python 3.12 interpreter and compiler written
-in pure safe Blood (no C FFI and no `std.Unsafe`). While memory-safety
-guarantees are inherited from safe Blood, interpreter bugs such as denial
-of service, panics/traps, logic flaws in built-in modules, or sandbox/path
-handling issues are still relevant security reports.
+bpython is an active, pre-1.0 Python 3.12 interpreter and compiler. Its core
+is written in safe Blood and uses no `std.Unsafe`. Thin C11 shims in
+`src/ffi/` call system libraries (OpenSSL, zlib, SQLite, libffi and others)
+and the operating system, and the C API loads extension modules. Safe Blood
+does not protect that C code, so memory errors there are in scope.
+
+Denial of service, panics/traps, logic flaws in built-in modules, and path
+handling issues are relevant security reports too.
 
 Do not run untrusted Python code in production expecting OS-level
 isolation from the interpreter alone.
