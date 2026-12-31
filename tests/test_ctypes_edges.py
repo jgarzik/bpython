@@ -15,6 +15,10 @@ def attempt(fn):
         return type(exc).__name__
 
 
+# A NUL would hide the rest of a library's name from the loader.
+for name in ("libc.so.6\0x", b"libc.so.6\0x", "\0"):
+    print(attempt(lambda: ctypes.CDLL(name)))
+
 # Addresses wrap around like in C.
 number = ctypes.c_int(3)
 for offset in (0, 4, -4, sys.maxsize, -sys.maxsize - 1):
