@@ -286,6 +286,7 @@ fn import_builtin(w: World, mut t: Thread, key: Val, name: str) -> Val
         return NULL
     }
     errdefer decref(w, mut t, m)
+    interp_check_module(w, mut t, name)?
     natives_init_module(w, mut t, name, d)?
     let origin = str_new(w, mut t, "built-in")
     let spec = modspec_new(w, mut t, key, origin, NONE, NONE, false)
@@ -360,12 +361,66 @@ fn import_child(w: World, mut t: Thread, key: Val, name: str, parent: Val,
 /// The module `name`, loading it and its parent packages as needed.
 pub fn import_module(w: World, mut t: Thread, name: str) -> Val
     needs { Sys } fails { PyErr } {
+    try { import_module_untrimmed(w, mut t, name)? } catch {
+        PyErr { .. } => {
+            if ld(w, G_VERBOSE) == 0 { import_trim_traceback(w, mut t) }
+            fail PyErr {}
+        }
+    }
+}
+
+/// Removes the frames of importlib from the traceback of a failed import:
+/// all of them for an ImportError, and else each run of them that ends with
+/// a call of `_call_with_frames_removed`.
+fn import_trim_traceback(w: World, mut t: Thread) needs { Sys } {
+    let exc = err_take(mut t)
+    if exc.bits == 0 { return }
+    let always = type_is_subtype(w, type_of(w, exc), T_IMPORT_ERROR)
+
+    // Each link is the word that refers to the next entry.
+    let link = exc.bits + EXC_TB
+    let run_start: u64 = 0
+    while ld(w, link) != 0 {
+        let entry = ld(w, link)
+        let code = ld(w, ld(w, entry + TB_FRAME) + F_CODE)
+        if !is_importlib_file(str_text(w, ld(w, code + CODE_FILENAME))) {
+            run_start = 0
+            link = entry + TB_NEXT
+            continue
+        }
+        if run_start == 0 { run_start = link }
+        if always || str_text(w, ld(w, code + CODE_NAME))
+            == "_call_with_frames_removed" {
+            let rest = ldv(w, entry + TB_NEXT)
+            if rest.bits != 0 { incref(w, t, rest) }
+            set_slot(w, mut t, run_start, rest)
+            link = run_start
+        } else {
+            link = entry + TB_NEXT
+        }
+    }
+    t.exc = exc
+}
+
+fn is_importlib_file(name: str) -> bool {
+    name == "<frozen importlib._bootstrap>"
+        || name == "<frozen importlib._bootstrap_external>"
+}
+
+fn import_find_and_load(w: World, mut t: Thread, find: u64, key: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    call2(w, mut t, ptr(find), key, ptr(ld(w, G_IMPORT_FUNC)))?
+}
+
+fn import_module_untrimmed(w: World, mut t: Thread, name: str) -> Val
+    needs { Sys } fails { PyErr } {
+    if name.len() == 0 { fail value_error(w, mut t, "Empty module name") }
     let key = str_new(w, mut t, name)
     defer decref(w, mut t, key)
     let m = import_loaded(w, mut t, key)?
-    let gcd = ld(w, G_IMPORTLIB_GCD)
+    let find = ld(w, G_IMPORTLIB_FIND)
     if m.bits != 0 {
-        if gcd != 0 {
+        if find != 0 {
             let spec = if is_exact(w, m, T_MODULE) {
                 dict_get_str(w, t, module_dict(w, mut t, m.bits), nm(w, SD_SPEC))
             } else {
@@ -383,7 +438,7 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
                     return m
                 }
                 decref(w, mut t, m)
-                return call1(w, mut t, ptr(gcd), key)?
+                return import_find_and_load(w, mut t, find, key)?
             }
         }
         return m
@@ -402,10 +457,10 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
         let ph_v = if ph.bits != 0 { ph } else { NONE }
         audit5(w, mut t, "import", key, NONE, sp_v, mp_v, ph_v)?
     }
-    if gcd != 0 {
+    if find != 0 {
         let timing = (ld(w, G_CLI_FLAGS) & CLIF_IMPORT_TIME) != 0
         if !timing {
-            return call1(w, mut t, ptr(gcd), key)?
+            return import_find_and_load(w, mut t, find, key)?
         }
         if ld(w, G_IMPORT_TIME_HDR) == 0 {
             st(w, G_IMPORT_TIME_HDR, 1)
@@ -417,7 +472,7 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
         st(w, G_IMPORT_TIME_DEPTH, depth + 1)
         st(w, G_IMPORT_TIME_ACCUM, 0)
         let t0 = std.sys.Clock.now()
-        let res = try { call1(w, mut t, ptr(gcd), key)? } catch {
+        let res = try { import_find_and_load(w, mut t, find, key)? } catch {
             PyErr { .. } => {
                 let dt = (std.sys.Clock.now() - t0) / 1000
                 st(w, G_IMPORT_TIME_DEPTH, depth)
@@ -533,7 +588,7 @@ fn importlib_exec_frozen(w: World, mut t: Thread, mod_name: str,
 
 /// Bootstraps CPython's `importlib._bootstrap` and
 /// `importlib._bootstrap_external` at startup, populating `sys.meta_path`,
-/// `sys.path_hooks`, and wiring `G_IMPORTLIB_GCD` / `G_IMPORTLIB_REPR`
+/// `sys.path_hooks`, and wiring `G_IMPORTLIB_FIND` / `G_IMPORTLIB_REPR`
 /// while keeping native `bi_import` as `builtins.__import__`.
 pub fn importlib_bootstrap_init(w: World, mut t: Thread) needs { Sys } {
     let stdlib = stdlib_dir()
@@ -623,10 +678,16 @@ pub fn importlib_bootstrap_init(w: World, mut t: Thread) needs { Sys } {
             decref(w, mut t, bn_v)
         }
 
-        let gcd_k = str_new(w, mut t, "_gcd_import")
-        defer decref(w, mut t, gcd_k)
-        let gcd_fn = obj_getattr(w, mut t, m_boot, gcd_k)?
-        st(w, G_IMPORTLIB_GCD, gcd_fn.bits)
+        // importlib imports parent packages with the original `__import__`.
+        let import_k = str_new(w, mut t, "__import__")
+        defer decref(w, mut t, import_k)
+        let import_fn = dict_get_str(w, t, ld(w, G_BUILTINS), import_k)
+        st(w, G_IMPORT_FUNC, import_fn.bits)
+
+        let find_k = str_new(w, mut t, "_find_and_load")
+        defer decref(w, mut t, find_k)
+        let find_fn = obj_getattr(w, mut t, m_boot, find_k)?
+        st(w, G_IMPORTLIB_FIND, find_fn.bits)
 
         let lu_k = str_new(w, mut t, "_lock_unlock_module")
         defer decref(w, mut t, lu_k)
@@ -681,8 +742,8 @@ pub fn run_module_as_main(w: World, mut t: Thread, name: str)
     }
     if runpy.bits != 0 {
         defer decref(w, mut t, runpy)
-        let m = module_new_text(w, mut t, "__main__")
-        dict_put_text(w, mut t, ld(w, G_SYS_MODULES), "__main__", m)
+        let m = main_module_new(w, mut t, MAIN_LDR_BUILTIN, NULL)
+        decref(w, mut t, m)
         let fn_name = str_new(w, mut t, "_run_module_as_main")
         defer decref(w, mut t, fn_name)
         let fn_v = obj_getattr(w, mut t, runpy, fn_name)?

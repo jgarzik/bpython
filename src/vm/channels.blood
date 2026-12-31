@@ -1,0 +1,360 @@
+/// Channels between interpreters, as `Modules/_xxinterpchannelsmodule.c`
+/// has them: queues of `Shareable` values that belong to the process.
+///
+/// An interpreter is associated with an end of a channel when it first uses
+/// that end. An end is open for the interpreters that did not release it.
+/// All state is in `ProcTable`, so it is only used with the table locked.
+namespace bpython
+
+pub const CHANNEL_RECV: i64 = -1
+pub const CHANNEL_BOTH: i64 = 0
+pub const CHANNEL_SEND: i64 = 1
+
+@derive(Copy)
+pub enum ChannelErr {
+    NotFound,
+    Closed,
+    /// This interpreter released its end.
+    Released,
+    Empty,
+    NotEmpty,
+}
+
+pub struct ChannelItem {
+    /// The interpreter that sent it.
+    pub from: u64
+    pub value: Shareable
+}
+
+@derive(Copy)
+struct ChannelUser {
+    id: u64
+    open: bool
+}
+
+struct ChannelEnd {
+    users: Vec<ChannelUser>
+    /// Counts what CPython counts: a repeated release subtracts again.
+    open: i64
+}
+
+pub struct Channel {
+    pub id: u64
+    /// How many `ChannelID` objects there are.
+    refs: i64
+    open: bool
+    /// The send end is closed, and the rest follows when the queue is empty.
+    closing: bool
+    queue: std.VecDeque<ChannelItem>
+    send: ChannelEnd
+    recv: ChannelEnd
+}
+
+fn ChannelEnd.new() -> ChannelEnd { ChannelEnd { users: [], open: 0 } }
+
+fn ChannelEnd.find(e: ChannelEnd, id: u64) -> std.Option<u64> {
+    for i in 0..e.users.len() {
+        if e.users[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn ChannelEnd.is_open_for(e: ChannelEnd, id: u64) -> bool {
+    match ChannelEnd.find(e, id) {
+        .Some(i) => e.users[i].open,
+        .None => false,
+    }
+}
+
+/// Associates an interpreter. Returns false when it released this end.
+fn ChannelEnd.associate(mut e: ChannelEnd, id: u64) -> bool {
+    match ChannelEnd.find(e, id) {
+        .Some(i) => e.users[i].open,
+        .None => {
+            e.users.push(ChannelUser { id, open: true })
+            e.open += 1
+            true
+        }
+    }
+}
+
+fn ChannelEnd.release(mut e: ChannelEnd, id: u64) {
+    let _ = ChannelEnd.associate(mut e, id)
+    ChannelEnd.drop_user(mut e, id)
+}
+
+fn ChannelEnd.drop_user(mut e: ChannelEnd, id: u64) {
+    match ChannelEnd.find(e, id) {
+        .Some(i) => {
+            e.users[i].open = false
+            e.open -= 1
+        }
+        .None => (),
+    }
+}
+
+// ---- one channel -----------------------------------------------------------
+
+/// Whether an interpreter still has an end open, or none ever used one.
+fn Channel.in_use(c: Channel) -> bool {
+    c.send.open != 0 || c.recv.open != 0
+        || (c.send.users.len() == 0 && c.recv.users.len() == 0)
+}
+
+fn Channel.shut(mut c: Channel) {
+    c.open = false
+    c.closing = false
+    c.queue.clear()
+}
+
+fn Channel.close(mut c: Channel, end: i64, force: bool)
+    -> std.Option<ChannelErr> {
+    if !c.open { return .Some(.Closed) }
+    if !force && c.closing && end == CHANNEL_SEND { return .Some(.Closed) }
+    if force || c.queue.is_empty() {
+        Channel.shut(mut c)
+        return .None
+    }
+    if end != CHANNEL_SEND { return .Some(.NotEmpty) }
+    c.closing = true
+    .None
+}
+
+fn Channel.take(mut c: Channel, interp: u64)
+    -> Result<std.Option<Shareable>, ChannelErr> {
+    if !ChannelEnd.associate(mut c.recv, interp) { return .Err(.Released) }
+    let item = c.queue.pop_front()
+    if c.closing && c.queue.is_empty() { Channel.shut(mut c) }
+    match move item {
+        .Some(x) => {
+            let ChannelItem { value, .. } = move x
+            .Ok(.Some(move value))
+        }
+        .None => .Ok(.None),
+    }
+}
+
+/// Takes back what an interpreter that ended has in the channel.
+fn Channel.drop_interp(mut c: Channel, id: u64) {
+    if !c.open { return }
+    for _ in 0..c.queue.len() {
+        match c.queue.pop_front() {
+            .Some(item) => if item.from != id {
+                c.queue.push_back(move item)
+            },
+            .None => (),
+        }
+    }
+    ChannelEnd.drop_user(mut c.send, id)
+    ChannelEnd.drop_user(mut c.recv, id)
+    c.open = Channel.in_use(c)
+}
+
+// ---- the channels of the process -------------------------------------------
+
+fn channel_position(tb: ProcTable, id: u64) -> std.Option<u64> {
+    for i in 0..tb.channels.len() {
+        if tb.channels[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn channel_open_position(tb: ProcTable, id: u64) -> Result<u64, ChannelErr> {
+    match channel_position(tb, id) {
+        .Some(i) => if tb.channels[i].open { .Ok(i) } else { .Err(.Closed) },
+        .None => .Err(.NotFound),
+    }
+}
+
+/// Makes a channel that nothing refers to yet. Returns its id.
+pub fn channel_create(t: Thread) -> u64 {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            let id = tb.next_channel
+            tb.next_channel += 1
+            tb.channels.push(Channel {
+                id, refs: 0, open: true, closing: false,
+                queue: std.VecDeque.new(),
+                send: ChannelEnd.new(), recv: ChannelEnd.new(),
+            })
+            id
+        }
+    })
+}
+
+/// Removes a channel. Returns false when there is none of that id.
+pub fn channel_destroy(t: Thread, id: u64) -> bool {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            let found = channel_position(tb, id).is_some()
+            tb.channels.retain({ c => c.id != id })
+            found
+        }
+    })
+}
+
+/// The ids of all channels, the newest first.
+pub fn channel_ids(t: Thread) -> Vec<u64> {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            let out: Vec<u64> = []
+            let n = tb.channels.len()
+            for i in 0..n { out.push(tb.channels[n - 1 - i].id) }
+            out
+        }
+    })
+}
+
+/// Counts one more `ChannelID`. Returns false when there is no such channel.
+pub fn channel_id_incref(t: Thread, id: u64) -> bool {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            match channel_position(tb, id) {
+                .Some(i) => {
+                    tb.channels[i].refs += 1
+                    true
+                }
+                .None => false,
+            }
+        }
+    })
+}
+
+/// Counts one `ChannelID` less, and removes the channel with the last one.
+pub fn channel_id_decref(t: Thread, id: u64) {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            match channel_position(tb, id) {
+                .Some(i) => {
+                    tb.channels[i].refs -= 1
+                    if tb.channels[i].refs == 0 {
+                        tb.channels.retain({ c => c.id != id })
+                    }
+                }
+                .None => (),
+            }
+        }
+    })
+}
+
+/// Why nothing can be sent now, if so.
+pub fn channel_send_error(t: Thread, id: u64) -> std.Option<ChannelErr> {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            match channel_open_position(tb, id) {
+                .Ok(i) => if tb.channels[i].closing { .Some(.Closed) }
+                    else { .None },
+                .Err(e) => .Some(e),
+            }
+        }
+    })
+}
+
+pub fn channel_send(t: Thread, interp: u64, id: u64, move value: Shareable)
+    -> std.Option<ChannelErr> {
+    let slot: std.VecDeque<ChannelItem> = std.VecDeque.new()
+    slot.push_back(ChannelItem { from: interp, value: move value })
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            match channel_open_position(tb, id) {
+                .Err(e) => .Some(e),
+                .Ok(i) => {
+                    if tb.channels[i].closing { return .Some(.Closed) }
+                    if !ChannelEnd.associate(mut tb.channels[i].send, interp) {
+                        return .Some(.Released)
+                    }
+                    match slot.pop_front() {
+                        .Some(x) => tb.channels[i].queue.push_back(move x),
+                        .None => (),
+                    }
+                    .None
+                }
+            }
+        }
+    })
+}
+
+/// The oldest value in the channel, or `None` when it is empty.
+pub fn channel_recv(t: Thread, interp: u64, id: u64)
+    -> Result<std.Option<Shareable>, ChannelErr> {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            match channel_open_position(tb, id) {
+                .Err(e) => .Err(e),
+                .Ok(i) => Channel.take(mut tb.channels[i], interp),
+            }
+        }
+    })
+}
+
+/// Closes a channel for all interpreters.
+pub fn channel_close(t: Thread, id: u64, end: i64, force: bool)
+    -> std.Option<ChannelErr> {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            match channel_position(tb, id) {
+                .Some(i) => Channel.close(mut tb.channels[i], end, force),
+                .None => .Some(.NotFound),
+            }
+        }
+    })
+}
+
+/// Closes one or both ends for one interpreter.
+pub fn channel_release(t: Thread, interp: u64, id: u64, end: i64)
+    -> std.Option<ChannelErr> {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            match channel_open_position(tb, id) {
+                .Err(e) => .Some(e),
+                .Ok(i) => {
+                    if end >= 0 {
+                        ChannelEnd.release(mut tb.channels[i].send, interp)
+                    }
+                    if end <= 0 {
+                        ChannelEnd.release(mut tb.channels[i].recv, interp)
+                    }
+                    tb.channels[i].open = Channel.in_use(tb.channels[i])
+                    .None
+                }
+            }
+        }
+    })
+}
+
+/// The interpreters that have an end open, the oldest first.
+pub fn channel_interps(t: Thread, id: u64, send: bool)
+    -> Result<Vec<u64>, ChannelErr> {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            match channel_open_position(tb, id) {
+                .Err(e) => .Err(e),
+                .Ok(i) => {
+                    if send && tb.channels[i].closing { return .Err(.Closed) }
+                    let out: Vec<u64> = []
+                    for k in 0..tb.interps.len() {
+                        let user = tb.interps[k].id
+                        let open = if send {
+                            ChannelEnd.is_open_for(tb.channels[i].send, user)
+                        } else {
+                            ChannelEnd.is_open_for(tb.channels[i].recv, user)
+                        }
+                        if open { out.push(user) }
+                    }
+                    .Ok(move out)
+                }
+            }
+        }
+    })
+}
+
+/// Drops an interpreter that ends from all channels.
+pub fn channels_drop_interp(t: Thread, id: u64) {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            for i in 0..tb.channels.len() {
+                Channel.drop_interp(mut tb.channels[i], id)
+            }
+        }
+    })
+}

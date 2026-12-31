@@ -1,0 +1,462 @@
+/// The metatypes of `_ctypes`: each class that Python code derives from
+/// `_SimpleCData`, `_Pointer`, `Array` or `CFuncPtr` gets a layout record
+/// when it is made (`Modules/_ctypes/_ctypes.c`). `ctypes_struct.blood`
+/// has structures and unions.
+namespace bpython
+
+// @setup
+pub fn ctypes_types_setup(w: World) {
+    ct_metatype(w, T_CT_STRUCT_TYPE, T_CT_STRUCTURE)
+    ct_metatype(w, T_CT_UNION_TYPE, T_CT_UNION)
+    ct_metatype(w, T_CT_POINTER_TYPE, T_CT_POINTER)
+    ct_metatype(w, T_CT_ARRAY_TYPE, T_CT_ARRAY)
+    ct_metatype(w, T_CT_SIMPLE_TYPE, T_CT_SIMPLE)
+    ct_metatype(w, T_CT_FUNCPTR_TYPE, T_CT_FUNCPTR)
+}
+
+fn ct_metatype(w: World, meta: u64, base: u64) {
+    type_spec(w, meta, TYPE_WORDS, TYPE_PRE,
+        TPF_BASETYPE | TPF_TYPE | TPF_HAVE_GC | TPF_DOTTED)
+    let words = if base == T_CT_FUNCPTR { FUNCPTR_WORDS } else { CDATA_WORDS }
+    type_spec(w, base, words, PRE_GC,
+        TPF_BASETYPE | TPF_WEAKREFABLE | TPF_DOTTED)
+    st(w, base + OB_TYPE, meta)
+}
+
+/// Gives a new class its layout record.
+pub fn ct_set_layout(w: World, tp: u64, stg: u64) { st(w, tp + TP_STG, stg) }
+
+/// A record for a type that C sees as a pointer.
+fn stg_new_pointer(w: World, mut t: Thread, param: u64) -> u64
+    needs { Sys } {
+    let stg = stg_new(w, mut t)
+    st(w, stg + STG_SIZE, 8)
+    st(w, stg + STG_ALIGN, 8)
+    st(w, stg + STG_LENGTH, 1)
+    st(w, stg + STG_FLAGS, STGF_ISPOINTER)
+    st(w, stg + STG_PARAM, param)
+    st(w, stg + STG_FFI, CtypesHost.basic_type('P'))
+    stg
+}
+
+/// `format` with the shape of the type it describes in front.
+pub fn stg_shaped_format(w: World, stg: u64) -> str {
+    let format = stg_format(w, stg)
+    let n = ld(w, stg + STG_NDIM)
+    if n == 0 { return format }
+    let dims = ""
+    for i in 0..n {
+        let d = tuple_get(w, ld(w, stg + STG_SHAPE), i).int()
+        dims = if i == 0 { "$d" } else { "$dims,$d" }
+    }
+    "($dims)$format"
+}
+
+// ---- pointers ---------------------------------------------------------
+
+/// Sets the type that a pointer type points to.
+fn ct_pointer_set_proto(w: World, mut t: Thread, stg: u64, proto: Val)
+    needs { Sys } fails { PyErr } {
+    if !is_type(w, proto) {
+        fail type_error(w, mut t, "_type_ must be a type")
+    }
+    if stg_of_type(w, proto) == 0 {
+        fail type_error(w, mut t, "_type_ must have storage info")
+    }
+    let held = newref(w, t, proto)
+    set_slot(w, mut t, stg + STG_PROTO, held)
+}
+
+// @slot T_CT_POINTER_TYPE.tp_new
+pub fn ct_pointer_type_new(w: World, mut t: Thread, meta: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let stg = stg_new_pointer(w, mut t, PARAM_POINTER)
+    errdefer decref(w, mut t, ptr(stg))
+    let ns = arg_or_null(w, args, 2)
+    if ns.bits != 0 && has_flag(w, ns, TPF_DICT) {
+        let proto = dict_get(w, mut t, ns.bits, nm(w, S_CT_TYPE))?
+        if proto.bits != 0 {
+            defer decref(w, mut t, proto)
+            ct_pointer_set_proto(w, mut t, stg, proto)?
+            let item = stg_of_type(w, proto)
+            stg_set_format(w, mut t, stg, "&${stg_shaped_format(w, item)}")
+        }
+    }
+    let made = type_new(w, mut t, meta, args)?
+    ct_set_layout(w, made.bits, stg)
+    made
+}
+
+// @meth1 T_CT_POINTER_TYPE.set_type
+pub fn ct_pointer_set_type(w: World, mut t: Thread, tp: Val, proto: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let stg = stg_of_type(w, tp)
+    if stg == 0 { fail type_error(w, mut t, "abstract class") }
+    ct_pointer_set_proto(w, mut t, stg, proto)?
+    type_dict_set(w, mut t, tp.bits, S_CT_TYPE, proto)
+    type_modified(w, tp.bits)
+    NONE
+}
+
+// ---- arrays -----------------------------------------------------------
+
+/// The `_length_` of a new array type.
+fn ct_array_length(w: World, mut t: Thread, tp: Val) -> u64
+    needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, tp, S_CT_LENGTH)?
+    if v.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+            "class must define a '_length_' attribute")
+    }
+    defer decref(w, mut t, v)
+    if !is_int(w, v) {
+        fail type_error(w, mut t,
+            "The '_length_' attribute must be an integer")
+    }
+    let (n, fits) = int_as_i64(w, v)
+    if fits && n >= 0 { return n.to_u64() }
+    if fits || int_sign(w, v) < 0 {
+        fail value_error(w, mut t,
+            "The '_length_' attribute must not be negative")
+    }
+    fail overflow_error(w, mut t, "The '_length_' attribute is too large")
+}
+
+/// The shape of an array of `n` items that have the layout `item`.
+fn ct_array_shape(w: World, mut t: Thread, n: u64, item: u64) -> Val
+    needs { Sys } {
+    let rest = ld(w, item + STG_NDIM)
+    let a = tuple_alloc(w, mut t, rest + 1)
+    tuple_put(w, a, 0, int_from_u64(w, mut t, n))
+    for i in 0..rest {
+        tuple_put(w, a, i + 1,
+            newref(w, t, tuple_get(w, ld(w, item + STG_SHAPE), i)))
+    }
+    ptr(a)
+}
+
+fn ct_array_layout(w: World, mut t: Thread, n: u64, item_type: Val) -> u64
+    needs { Sys } fails { PyErr } {
+    let item = stg_of_type(w, item_type)
+    if item == 0 {
+        fail type_error(w, mut t, "_type_ must have storage info")
+    }
+    let itemsize = ld(w, item + STG_SIZE)
+    if itemsize != 0 && n > 9_223_372_036_854_775_807 / itemsize {
+        fail overflow_error(w, mut t, "array too large")
+    }
+    let stg = stg_new_pointer(w, mut t, PARAM_ARRAY)
+    let pointers = ld(w, item + STG_FLAGS) & (STGF_ISPOINTER | STGF_HASPOINTER)
+    st(w, stg + STG_FLAGS, if pointers != 0 { STGF_HASPOINTER } else { 0 })
+    st(w, stg + STG_SIZE, itemsize * n)
+    st(w, stg + STG_ALIGN, ld(w, item + STG_ALIGN))
+    st(w, stg + STG_LENGTH, n)
+    st(w, stg + STG_NDIM, ld(w, item + STG_NDIM) + 1)
+    stv(w, stg + STG_SHAPE, ct_array_shape(w, mut t, n, item))
+    stv(w, stg + STG_PROTO, newref(w, t, item_type))
+    stg_set_format(w, mut t, stg, stg_format(w, item))
+    stg
+}
+
+// @slot T_CT_ARRAY_TYPE.tp_new
+pub fn ct_array_type_new(w: World, mut t: Thread, meta: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let made = type_new(w, mut t, meta, args)?
+    errdefer decref(w, mut t, made)
+    let n = ct_array_length(w, mut t, made)?
+    let item_type = lookup_attr_id(w, mut t, made, S_CT_TYPE)?
+    if item_type.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+            "class must define a '_type_' attribute")
+    }
+    defer decref(w, mut t, item_type)
+    ct_set_layout(w, made.bits, ct_array_layout(w, mut t, n, item_type)?)
+
+    // Arrays of characters are strings too.
+    let access = ld(w, stg_of_type(w, item_type) + STG_ACCESS)
+    if access == 'c' {
+        type_def_getset(w, mut t, made.bits, S_RAW, N_CT_CHARS_GET_RAW,
+            N_CT_CHARS_SET_RAW)
+        type_def_getset(w, mut t, made.bits, S_VALUE, N_CT_CHARS_GET_VALUE,
+            N_CT_CHARS_SET_VALUE)
+    } else if access == 'u' {
+        type_def_getset(w, mut t, made.bits, S_VALUE, N_CT_WCHARS_GET_VALUE,
+            N_CT_WCHARS_SET_VALUE)
+    }
+    made
+}
+
+/// `item_type * n`. Equal requests give the same type while it is in use.
+// @slot T_CT_STRUCT_TYPE.sq_repeat
+// @slot T_CT_UNION_TYPE.sq_repeat
+// @slot T_CT_POINTER_TYPE.sq_repeat
+// @slot T_CT_ARRAY_TYPE.sq_repeat
+// @slot T_CT_SIMPLE_TYPE.sq_repeat
+// @slot T_CT_FUNCPTR_TYPE.sq_repeat
+pub fn ct_type_repeat(w: World, mut t: Thread, item_type: Val, n: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    if n < 0 {
+        fail value_error(w, mut t, "Array length must be >= 0, not $n")
+    }
+    let count = int_from_i64(w, mut t, n)
+    defer decref(w, mut t, count)
+    let key = tuple2(w, mut t, item_type, count)
+    defer decref(w, mut t, key)
+    let cache = ct_global_dict(w, mut t, G_CT_ARRAY_TYPES)
+    let known = dict_get(w, mut t, cache, key)?
+    if known.bits != 0 {
+        defer decref(w, mut t, known)
+        let live = weakref_get(w, t, known.bits)
+        if live.bits != 0 { return live }
+    }
+    let made = ct_make_array_type(w, mut t, item_type, count, n)?
+    errdefer decref(w, mut t, made)
+    let remover = type_alloc(w, mut t, T_CT_DICT_REMOVER, 0)
+    defer decref(w, mut t, ptr(remover))
+    stv(w, remover + DR_KEY, newref(w, t, key))
+    let weak = weakref_new(w, mut t, T_WEAKREF, made, ptr(remover))?
+    defer decref(w, mut t, weak)
+
+    // Another thread may have been faster; all must get the same type.
+    loop {
+        let kept = dict_setdefault(w, mut t, cache, key, weak)?
+        defer decref(w, mut t, kept)
+        if kept.bits == weak.bits { return made }
+        let live = weakref_get(w, t, kept.bits)
+        if live.bits != 0 {
+            decref(w, mut t, made)
+            return live
+        }
+        let _ = dict_del_if_val(w, mut t, cache, key, kept)?
+    }
+}
+
+fn ct_make_array_type(w: World, mut t: Thread, item_type: Val, count: Val,
+    n: i64) -> Val needs { Sys } fails { PyErr } {
+    let name = str_new(w, mut t, "${type_name(w, item_type.bits)}_Array_$n")
+    defer decref(w, mut t, name)
+    let bases = tuple1(w, mut t, ptr(T_CT_ARRAY))
+    defer decref(w, mut t, bases)
+    let ns = dict_new(w, mut t)
+    defer decref(w, mut t, ns)
+    dict_set_str(w, mut t, ns.bits, nm(w, S_CT_LENGTH), count)
+    dict_set_str(w, mut t, ns.bits, nm(w, S_CT_TYPE), item_type)
+    call3(w, mut t, ptr(T_CT_ARRAY_TYPE), name, bases, ns)?
+}
+
+// The callback that takes a dead array type out of the cache.
+const DR_KEY: u64 = 3
+const DR_WORDS: u64 = 4
+
+// @setup
+pub fn ctypes_remover_setup(w: World) {
+    type_spec(w, T_CT_DICT_REMOVER, DR_WORDS, PRE_GC,
+        TPF_NO_INSTANCES | TPF_DOTTED)
+}
+
+// @slot T_CT_DICT_REMOVER.tp_call
+pub fn ct_remover_call(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    if args.n != 1 { return NONE }
+    let cache = ct_global_dict(w, mut t, G_CT_ARRAY_TYPES)
+    let key = ldv(w, slf.bits + DR_KEY)
+    // Another thread may have put a new type there by now.
+    let _ = dict_del_if_val(w, mut t, cache, key, arg(w, args, 0))?
+    NONE
+}
+
+// @slot T_CT_DICT_REMOVER.tp_traverse
+pub fn ct_remover_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + DR_KEY))
+}
+
+// @slot T_CT_DICT_REMOVER.tp_clear
+pub fn ct_remover_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + DR_KEY)
+}
+
+// @slot T_CT_DICT_REMOVER.tp_dealloc
+pub fn ct_remover_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + DR_KEY)
+    obj_free(w, mut t, a)
+}
+
+// ---- simple types -----------------------------------------------------
+
+const SIMPLE_CODES: str = "cbBhHiIlLdfuzZqQPXOv?g"
+
+/// The `_type_` of a new simple type, which is one character.
+fn ct_simple_proto(w: World, mut t: Thread, tp: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let v = lookup_attr_id(w, mut t, tp, S_CT_TYPE)?
+    if v.bits == 0 {
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
+            "class must define a '_type_' attribute")
+    }
+    errdefer decref(w, mut t, v)
+    if !is_str(w, v) {
+        fail type_error(w, mut t,
+            "class must define a '_type_' string attribute")
+    }
+    let text = str_text(w, v.bits)
+    if text.len() != 1 {
+        fail value_error2(w, mut t, "class must define a '_type_' attribute ",
+            "which must be a string of length 1")
+    }
+    if !SIMPLE_CODES.contains(text) {
+        fail raise_msg2(w, mut t, T_ATTRIBUTE_ERROR,
+            "class must define a '_type_' attribute which must be\n",
+            "a single character string containing one of '$SIMPLE_CODES'.")
+    }
+    if text == "X" {
+        fail value_error(w, mut t, "_type_ '$text' not supported")
+    }
+    v
+}
+
+fn ct_simple_layout(w: World, mut t: Thread, proto: Val, swapped: bool) -> u64
+    needs { Sys } {
+    let code = str_char(w, proto.bits, 0).to_u64()
+    let stg = stg_new(w, mut t)
+    let size = ct_code_size(code)
+    st(w, stg + STG_SIZE, size)
+    st(w, stg + STG_ALIGN, size)
+    st(w, stg + STG_FFI, CtypesHost.basic_type(code.to_u32()))
+    st(w, stg + STG_PARAM, PARAM_SIMPLE)
+    st(w, stg + STG_ACCESS, if swapped { code | ACCESS_SWAPPED } else { code })
+    stv(w, stg + STG_PROTO, newref(w, t, proto))
+    let order = if swapped { ">" } else { "<" }
+    let format = ct_char_text(ct_format_code(code).to_u64())
+    stg_set_format(w, mut t, stg, "$order$format")
+    stg
+}
+
+// @slot T_CT_SIMPLE_TYPE.tp_new
+pub fn ct_simple_type_new(w: World, mut t: Thread, meta: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let made = type_new(w, mut t, meta, args)?
+    errdefer decref(w, mut t, made)
+    let proto = ct_simple_proto(w, mut t, made)?
+    defer decref(w, mut t, proto)
+    let stg = ct_simple_layout(w, mut t, proto, false)
+    ct_set_layout(w, made.bits, stg)
+
+    let code = str_char(w, proto.bits, 0)
+    if ld(w, made.bits + TP_BASE) == T_CT_SIMPLE {
+        match code {
+            'z' | 'Z' | 'P' | 'O' => {
+                st(w, stg + STG_FLAGS, STGF_ISPOINTER)
+            },
+            _ => {},
+        }
+        if code == 'z' || code == 'Z' || code == 'P' {
+            type_def_method(w, mut t, made.bits, S_FROM_PARAM,
+                N_CT_STRING_FROM_PARAM, MK_ONE, MF_CLASS)
+        }
+    }
+    if meta.bits == T_CT_SIMPLE_TYPE && ct_code_swaps(code.to_u64()) {
+        ct_add_swapped(w, mut t, meta, args, made, proto)?
+    }
+    made
+}
+
+/// Makes the big-endian twin of a simple type and links the two.
+fn ct_add_swapped(w: World, mut t: Thread, meta: Val, args: Args, tp: Val,
+    proto: Val) needs { Sys } fails { PyErr } {
+    let name = str_new(w, mut t, "${str_text(w, arg(w, args, 0).bits)}_be")
+    defer decref(w, mut t, name)
+    let total = args.n + args_nkw(w, args)
+    let base = args_push(w, mut t, total)?
+    defer args_pop(mut t, base)
+    mem_copy(w, base, args.base, total)
+    stv(w, base, name)
+    let twin = type_new(w, mut t, meta, Args { base, n: args.n, kw: args.kw })?
+    defer decref(w, mut t, twin)
+    ct_set_layout(w, twin.bits, ct_simple_layout(w, mut t, proto, true))
+    setattr_id(w, mut t, tp, SD_CTYPE_BE, twin)?
+    setattr_id(w, mut t, tp, SD_CTYPE_LE, tp)?
+    setattr_id(w, mut t, twin, SD_CTYPE_LE, tp)?
+    setattr_id(w, mut t, twin, SD_CTYPE_BE, twin)?
+}
+
+// ---- function pointers ------------------------------------------------
+
+/// The `from_param` methods of a sequence of argument types.
+pub fn ct_converters(w: World, mut t: Thread, argtypes: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let types = try { seq_to_tuple(w, mut t, argtypes)? } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            fail type_error(w, mut t,
+                "_argtypes_ must be a sequence of types")
+        }
+    }
+    defer decref(w, mut t, types)
+    let n = tuple_len(w, types.bits)
+    if n > CT_MAX_ARGS {
+        fail raise_msg(w, mut t, T_CT_ARG_ERROR,
+            "_argtypes_ has too many arguments ($n), maximum is $CT_MAX_ARGS")
+    }
+    let out = ptr(tuple_alloc(w, mut t, n))
+    errdefer decref(w, mut t, out)
+    for i in 0..n {
+        let f = lookup_attr_id(w, mut t, tuple_get(w, types.bits, i),
+            S_FROM_PARAM)?
+        if f.bits == 0 {
+            fail type_error(w, mut t,
+                "item ${i + 1} in _argtypes_ has no from_param method")
+        }
+        tuple_put(w, out.bits, i, f)
+    }
+    out
+}
+
+/// Whether `v` can say what a function returns.
+pub fn ct_is_restype(w: World, v: Val) -> bool {
+    v.bits == NONE.bits || stg_of_type(w, v) != 0 || is_callable(w, v)
+}
+
+fn ct_funcptr_layout(w: World, mut t: Thread, tp: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    let stg = stg_new_pointer(w, mut t, PARAM_POINTER)
+    errdefer decref(w, mut t, ptr(stg))
+    stg_set_format(w, mut t, stg, "X{}")
+    let ns = ld(w, tp + TP_DICT)
+
+    let flags = dict_get(w, mut t, ns, nm(w, S_CT_FLAGS))?
+    defer decref(w, mut t, flags)
+    if flags.bits == 0 || !is_int(w, flags) {
+        fail type_error(w, mut t,
+            "class must define _flags_ which must be an integer")
+    }
+    st(w, stg + STG_FLAGS, int_as_u64_mask(w, flags) | STGF_ISPOINTER)
+
+    let argtypes = dict_get(w, mut t, ns, nm(w, S_CT_ARGTYPES))?
+    if argtypes.bits != 0 {
+        stv(w, stg + STG_ARGTYPES, argtypes)
+        let converters = ct_converters(w, mut t, argtypes)?
+        stv(w, stg + STG_CONVERTERS, converters)
+    }
+    let restype = dict_get(w, mut t, ns, nm(w, S_CT_RESTYPE))?
+    if restype.bits != 0 {
+        stv(w, stg + STG_RESTYPE, restype)
+        if !ct_is_restype(w, restype) {
+            fail type_error(w, mut t,
+                "_restype_ must be a type, a callable, or None")
+        }
+        let checker = lookup_attr_id(w, mut t, restype, S_CT_CHECK_RETVAL)?
+        stv(w, stg + STG_CHECKER, checker)
+    }
+    stg
+}
+
+// @slot T_CT_FUNCPTR_TYPE.tp_new
+pub fn ct_funcptr_type_new(w: World, mut t: Thread, meta: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let made = type_new(w, mut t, meta, args)?
+    errdefer decref(w, mut t, made)
+    let stg = ct_funcptr_layout(w, mut t, made.bits)?
+    ct_set_layout(w, made.bits, stg)
+    made
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate src/gen/*.blood.
+"""Generate src/gen/*.blood and the C API stubs in src/ffi.
 
 Safe Blood has no table of function pointers that may fail or use a
 service, so every native function gets a number and a `match` arm that
@@ -8,6 +8,10 @@ name strings all come from here, so each is stated once:
 
     tools/types.txt   static built-in types, in address order
     tools/names.txt   static names whose text is not derivable
+    tools/members.txt member descriptors of static types
+    tools/heap_types.txt static types that Python code sees as heap types
+    tools/own_slots.txt  slots a static type declares like its base's
+    tools/capi_data.txt  objects that C extension modules link to
     src/**/*.blood    `// @...` annotations in front of native functions,
                       and every `S_NAME` / `SD_NAME` token used
 
@@ -21,6 +25,7 @@ A function may carry several annotations, on the lines before `pub fn`:
     // @setup                   a `fn(w: World)` that declares static types
     // @modinit module          a `fn(w, mut t, d: u64)` that may fail and
                                 adds a native module's other attributes
+    // @capi signature          a function of the C API; see gen_capi.py
 
 A name constant needs no declaration: `S_APPEND` is "append" and `SD_INIT`
 is "__init__".
@@ -31,6 +36,8 @@ Run from the repository root: python3 tools/gen.py [--check]
 import re
 import sys
 from pathlib import Path
+
+import gen_capi
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
@@ -165,6 +172,48 @@ def read_types():
             const, pyname, base = line.split()
             types.append((const, pyname, base))
     return types
+
+
+def read_own_slots(slots, types):
+    """The slots of own_slots.txt, with the native each type's base has."""
+    native = {(owner, field): const for owner, field, const in slots}
+    base = {const: parent for const, _, parent in types}
+    own = []
+    for line in (ROOT / "tools/own_slots.txt").read_text().splitlines():
+        slot, *owners = line.split("#")[0].split() or [None]
+        for owner in owners:
+            field = SLOTS[slot][0]
+            if (owner, field) in native:
+                die(f"own_slots.txt: {owner} already fills {slot}")
+            parent = owner
+            while (parent, field) not in native:
+                if parent not in base:
+                    die(f"own_slots.txt: no base of {owner} has {slot}")
+                parent = base[parent]
+            own.append((owner, field, native[parent, field]))
+    return own
+
+
+def read_members(names):
+    """The `(type, name, offset)` lines of members.txt."""
+    members = []
+    for line in (ROOT / "tools/members.txt").read_text().splitlines():
+        line = line.split("#")[0].strip()
+        if line:
+            owner, name, offset = line.split(None, 2)
+            add_name(names, name_const(name, names), name)
+            members.append((owner, name, offset))
+    return members
+
+
+def read_heap_types():
+    """The `(type, mutable)` pairs of heap_types.txt."""
+    out = []
+    for line in (ROOT / "tools/heap_types.txt").read_text().splitlines():
+        words = line.split("#")[0].split()
+        if words:
+            out.append((words[0], "true" if "mutable" in words else "false"))
+    return out
 
 
 def read_names():
@@ -342,8 +391,11 @@ class Natives:
         self.funcs = {}          # module -> [(name, const, kind)]
         self.getters = {}        # (type, name) -> const
         self.setters = {}
+        self.members = []        # (type, name, offset)
+        self.members = []        # (type, name, offset expr)
         self.setups = []         # functions that declare static types
         self.modinits = {}       # module -> (fn, has_fails)
+        self.capi = []           # (signature, fn, has_fails)
 
     def collect(self, names):
         for annots, fn, has_fails, path in scan_annotations():
@@ -354,6 +406,13 @@ class Natives:
                     "put it in src/pyo/testsupport.blood")
             if annots == [("setup", "")]:
                 self.setups.append(fn)
+                continue
+            if all(k == "capi" for k, _ in annots):
+                self.capi += [(arg, fn, has_fails) for _, arg in annots]
+                continue
+            if all(k == "member" for k, _ in annots):
+                for _, arg in annots:
+                    self.bind("member", arg, "N_" + fn.upper(), names, path)
                 continue
             if len(annots) == 1 and annots[0][0] == "modinit":
                 if annots[0][1] in self.modinits:
@@ -397,6 +456,12 @@ class Natives:
             add_name(names, name_const(name, names), name)
             self.funcs.setdefault(module, []).append((name, const, cls))
             return cls
+        if kind == "member":
+            target, _, off = arg.partition(" ")
+            owner, name = target.split(".", 1)
+            add_name(names, name_const(name, names), name)
+            self.members.append((owner, name, off))
+            return "unary"
         if kind in ("getter", "setter"):
             owner, name = arg.split(".", 1)
             add_name(names, name_const(name, names), name)
@@ -490,10 +555,15 @@ def gen_install(nat, names):
         out.append(f"    type_def_method(w, mut t, {owner}, "
                    f"{name_const(name, names)}, {const},\n"
                    f"        {METH_KINDS[kind]}, {how[flag]})")
+    for owner, name, offset in nat.members:
+        out.append(f"    type_def_member(w, mut t, {owner}, "
+                   f"{name_const(name, names)},\n        {offset})")
     for (owner, name), getter in sorted(nat.getters.items()):
         setter = nat.setters.get((owner, name), "0")
         out.append(f"    type_def_getset(w, mut t, {owner}, "
                    f"{name_const(name, names)},\n        {getter}, {setter})")
+    for owner, mutable in nat.heap_types:
+        out.append(f"    type_show_as_heap(w, mut t, {owner}, {mutable})")
     out.append("}\n")
     out.append("/// Adds a native module's functions to its dict. Returns "
                "false for a\n/// module with no native functions.")
@@ -593,6 +663,12 @@ def main():
     names = read_names()
     nat = Natives()
     nat.collect(names)
+    nat.slots += read_own_slots(nat.slots, read_types())
+    nat.members = read_members(names)
+    nat.heap_types = read_heap_types()
+    for owner, name, _ in nat.members:
+        if (owner, name) in nat.getters:
+            die(f"{owner}.{name} is both a member and a getter")
     scan_name_tokens(names)
     changed = [
         emit(GEN / "types.blood", gen_types(read_types()), check),
@@ -600,6 +676,8 @@ def main():
         emit(GEN / "natives.blood", gen_natives(nat, names), check),
         emit(GEN / "frozen.blood", gen_frozen(), check),
     ]
+    changed += [emit(path, text, check) for path, text
+                in gen_capi.render(nat.capi, ROOT, HEADER, die)]
     print(f"gen.py: {len(nat.ids)} natives, {len(names)} names, "
           f"{sum(changed)} file(s) rewritten")
 

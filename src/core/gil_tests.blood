@@ -1,0 +1,81 @@
+/// Tests for the lock that stands in for the GIL.
+namespace bpython
+
+linear struct TurnsArg {
+    owner: WorldOwner
+    tid: u64
+    counter: u64
+}
+
+const TURNS: u64 = 2_000
+
+/// Counts without atomic operations, which is only right if threads take
+/// turns, and stops between two steps as the eval loop does.
+fn turns_count(w: World, mut t: Thread, counter: u64) {
+    for i in 0..TURNS {
+        let seen = ld(w, counter)
+        for _ in 0..50 { let _ = ld_acq(w, counter) }
+        st(w, counter, seen + 1)
+        let eb = ld_acq(w, G_EVAL_BREAKER)
+        if (eb & EB_STOP_WORLD) != 0 { stw_poll(w, mut t) }
+        if (eb & EB_GIL) != 0 { gil_yield(w, mut t) }
+        if i % 500 == 0 {
+            thread_detach(w, mut t)
+            thread_attach(w, mut t)
+        }
+    }
+}
+
+fn turns_worker(move arg: TurnsArg) needs { Sys } {
+    let TurnsArg { owner, tid, counter } = move arg
+    std.sync.Shared.with(owner.inner, { w =>
+        let t = Thread.new(tid)
+        defer Thread.release(move t)
+        t.attached = false
+        thread_attach(w, mut t)
+        while !gil_is_on(w) {
+            if (ld_acq(w, G_EVAL_BREAKER) & EB_STOP_WORLD) != 0 {
+                stw_poll(w, mut t)
+            }
+        }
+        turns_count(w, mut t, counter)
+        thread_detach(w, mut t)
+    })
+    WorldOwner.release(move owner)
+}
+
+test "threads take turns once the GIL is on" {
+    provide { Sys } {
+        let owner = test_world_owner()
+        defer WorldOwner.release(move owner)
+        let (total, held) = std.sync.Shared.with(owner.inner, { w =>
+            let t = test_thread(w)
+            defer Thread.release(move t)
+            st_rel(w, G_THREADED, 1)
+            st(w, G_SWITCH_INTERVAL, 0.0001f64.to_bits())
+            let counter = alloc_words(w, mut t, PRE_PLAIN, 1)
+            let threads: Vec<std.sys.Thread<()>> = []
+            for tid in 2..5u64 {
+                let a = TurnsArg { owner: WorldOwner.share(owner), tid,
+                    counter }
+                match std.sys.Thread.spawn(move a, std.sys.Thread.Options {},
+                    turns_worker) {
+                    .Ok(th) => threads.push_linear(move th),
+                    .Err(err) => {
+                        let std.sys.Thread.SpawnError { arg, .. } = move err
+                        let TurnsArg { owner: back, .. } = move arg
+                        WorldOwner.release(move back)
+                    }
+                }
+            }
+            gil_enable(w, mut t)
+            turns_count(w, mut t, counter)
+            thread_detach(w, mut t)
+            for th in move threads { let _ = std.sys.Thread.join(move th) }
+            thread_attach(w, mut t)
+            (ld(w, counter), t.has_gil)
+        })
+        assert held
+        assert total == 4 * TURNS
+    }
+}

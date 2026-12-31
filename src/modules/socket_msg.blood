@@ -1,0 +1,394 @@
+/// The messages of a `_socket.socket` with ancillary data: `sendmsg`,
+/// `recvmsg` and their relatives. Ports of `Modules/socketmodule.c`.
+///
+/// Control data is a row of `struct cmsghdr`, each with its data: the length
+/// of both as a size_t, a level and a type as ints, and the data, which is
+/// padded to the size of a size_t.
+namespace bpython
+
+const CONTROL_HEAD: u64 = 16
+const CONTROL_ALIGN: u64 = 8
+
+const SCM_RIGHTS: i32 = 1
+
+const SOL_ALG: i32 = 279
+const ALG_SET_IV: i32 = 2
+const ALG_SET_OP: i32 = 3
+const ALG_SET_AEAD_ASSOCLEN: i32 = 4
+
+/// The most bytes that a `socklen_t` may count.
+const SOCKLEN_MOST: i64 = 0x7FFF_FFFF
+
+// ---- Control data ------------------------------------------------------
+
+/// Appends one control message, of which the header says `len` bytes.
+fn control_put_len(mut out: Vec<u8>, level: i32, kind: i32, data: [u8],
+    len: u64) {
+    addr_put(mut out, len, 8)
+    addr_put(mut out, level.to_u64(), 4)
+    addr_put(mut out, kind.to_u64(), 4)
+    for b in data { out.push(b) }
+    while out.len() % CONTROL_ALIGN != 0 { out.push(0) }
+}
+
+fn control_put(mut out: Vec<u8>, level: i32, kind: i32, data: [u8]) {
+    control_put_len(mut out, level, kind, data, CONTROL_HEAD + data.len())
+}
+
+@derive(Copy)
+struct ControlMessage {
+    level: i32,
+    kind: i32,
+    start: u64,
+    end: u64,
+    next: u64,
+}
+
+/// What `control_at` found.
+enum ControlStep {
+    Message(ControlMessage),
+    Cut(ControlMessage),
+    Malformed,
+    End,
+}
+
+/// Reads the control message at `at`. It is cut if the kernel had no room
+/// for all of its data.
+fn control_at(control: [u8], at: u64) -> ControlStep {
+    if at + CONTROL_HEAD > control.len() { return .End }
+    let len = addr_num(control, at, 8)
+    if len < CONTROL_HEAD { return .Malformed }
+    let room = control.len() - at
+    let size = std.num.min(len, room)
+    let message = ControlMessage {
+        level: addr_num(control, at + 8, 4).to_i32(),
+        kind: addr_num(control, at + 12, 4).to_i32(),
+        start: at + CONTROL_HEAD,
+        end: at + size,
+        next: at + std.num.min((size + 7) / CONTROL_ALIGN * CONTROL_ALIGN,
+            room),
+    }
+    if len > room { .Cut(message) } else { .Message(message) }
+}
+
+/// The list of `(level, type, data)` of the control data of a message.
+fn control_list(w: World, mut t: Thread, control: [u8]) -> Val
+    needs { Sys } fails { PyErr } {
+    let out = list_new(w, mut t)
+    errdefer decref(w, mut t, out)
+    let at: u64 = 0
+    loop {
+        match control_at(control, at) {
+            .End => return out,
+            .Malformed => {
+                control_warn(w, mut t)?
+                return out
+            },
+            .Cut(message) => {
+                control_warn(w, mut t)?
+                control_push(w, mut t, out, control, message)
+                return out
+            },
+            .Message(message) => {
+                control_push(w, mut t, out, control, message)
+                at = message.next
+            },
+        }
+    }
+}
+
+fn control_push(w: World, mut t: Thread, out: Val, control: [u8],
+    message: ControlMessage) needs { Sys } {
+    let data = bytes_new(w, mut t, control[message.start..message.end])
+    let item = tuple_from_owned(w, mut t, [imm(message.level.to_i64()),
+        imm(message.kind.to_i64()), data])
+    list_push(w, mut t, out.bits, item)
+}
+
+fn control_warn(w: World, mut t: Thread) needs { Sys } fails { PyErr } {
+    warn_simple(w, mut t, std.text.concat("received malformed or ",
+        "improperly-truncated ancillary data"), T_RUNTIME_WARNING)?
+}
+
+/// Closes the descriptors that came with a message which Python code will
+/// not see.
+fn control_close_fds(control: [u8]) needs { SocketHost } {
+    let at: u64 = 0
+    loop {
+        let (message, is_last) = match control_at(control, at) {
+            .Message(message) => (message, false),
+            .Cut(message) => (message, true),
+            _ => return,
+        }
+        if message.level == SOL_SOCKET && message.kind == SCM_RIGHTS {
+            let count = (message.end - message.start) / 4
+            for i in 0..count {
+                let fd = addr_num(control, message.start + 4 * i, 4)
+                let _ = try SocketHost.close(fd.to_i32())
+            }
+        }
+        if is_last { return }
+        at = message.next
+    }
+}
+
+// ---- Sending -----------------------------------------------------------
+
+/// The data of a message, joined, and how many pieces there were.
+fn sock_message_data(w: World, mut t: Thread, v: Val) -> (Vec<u8>, u64)
+    needs { Sys } fails { PyErr } {
+    let parts = seq_fast(w, mut t, v,
+        "sendmsg() argument 1 must be an iterable")?
+    defer decref(w, mut t, parts)
+    let out: Vec<u8> = []
+    let count: u64 = 0
+    while sock_seq_item(w, mut t, parts, count)
+        is .Some(part) {
+        defer decref(w, mut t, part)
+        let piece = buf_to_bytes_simple(w, mut t, part)?
+        out.append_move(move piece)
+        count += 1
+    }
+    (out, count)
+}
+
+/// Item `i` of a list or tuple that other code may change meanwhile.
+fn sock_seq_item(w: World, mut t: Thread, seq: Val, i: u64) -> Option<Val>
+    needs { Sys } {
+    let (items, n) = seq_fast_items(w, seq)
+    if i >= n { return .None }
+    .Some(newref(w, t, ldv(w, items + i)))
+}
+
+/// Packs the ancillary data argument of `sendmsg`.
+fn sock_control_arg(w: World, mut t: Thread, v: Val) -> Vec<u8>
+    needs { Sys } fails { PyErr } {
+    let items = seq_fast(w, mut t, v,
+        "sendmsg() argument 2 must be an iterable")?
+    defer decref(w, mut t, items)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while sock_seq_item(w, mut t, items, i)
+        is .Some(item) {
+        defer decref(w, mut t, item)
+        sock_control_item(w, mut t, item, mut out)?
+        if out.len() > SOCKLEN_MOST.to_u64() {
+            fail sock_error(w, mut t, "too much ancillary data")
+        }
+        i += 1
+    }
+    out
+}
+
+fn sock_control_item(w: World, mut t: Thread, item: Val, mut out: Vec<u8>)
+    needs { Sys } fails { PyErr } {
+    let bad = "[sendmsg() ancillary data items]() argument "
+    if !seq_check(w, item) || has_flag(w, item, TPF_BYTES) {
+        fail type_error2(w, mut t, bad,
+            "must be 3-item sequence, not ${mod_type_name(w, item)}")
+    }
+    let n = obj_len(w, mut t, item)?
+    if n != 3 {
+        fail type_error2(w, mut t, bad,
+            "must be sequence of length 3, not $n")
+    }
+
+    let level_v = obj_getitem(w, mut t, item, imm(0))?
+    defer decref(w, mut t, level_v)
+    let level = dt_as_cint(w, mut t, level_v)?
+    let kind_v = obj_getitem(w, mut t, item, imm(1))?
+    defer decref(w, mut t, kind_v)
+    let kind = dt_as_cint(w, mut t, kind_v)?
+    let data_v = obj_getitem(w, mut t, item, imm(2))?
+    defer decref(w, mut t, data_v)
+    let data = buf_to_bytes_simple(w, mut t, data_v)?
+    control_put(mut out, level.to_i32(), kind.to_i32(), data)
+}
+
+// @meth T_SOCKET.sendmsg
+pub fn sock_sendmsg_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args_tuple(w, mut t, args, "sendmsg", 1, 4)?
+    let flags = sock_int_arg(w, mut t, args, 2, 0)?.to_i32()
+    let address_v = if args.n == 4 { arg(w, args, 3) } else { NONE }
+    let address: Vec<u8> = []
+    if address_v.bits != NONE.bits {
+        address = sock_address_arg(w, mut t, slf.bits, address_v, "sendmsg")?
+    }
+    audit2(w, mut t, "socket.sendmsg", slf, address_v)?
+
+    let (data, parts) = sock_message_data(w, mut t, arg(w, args, 0))?
+    let control: Vec<u8> = []
+    if args.n >= 2 { control = sock_control_arg(w, mut t, arg(w, args, 1))? }
+    let n = sock_call(w, mut t, slf.bits, true, { fd =>
+        SocketHost.send_message(fd, data, parts, control, address, flags) })?
+    imm(n)
+}
+
+/// An argument for the unit `O!` with the type int.
+fn sock_alg_int(w: World, mut t: Thread, v: Val, i: u64)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 || is_int(w, v) { return }
+    fail type_error2(w, mut t, "sendmsg_afalg() argument $i must be int, ",
+        "not ${mod_type_name(w, v)}")
+}
+
+/// The operation of `sendmsg_afalg`. Whatever is wrong with it, CPython has
+/// one message.
+fn sock_alg_op(w: World, mut t: Thread, v: Val) -> u64
+    needs { Sys } fails { PyErr } {
+    let op = if v.bits == 0 { -1i64 } else {
+        try { dt_as_cint(w, mut t, v)? } catch {
+            PyErr { .. } => {
+                err_clear(w, mut t)
+                -1
+            }
+        }
+    }
+    if op < 0 {
+        fail type_error(w, mut t, "Invalid or missing argument 'op'")
+    }
+    op.to_u64()
+}
+
+// @meth T_SOCKET.sendmsg_afalg
+pub fn sock_sendmsg_afalg_m(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    if ld(w, slf.bits + SOCK_FAMILY).to_i64() != AF_ALG {
+        fail sock_error(w, mut t, "algset is only supported for AF_ALG")
+    }
+    let got = [NULL; 5]
+    unpack_args(w, mut t, args, "sendmsg_afalg",
+        [S_MSG, S_OP, S_IV, S_ASSOCLEN, S_FLAGS], 0, 1, 0, mut got)?
+    sock_alg_int(w, mut t, got[1], 2)?
+    let iv: Vec<u8> = []
+    if got[2].bits != 0 { iv = buf_to_bytes_simple(w, mut t, got[2])? }
+    sock_alg_int(w, mut t, got[3], 4)?
+    let flags: i32 = if got[4].bits == 0 { 0 } else {
+        dt_as_cint(w, mut t, got[4])?.to_i32()
+    }
+
+    let control: Vec<u8> = []
+    let op: Vec<u8> = []
+    addr_put(mut op, sock_alg_op(w, mut t, got[1])?, 4)
+    control_put(mut control, SOL_ALG, ALG_SET_OP, op)
+    let assoclen: Vec<u8> = []
+    if got[3].bits != 0 {
+        let n = mod_as_i32(w, mut t, got[3])?
+        if n < 0 { fail type_error(w, mut t, "assoclen must be positive") }
+        addr_put(mut assoclen, n.to_u64(), 4)
+    }
+    if got[2].bits != 0 { control_put_iv(mut control, iv) }
+    if got[3].bits != 0 {
+        control_put(mut control, SOL_ALG, ALG_SET_AEAD_ASSOCLEN, assoclen)
+    }
+
+    let (data, parts) = if got[0].bits == 0 { (Vec.new<u8>(), 0u64) } else {
+        sock_message_data(w, mut t, got[0])?
+    }
+    let n = sock_call(w, mut t, slf.bits, true, { fd =>
+        SocketHost.send_message(fd, data, parts, control, [], flags) })?
+    imm(n)
+}
+
+/// Appends an initialization vector: a `struct af_alg_iv`. As in CPython the
+/// length in the header includes the padding.
+fn control_put_iv(mut out: Vec<u8>, iv: [u8]) {
+    let data: Vec<u8> = []
+    addr_put(mut data, iv.len(), 4)
+    for b in iv { data.push(b) }
+    while data.len() % CONTROL_ALIGN != 0 { data.push(0) }
+    control_put(mut out, SOL_ALG, ALG_SET_IV, data)
+}
+
+// ---- Receiving ---------------------------------------------------------
+
+/// Receives a message into `data`, which stands for `parts` buffers. Returns
+/// the length of the message, which with MSG_TRUNC can be more than fits in
+/// `data`, and the last three items that `recvmsg` returns.
+fn sock_recv_message(w: World, mut t: Thread, a: u64, mut data: [u8],
+    parts: u64, control_size: i64, flags: i32) -> (u64, Val, Val, Val)
+    needs { Sys } fails { PyErr } {
+    let address = std.Vec.zeroed_u8(
+        sock_addr_room(w, mut t, sock_kind(w, a))?)
+    if control_size < 0 || control_size > SOCKLEN_MOST {
+        fail value_error(w, mut t, "invalid ancillary data buffer length")
+    }
+    let control = std.Vec.zeroed_u8(control_size.to_u64())
+    let got: [i32; 3] = [0i32; 3]
+    let n = sock_call(w, mut t, a, false, { fd => SocketHost.recv_message(fd,
+        mut data, parts, mut control, mut address, flags, mut got) })?
+
+    let received: [u8] = control[0..got[0].to_u64()]
+    errdefer control_close_fds(received)
+    let ancillary = control_list(w, mut t, received)?
+    errdefer decref(w, mut t, ancillary)
+    let sender = sock_address_value(w, mut t, a, address, got[1])?
+    (n.to_u64(), ancillary, imm(got[2].to_i64()), sender)
+}
+
+// @meth T_SOCKET.recvmsg
+pub fn sock_recvmsg_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args_tuple(w, mut t, args, "recvmsg", 1, 3)?
+    let _ = mod_as_ssize(w, mut t, arg(w, args, 0))?
+    let control_size = sock_control_size_arg(w, mut t, args)?
+    let flags = sock_int_arg(w, mut t, args, 2, 0)?.to_i32()
+    let size = sock_size_arg(w, mut t, args,
+        "negative buffer size in recvmsg()")?
+
+    let data = std.Vec.zeroed_u8(size)
+    let (n, ancillary, got_flags, sender) = sock_recv_message(w, mut t,
+        slf.bits, mut data, 1, control_size, flags)?
+    let got = bytes_new(w, mut t, data[0..std.num.min(n, size)])
+    tuple_from_owned(w, mut t, [got, ancillary, got_flags, sender])
+}
+
+fn sock_control_size_arg(w: World, mut t: Thread, args: Args) -> i64
+    needs { Sys } fails { PyErr } {
+    if args.n < 2 { return 0 }
+    mod_as_ssize(w, mut t, arg(w, args, 1))?
+}
+
+// @meth T_SOCKET.recvmsg_into
+pub fn sock_recvmsg_into_m(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    check_args_tuple(w, mut t, args, "recvmsg_into", 1, 3)?
+    let control_size = sock_control_size_arg(w, mut t, args)?
+    let flags = sock_int_arg(w, mut t, args, 2, 0)?.to_i32()
+    let items = seq_fast(w, mut t, arg(w, args, 0),
+        "recvmsg_into() argument 1 must be an iterable")?
+    defer decref(w, mut t, items)
+
+    let bufs: Vec<PyBuf> = []
+    defer {
+        for i in 0..bufs.len() {
+            let buf = bufs[i]
+            buffer_release(w, mut t, mut buf)
+        }
+    }
+    let total: u64 = 0
+    while sock_seq_item(w, mut t, items, bufs.len())
+        is .Some(item) {
+        defer decref(w, mut t, item)
+        let buf = sock_writable(w, mut t, item,
+            "recvmsg_into() argument 1 must be an iterable of ",
+            "single-segment read-write buffers")?
+        total += buf.len
+        bufs.push(buf)
+    }
+
+    let data = std.Vec.zeroed_u8(std.num.min(total, RECV_MOST))
+    let (n, ancillary, got_flags, sender) = sock_recv_message(w, mut t,
+        slf.bits, mut data, bufs.len(), control_size, flags)?
+    // With MSG_TRUNC the length can be more than what fitted.
+    let stored = std.num.min(n, data.len())
+    let from: u64 = 0
+    for buf in bufs {
+        let to = std.num.min(from + buf.len, stored)
+        bytes_in(w, buf.base, buf.off.to_u64(), data[from..to])
+        from = to
+    }
+    tuple_from_owned(w, mut t, [imm(n.to_i64()), ancillary, got_flags,
+        sender])
+}

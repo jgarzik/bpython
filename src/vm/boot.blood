@@ -1,0 +1,188 @@
+/// Starting and ending an interpreter.
+///
+/// The command line decides the settings once. The main interpreter and
+/// every subinterpreter then start from the same `StartConfig`, so that both
+/// kinds get the same `sys.argv`, `sys.flags` and `sys.path`.
+namespace bpython
+
+/// Heap of one interpreter: 2^27 words, one gibibyte of address space.
+/// Pages are only committed as the interpreter touches them.
+pub const HEAP_WORDS: u64 = 1 << 27
+
+/// What the command line and the environment say about an interpreter.
+pub struct StartConfig {
+    pub hash_seed0: u64
+    pub hash_seed1: u64
+    /// `CLIF_*` bits.
+    pub flags: u64
+    pub verbose: u64
+    pub debug: u64
+    pub optimize: u64
+    /// `G_INT_MAX_STR_DIGITS` as it is stored, or 0 to keep the default.
+    pub int_max_str_digits: u64
+    pub check_hash_pycs: u64
+    pub unbuffered: bool
+    pub argv: Vec<str>
+    /// The process arguments as bytes; empty where they are not known.
+    pub raw_argv: Vec<Vec<u8>>
+    /// `argv[raw_first_py]` and what follows come from `raw_argv[raw_first]`
+    /// and what follows; `raw_first` is 0 when they do not correspond.
+    pub raw_first: u64
+    pub raw_first_py: u64
+    pub executable: str
+    /// What goes in front of `sys.path`.
+    pub first_path: str
+    /// Entries of a `._pth` file, which replace `sys.path`.
+    pub pth_entries: Vec<str>
+    pub has_pth: bool
+    pub warn_options: Vec<str>
+    pub x_options: Vec<str>
+    pub pycache_prefix: str
+}
+
+/// Builds the runtime, `builtins`, `sys` and the import system.
+pub fn interp_boot(w: World, mut t: Thread, cfg: StartConfig)
+    needs { Sys } {
+    st(w, G_HASH_SEED1, cfg.hash_seed1)
+    runtime_init(w, mut t, w.mem.len(), cfg.hash_seed0)
+    boot_settings(w, cfg)
+    builtins_init(w, mut t)
+    if cfg.optimize > 0 {
+        dict_put_text(w, mut t, ld(w, G_BUILTINS), "__debug__", FALSE)
+    }
+    sys_init_opts(w, mut t, cfg.argv, cfg.warn_options, "\x02",
+        cfg.executable)
+    boot_argv(w, mut t, cfg)
+    if cfg.has_pth { boot_pth_path(w, mut t, cfg.pth_entries) }
+    sys_set_xoptions(w, mut t, cfg.x_options)
+    sys_set_pycache_prefix(w, mut t, cfg.pycache_prefix)
+    sys_init_stdio(w, mut t, cfg.unbuffered)
+    importlib_bootstrap_init(w, mut t)
+}
+
+fn boot_settings(w: World, cfg: StartConfig) {
+    st(w, G_VERBOSE, cfg.verbose)
+    st(w, G_DEBUG, cfg.debug)
+    st(w, G_OPTIMIZE, cfg.optimize)
+    if cfg.int_max_str_digits != 0 {
+        st(w, G_INT_MAX_STR_DIGITS, cfg.int_max_str_digits)
+    }
+    st(w, G_CLI_FLAGS, cfg.flags)
+    st(w, G_CHECK_HASH_PYCS, cfg.check_hash_pycs)
+}
+
+/// A process argument as `os.fsdecode()` gives it.
+fn boot_decode_arg(w: World, mut t: Thread, raw: [u8]) -> Val
+    needs { Sys } {
+    let ascii = (ld(w, G_CLI_FLAGS) & CLIF_FS_ASCII) != 0
+    let codec = if ascii { CODEC_ASCII } else { CODEC_UTF8 }
+    try {
+        codec_decode_id(w, mut t, codec, raw, nm(w, S_SURROGATEESCAPE))?
+    } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            str_new(w, mut t, std.text.from_utf8_lossy(raw))
+        }
+    }
+}
+
+/// Sets `sys.orig_argv` and `sys.argv` from the bytes of the arguments,
+/// which need not be valid UTF-8.
+fn boot_argv(w: World, mut t: Thread, cfg: StartConfig) needs { Sys } {
+    if cfg.raw_argv.len() == 0 { return }
+    let orig = list_new(w, mut t)
+    for raw in cfg.raw_argv {
+        let v = boot_decode_arg(w, mut t, raw)
+        list_push(w, mut t, orig.bits, v)
+    }
+    dict_put_text(w, mut t, ld(w, G_SYS_DICT), "orig_argv", orig)
+    if cfg.raw_first == 0 { return }
+
+    let argv = dict_get_str(w, t, ld(w, G_SYS_DICT), nm(w, S_ARGV))
+    defer decref(w, mut t, argv)
+    if argv.bits == 0 || !has_flag(w, argv, TPF_LIST) { return }
+    let at = cfg.raw_first_py
+    let from = cfg.raw_first
+    while at < list_len(w, argv.bits) && from < cfg.raw_argv.len() {
+        let v = boot_decode_arg(w, mut t, cfg.raw_argv[from])
+        set_slot(w, mut t, ld(w, argv.bits + LIST_BUF) + at, v)
+        at += 1
+        from += 1
+    }
+}
+
+fn boot_pth_path(w: World, mut t: Thread, entries: [str]) needs { Sys } {
+    let path = list_new(w, mut t)
+    for e in entries {
+        let v = str_new(w, mut t, e)
+        list_push(w, mut t, path.bits, v)
+    }
+    dict_put_text(w, mut t, ld(w, G_SYS_DICT), "path", path)
+}
+
+/// Imports what every interpreter imports at its start, and completes
+/// `sys.path`. Returns the exit status, which is 0 unless `site` failed.
+pub fn interp_boot_site(w: World, mut t: Thread, cfg: StartConfig) -> u8
+    needs { Sys } {
+    if cfg.warn_options.len() > 0 {
+        try {
+            let m = import_module(w, mut t, "warnings")?
+            decref(w, mut t, m)
+        } catch { PyErr { .. } => err_clear(w, mut t) }
+    }
+    if (cfg.flags & CLIF_NO_SITE) == 0 {
+        let code = boot_import_site(w, mut t)
+        if code != 0 { return code }
+    }
+    if (cfg.flags & CLIF_SAFE_PATH) == 0 {
+        boot_first_path(w, mut t, cfg.first_path)
+    }
+    0
+}
+
+fn boot_import_site(w: World, mut t: Thread) -> u8 needs { Sys } {
+    try {
+        let m = import_module(w, mut t, "site")?
+        decref(w, mut t, m)
+        0u8
+    } catch {
+        PyErr { .. } => {
+            if is_instance_plain(w, t.exc, T_MODULE_NOT_FOUND_ERROR) {
+                err_clear(w, mut t)
+                return 0
+            }
+            let exc = err_take(mut t)
+            exit_status(w, mut t, exc)
+        }
+    }
+}
+
+fn boot_first_path(w: World, mut t: Thread, first: str) needs { Sys } {
+    let path = sys_get(w, mut t, S_PATH)
+    defer decref(w, mut t, path)
+    if !is_exact(w, path, T_LIST) { return }
+    let entry = str_new(w, mut t, first)
+    list_splice(w, mut t, path.bits, 0, 0, [entry])
+}
+
+/// Ends an interpreter as CPython does: joins the threads that are not
+/// daemons, runs the `atexit` handlers, drops the modules, and flushes the
+/// streams. `init_builtins` is a copy of `builtins` from before any user
+/// code ran. Returns false when a standard stream could not be flushed.
+pub fn interp_shutdown(w: World, mut t: Thread, init_builtins: Val) -> bool
+    needs { Sys } {
+    threading_join_threads(w, mut t)
+    atexit_run_all(w, mut t)
+    st_rel(w, G_FINALIZING, 1)
+    finalize_modules_shutdown(w, mut t, init_builtins)
+    decref(w, mut t, init_builtins)
+    if ld(w, G_INTERP_ID) == 0 { interps_end_all(w, mut t) }
+    thread_cleanup_locals(w, mut t)
+
+    let out_ok = flush_stream(w, mut t, "stdout")
+    let err_ok = flush_stream(w, mut t, "stderr")
+    let _ = flush_stream(w, mut t, "__stdout__")
+    let _ = flush_stream(w, mut t, "__stderr__")
+    gc_flush_live_io(w, mut t)
+    out_ok && err_ok
+}

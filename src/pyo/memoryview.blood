@@ -190,6 +190,11 @@ pub fn mv_is_released(w: World, a: u64) -> bool {
     (ld(w, a + MV_FLAGS) & MVF_RELEASED) != 0
 }
 
+@inline
+pub fn mv_is_readonly(w: World, a: u64) -> bool {
+    (ld(w, a + MV_FLAGS) & MVF_READONLY) != 0
+}
+
 fn mv_check_released(w: World, mut t: Thread, a: u64)
     needs { Sys } fails { PyErr } {
     if mv_is_released(w, a) {
@@ -704,6 +709,17 @@ pub fn mv_tobytes(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     bytes_new(w, mut t, out.view_of())
 }
 
+/// The one letter of a view's format; not every letter can be read. Fails
+/// if the format is longer.
+fn mv_item_code(w: World, mut t: Thread, a: u64) -> u8
+    needs { Sys } fails { PyErr } {
+    let fmt = mv_fmt_str(w, a)
+    let code = mv_format_code(fmt)
+    if code.len() == 1 { return code.byte(0) }
+    fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+        "memoryview: unsupported format $fmt")
+}
+
 fn mv_tolist_rec(w: World, mut t: Thread, ch: u8, base: u64, off: i64,
     ndim: u64, dim: u64, shape: [i64], strides: [i64]) -> Val
     needs { Sys } fails { PyErr } {
@@ -730,11 +746,7 @@ pub fn mv_tolist(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     mv_check_released(w, mut t, slf.bits)?
     let a = slf.bits
-    let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
-    if ch == 0 {
-        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
-            "memoryview: format ${mv_fmt_str(w, a)} not supported")
-    }
+    let ch = mv_item_code(w, mut t, a)?
     let shape = mv_shape_vec(w, a)
     let strides = mv_strides_vec(w, a)
     mv_tolist_rec(w, mut t, ch, ld(w, a + MV_BASE), ldi(w, a + MV_OFF),
@@ -887,27 +899,10 @@ pub fn mv_cast(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 
 // ---- repr, hash, richcompare -------------------------------------------
 
-fn mv_hex_addr(a: u64) -> str {
-    let digits = "0123456789abcdef"
-    let out = std.bytes.Bytes.with_capacity(18)
-    out.push_str("0x")
-    let started = false
-    let sh: u64 = 64
-    while sh > 0 {
-        sh -= 4
-        let d = ((a >> sh) & 0xF)
-        if d != 0 || started || sh == 0 {
-            started = true
-            out.push_byte(digits.byte(d))
-        }
-    }
-    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) ?? "0x0"
-}
-
 // @slot T_MEMORYVIEW.tp_repr
 pub fn mv_tp_repr(w: World, mut t: Thread, v: Val) -> Val
     needs { Sys } {
-    let hex = mv_hex_addr(v.bits)
+    let hex = addr_text(v.bits)
     if mv_is_released(w, v.bits) {
         return str_new(w, mut t, "<released memory at $hex>")
     }
@@ -945,80 +940,106 @@ pub fn mv_tp_hash(w: World, mut t: Thread, v: Val) -> i64
     h
 }
 
-fn mv_eq_rec(w: World, mut t: Thread, ch_a: u8, base_a: u64, off_a: i64,
-    strides_a: [i64], ch_b: u8, base_b: u64, off_b: i64, strides_b: [i64],
-    shape: [i64], ndim: u64, dim: u64) -> bool needs { Sys } fails { PyErr } {
-    if dim == ndim {
-        let va = buf_unpack_item(w, mut t, ch_a, base_a, off_a.to_u64())?
+/// Reads the items of one format: a native code directly, and any other
+/// format that the struct module knows through a `Struct`.
+struct ItemReader {
+    code: u8
+    unpacker: Val
+}
+
+fn item_reader(w: World, mut t: Thread, b: PyBuf) -> ItemReader
+    needs { Sys } fails { PyErr } {
+    if b.format.bits == 0 { return ItemReader { code: 'B', unpacker: NULL } }
+    let (code, _) = buf_parse_native_fmt(str_text(w, b.format.bits))
+    if code != 0 { return ItemReader { code: code, unpacker: NULL } }
+    let unpacker = struct_for_items(w, mut t, b.format, b.itemsize)?
+    ItemReader { code: 0, unpacker: unpacker }
+}
+
+fn item_reader_works(r: ItemReader) -> bool {
+    r.code != 0 || r.unpacker.bits != 0
+}
+
+fn item_read(w: World, mut t: Thread, r: ItemReader, base: u64, off: u64)
+    -> Val needs { Sys } fails { PyErr } {
+    if r.code != 0 { return buf_unpack_item(w, mut t, r.code, base, off)? }
+    let fields = st_unpack_raw(w, mut t, r.unpacker.bits, base, off)?
+    if tuple_len(w, fields.bits) != 1 { return fields }
+    defer decref(w, mut t, fields)
+    newref(w, t, tuple_get(w, fields.bits, 0))
+}
+
+fn mv_eq_rec(w: World, mut t: Thread, ra: ItemReader, a: PyBuf, off_a: i64,
+    rb: ItemReader, b: PyBuf, off_b: i64, dim: u64) -> bool
+    needs { Sys } fails { PyErr } {
+    if dim == a.ndim {
+        let va = item_read(w, mut t, ra, a.base, off_a.to_u64())?
         defer decref(w, mut t, va)
-        let vb = buf_unpack_item(w, mut t, ch_b, base_b, off_b.to_u64())?
+        let vb = item_read(w, mut t, rb, b.base, off_b.to_u64())?
         defer decref(w, mut t, vb)
         return obj_eq(w, mut t, va, vb)?
     }
-    let n = shape[dim]
-    let sa = strides_a[dim]
-    let sb = strides_b[dim]
     let ca = off_a
     let cb = off_b
-    for _ in 0..n.to_u64() {
-        if !mv_eq_rec(w, mut t, ch_a, base_a, ca, strides_a, ch_b, base_b,
-            cb, strides_b, shape, ndim, dim + 1)? {
+    for _ in 0..a.shape[dim].to_u64() {
+        if !mv_eq_rec(w, mut t, ra, a, ca, rb, b, cb, dim + 1)? {
             return false
         }
-        ca += sa
-        cb += sb
+        ca += a.strides[dim]
+        cb += b.strides[dim]
     }
     true
+}
+
+fn mv_same_shape(a: PyBuf, b: PyBuf) -> bool {
+    if a.ndim != b.ndim { return false }
+    for i in 0..a.ndim {
+        if a.shape[i] != b.shape[i] { return false }
+        if a.shape[i] == 0 { break }
+    }
+    true
+}
+
+fn mv_is_bytes_run(r: ItemReader, b: PyBuf) -> bool {
+    r.code == 'B' && pybuf_is_c_contiguous(b)
+}
+
+fn mv_same_items(w: World, mut t: Thread, a: PyBuf, b: PyBuf) -> bool
+    needs { Sys } fails { PyErr } {
+    if !mv_same_shape(a, b) { return false }
+    let ra = item_reader(w, mut t, a)?
+    defer decref(w, mut t, ra.unpacker)
+    let rb = item_reader(w, mut t, b)?
+    defer decref(w, mut t, rb.unpacker)
+    if !item_reader_works(ra) || !item_reader_works(rb) { return false }
+    if mv_is_bytes_run(ra, a) && mv_is_bytes_run(rb, b) {
+        return bv_eq(w,
+            BView { base: a.base, off: a.off.to_u64(), len: a.len },
+            BView { base: b.base, off: b.off.to_u64(), len: b.len })
+    }
+    mv_eq_rec(w, mut t, ra, a, a.off, rb, b, b.off, 0)?
 }
 
 // @slot T_MEMORYVIEW.tp_richcompare
 pub fn mv_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
     needs { Sys } fails { PyErr } {
     if op != CMP_EQ && op != CMP_NE { return NOTIMPL }
-    let eq_res = op == CMP_EQ
-    if a.bits == b.bits { return bool_val(eq_res) }
-    if is_exact(w, a, T_MEMORYVIEW) && mv_is_released(w, a.bits) {
-        return bool_val(!eq_res)
-    }
-    if is_exact(w, b, T_MEMORYVIEW) && mv_is_released(w, b.bits) {
-        return bool_val(!eq_res)
-    }
-    if !buffer_check(w, a) || !buffer_check(w, b) { return NOTIMPL }
-    let ba = try { buffer_get(w, mut t, a, PYBUF_FULL_RO)? } catch {
-        PyErr { .. } => {
-            err_clear(w, mut t)
-            return bool_val(!eq_res)
-        }
-    }
+    let released = mv_is_released(w, a.bits)
+        || (is_exact(w, b, T_MEMORYVIEW) && mv_is_released(w, b.bits))
+    if released { return bool_val((a.bits == b.bits) == (op == CMP_EQ)) }
+    if !buffer_check(w, b) { return NOTIMPL }
+
+    let ba = buffer_get(w, mut t, a, PYBUF_FULL_RO)?
     defer buffer_release(w, mut t, mut ba)
     let bb = try { buffer_get(w, mut t, b, PYBUF_FULL_RO)? } catch {
         PyErr { .. } => {
             err_clear(w, mut t)
-            return bool_val(!eq_res)
+            return NOTIMPL
         }
     }
     defer buffer_release(w, mut t, mut bb)
-    if ba.ndim != bb.ndim { return bool_val(!eq_res) }
-    for i in 0..ba.ndim {
-        if ba.shape[i] != bb.shape[i] { return bool_val(!eq_res) }
-    }
-    if ba.len == 0 && bb.len == 0 { return bool_val(eq_res) }
-    let fa = if ba.format.bits != 0 { str_text(w, ba.format.bits) } else { "B" }
-    let fb = if bb.format.bits != 0 { str_text(w, bb.format.bits) } else { "B" }
-    let (ca, _) = buf_parse_native_fmt(fa)
-    let (cb, _) = buf_parse_native_fmt(fb)
-    if ca == 0 || cb == 0 { return bool_val(!eq_res) }
-    // Fast path: both byte-shaped ('B') and C-contiguous.
-    if ca == 'B' && cb == 'B' && pybuf_is_c_contiguous(ba)
-        && pybuf_is_c_contiguous(bb) {
-        let va = BView { base: ba.base, off: ba.off.to_u64(), len: ba.len }
-        let vb = BView { base: bb.base, off: bb.off.to_u64(), len: bb.len }
-        let same = bv_eq(w, va, vb)
-        return bool_val(if eq_res { same } else { !same })
-    }
-    let same = mv_eq_rec(w, mut t, ca, ba.base, ba.off, ba.strides, cb,
-        bb.base, bb.off, bb.strides, ba.shape, ba.ndim, 0)?
-    bool_val(if eq_res { same } else { !same })
+    let same = mv_same_items(w, mut t, ba, bb)?
+    bool_val(same == (op == CMP_EQ))
 }
 
 // ---- length, indexing, slicing, assignment, contains, count, index -----
@@ -1049,6 +1070,7 @@ pub fn mv_sq_item(w: World, mut t: Thread, v: Val, idx: i64) -> Val
     needs { Sys } fails { PyErr } {
     let a = v.bits
     mv_check_released(w, mut t, a)?
+    let ch = mv_item_code(w, mut t, a)?
     let nd = ld(w, a + MV_NDIM)
     if nd == 0 {
         fail type_error(w, mut t, "invalid indexing of 0-dim memory")
@@ -1061,7 +1083,6 @@ pub fn mv_sq_item(w: World, mut t: Thread, v: Val, idx: i64) -> Val
     let i = mv_check_index(w, mut t, idx, dim, 0)?
     let stp = ldi(w, ld(w, a + MV_STRIDES))
     let off = ldi(w, a + MV_OFF) + i * stp
-    let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
     buf_unpack_item(w, mut t, ch, ld(w, a + MV_BASE), off.to_u64())?
 }
 
@@ -1147,18 +1168,34 @@ fn mv_slice_1d(w: World, mut t: Thread, a: u64, key: Val) -> Val
     ptr(mv)
 }
 
+/// Fails unless `key` is `()`, the index of the one item that memory without
+/// dimensions has.
+fn mv_check_whole(w: World, mut t: Thread, key: Val)
+    needs { Sys } fails { PyErr } {
+    if !is_exact(w, key, T_TUPLE) || tuple_len(w, key.bits) != 0 {
+        fail type_error(w, mut t, "invalid indexing of 0-dim memory")
+    }
+}
+
 // @slot T_MEMORYVIEW.mp_subscript
 pub fn mv_mp_subscript(w: World, mut t: Thread, v: Val, key: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = v.bits
     mv_check_released(w, mut t, a)?
+    if ld(w, a + MV_NDIM) == 0 {
+        if key.bits == ELLIPSIS.bits { return newref(w, t, v) }
+        mv_check_whole(w, mut t, key)?
+        let ch = mv_item_code(w, mut t, a)?
+        return buf_unpack_item(w, mut t, ch, ld(w, a + MV_BASE),
+            ld(w, a + MV_OFF))?
+    }
     if is_exact(w, key, T_SLICE) {
         mv_check_no_copy(w, mut t, a)?
         return mv_slice_1d(w, mut t, a, key)?
     }
     if is_exact(w, key, T_TUPLE) {
+        let ch = mv_item_code(w, mut t, a)?
         let off = mv_tuple_offset(w, mut t, a, key)?
-        let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
         return buf_unpack_item(w, mut t, ch, ld(w, a + MV_BASE),
             off.to_u64())?
     }
@@ -1168,6 +1205,16 @@ pub fn mv_mp_subscript(w: World, mut t: Thread, v: Val, key: Val) -> Val
         return mv_sq_item(w, mut t, v, idx)?
     }
     fail type_error(w, mut t, "memoryview: invalid slice key")
+}
+
+/// Compares formats; a leading `@` only spells out the default byte order.
+fn mv_same_format(a: str, b: str) -> bool {
+    mv_format_code(a) == mv_format_code(b)
+}
+
+fn mv_format_code(fmt: str) -> str {
+    if fmt.len() > 0 && fmt.byte(0) == '@' { return fmt[1..fmt.len()] }
+    fmt.clone()
 }
 
 fn mv_assign_slice_1d(w: World, mut t: Thread, a: u64, key: Val, val: Val)
@@ -1197,7 +1244,7 @@ fn mv_assign_slice_1d(w: World, mut t: Thread, a: u64, key: Val, val: Val)
         fail value_error(w, mut t,
             "memoryview assignment: lvalue and rvalue have different structures")
     }
-    if src.itemsize != itemsize || src_fmt != dst_fmt {
+    if src.itemsize != itemsize || !mv_same_format(src_fmt, dst_fmt) {
         fail value_error(w, mut t,
             "memoryview assignment: lvalue and rvalue have different structures")
     }
@@ -1221,11 +1268,18 @@ pub fn mv_mp_ass_subscript(w: World, mut t: Thread, v: Val, key: Val,
     val: Val) needs { Sys } fails { PyErr } {
     let a = v.bits
     mv_check_released(w, mut t, a)?
+    let ch = mv_item_code(w, mut t, a)?
+    if (ld(w, a + MV_FLAGS) & MVF_READONLY) != 0 {
+        fail type_error(w, mut t, "cannot modify read-only memory")
+    }
     if val.bits == 0 {
         fail type_error(w, mut t, "cannot delete memory")
     }
-    if (ld(w, a + MV_FLAGS) & MVF_READONLY) != 0 {
-        fail type_error(w, mut t, "cannot modify read-only memory")
+    if ld(w, a + MV_NDIM) == 0 {
+        if key.bits != ELLIPSIS.bits { mv_check_whole(w, mut t, key)? }
+        buf_pack_item_guarded(w, mut t, ch, ld(w, a + MV_BASE),
+            ld(w, a + MV_OFF), val, a)?
+        return
     }
     if is_exact(w, key, T_SLICE) {
         mv_assign_slice_1d(w, mut t, a, key, val)?
@@ -1233,17 +1287,12 @@ pub fn mv_mp_ass_subscript(w: World, mut t: Thread, v: Val, key: Val,
     }
     if is_exact(w, key, T_TUPLE) {
         let off = mv_tuple_offset(w, mut t, a, key)?
-        let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
         buf_pack_item_guarded(w, mut t, ch, ld(w, a + MV_BASE),
             off.to_u64(), val, a)?
         return
     }
     if has_index(w, key) {
-        let nd = ld(w, a + MV_NDIM)
-        if nd == 0 {
-            fail type_error(w, mut t, "invalid indexing of 0-dim memory")
-        }
-        if nd > 1 {
+        if ld(w, a + MV_NDIM) > 1 {
             fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
                 "multi-dimensional sub-views are not implemented")
         }
@@ -1253,78 +1302,11 @@ pub fn mv_mp_ass_subscript(w: World, mut t: Thread, v: Val, key: Val,
         let i = mv_check_index(w, mut t, idx, dim, 0)?
         let stp = ldi(w, ld(w, a + MV_STRIDES))
         let off = ldi(w, a + MV_OFF) + i * stp
-        let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
         buf_pack_item_guarded(w, mut t, ch, ld(w, a + MV_BASE),
             off.to_u64(), val, a)?
         return
     }
     fail type_error(w, mut t, "memoryview: invalid slice key")
-}
-
-// @meth1 T_MEMORYVIEW.count
-pub fn mv_count(w: World, mut t: Thread, slf: Val, value: Val) -> Val
-    needs { Sys } fails { PyErr } {
-    let a = slf.bits
-    mv_check_released(w, mut t, a)?
-    let nd = ld(w, a + MV_NDIM)
-    if nd != 1 {
-        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
-            "memoryview.count() is only supported for 1D views")
-    }
-    let dim = ldi(w, ld(w, a + MV_SHAPE))
-    let stp = ldi(w, ld(w, a + MV_STRIDES))
-    let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
-    let cur = ldi(w, a + MV_OFF)
-    let count: i64 = 0
-    let cnt = dim.to_u64()
-    for i in 0..cnt {
-        let item = buf_unpack_item(w, mut t, ch, ld(w, a + MV_BASE),
-            cur.to_u64())?
-        defer decref(w, mut t, item)
-        if obj_eq(w, mut t, item, value)? { count += 1 }
-        if i + 1 < cnt { cur += stp }
-    }
-    imm(count)
-}
-
-// @meth T_MEMORYVIEW.index
-pub fn mv_index(w: World, mut t: Thread, slf: Val, args: Args) -> Val
-    needs { Sys } fails { PyErr } {
-    no_kwargs(w, mut t, args, "index")?
-    check_args(w, mut t, args, "index", 1, 3)?
-    let a = slf.bits
-    mv_check_released(w, mut t, a)?
-    let nd = ld(w, a + MV_NDIM)
-    if nd != 1 {
-        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
-            "memoryview.index() is only supported for 1D views")
-    }
-    let dim = ldi(w, ld(w, a + MV_SHAPE))
-    let start: i64 = if args.n >= 2 {
-        seq_arg_slice_index(w, mut t, arg(w, args, 1))?
-    } else {
-        0
-    }
-    let stop: i64 = if args.n >= 3 {
-        seq_arg_slice_index(w, mut t, arg(w, args, 2))?
-    } else {
-        dim
-    }
-    let (lo, hi) = str_adjust_indices(start, stop, dim)
-    let target = arg(w, args, 0)
-    let stp = ldi(w, ld(w, a + MV_STRIDES))
-    let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, a))
-    let base = ld(w, a + MV_BASE)
-    let off0 = ldi(w, a + MV_OFF)
-    let i = lo
-    while i < hi {
-        let item = buf_unpack_item(w, mut t, ch, base,
-            (off0 + i * stp).to_u64())?
-        defer decref(w, mut t, item)
-        if obj_eq(w, mut t, item, target)? { return imm(i) }
-        i += 1
-    }
-    fail value_error(w, mut t, "memoryview.index(x): x not found")
 }
 
 // ---- memory_iterator ---------------------------------------------------
@@ -1342,6 +1324,7 @@ pub fn mv_tp_iter(w: World, mut t: Thread, v: Val) -> Val
         fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
             "multi-dimensional sub-views are not implemented")
     }
+    let _ = mv_item_code(w, mut t, a)?
     let it = type_alloc(w, mut t, T_MEMORY_ITER, 0)
     st(w, it + MVI_VIEW, newref(w, t, v).bits)
     st(w, it + MVI_POS, 0)
@@ -1370,7 +1353,7 @@ pub fn mvi_tp_iternext(w: World, mut t: Thread, v: Val) -> Val
     st(w, a + MVI_POS, pos + 1)
     let stp = ldi(w, ld(w, mv.bits + MV_STRIDES))
     let off = ldi(w, mv.bits + MV_OFF) + pos.to_i64() * stp
-    let (ch, _) = buf_parse_native_fmt(mv_fmt_str(w, mv.bits))
+    let ch = mv_item_code(w, mut t, mv.bits)?
     buf_unpack_item(w, mut t, ch, ld(w, mv.bits + MV_BASE), off.to_u64())?
 }
 

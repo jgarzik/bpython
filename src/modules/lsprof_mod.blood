@@ -150,16 +150,24 @@ fn lp_list_add_f64(w: World, mut t: Thread, lst: u64, idx: u64, delta: f64)
     set_slot(w, mut t, list_buf(w, lst) + idx, nf)
 }
 
-fn lp_enter(w: World, mut t: Thread, p: u64, key: Val)
+// Every thread reports to the profiler, so its tables are read and changed
+// under the lock of the profiler object. No Python code, such as a timer,
+// runs with the lock held.
+
+/// Counts a call of `key`. Returns its entry, and the entry of the pair
+/// caller and callee or None, or two NULLs once the profiler is cleared.
+fn lp_count_call(w: World, mut t: Thread, p: u64, key: Val) -> (Val, Val)
     needs { Sys } fails { PyErr } {
+    let lk = obj_lock(w, mut t, p)
+    defer obj_unlock(w, mut t, p, lk)
     let entries = ld(w, p + LP_ENTRIES)
     let stack = ld(w, p + LP_STACK)
-    if entries == 0 || stack == 0 { return }
+    if entries == 0 || stack == 0 { return (NULL, NULL) }
     let flags = ld(w, p + LP_FLAGS)
     let subcalls = (flags & LPF_SUBCALLS) != 0
 
     let entry = lp_get_or_create_entry(w, mut t, entries, key, subcalls)?
-    defer decref(w, mut t, entry)
+    errdefer decref(w, mut t, entry)
 
     let depth = lp_list_add_i64(w, mut t, entry.bits, LE_DEPTH, 1)
     let _ = lp_list_add_i64(w, mut t, entry.bits, LE_CALLS, 1)
@@ -185,20 +193,38 @@ fn lp_enter(w: World, mut t: Thread, p: u64, key: Val)
             subentry = se
         }
     }
-    defer decref(w, mut t, subentry)
+    (entry, subentry)
+}
 
+fn lp_enter(w: World, mut t: Thread, p: u64, key: Val)
+    needs { Sys } fails { PyErr } {
+    let (entry, subentry) = lp_count_call(w, mut t, p, key)?
+    if entry.bits == 0 { return }
     let now = lp_get_time(w, mut t, p)
     let fr = list_new(w, mut t)
-    list_push(w, mut t, fr.bits, newref(w, t, entry))
+    list_push(w, mut t, fr.bits, entry)
     let now_v = float_new(w, mut t, now)
     list_push(w, mut t, fr.bits, now_v)
     let sub0 = float_new(w, mut t, 0.0)
     list_push(w, mut t, fr.bits, sub0)
-    list_push(w, mut t, fr.bits, newref(w, t, subentry))
+    list_push(w, mut t, fr.bits, subentry)
+    lp_push_frame(w, mut t, p, fr)
+}
+
+fn lp_push_frame(w: World, mut t: Thread, p: u64, fr: Val) needs { Sys } {
+    let lk = obj_lock(w, mut t, p)
+    defer obj_unlock(w, mut t, p, lk)
+    let stack = ld(w, p + LP_STACK)
+    if stack == 0 {
+        decref(w, mut t, fr)
+        return
+    }
     list_push(w, mut t, stack, fr)
 }
 
 fn lp_exit_one(w: World, mut t: Thread, p: u64, now: f64) needs { Sys } {
+    let lk = obj_lock(w, mut t, p)
+    defer obj_unlock(w, mut t, p, lk)
     let stack = ld(w, p + LP_STACK)
     if stack == 0 { return }
     let slen = list_len(w, stack)
@@ -251,16 +277,6 @@ fn lp_flush_stack(w: World, mut t: Thread, p: u64) needs { Sys } {
 /// classmethod_descriptor) into its `_lsprof` string key, or returns NULL
 /// for callables that `_lsprof` ignores (Python functions, method-wrappers,
 /// wrapper_descriptors, types).
-fn lp_type_qual(w: World, tp: u64) -> str {
-    let tn = type_name(w, tp)
-    let mv = ldv(w, tp + TP_MODULE)
-    if mv.bits != 0 && is_str(w, mv) && str_len(w, mv.bits) > 0
-        && !str_is(w, mv.bits, "builtins") {
-        return "${str_text(w, mv.bits)}.$tn"
-    }
-    tn
-}
-
 fn lp_c_callable_key(w: World, mut t: Thread, obj: Val) -> Val needs { Sys } {
     if !obj.is_ptr() { return NULL }
     let tp = obj_type(w, obj.bits)
@@ -277,16 +293,16 @@ fn lp_c_callable_key(w: World, mut t: Thread, obj: Val) -> Val needs { Sys } {
         }
         if is_type(w, slf) {
             return str_new(w, mut t,
-                "<built-in method $nm_s of ${lp_type_qual(w, slf.bits)} type>")
+                "<built-in method $nm_s of ${type_name(w, slf.bits)} type>")
         }
         return str_new(w, mut t,
-            "<method '$nm_s' of '${lp_type_qual(w, type_of(w, slf))}' objects>")
+            "<method '$nm_s' of '${type_name(w, type_of(w, slf))}' objects>")
     }
     if tp == T_METHOD_DESCR || tp == T_CLASSMETHOD_DESCR {
         let owner = ld(w, obj.bits + MD_TYPE)
         let nm_s = str_text(w, ld(w, obj.bits + MD_NAME))
         return str_new(w, mut t,
-            "<method '$nm_s' of '${lp_type_qual(w, owner)}' objects>")
+            "<method '$nm_s' of '${type_name(w, owner)}' objects>")
     }
     NULL
 }
@@ -482,59 +498,65 @@ pub fn lp_clear_m(w: World, mut t: Thread, slf: Val) -> Val
         fail runtime_error(w, mut t,
             "Cannot clear profiler in external timer")
     }
-    let entries = ld(w, p + LP_ENTRIES)
-    if entries != 0 { dict_clear(w, mut t, entries) }
-    let stack = ld(w, p + LP_STACK)
-    if stack != 0 { list_truncate(w, mut t, stack, 0) }
+    let entries = dict_new(w, mut t)
+    let stack = list_new(w, mut t)
+    let lk = obj_lock(w, mut t, p)
+    let old_entries = ldv(w, p + LP_ENTRIES)
+    let old_stack = ldv(w, p + LP_STACK)
+    stv(w, p + LP_ENTRIES, entries)
+    stv(w, p + LP_STACK, stack)
+    obj_unlock(w, mut t, p, lk)
+    decref(w, mut t, old_stack)
+    decref(w, mut t, old_entries)
     NONE
+}
+
+/// Fills the fields that entries and subentries have in common.
+fn lp_stats_fields(w: World, mut t: Thread, out: u64, entry: u64) {
+    let fields: [u64; 5] = [LE_CODE, LE_CALLS, LE_RECCALLS, LE_TOTAL, LE_INLINE]
+    for i in 0..5 {
+        tuple_put(w, out, i, newref(w, t, list_get(w, entry, fields[i])))
+    }
+}
+
+/// The list of subentries of an entry, or None without any.
+fn lp_sub_stats(w: World, mut t: Thread, subs: Val) -> Val needs { Sys } {
+    if subs.bits == NONE.bits || dict_len(w, subs.bits) == 0 { return NONE }
+    let tp = lp_subentry_type(w, mut t)
+    let out = list_new(w, mut t)
+    let pos: u64 = 0
+    loop {
+        let (e, next) = dict_next(w, subs.bits, pos)
+        if e == 0 { return out }
+        pos = next
+        let sub = structseq_alloc(w, mut t, tp)
+        lp_stats_fields(w, mut t, sub, ld(w, e + E_VALUE))
+        list_push(w, mut t, out.bits, ptr(sub))
+    }
 }
 
 // @meth0 T_LSPROF_PROFILER.getstats
 pub fn lp_getstats(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } {
     let p = slf.bits
-    let entries = ld(w, p + LP_ENTRIES)
+    let tp = lp_entry_type(w, mut t)
     let out = list_new(w, mut t)
+    let lk = obj_lock(w, mut t, p)
+    defer obj_unlock(w, mut t, p, lk)
+    let entries = ld(w, p + LP_ENTRIES)
     if entries == 0 { return out }
-    let etp = lp_entry_type(w, mut t)
-    let stp = lp_subentry_type(w, mut t)
     let pos: u64 = 0
     loop {
-        let (de, next) = dict_next(w, entries, pos)
-        if de == 0 { break }
+        let (e, next) = dict_next(w, entries, pos)
+        if e == 0 { return out }
         pos = next
-        let el = ld(w, de + E_VALUE)
-        let sub_list = NONE
-        let subs_v = list_get(w, el, LE_SUBS)
-        if subs_v.bits != NONE.bits && dict_len(w, subs_v.bits) > 0 {
-            let sl = list_new(w, mut t)
-            let spos: u64 = 0
-            loop {
-                let (sde, snext) = dict_next(w, subs_v.bits, spos)
-                if sde == 0 { break }
-                spos = snext
-                let sel = ld(w, sde + E_VALUE)
-                let sa = structseq_alloc(w, mut t, stp)
-                tuple_put(w, sa, 0, newref(w, t, list_get(w, sel, LE_CODE)))
-                tuple_put(w, sa, 1, newref(w, t, list_get(w, sel, LE_CALLS)))
-                tuple_put(w, sa, 2,
-                    newref(w, t, list_get(w, sel, LE_RECCALLS)))
-                tuple_put(w, sa, 3, newref(w, t, list_get(w, sel, LE_TOTAL)))
-                tuple_put(w, sa, 4, newref(w, t, list_get(w, sel, LE_INLINE)))
-                list_push(w, mut t, sl.bits, ptr(sa))
-            }
-            sub_list = sl
-        }
-        let ea = structseq_alloc(w, mut t, etp)
-        tuple_put(w, ea, 0, newref(w, t, list_get(w, el, LE_CODE)))
-        tuple_put(w, ea, 1, newref(w, t, list_get(w, el, LE_CALLS)))
-        tuple_put(w, ea, 2, newref(w, t, list_get(w, el, LE_RECCALLS)))
-        tuple_put(w, ea, 3, newref(w, t, list_get(w, el, LE_TOTAL)))
-        tuple_put(w, ea, 4, newref(w, t, list_get(w, el, LE_INLINE)))
-        tuple_put(w, ea, 5, sub_list)
-        list_push(w, mut t, out.bits, ptr(ea))
+        let entry = ld(w, e + E_VALUE)
+        let stats = structseq_alloc(w, mut t, tp)
+        lp_stats_fields(w, mut t, stats, entry)
+        let subs = lp_sub_stats(w, mut t, list_get(w, entry, LE_SUBS))
+        tuple_put(w, stats, 5, subs)
+        list_push(w, mut t, out.bits, ptr(stats))
     }
-    out
 }
 
 // ---- sys.monitoring callbacks exposed on Profiler ----------------------

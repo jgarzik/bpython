@@ -1,0 +1,510 @@
+/// The calls of a `_socket.socket`: a port of `sock_call_ex` of
+/// `Modules/socketmodule.c`, and of the methods over it.
+namespace bpython
+
+pub const EINTR_RESULT: i64 = -4
+const EAGAIN_RESULT: i64 = -11
+const EINPROGRESS_RESULT: i64 = -115
+
+/// Stands for a negated errno when the time of a call ran out.
+pub const SOCK_TIMED_OUT: i64 = -1_000_000
+
+const DEFAULT_BACKLOG: i64 = 128
+
+/// The most bytes that one call receives.
+const RECV_MOST: u64 = 1 << 30
+
+// ---- The call loop -----------------------------------------------------
+
+/// Makes one call of the kernel that may block. Returns its result, which is
+/// a negated errno if it failed.
+fn sock_detached(w: World, mut t: Thread, fd: i32, op: i32 -> i64) -> i64
+    needs { Sys } {
+    if is_signal_thread(w, t) { FcntlHost.signal_update_main_tid() }
+    thread_detach(w, mut t)
+    let res = op(fd)
+    thread_attach(w, mut t)
+    res
+}
+
+/// Waits until a socket is ready, or `deadline` if there is one. Returns 0,
+/// or as `sock_call_ex` does.
+pub fn sock_wait(w: World, mut t: Thread, a: u64, writing: bool,
+    has_deadline: bool, deadline: u64) -> i64 needs { Sys } {
+    let fd = sock_fd(w, a)
+    if fd < 0 { return 0 }
+    let ms = -1i64
+    if has_deadline {
+        let now = std.sys.Clock.now()
+        let left = if now < deadline { (deadline - now).to_i64() } else { 0 }
+        ms = std.num.min(time_ceil_div(left, 1_000_000), std.i32.MAX.to_i64())
+    }
+    let events = if writing { 1i32 } else { 0i32 }
+    let res = sock_detached(w, mut t, fd,
+        { fd => SocketHost.poll(fd, events, ms.to_i32()) })
+    if res == 0 { SOCK_TIMED_OUT } else { std.num.min(res, 0) }
+}
+
+/// Calls `op` with the descriptor of a socket. If the socket has a timeout,
+/// or is still connecting, this first waits until it is ready. Repeats what
+/// a signal interrupts, unless its handler raises.
+///
+/// Returns the result of `op`, a negated errno, or SOCK_TIMED_OUT.
+fn sock_call_ex(w: World, mut t: Thread, a: u64, writing: bool,
+    connecting: bool, timeout: i64, op: i32 -> i64) -> i64
+    needs { Sys } fails { PyErr } {
+    let has_deadline = timeout > 0
+    let deadline = if has_deadline {
+        std.sys.Clock.now() + timeout.to_u64()
+    } else { 0 }
+    loop {
+        if has_deadline || connecting {
+            let ready = sock_wait(w, mut t, a, writing, has_deadline, deadline)
+            if ready == EINTR_RESULT {
+                signal_deliver_pending(w, mut t)?
+                continue
+            }
+            if ready < 0 { return ready }
+        }
+        let res = sock_detached(w, mut t, sock_fd(w, a), { fd => op(fd) })
+        while res == EINTR_RESULT {
+            signal_deliver_pending(w, mut t)?
+            res = sock_detached(w, mut t, sock_fd(w, a), { fd => op(fd) })
+        }
+
+        // A socket can look ready although its data turns out to be bad. This
+        // only repeats a call that waits, so that a timeout which another
+        // thread sets meanwhile does not make it spin.
+        let not_ready = res == EAGAIN_RESULT && has_deadline
+        if !not_ready || sock_timeout(w, a) <= 0 { return res }
+    }
+}
+
+/// The same with the timeout of the socket. An error raises.
+pub fn sock_call(w: World, mut t: Thread, a: u64, writing: bool,
+    op: i32 -> i64) -> i64 needs { Sys } fails { PyErr } {
+    let res = sock_call_ex(w, mut t, a, writing, false, sock_timeout(w, a),
+        { fd => op(fd) })?
+    sock_result(w, mut t, res)?
+}
+
+fn sock_result(w: World, mut t: Thread, res: i64) -> i64
+    needs { Sys } fails { PyErr } {
+    if res == SOCK_TIMED_OUT {
+        fail raise_msg(w, mut t, T_TIMEOUT_ERROR, "timed out")
+    }
+    sock_check(w, mut t, res)?
+}
+
+// ---- Addresses ---------------------------------------------------------
+
+/// Packs an address argument.
+pub fn sock_address_arg(w: World, mut t: Thread, a: u64, v: Val, caller: str)
+    -> Vec<u8> needs { Sys } fails { PyErr } {
+    sock_addr_pack(w, mut t, sock_kind(w, a), v, caller)?
+}
+
+/// The Python form of an address of `len` bytes, of which the kernel cut
+/// what did not fit in `address`.
+pub fn sock_address_value(w: World, mut t: Thread, a: u64, address: [u8],
+    len: i32) -> Val needs { Sys } fails { PyErr } {
+    let n = std.num.min(len.to_u64(), address.len())
+    sock_addr_unpack(w, mut t, sock_kind(w, a), address[0..n])?
+}
+
+// @meth0 T_SOCKET.getsockname
+pub fn sock_getsockname_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let address = std.Vec.zeroed_u8(
+        sock_addr_room(w, mut t, sock_kind(w, slf.bits))?)
+    let len: i32 = 0
+    let res = SocketHost.name(sock_fd(w, slf.bits), mut address, mut len)
+    let _ = sock_check(w, mut t, res)?
+    sock_address_value(w, mut t, slf.bits, address, len)?
+}
+
+// @meth0 T_SOCKET.getpeername
+pub fn sock_getpeername_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let address = std.Vec.zeroed_u8(
+        sock_addr_room(w, mut t, sock_kind(w, slf.bits))?)
+    let len: i32 = 0
+    let res = SocketHost.peer(sock_fd(w, slf.bits), mut address, mut len)
+    let _ = sock_check(w, mut t, res)?
+    sock_address_value(w, mut t, slf.bits, address, len)?
+}
+
+// @meth1 T_SOCKET.bind
+pub fn sock_bind_m(w: World, mut t: Thread, slf: Val, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let address = sock_address_arg(w, mut t, slf.bits, v, "bind")?
+    audit2(w, mut t, "socket.bind", slf, v)?
+    let res = sock_detached(w, mut t, sock_fd(w, slf.bits),
+        { fd => SocketHost.bind(fd, address) })
+    let _ = sock_check(w, mut t, res)?
+    NONE
+}
+
+// ---- Connecting --------------------------------------------------------
+
+/// Connects a socket. Returns 0 or as `sock_call_ex` does.
+fn sock_connect(w: World, mut t: Thread, a: u64, address: [u8]) -> i64
+    needs { Sys } fails { PyErr } {
+    let res = sock_detached(w, mut t, sock_fd(w, a),
+        { fd => SocketHost.connect(fd, address) })
+    if res == 0 { return 0 }
+
+    // Even an interrupted connect goes on in the background.
+    let timeout = sock_timeout(w, a)
+    let in_background = if res == EINTR_RESULT {
+        signal_deliver_pending(w, mut t)?
+        timeout != 0
+    } else {
+        timeout > 0 && res == EINPROGRESS_RESULT
+    }
+    if !in_background { return res }
+    sock_call_ex(w, mut t, a, true, true, timeout,
+        { fd => SocketHost.connect_result(fd) })?
+}
+
+// @meth1 T_SOCKET.connect
+pub fn sock_connect_m(w: World, mut t: Thread, slf: Val, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let address = sock_address_arg(w, mut t, slf.bits, v, "connect")?
+    audit2(w, mut t, "socket.connect", slf, v)?
+    let res = sock_connect(w, mut t, slf.bits, address)?
+    let _ = sock_result(w, mut t, res)?
+    NONE
+}
+
+// @meth1 T_SOCKET.connect_ex
+pub fn sock_connect_ex_m(w: World, mut t: Thread, slf: Val, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let address = sock_address_arg(w, mut t, slf.bits, v, "connect_ex")?
+    audit2(w, mut t, "socket.connect", slf, v)?
+    let res = sock_connect(w, mut t, slf.bits, address)?
+    imm(if res == SOCK_TIMED_OUT { -EAGAIN_RESULT } else { -res })
+}
+
+// @meth T_SOCKET.listen
+pub fn sock_listen_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args_tuple(w, mut t, args, "listen", 0, 1)?
+    let backlog = sock_int_arg(w, mut t, args, 0, DEFAULT_BACKLOG)?
+    let most = std.num.max(backlog, 0).to_i32()
+    let _ = sock_check(w, mut t,
+        SocketHost.listen(sock_fd(w, slf.bits), most))?
+    NONE
+}
+
+// @meth0 T_SOCKET._accept
+pub fn sock_accept_m(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    // The kernel aborts an AF_ALG connection if asked for its address.
+    let kind = sock_kind(w, slf.bits)
+    let room = if kind.family == AF_ALG { 0 } else {
+        sock_addr_room(w, mut t, kind)?
+    }
+    let address = std.Vec.zeroed_u8(room)
+    let len: i32 = 0
+    let fd = sock_call(w, mut t, slf.bits, false,
+        { fd => SocketHost.accept(fd, mut address, mut len) })?
+    errdefer { let _ = try SocketHost.close(fd.to_i32()) }
+    let peer = sock_address_value(w, mut t, slf.bits, address, len)?
+    tuple_from_owned(w, mut t, [imm(fd), peer])
+}
+
+// @meth1 T_SOCKET.shutdown
+pub fn sock_shutdown_m(w: World, mut t: Thread, slf: Val, how_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let how = mod_as_i32(w, mut t, how_v)?
+    let res = sock_detached(w, mut t, sock_fd(w, slf.bits),
+        { fd => SocketHost.shutdown(fd, how) })
+    let _ = sock_check(w, mut t, res)?
+    NONE
+}
+
+// ---- Options -----------------------------------------------------------
+
+// @meth T_SOCKET.setsockopt
+pub fn sock_setsockopt_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "setsockopt")?
+    let value: Vec<u8> = []
+    let null_len = sock_null_option_len(w, mut t, args)
+    if null_len is .None {
+        check_args_exact(w, mut t, args, "setsockopt", 3)?
+        if ld(w, slf.bits + SOCK_FAMILY).to_i64() == AF_VSOCK {
+            addr_put(mut value, sock_long_arg(w, mut t, args, 2)?, 8)
+        } else {
+            value = sock_option_arg(w, mut t, args)?
+        }
+    }
+    let level = sock_int_arg(w, mut t, args, 0, 0)?
+    let name = sock_int_arg(w, mut t, args, 1, 0)?
+    let _ = sock_check(w, mut t, SocketHost.set_option(sock_fd(w, slf.bits),
+        level.to_i32(), name.to_i32(), value, null_len ?? 0))?
+    NONE
+}
+
+/// The length in the arguments `level, name, None, length`, if they are that.
+fn sock_null_option_len(w: World, mut t: Thread, args: Args) -> Option<u32>
+    needs { Sys } {
+    if args.n != 4 || arg(w, args, 2).bits != NONE.bits { return .None }
+    try {
+        let _ = sock_int_arg(w, mut t, args, 0, 0)?
+        let _ = sock_int_arg(w, mut t, args, 1, 0)?
+        .Some(mod_as_bits(w, mut t, arg(w, args, 3))?.to_u32())
+    } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            .None
+        }
+    }
+}
+
+/// The value of an option: an int, or else the bytes of a buffer.
+fn sock_option_arg(w: World, mut t: Thread, args: Args) -> Vec<u8>
+    needs { Sys } fails { PyErr } {
+    let out: Vec<u8> = []
+    try {
+        let number = sock_int_arg(w, mut t, args, 2, 0)?
+        addr_put(mut out, number.to_u64(), 4)
+        return out
+    } catch { PyErr { .. } => err_clear(w, mut t) }
+    // The level and the name are checked before the buffer.
+    let _ = sock_int_arg(w, mut t, args, 0, 0)?
+    let _ = sock_int_arg(w, mut t, args, 1, 0)?
+    buf_to_bytes_simple(w, mut t, arg(w, args, 2))?
+}
+
+/// Argument `i` for the unit `K`, which only takes ints.
+fn sock_long_arg(w: World, mut t: Thread, args: Args, i: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    let v = arg(w, args, i)
+    if !is_int(w, v) {
+        fail type_error2(w, mut t, "setsockopt() argument ${i + 1} must be ",
+            "int, not ${mod_type_name(w, v)}")
+    }
+    int_as_u64_mask(w, v)
+}
+
+// @meth T_SOCKET.getsockopt
+pub fn sock_getsockopt_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args_tuple(w, mut t, args, "getsockopt", 2, 3)?
+    let level = sock_int_arg(w, mut t, args, 0, 0)?.to_i32()
+    let name = sock_int_arg(w, mut t, args, 1, 0)?.to_i32()
+    let size = sock_int_arg(w, mut t, args, 2, 0)?
+    let is_vsock = ld(w, slf.bits + SOCK_FAMILY).to_i64() == AF_VSOCK
+    let as_int = size == 0
+    if as_int { size = if is_vsock { 8 } else { 4 } }
+    if !as_int && is_vsock {
+        fail sock_error(w, mut t, "getsockopt string buffer not allowed")
+    }
+    if size < 0 || size > 1024 {
+        fail sock_error(w, mut t, "getsockopt buflen out of range")
+    }
+
+    let value = std.Vec.zeroed_u8(size.to_u64())
+    let n = sock_check(w, mut t, SocketHost.get_option(sock_fd(w, slf.bits),
+        level, name, mut value))?
+    if !as_int { return bytes_new(w, mut t, value[0..n.to_u64()]) }
+    if is_vsock { return int_from_u64(w, mut t, addr_num(value, 0, 8)) }
+    imm(addr_num(value, 0, 4).to_i32().to_i64())
+}
+
+// ---- Sending -----------------------------------------------------------
+
+// @meth T_SOCKET.send
+pub fn sock_send_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args_tuple(w, mut t, args, "send", 1, 2)?
+    let data = sock_bytes_arg(w, mut t, args, 0, "send")?
+    let flags = sock_int_arg(w, mut t, args, 1, 0)?.to_i32()
+    let n = sock_call(w, mut t, slf.bits, true,
+        { fd => SocketHost.send(fd, data, flags) })?
+    imm(n)
+}
+
+// @meth T_SOCKET.sendall
+pub fn sock_sendall_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args_tuple(w, mut t, args, "sendall", 1, 2)?
+    let data = sock_bytes_arg(w, mut t, args, 0, "send")?
+    let flags = sock_int_arg(w, mut t, args, 1, 0)?.to_i32()
+    let timeout = sock_timeout(w, slf.bits)
+    let deadline = std.sys.Clock.now() + std.num.max(timeout, 0).to_u64()
+    let sent: u64 = 0
+    loop {
+        // The timeout is for all the data, not for each part of it.
+        let left = timeout
+        if timeout > 0 {
+            let now = std.sys.Clock.now()
+            if now >= deadline {
+                fail raise_msg(w, mut t, T_TIMEOUT_ERROR, "timed out")
+            }
+            left = (deadline - now).to_i64()
+        }
+        let res = sock_call_ex(w, mut t, slf.bits, true, false, left,
+            { fd => SocketHost.send(fd, data[sent..data.len()], flags) })?
+        sent += sock_result(w, mut t, res)?.to_u64()
+
+        // A signal can also cut a call short that sent something.
+        signal_deliver_pending(w, mut t)?
+        if sent >= data.len() { return NONE }
+    }
+}
+
+// @meth T_SOCKET.sendto
+pub fn sock_sendto_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "sendto")?
+    if args.n != 2 && args.n != 3 {
+        fail type_error(w, mut t,
+            "sendto() takes 2 or 3 arguments (${args.n} given)")
+    }
+    let data = sock_bytes_arg(w, mut t, args, 0, "send")?
+    let flags: i32 = if args.n == 2 { 0 } else {
+        sock_int_arg(w, mut t, args, 1, 0)?.to_i32()
+    }
+    let v = arg(w, args, args.n - 1)
+    let address = sock_address_arg(w, mut t, slf.bits, v, "sendto")?
+    audit2(w, mut t, "socket.sendto", slf, v)?
+    let n = sock_call(w, mut t, slf.bits, true,
+        { fd => SocketHost.send_to(fd, data, flags, address) })?
+    imm(n)
+}
+
+// ---- Receiving ---------------------------------------------------------
+
+/// The size argument of a method that returns new bytes.
+pub fn sock_size_arg(w: World, mut t: Thread, args: Args, message: str) -> u64
+    needs { Sys } fails { PyErr } {
+    let size = mod_as_ssize(w, mut t, arg(w, args, 0))?
+    if size < 0 { fail value_error(w, mut t, message) }
+    if size.to_u64() <= RECV_MOST { return size.to_u64() }
+    bytes_check_room(w, mut t, size.to_u64())?
+    RECV_MOST
+}
+
+// @meth T_SOCKET.recv
+pub fn sock_recv_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args_tuple(w, mut t, args, "recv", 1, 2)?
+    let _ = mod_as_ssize(w, mut t, arg(w, args, 0))?
+    let flags = sock_int_arg(w, mut t, args, 1, 0)?.to_i32()
+    let size = sock_size_arg(w, mut t, args, "negative buffersize in recv")?
+    if size == 0 { return bytes_empty(w) }
+    let data = std.Vec.zeroed_u8(size)
+    let n = sock_call(w, mut t, slf.bits, false,
+        { fd => SocketHost.recv(fd, mut data, flags) })?
+    sock_received(w, mut t, data, n.to_u64())
+}
+
+/// The bytes object of what a call received. With MSG_TRUNC the kernel gives
+/// the length `n` that a datagram had, although only a part of it is in
+/// `data`. CPython returns `n` bytes then, with whatever was in its memory at
+/// the end; programs ask for the length that way. Here the rest is zeros.
+fn sock_received(w: World, mut t: Thread, data: [u8], n: u64) -> Val
+    needs { Sys } {
+    if n <= data.len() { return bytes_new(w, mut t, data[0..n]) }
+    let all = std.Vec.zeroed_u8(n)
+    for i in 0..data.len() { all[i] = data[i] }
+    bytes_new(w, mut t, all)
+}
+
+/// Copies what a call received into a buffer. The length `n` can be more
+/// than there is, as in `sock_received`.
+fn sock_received_into(w: World, buf: PyBuf, data: [u8], n: u64)
+    needs { PosixExtHost } {
+    bytes_in(w, buf.base, buf.off.to_u64(),
+        data[0..std.num.min(n, data.len())])
+}
+
+// @meth T_SOCKET.recvfrom
+pub fn sock_recvfrom_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args_tuple(w, mut t, args, "recvfrom", 1, 2)?
+    let _ = mod_as_ssize(w, mut t, arg(w, args, 0))?
+    let flags = sock_int_arg(w, mut t, args, 1, 0)?.to_i32()
+    let size = sock_size_arg(w, mut t, args,
+        "negative buffersize in recvfrom")?
+    let data = std.Vec.zeroed_u8(size)
+    let (n, sender) = sock_recv_from(w, mut t, slf.bits, mut data, flags)?
+    let got = sock_received(w, mut t, data, n)
+    tuple_from_owned(w, mut t, [got, sender])
+}
+
+/// Receives into `data`. Returns the number of bytes and the sender.
+fn sock_recv_from(w: World, mut t: Thread, a: u64, mut data: [u8], flags: i32)
+    -> (u64, Val) needs { Sys } fails { PyErr } {
+    let address = std.Vec.zeroed_u8(
+        sock_addr_room(w, mut t, sock_kind(w, a))?)
+    let len: i32 = 0
+    let n = sock_call(w, mut t, a, false, { fd =>
+        SocketHost.recv_from(fd, mut data, flags, mut address, mut len) })?
+    (n.to_u64(), sock_address_value(w, mut t, a, address, len)?)
+}
+
+/// The arguments of `recv_into` and `recvfrom_into`: a buffer to release,
+/// how much of it to fill, and flags.
+fn sock_into_args(w: World, mut t: Thread, args: Args, fname: str,
+    too_small: str) -> (PyBuf, u64, i32) needs { Sys } fails { PyErr } {
+    let got = [NULL; 3]
+    unpack_args(w, mut t, args, fname, [S_BUFFER, S_NBYTES, S_FLAGS], 0, 3, 1,
+        mut got)?
+    let buf = sock_writable(w, mut t, got[0], "$fname() argument 1 must be ",
+        "read-write bytes-like object, not ${mod_type_name(w, got[0])}")?
+    errdefer buffer_release(w, mut t, mut buf)
+    let size: i64 = if got[1].bits == 0 { 0 } else {
+        mod_as_ssize(w, mut t, got[1])?
+    }
+    let flags: i32 = if got[2].bits == 0 { 0 } else {
+        dt_as_cint(w, mut t, got[2])?.to_i32()
+    }
+    if size < 0 {
+        fail value_error(w, mut t, "negative buffersize in $fname")
+    }
+    let n = if size == 0 { buf.len } else { size.to_u64() }
+    if n > buf.len { fail value_error(w, mut t, too_small) }
+    (buf, n, flags)
+}
+
+/// A writable buffer of `v`. A TypeError says what `head` and `tail` say.
+pub fn sock_writable(w: World, mut t: Thread, v: Val, head: str, tail: str)
+    -> PyBuf needs { Sys } fails { PyErr } {
+    if !buffer_check(w, v) { fail type_error2(w, mut t, head, tail) }
+    try { buffer_get(w, mut t, v, PYBUF_WRITABLE)? } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            fail type_error2(w, mut t, head, tail)
+        }
+    }
+}
+
+// @meth T_SOCKET.recv_into
+pub fn sock_recv_into_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let (buf, size, flags) = sock_into_args(w, mut t, args, "recv_into",
+        "buffer too small for requested bytes")?
+    defer buffer_release(w, mut t, mut buf)
+    if size == 0 { return imm(0) }
+    let data = std.Vec.zeroed_u8(std.num.min(size, RECV_MOST))
+    let n = sock_call(w, mut t, slf.bits, false,
+        { fd => SocketHost.recv(fd, mut data, flags) })?
+    sock_received_into(w, buf, data, n.to_u64())
+    imm(n)
+}
+
+// @meth T_SOCKET.recvfrom_into
+pub fn sock_recvfrom_into_m(w: World, mut t: Thread, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let (buf, size, flags) = sock_into_args(w, mut t, args, "recvfrom_into",
+        "nbytes is greater than the length of the buffer")?
+    defer buffer_release(w, mut t, mut buf)
+    let data = std.Vec.zeroed_u8(std.num.min(size, RECV_MOST))
+    let (n, sender) = sock_recv_from(w, mut t, slf.bits, mut data, flags)?
+    sock_received_into(w, buf, data, n)
+    tuple_from_owned(w, mut t, [imm(n.to_i64()), sender])
+}

@@ -58,7 +58,7 @@ Section: interpreters
 Priority: optional
 Architecture: ${DEBARCH}
 Maintainer: Jeff Garzik <jgarzik@bpython.dev>
-Depends: libc6, zlib1g, libbz2-1.0, liblzma5, libexpat1, libsqlite3-0, libssl3, libncursesw6, libpanelw6, libtinfo6
+Depends: libc6, zlib1g, libbz2-1.0, liblzma5, libexpat1, libffi8, libsqlite3-0, libssl3, libncursesw6, libpanelw6, libtinfo6
 Description: free-threaded CPython 3.12 interpreter written in Blood
  bpython runs Python 3.12 programs with a free-threaded interpreter
  implemented in the Blood language.
@@ -77,7 +77,7 @@ Release:        1%{?dist}
 Summary:        free-threaded CPython 3.12 interpreter written in Blood
 License:        MIT
 BuildArch:      ${RPMARCH}
-Requires:       glibc, zlib, bzip2-libs, xz-libs, expat, sqlite-libs, openssl-libs, ncurses-libs
+Requires:       glibc, zlib, bzip2-libs, xz-libs, expat, libffi, sqlite-libs, openssl-libs, ncurses-libs
 
 %description
 bpython runs Python 3.12 programs with a free-threaded interpreter

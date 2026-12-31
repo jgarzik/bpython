@@ -62,6 +62,7 @@ DEFAULT_SUITES = [
     "test.test_asyncio.test_unix_events",
     "test.test_asyncio.test_waitfor",
     "test.test_atexit",
+    "test.test_audioop",
     "test.test_audit",
     "test.test_augassign",
     "test.test_base64",
@@ -99,6 +100,7 @@ DEFAULT_SUITES = [
     "test.test_codeop",
     "test.test_collections",
     "test.test_colorsys",
+    "test.test_crypt",
     "test.test_curses",
     "test.test_compare",
     "test.test_compileall",
@@ -121,6 +123,7 @@ DEFAULT_SUITES = [
     "test.test_coroutines",
     "test.test_cprofile",
     "test.test_csv",
+    "test.test_ctypes",
     "test.test_dataclasses",
     "test.test_datetime",
     "test.test_dbm",
@@ -207,6 +210,7 @@ DEFAULT_SUITES = [
     "test.test_inspect",
     "test.test_int",
     "test.test_int_literal",
+    "test.test_interpreters",
     "test.test_ioctl",
     "test.test_ipaddress",
     "test.test_isinstance",
@@ -227,6 +231,7 @@ DEFAULT_SUITES = [
     "test.test_linecache",
     "test.test_list",
     "test.test_listcomps",
+    "test.test__locale",
     "test.test_locale",
     "test.test_logging",
     "test.test_long",
@@ -331,9 +336,11 @@ DEFAULT_SUITES = [
     "test.test_slice",
     "test.test_smtplib",
     "test.test_sndhdr",
+    "test.test_socket",
     "test.test_socketserver",
     "test.test_sort",
     "test.test_source_encoding",
+    "test.test_spwd",
     "test.test_sqlite3",
     "test.test_ssl",
     "test.test_stat",
@@ -457,8 +464,8 @@ LOCAL_BIGMEM_SUITES = [
     "test.test_zipfile64",
 ]
 
-# Audited individual test methods that directly import CPython's excluded
-# C-API harness `_testcapi`. Skipped transparently in the runner (never
+# Audited individual test methods that need `_testcapi`, which bpython
+# lacks until it has a C API. Skipped transparently in the runner (never
 # modifying `stdlib/` and never shipping fake C-API modules in `bpython`) so
 # the remaining pure-Python tests in these suites stay regression-gated.
 CAPI_SKIP_TESTS: dict[str, list[str]] = {
@@ -478,6 +485,9 @@ CAPI_SKIP_TESTS: dict[str, list[str]] = {
     "test.test_os": [
         "test.test_os.ForkTests.test_fork_warns_when_non_python_thread_exists",
     ],
+    "test.test_socket": [
+        "test.test_socket.GeneralModuleTests.test_getaddrinfo_int_port_overflow",
+    ],
     "test.test_sys": [
         "test.test_sys.SysModuleTest.test_getallocatedblocks",
     ],
@@ -491,6 +501,11 @@ CAPI_SKIP_TESTS: dict[str, list[str]] = {
         "test.test_threading.SubinterpThreadingTests.test_threads_join_2",
     ],
 }
+
+# CPython's own extension modules for its test suite, which bpython loads as
+# they were compiled, and where Debian's libpython3.12-testsuite has them.
+TEST_EXTENSIONS = ["_ctypes_test"]
+EXTENSION_DIR = Path("/usr/lib/python3.12/lib-dynload")
 
 # Extra test.support resources required by individual suites, on top of
 # the global resources selected by --network / --bigmem.
@@ -512,9 +527,17 @@ def normalize_name(name: str) -> str:
     return f"test.{name}"
 
 
+def link_extensions(target: Path) -> None:
+    """Links the test extensions into `target`, away from the other modules
+    of the system's Python."""
+    target.mkdir()
+    for name in TEST_EXTENSIONS:
+        for path in EXTENSION_DIR.glob(f"{name}.*.so"):
+            (target / path.name).symlink_to(path)
+
+
 def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None = None) -> dict:
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(ROOT / "stdlib")
     if mod == "test.test_curses":
         env["TERM"] = "xterm-256color"
     res_list = resources if resources is not None else ["cpu"]
@@ -534,7 +557,7 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
         "            if isinstance(t, unittest.TestSuite):\n"
         "                _mark(t)\n"
         "            elif t.id() in _skip_ids:\n"
-        "                setattr(t, t._testMethodName, unittest.skip('requires _testcapi (excluded C-API)')(getattr(t, t._testMethodName)))\n"
+        "                setattr(t, t._testMethodName, unittest.skip('requires _testcapi')(getattr(t, t._testMethodName)))\n"
         "    def _patched_load(self, name, module=None):\n"
         "        s = _orig_load(self, name, module)\n"
         "        _mark(s)\n"
@@ -545,7 +568,12 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(
         prefix="bpython-test-", ignore_cleanup_errors=True
-    ) as workdir:
+    ) as workdir, tempfile.TemporaryDirectory(
+        prefix="bpython-ext-"
+    ) as extdir:
+        extensions = Path(extdir) / "modules"
+        link_extensions(extensions)
+        env["PYTHONPATH"] = f"{ROOT / 'stdlib'}{os.pathsep}{extensions}"
         with subprocess.Popen(
             [str(bpython), "-B", "-c", runner, mod],
             cwd=workdir,

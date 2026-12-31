@@ -1,0 +1,527 @@
+/// Foreign calls and callbacks (`Modules/_ctypes/callproc.c`,
+/// `Modules/_ctypes/callbacks.c`).
+namespace bpython
+
+pub const CT_MAX_ARGS: u64 = 1024
+
+const FLAG_CDECL: u64 = 1
+pub const FLAG_PYTHONAPI: u64 = 4
+
+// ---- arguments --------------------------------------------------------
+
+/// The C arguments of one call. Simple values live in cells of 16 bytes in
+/// one block; `keeps` owns what the values refer to.
+struct CallArgs {
+    cells: u64
+    types: Vec<u64>
+    values: Vec<u64>
+    keeps: Vec<Val>
+}
+
+const CELL: u64 = 16
+
+fn call_args_new(w: World, mut t: Thread, n: u64) -> CallArgs
+    needs { Sys } fails { PyErr } {
+    let cells = CtypesHost.alloc(n * CELL)
+    if cells == 0 { fail raise_bare(w, mut t, T_MEMORY_ERROR) }
+    CallArgs { cells, types: [], values: [], keeps: [] }
+}
+
+fn call_args_drop(w: World, mut t: Thread, mut args: CallArgs)
+    needs { Sys } {
+    CtypesHost.free(args.cells)
+    args.cells = 0
+    for v in args.keeps { decref(w, mut t, v) }
+    args.keeps = []
+}
+
+/// Adds an argument whose value is at `at`; takes over the reference `keep`.
+fn call_arg_at(mut args: CallArgs, ffi: u64, at: u64, keep: Val) {
+    args.types.push(ffi)
+    args.values.push(at)
+    args.keeps.push(keep)
+}
+
+/// Adds an integer or pointer argument.
+fn call_arg_word(mut args: CallArgs, code: u32, word: u64, keep: Val)
+    needs { Sys } {
+    let at = args.cells + args.values.len() * CELL
+    CtypesHost.store(at, 8, word)
+    call_arg_at(mut args, CtypesHost.basic_type(code), at, keep)
+}
+
+/// Adds the C value of a `_ctypes` instance.
+fn call_arg_instance(w: World, mut t: Thread, mut args: CallArgs, v: Val)
+    needs { Sys } fails { PyErr } {
+    let stg = stg_of(w, v)
+    let data = ld(w, v.bits + CD_PTR)
+    match ld(w, stg + STG_PARAM) {
+        PARAM_POINTER => {
+            call_arg_word(mut args, 'P', ct_load_ptr(data), newref(w, t, v))
+        },
+        PARAM_ARRAY => call_arg_word(mut args, 'P', data, newref(w, t, v)),
+        PARAM_SIMPLE => {
+            let at = args.cells + args.values.len() * CELL
+            CtypesHost.copy(at, data, ld(w, stg + STG_SIZE))
+            if (ld(w, stg + STG_ACCESS) & 0xFF) == 'O' {
+                ct_store_ptr(at, ct_pass_object(w, mut t, ct_load_ptr(at)))
+            }
+            call_arg_at(mut args, ld(w, stg + STG_FFI), at, newref(w, t, v))
+        },
+        _ => {
+            // C may change its copy of a structure.
+            let (from, size) = cdata_extent(w, v.bits)
+            let (copy, at) = ct_capsule(w, mut t, size)?
+            CtypesHost.copy(at, from, size)
+            call_arg_at(mut args, ld(w, stg + STG_FFI), at, copy)
+        },
+    }
+}
+
+/// Adds any Python object that ctypes knows how to pass, as argument number
+/// `index`.
+fn call_arg_add(w: World, mut t: Thread, mut args: CallArgs, v: Val,
+    index: u64) needs { Sys } fails { PyErr } {
+    if is_cdata(w, v) && stg_of(w, v) != 0 {
+        call_arg_instance(w, mut t, mut args, v)?
+        return
+    }
+    if is_exact(w, v, T_CARG) {
+        let from = ld(w, v.bits + CARG_VALUE)
+        if ld(w, v.bits + CARG_TAG) == 'O' {
+            let object = ct_pass_object(w, mut t, ct_load_ptr(from))
+            call_arg_word(mut args, 'O', object, newref(w, t, v))
+            return
+        }
+        call_arg_at(mut args, ld(w, v.bits + CARG_FFI), from, newref(w, t, v))
+        return
+    }
+    if v.bits == NONE.bits {
+        call_arg_word(mut args, 'P', 0, NULL)
+        return
+    }
+    if is_int(w, v) {
+        let (_, fits) = int_as_i64(w, v)
+        if !fits && (int_sign(w, v) < 0 || int_bits(w, v) > 64) {
+            fail overflow_error(w, mut t, "int too long to convert")
+        }
+        call_arg_word(mut args, 'i', int_as_u64_mask(w, v) & 0xFFFF_FFFF, NULL)
+        return
+    }
+    if is_bytes(w, v) {
+        let at = ct_bytes_address(w, mut t, v)?
+        call_arg_word(mut args, 'P', at, newref(w, t, v))
+        return
+    }
+    if is_str(w, v) {
+        let (block, at) = ct_wide_block(w, mut t, v)?
+        call_arg_word(mut args, 'P', at, block)
+        return
+    }
+    let inner = lookup_attr_id(w, mut t, v, S_CT_AS_PARAMETER)?
+    if inner.bits == 0 {
+        fail type_error(w, mut t,
+            "Don't know how to convert parameter $index")
+    }
+    defer decref(w, mut t, inner)
+    enter(w, mut t, " while processing _as_parameter_")?
+    defer leave(mut t)
+    call_arg_add(w, mut t, mut args, inner, index)?
+}
+
+/// Adds argument `i` of a call, through its `from_param` method if it has
+/// one.
+fn call_arg_convert(w: World, mut t: Thread, mut args: CallArgs, v: Val,
+    converters: Val, i: u64) needs { Sys } fails { PyErr } {
+    if converters.bits == 0 || i >= tuple_len(w, converters.bits) {
+        call_arg_add(w, mut t, mut args, v, i + 1)?
+        return
+    }
+    let made = call1(w, mut t, tuple_get(w, converters.bits, i), v)?
+    defer decref(w, mut t, made)
+    call_arg_add(w, mut t, mut args, made, i + 1)?
+}
+
+// ---- calls ------------------------------------------------------------
+
+/// What a function returns: NULL for a C int, or `None`, a ctypes type or a
+/// callable; and the check that a type applies to its values.
+@derive(Copy)
+struct ResultSpec { restype: Val, checker: Val }
+
+fn result_ffi(w: World, restype: Val) -> u64 needs { Sys } {
+    if restype.bits == NONE.bits { return CtypesHost.basic_type(' ') }
+    ffi_or_int(w, restype)
+}
+
+/// The libffi type of a ctypes type; anything else counts as an int.
+fn ffi_or_int(w: World, tp: Val) -> u64 needs { Sys } {
+    let stg = if tp.bits == 0 { 0 } else { stg_of_type(w, tp) }
+    if stg == 0 { CtypesHost.basic_type('i') } else { ld(w, stg + STG_FFI) }
+}
+
+/// Calls the C function at `function` with the items of the tuple `argv`.
+pub fn ct_call(w: World, mut t: Thread, function: u64, argv: Val, flags: u64,
+    converters: Val, result: ResultSpec) -> Val
+    needs { Sys } fails { PyErr } {
+    let n = tuple_len(w, argv.bits)
+    if n > CT_MAX_ARGS {
+        fail raise_msg(w, mut t, T_CT_ARG_ERROR,
+            "too many arguments ($n), maximum is $CT_MAX_ARGS")
+    }
+    let numbers = t.c_numbers.len()
+    defer c_numbers_drop(w, mut t, numbers)
+    let args = call_args_new(w, mut t, n)?
+    defer call_args_drop(w, mut t, mut args)
+    for i in 0..n {
+        try {
+            call_arg_convert(w, mut t, mut args, tuple_get(w, argv.bits, i),
+                converters, i)?
+        } catch {
+            PyErr { .. } => {
+                fail ct_extend_error(w, mut t, T_CT_ARG_ERROR,
+                    "argument ${i + 1}: ")
+            }
+        }
+    }
+    let helped = ct_helper_call(w, mut t, function, args)?
+    if helped.bits != 0 { return helped }
+
+    let stg = if result.restype.bits == 0 { 0 }
+        else { stg_of_type(w, result.restype) }
+    let size = if stg == 0 { 0 } else { ld(w, stg + STG_SIZE) }
+    let out = CtypesHost.alloc(if size < CELL { CELL } else { size })
+    if out == 0 { fail raise_bare(w, mut t, T_MEMORY_ERROR) }
+    defer CtypesHost.free(out)
+    let fixed = if converters.bits == 0 { 0 }
+        else { tuple_len(w, converters.bits) }
+    ct_invoke(w, mut t, function, args, out, result_ffi(w, result.restype),
+        fixed, flags)?
+    ct_result(w, mut t, result, out)?
+}
+
+/// Runs the C function, and the Python functions that it calls back.
+fn ct_invoke(w: World, mut t: Thread, function: u64, args: CallArgs, out: u64,
+    ffi: u64, fixed: u64, flags: u64) needs { Sys } fails { PyErr } {
+    if ld(w, G_CT_CLOSURES) != 0 { callback_pump_ensure(w, t) }
+    let detaches = (flags & FLAG_PYTHONAPI) == 0
+    let pending: Vec<u64> = Vec.filled(4, 0u64)
+    if detaches { thread_detach(w, mut t) }
+    let state = CtypesHost.call(function, ffi, out, args.types, args.values,
+        fixed.to_u32(), flags.to_u32(), mut pending)
+    while state == 1 {
+        if detaches { thread_attach(w, mut t) }
+        ct_serve_callback(w, mut t, pending[1], pending[2], pending[3])
+        if detaches { thread_detach(w, mut t) }
+        state = CtypesHost.resume(pending[0], mut pending)
+    }
+    if detaches { thread_attach(w, mut t) }
+    if state == -1 {
+        fail raise_msg(w, mut t, T_RUNTIME_ERROR, "ffi_prep_cif failed")
+    }
+    if state == -2 { fail raise_bare(w, mut t, T_MEMORY_ERROR) }
+    if !detaches && t.exc.bits != 0 { fail PyErr {} }
+}
+
+/// Drops the reference to `v` that a C function returned as `address`.
+fn ct_drop_object(w: World, mut t: Thread, address: u64, v: Val)
+    needs { Sys } {
+    if ct_is_c_object(w, address) {
+        c_drop(w, mut t, address)
+    } else {
+        decref(w, mut t, v)
+    }
+}
+
+/// Turns the C result at `at` into a Python object.
+fn ct_result(w: World, mut t: Thread, spec: ResultSpec, at: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let restype = spec.restype
+    if restype.bits == NONE.bits { return NONE }
+    let stg = if restype.bits == 0 { 0 } else { stg_of_type(w, restype) }
+    if stg == 0 {
+        let v = ct_get(w, mut t, 'i', at, 4)?
+        if restype.bits == 0 { return v }
+        defer decref(w, mut t, v)
+        return call1(w, mut t, restype, v)?
+    }
+    let access = ct_value_access(w, restype.bits)
+    let v = if access != 0 {
+        ct_get(w, mut t, access, at, ld(w, stg + STG_SIZE))?
+    } else {
+        cdata_from_base(w, mut t, restype.bits, NULL, 0, at)?
+    }
+    // A function that returns an object hands over a reference to it.
+    if access == 'O' { ct_drop_object(w, mut t, ct_load_ptr(at), v) }
+    if spec.checker.bits == 0 { return v }
+    defer decref(w, mut t, v)
+    call1(w, mut t, spec.checker, v)?
+}
+
+// ---- functions that _ctypes itself provides by address ----------------
+
+const HELPER_STRING_AT: u32 = 2
+const HELPER_WSTRING_AT: u32 = 3
+const HELPER_CAST: u32 = 4
+
+/// Does the work of `string_at`, `wstring_at` or `cast` if `function` is the
+/// address of one; else returns NULL.
+fn ct_helper_call(w: World, mut t: Thread, function: u64, args: CallArgs)
+    -> Val needs { Sys } fails { PyErr } {
+    let n = args.values.len()
+    if n == 2 && function == CtypesHost.helper_address(HELPER_STRING_AT) {
+        return ct_string_at(w, mut t, ct_load_ptr(args.values[0]),
+            ct_signed(args.values[1], 4))?
+    }
+    if n == 2 && function == CtypesHost.helper_address(HELPER_WSTRING_AT) {
+        return ct_wstring_at(w, mut t, ct_load_ptr(args.values[0]),
+            ct_signed(args.values[1], 4))?
+    }
+    if n == 3 && function == CtypesHost.helper_address(HELPER_CAST) {
+        let from = ct_object_from(w, mut t, ct_load_ptr(args.values[1]))
+        let to = ct_object_from(w, mut t, ct_load_ptr(args.values[2]))
+        return ct_cast(w, mut t, ct_load_ptr(args.values[0]), from, to)?
+    }
+    NULL
+}
+
+fn audit_address(w: World, mut t: Thread, event: str, address: u64, size: i64)
+    needs { Sys } fails { PyErr } {
+    audit_int(w, mut t, event, address.to_i64(), imm(size))?
+}
+
+fn ct_string_at(w: World, mut t: Thread, address: u64, size: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    audit_address(w, mut t, "ctypes.string_at", address, size)?
+    if size < -1 {
+        fail raise_msg(w, mut t, T_SYSTEM_ERROR,
+            "Negative size passed to PyBytes_FromStringAndSize")
+    }
+    let n = if size == -1 { CtypesHost.strlen(address) } else { size.to_u64() }
+    bytes_new(w, mut t, ct_read(address, n))
+}
+
+fn ct_wstring_at(w: World, mut t: Thread, address: u64, size: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    audit_address(w, mut t, "ctypes.wstring_at", address, size)?
+    if size < -1 {
+        fail raise_msg(w, mut t, T_SYSTEM_ERROR,
+            "bad argument to internal function")
+    }
+    let n = if size == -1 { CtypesHost.wcslen(address) } else { size.to_u64() }
+    ct_wide_str(w, mut t, address, n)?
+}
+
+fn ct_casts_to(w: World, tp: Val) -> bool {
+    if is_ctype_of(w, tp, T_CT_POINTER_TYPE)
+        || is_ctype_of(w, tp, T_CT_FUNCPTR_TYPE) {
+        return true
+    }
+    let stg = stg_of_type(w, tp)
+    if stg == 0 { return false }
+    let proto = ldv(w, stg + STG_PROTO)
+    if proto.bits == 0 || !is_str(w, proto) { return false }
+    match str_char(w, proto.bits, 0) {
+        'P' | 'z' | 'Z' | 'O' => true,
+        _ => false,
+    }
+}
+
+/// An instance of the pointer type `tp` for `address`, which keeps `src` and
+/// all that `src` needs.
+fn ct_cast(w: World, mut t: Thread, address: u64, src: Val, tp: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if !ct_casts_to(w, tp) {
+        let name = if is_type(w, tp) { type_name(w, tp.bits) }
+            else { tname(w, tp) }
+        fail type_error(w, mut t,
+            "cast() argument 2 must be a pointer type, not $name")
+    }
+    let made = call0(w, mut t, tp)?
+    errdefer decref(w, mut t, made)
+    if !is_cdata(w, made) {
+        fail type_error(w, mut t, "expected CData instance")
+    }
+    if is_cdata(w, src) {
+        let kept = cdata_kept_dict(w, mut t, src)
+        set_slot(w, mut t, made.bits + CD_OBJECTS, kept)
+        if is_exact(w, kept, T_DICT) {
+            let key = int_from_u64(w, mut t, ct_object_address(src))
+            defer decref(w, mut t, key)
+            dict_set(w, mut t, kept.bits, key, src)?
+        }
+    }
+    ct_store_ptr(ld(w, made.bits + CD_PTR), address)
+    made
+}
+
+// ---- callbacks --------------------------------------------------------
+
+// The C function made for a Python function.
+const TH_CLOSURE: u64 = 3
+const TH_CODE: u64 = 4
+const TH_CALLABLE: u64 = 5
+const TH_ARGTYPES: u64 = 6
+const TH_RESTYPE: u64 = 7
+const TH_WORDS: u64 = 8
+
+// @setup
+pub fn ctypes_call_setup(w: World) {
+    type_spec(w, T_CTHUNK, TH_WORDS, PRE_GC, TPF_NO_INSTANCES | TPF_DOTTED)
+}
+
+// @slot T_CTHUNK.tp_traverse
+pub fn cthunk_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    for i in TH_CALLABLE..TH_WORDS { out.push(ld(w, a + i)) }
+}
+
+// @slot T_CTHUNK.tp_clear
+pub fn cthunk_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    for i in TH_CALLABLE..TH_WORDS { clear_slot(w, mut t, a + i) }
+}
+
+// @slot T_CTHUNK.tp_dealloc
+pub fn cthunk_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    let closure = ld(w, a + TH_CLOSURE)
+    if closure != 0 {
+        CtypesHost.closure_free(closure)
+        callbacks_expect_less(w)
+    }
+    cthunk_clear(w, mut t, a)
+    obj_free(w, mut t, a)
+}
+
+/// The accessors that store the result of a callback, or 0 if there are
+/// none for the type.
+fn callback_result_access(w: World, restype: Val) -> u64 {
+    let stg = if restype.bits == 0 { 0 } else { stg_of_type(w, restype) }
+    if stg == 0 { 0 } else { ld(w, stg + STG_ACCESS) }
+}
+
+/// Makes a C function that calls `callable`.
+pub fn cthunk_new(w: World, mut t: Thread, callable: Val, argtypes: Val,
+    restype: Val, flags: u64) -> Val needs { Sys } fails { PyErr } {
+    let types = seq_to_tuple(w, mut t, argtypes)?
+    let a = type_alloc(w, mut t, T_CTHUNK, 0)
+    errdefer decref(w, mut t, ptr(a))
+    stv(w, a + TH_ARGTYPES, types)
+    if restype.bits != NONE.bits && callback_result_access(w, restype) == 0 {
+        fail type_error(w, mut t,
+            "invalid result type for callback function")
+    }
+    stv(w, a + TH_RESTYPE, newref(w, t, restype))
+    stv(w, a + TH_CALLABLE, newref(w, t, callable))
+
+    let ffi: Vec<u64> = []
+    for i in 0..tuple_len(w, types.bits) {
+        ffi.push(ffi_or_int(w, tuple_get(w, types.bits, i)))
+    }
+    let code: u64 = 0
+    let closure = CtypesHost.closure_new(a, result_ffi(w, restype), ffi,
+        flags.to_u32(), mut code)
+    if closure == 0 && code == 0 {
+        fail raise_bare(w, mut t, T_MEMORY_ERROR)
+    }
+    if closure == 0 {
+        fail raise_msg(w, mut t, T_RUNTIME_ERROR, "ffi_prep_cif failed with 1")
+    }
+    st(w, a + TH_CLOSURE, closure)
+    callbacks_expect(w, t)
+    st(w, a + TH_CODE, code)
+    ptr(a)
+}
+
+@inline
+pub fn cthunk_code(w: World, a: u64) -> u64 { ld(w, a + TH_CODE) }
+
+/// The Python object for a C argument of type `tp` at `at`.
+fn callback_arg(w: World, mut t: Thread, tp: Val, at: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let stg = stg_of_type(w, tp)
+    if stg == 0 {
+        let shown = repr_text(w, mut t, tp)?
+        fail type_error(w, mut t, "cannot build parameter of type $shown")
+    }
+    let access = ct_value_access(w, tp.bits)
+    let size = ld(w, stg + STG_SIZE)
+    if access != 0 { return ct_get(w, mut t, access, at, size)? }
+    let v = call0(w, mut t, tp)?
+    errdefer decref(w, mut t, v)
+    if !is_cdata(w, v) {
+        let shown = repr_text(w, mut t, tp)?
+        fail type_error2(w, mut t, "$shown returned ",
+            "unexpected result of type ${tname(w, v)}")
+    }
+    CtypesHost.copy(ld(w, v.bits + CD_PTR), at, size)
+    v
+}
+
+fn callback_args(w: World, mut t: Thread, thunk: u64, args: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let types = ld(w, thunk + TH_ARGTYPES)
+    let n = tuple_len(w, types)
+    let out = ptr(tuple_alloc(w, mut t, n))
+    errdefer decref(w, mut t, out)
+    for i in 0..n {
+        tuple_put(w, out.bits, i, callback_arg(w, mut t, tuple_get(w, types, i),
+            ct_load_ptr(args + i * 8))?)
+    }
+    out
+}
+
+/// Stores what a callback returned for its C caller.
+fn callback_store(w: World, mut t: Thread, restype: Val, at: u64, v: Val)
+    needs { Sys } fails { PyErr } {
+    let access = callback_result_access(w, restype)
+    if access == 'O' && ld_acq(w, G_CAPI) != 0 {
+        let owned = newref(w, t, v)
+        ct_store_ptr(at, c_new(w, mut t, owned))
+        return
+    }
+    let keep = ct_set(w, mut t, access, at, v, 0)?
+    // C now owns a reference to an object. For other pointers nobody can
+    // tell when C is done, so what they need stays for good.
+    if access == 'O' || keep.bits == NONE.bits { return }
+    warn_simple(w, mut t, "memory leak in callback function.",
+        T_RUNTIME_WARNING)?
+}
+
+/// Marks the number of a C API function where a callback has its thunk.
+const CT_API_CALL: u64 = 1 << 63
+
+/// Calls the Python function of a thunk with the C arguments that the array
+/// `args` points to. Errors have nobody to go to and are only reported.
+pub fn ct_serve_callback(w: World, mut t: Thread, thunk: u64, result: u64,
+    args: u64) needs { Sys } {
+    if (thunk & CT_API_CALL) != 0 {
+        capi_serve(w, mut t, thunk & ~CT_API_CALL, result, args)
+        return
+    }
+    let held = newref(w, t, ptr(thunk))
+    defer decref(w, mut t, held)
+    let f = newref(w, t, ldv(w, thunk + TH_CALLABLE))
+    defer decref(w, mut t, f)
+    let argv = try { callback_args(w, mut t, thunk, args)? } catch {
+        PyErr { .. } => {
+            err_unraisable_obj(w, mut t,
+                "while creating argument for ctypes callback function", true, f)
+            return
+        }
+    }
+    defer decref(w, mut t, argv)
+    let v = try { call_tuple_dict(w, mut t, f, argv, NULL)? } catch {
+        PyErr { .. } => {
+            err_unraisable_obj(w, mut t,
+                "on calling ctypes callback function", true, f)
+            return
+        }
+    }
+    defer decref(w, mut t, v)
+    let restype = ldv(w, thunk + TH_RESTYPE)
+    if restype.bits == NONE.bits { return }
+    try { callback_store(w, mut t, restype, result, v)? } catch {
+        PyErr { .. } => err_unraisable_obj(w, mut t,
+            "on converting result of ctypes callback function", true, f),
+    }
+}

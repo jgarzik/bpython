@@ -8,6 +8,7 @@ pub const MK_VAR: u64 = 0       // (self, args)
 pub const MK_NOARGS: u64 = 1    // (self)
 pub const MK_ONE: u64 = 2       // (self, arg)
 pub const MK_NEW: u64 = 3       // a type's constructor slot, as __new__
+pub const MK_C: u64 = 4         // a C function; BF_NATIVE is its PyMethodDef
 
 // How a native method is exposed on its type.
 pub const MF_PLAIN: u64 = 0
@@ -58,7 +59,8 @@ pub const GS_WORDS: u64 = 8
 pub const MB_TYPE: u64 = 3
 pub const MB_NAME: u64 = 4
 pub const MB_OFFSET: u64 = 5
-pub const MB_WORDS: u64 = 6
+const MB_DOC: u64 = 6
+pub const MB_WORDS: u64 = 7
 
 // method: a function bound to an instance
 pub const M_FUNC: u64 = 3
@@ -114,7 +116,7 @@ pub fn descr_setup(w: World) {
 
 /// An object's address as CPython prints it in a default repr.
 pub fn addr_text(a: u64) -> str {
-    "0x${std.text.fmt_hex_u64(HEAP_ID_BASE | (a << 3), 12)}"
+    "0x${std.text.fmt_hex_u64(object_id(a), 12)}"
 }
 
 // ---- argument count checks ---------------------------------------------
@@ -147,7 +149,8 @@ fn native_invoke_mod(w: World, mut t: Thread, id: u64, kind: u64, slf: Val,
         return call_meth0(w, mut t, id, slf)?
     }
     if args.n != 1 {
-        if is_str(w, name) && str_text(w, name.bits) == "__reduce_ex__" {
+        if is_str(w, name) && str_text(w, name.bits) == "__reduce_ex__"
+            && (owner == T_TIME || owner == T_DATETIME) {
             fail type_error(w, mut t,
                 "__reduce_ex__() takes exactly 1 argument (${args.n} given)")
         }
@@ -234,6 +237,7 @@ pub fn builtin_call(w: World, mut t: Thread, f: Val, args: Args) -> Val
     let kind = ld(w, a + BF_KIND)
     let slf = ldv(w, a + BF_SELF)
     if kind == MK_NEW { return new_wrapper_call(w, mut t, slf, args)? }
+    if kind == MK_C { return c_function_call(w, mut t, f, args)? }
     let owner = if slf.bits != 0 && !is_exact(w, slf, T_MODULE) {
         if is_type(w, slf) { slf.bits } else { type_of(w, slf) }
     } else {
@@ -327,17 +331,20 @@ pub fn builtin_hash(w: World, mut t: Thread, f: Val) -> i64
 // @slot T_BUILTIN.tp_repr
 pub fn builtin_repr(w: World, mut t: Thread, f: Val) -> Val
     needs { Sys } {
+    str_new(w, mut t, builtin_repr_text(w, f))
+}
+
+pub fn builtin_repr_text(w: World, f: Val) -> str {
     let name = str_text(w, ld(w, f.bits + BF_NAME))
     let slf = ldv(w, f.bits + BF_SELF)
     if slf.bits == 0 || is_exact(w, slf, T_MODULE) {
-        return str_new(w, mut t, "<built-in function $name>")
+        return "<built-in function $name>"
     }
+    let at = addr_text(slf.bits)
     if is_type(w, slf) {
-        return str_new2(w, mut t, "<built-in method $name of type object ",
-            "at ${addr_text(slf.bits)}>")
+        return "<built-in method $name of type object at $at>"
     }
-    str_new2(w, mut t, "<built-in method $name of ${tname(w, slf)} object ",
-        "at ${addr_text(slf.bits)}>")
+    "<built-in method $name of ${tname(w, slf)} object at $at>"
 }
 
 // @slot T_BUILTIN.tp_dealloc
@@ -443,11 +450,12 @@ pub fn type_set_meth_doc_sig(w: World, mut t: Thread, tp: u64, name: str,
     if d.bits == 0 { return }
     defer decref(w, mut t, d)
     let dt = type_of(w, d)
-    if dt == T_GETSET_DESCR {
+    if dt == T_GETSET_DESCR || dt == T_MEMBER_DESCR {
         if doc.len() > 0 {
+            let at = d.bits + if dt == T_GETSET_DESCR { GS_DOC } else { MB_DOC }
             let dv = str_new(w, mut t, doc)
-            let old = ldv(w, d.bits + GS_DOC)
-            stv(w, d.bits + GS_DOC, dv)
+            let old = ldv(w, at)
+            stv(w, at, dv)
             decref(w, mut t, old)
         }
         return
@@ -527,6 +535,20 @@ pub fn classmethod_descr_get(w: World, mut t: Thread, d: Val, obj: Val,
         fail type_error(w, mut t, "__get__(None, None) is invalid")
     }
     let cls = if has_tp { tp } else { ptr(type_of(w, obj)) }
+    classmethod_owner_check(w, mut t, a, cls)?
+    let f = builtin_new(w, mut t, ld(w, a + MD_NATIVE), ld(w, a + MD_KIND),
+        cls, ldv(w, a + MD_NAME), NULL)
+    let doc = ldv(w, a + MD_DOC)
+    if doc.bits != 0 { stv(w, f.bits + BF_DOC, newref(w, t, doc)) }
+    let sig = ldv(w, a + MD_SIG)
+    if sig.bits != 0 { stv(w, f.bits + BF_SIG, newref(w, t, sig)) }
+    f
+}
+
+/// Checks that `cls` is a type that the classmethod descriptor at `a` can
+/// bind to: its owner or a subtype.
+fn classmethod_owner_check(w: World, mut t: Thread, a: u64, cls: Val)
+    needs { Sys } fails { PyErr } {
     if !is_type(w, cls) {
         fail type_error3(w, mut t,
             "descriptor '${str_text(w, ld(w, a + MD_NAME))}' for type ",
@@ -539,13 +561,6 @@ pub fn classmethod_descr_get(w: World, mut t: Thread, d: Val, obj: Val,
             "'${type_name(w, ld(w, a + MD_TYPE))}' but received ",
             "'${type_name(w, cls.bits)}'")
     }
-    let f = builtin_new(w, mut t, ld(w, a + MD_NATIVE), ld(w, a + MD_KIND),
-        cls, ldv(w, a + MD_NAME), NULL)
-    let doc = ldv(w, a + MD_DOC)
-    if doc.bits != 0 { stv(w, f.bits + BF_DOC, newref(w, t, doc)) }
-    let sig = ldv(w, a + MD_SIG)
-    if sig.bits != 0 { stv(w, f.bits + BF_SIG, newref(w, t, sig)) }
-    f
 }
 
 // @slot T_CLASSMETHOD_DESCR.tp_call
@@ -554,11 +569,11 @@ pub fn classmethod_descr_call(w: World, mut t: Thread, d: Val, args: Args)
     let a = d.bits
     let owner = ld(w, a + MD_TYPE)
     let name = ldv(w, a + MD_NAME)
-    if args.n == 0 || !is_type(w, arg(w, args, 0)) {
+    if args.n == 0 {
         fail type_error3(w, mut t, "descriptor '${str_text(w, name.bits)}' ",
-            "for type '${type_name(w, owner)}' needs a type as its ",
-            "first argument")
+            "of '${type_name(w, owner)}' object needs an argument", "")
     }
+    classmethod_owner_check(w, mut t, a, arg(w, args, 0))?
     let rest = Args { base: args.base + 1, n: args.n - 1, kw: args.kw }
     native_invoke(w, mut t, ld(w, a + MD_NATIVE), ld(w, a + MD_KIND),
         arg(w, args, 0), rest, owner, name)?
@@ -588,19 +603,11 @@ pub fn descr_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
         decref(w, mut t, ldv(w, a + MD_SIG))
     } else if tp == T_GETSET_DESCR {
         decref(w, mut t, ldv(w, a + GS_DOC))
+    } else if tp == T_MEMBER_DESCR {
+        decref(w, mut t, ldv(w, a + MB_DOC))
     }
     decref(w, mut t, ldv(w, a + MD_NAME))
     obj_free(w, mut t, a)
-}
-
-// @getter T_METHOD_DESCR.__name__
-// @getter T_CLASSMETHOD_DESCR.__name__
-// @getter T_WRAPPER_DESCR.__name__
-// @getter T_GETSET_DESCR.__name__
-// @getter T_MEMBER_DESCR.__name__
-pub fn descr_get_name(w: World, mut t: Thread, d: Val) -> Val
-    needs { Sys } {
-    newref(w, t, ldv(w, d.bits + MD_NAME))
 }
 
 // @getter T_METHOD_DESCR.__qualname__
@@ -612,16 +619,6 @@ pub fn descr_get_qualname(w: World, mut t: Thread, d: Val) -> Val
     needs { Sys } {
     let owner = type_short_name(w, ld(w, d.bits + MD_TYPE))
     str_new(w, mut t, "$owner.${str_text(w, ld(w, d.bits + MD_NAME))}")
-}
-
-// @getter T_METHOD_DESCR.__objclass__
-// @getter T_CLASSMETHOD_DESCR.__objclass__
-// @getter T_WRAPPER_DESCR.__objclass__
-// @getter T_GETSET_DESCR.__objclass__
-// @getter T_MEMBER_DESCR.__objclass__
-pub fn descr_get_objclass(w: World, mut t: Thread, d: Val) -> Val
-    needs { Sys } {
-    newref(w, t, ldv(w, d.bits + MD_TYPE))
 }
 
 fn wrapper_doc_sig(name: str) -> (str, str) {
@@ -676,6 +673,8 @@ pub fn descr_get_doc(w: World, mut t: Thread, d: Val) -> Val
     needs { Sys } {
     let tp = type_of(w, d)
     if tp == T_MEMBER_DESCR {
+        let doc = ldv(w, d.bits + MB_DOC)
+        if doc.bits != 0 { return newref(w, t, doc) }
         if ld(w, d.bits + MB_TYPE) == T_COMPLEX {
             let nm_s = str_text(w, ld(w, d.bits + MB_NAME))
             if nm_s == "real" {
@@ -1116,6 +1115,15 @@ pub fn getset_repr(w: World, mut t: Thread, d: Val) -> Val
 
 // ---- member descriptors ------------------------------------------------
 
+/// Adds a member descriptor to a static type. Called by generated code
+/// for each line of `tools/members.txt`.
+pub fn type_def_member(w: World, mut t: Thread, tp: u64, name: u64,
+    offset: u64) needs { Sys } {
+    let d = member_descr_new(w, mut t, tp, nm(w, name), offset)
+    type_dict_set(w, mut t, tp, name, d)
+    decref(w, mut t, d)
+}
+
 pub fn member_descr_new(w: World, mut t: Thread, owner: u64, name: Val,
     offset: u64) -> Val needs { Sys } {
     let a = type_alloc(w, mut t, T_MEMBER_DESCR, 0)
@@ -1125,6 +1133,8 @@ pub fn member_descr_new(w: World, mut t: Thread, owner: u64, name: Val,
     ptr(a)
 }
 
+/// The instance dict, which sits before the object.
+pub const MB_DICT_RO: u64 = 1 << 58
 pub const MB_OBJ_NONE: u64 = 1 << 59
 pub const MB_STR_TAIL: u64 = 1 << 60
 pub const MB_OBJ_RO: u64 = 1 << 61
@@ -1158,6 +1168,10 @@ pub fn member_get(w: World, mut t: Thread, d: Val, obj: Val, tp: Val) -> Val
         let v = ldv(w, obj.bits + (off & 0xFFFF))
         return if v.bits == 0 { NONE } else { newref(w, t, v) }
     }
+    if off == MB_DICT_RO {
+        let v = ldv(w, obj.bits - PRE_DICT)
+        return if v.bits == 0 { NONE } else { newref(w, t, v) }
+    }
     if (off & MB_OBJ_NONE) != 0 {
         let at = obj.bits + (off & 0xFFFF)
         let lk = obj_lock_leaf(w, obj.bits)
@@ -1185,7 +1199,7 @@ pub fn member_set(w: World, mut t: Thread, d: Val, obj: Val, value: Val)
     let name = ldv(w, a + MB_NAME)
     descr_check(w, mut t, ld(w, a + MB_TYPE), name, obj)?
     let off = ld(w, a + MB_OFFSET)
-    if (off & (MB_F64_RO | MB_OBJ_RO | MB_I64_RO)) != 0 {
+    if (off & (MB_F64_RO | MB_OBJ_RO | MB_I64_RO | MB_DICT_RO)) != 0 {
         fail attribute_error(w, mut t, "readonly attribute", obj, name)
     }
     if (off & MB_OBJ_NONE) != 0 {

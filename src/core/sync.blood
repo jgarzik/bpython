@@ -110,6 +110,7 @@ pub fn thread_detach(w: World, mut t: Thread) {
     }
     spin_unlock(w, G_STW_LOCK)
     thread_detach_trace_sync(w, t)
+    gil_drop(w, mut t)
 }
 
 /// Registers a newly spawned worker and latches multi-threaded mode before
@@ -151,12 +152,21 @@ pub fn thread_exit_worker(w: World, mut t: Thread) {
         let _ = mem_or(w, G_EVAL_BREAKER, EB_UNLATCH)
     }
     spin_unlock(w, G_STW_LOCK)
+    gil_drop(w, mut t)
 }
 
 /// Returns true if `t` is the main thread of the current process.
 @inline(always)
 pub fn is_main_thread(w: World, t: Thread) -> bool {
     t.tid == ld(w, G_MAIN_TID)
+}
+
+/// Returns true if `t` is the thread that handles signals: the main thread
+/// of the main interpreter. Signals belong to the process, so the main
+/// thread of a subinterpreter must leave them alone.
+@inline
+pub fn is_signal_thread(w: World, t: Thread) -> bool {
+    is_main_thread(w, t) && ld(w, G_INTERP_ID) == 0
 }
 
 /// Restores single-threaded fast paths at a main-thread safepoint once all
@@ -190,8 +200,21 @@ fn thread_attach_inner(w: World, mut t: Thread) {
 /// a stop-the-world pause is in progress.
 pub fn thread_attach(w: World, mut t: Thread) {
     if t.attached { return }
+    gil_take(w, mut t)
     thread_attach_inner(w, mut t)
     thread_attach_trace_sync(w, t)
+    thread_settle(w, mut t)
+}
+
+/// Attaches `t` anew if the GIL was turned on while it was parked, since it
+/// has to hold it now.
+fn thread_settle(w: World, mut t: Thread) {
+    while gil_is_on(w) && !t.has_gil {
+        thread_detach(w, mut t)
+        gil_take(w, mut t)
+        thread_attach_inner(w, mut t)
+        thread_attach_trace_sync(w, t)
+    }
 }
 
 /// Parks `t` while `G_STW_LOCK` is held, dropping `G_ACTIVE_THREADS` and
@@ -221,6 +244,7 @@ pub fn stw_poll(w: World, mut t: Thread) {
         return
     }
     stw_park_locked(w, mut t)
+    thread_settle(w, mut t)
 }
 
 /// Stops all other attached threads. Returns `true` when STW was entered
@@ -242,6 +266,7 @@ pub fn stw_enter(w: World, mut t: Thread) -> bool {
             return true
         }
         stw_park_locked(w, mut t)
+        thread_settle(w, mut t)
     }
 }
 
@@ -275,7 +300,10 @@ pub fn fork_reset_child_world(w: World, mut t: Thread) needs { Sys } {
     st_rel(w, G_THREADED, 0)
     st(w, G_MAIN_TID, t.tid)
     st(w, G_ACTIVE_THREADS, 1)
-    st(w, G_LIVE_WORKERS, 0)
+    // Each ctypes callback counts as a thread that may turn up.
+    let callbacks = ld(w, G_CT_CLOSURES)
+    st(w, G_LIVE_WORKERS, callbacks)
+    if callbacks != 0 { st_rel(w, G_THREADED, 1) }
     st(w, G_THREAD_COUNT, 0)
     st(w, G_REAP_UNJOINED, 0)
     st(w, G_REAP_FLUSH_REQ, 0)
@@ -288,6 +316,7 @@ pub fn fork_reset_child_world(w: World, mut t: Thread) needs { Sys } {
     // Detach parent's dead reaper and signal_pump handles without touching them.
     if t.world_owner.len() > 0 {
         world_fork_reset_helpers(t.world_owner[0])
+        interps_after_fork(w, t)
     }
     // Clear all global leaf spinlocks in case a dead helper task held one.
     st(w, G_INTERN_LOCK, 0)
@@ -310,6 +339,7 @@ pub fn fork_reset_child_world(w: World, mut t: Thread) needs { Sys } {
     st(w, G_TM_LOCK, 0)
     // Drain inter-thread semaphores so fresh tasks in the child start clean.
     world_drain_sems(w)
+    gil_after_fork(w, mut t)
     // Reset lock semaphore pool free list; word_lock_acquire drains on reuse.
     let link = ld(w, G_LOCK_POOL_LINK)
     if link != 0 {
@@ -319,7 +349,8 @@ pub fn fork_reset_child_world(w: World, mut t: Thread) needs { Sys } {
     st(w, G_LOCK_POOL_NEXT, 0)
     let _ = mem_and(w, G_EVAL_BREAKER,
         0xFFFF_FFFF_FFFF_FFFF
-            ^ (EB_STOP_WORLD | EB_UNLATCH | EB_SIGNAL | EB_TRACE_SYNC))
+            ^ (EB_STOP_WORLD | EB_UNLATCH | EB_SIGNAL | EB_TRACE_SYNC
+                | EB_GIL))
     let _ = mem_or(w, G_EVAL_BREAKER, EB_CHILD_SIG)
     t.attached = true
     t.child_sig_polls = 0

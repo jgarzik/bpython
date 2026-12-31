@@ -340,6 +340,16 @@ int64_t bp_pagesize(void) {
     return (ps > 0) ? (int64_t)ps : 4096LL;
 }
 
+/* Copies the text of an errno without a NUL. Returns its length. */
+int32_t bp_errno_text(int32_t code, uint8_t *out, size_t cap) {
+    char buf[256];
+    const char *text = strerror_r(code, buf, sizeof(buf));
+    size_t len = strlen(text);
+    if (len > cap) { len = cap; }
+    memcpy(out, text, len);
+    return (int32_t)len;
+}
+
 int32_t bp_is_arm64(void) {
 #if defined(__aarch64__) || defined(_M_ARM64)
     return 1;
@@ -388,6 +398,15 @@ static uint64_t bp_read_vmsize_bytes(void) {
     }
     long ps = sysconf(_SC_PAGESIZE);
     return pages * (uint64_t)(ps > 0 ? ps : 4096L);
+}
+
+uint64_t bp_address_room(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_AS, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) {
+        return UINT64_MAX;
+    }
+    uint64_t used = bp_read_vmsize_bytes();
+    return used < rl.rlim_cur ? (uint64_t)rl.rlim_cur - used : 0;
 }
 
 int32_t bp_has_rlimit_as(void) {
@@ -521,6 +540,28 @@ int32_t bp_setenv(const uint8_t *k, size_t klen, const uint8_t *v, size_t vlen) 
     return (int32_t)r;
 }
 
+int64_t bp_getenv(const uint8_t *k, size_t klen, uint8_t *out, size_t cap) {
+    if (klen == 0 || k[klen - 1] != '\0') { return -1; }
+    pthread_mutex_lock(&g_env_mu);
+    const char *value = getenv((const char *)k);
+    size_t len = value != NULL ? strlen(value) : 0;
+    if (len > 0) { memcpy(out, value, len < cap ? len : cap); }
+    pthread_mutex_unlock(&g_env_mu);
+    return value != NULL ? (int64_t)len : -1;
+}
+
+int64_t bp_environ(uint8_t *out, size_t cap) {
+    size_t total = 0;
+    pthread_mutex_lock(&g_env_mu);
+    for (char **e = environ; e != NULL && *e != NULL; e++) {
+        size_t len = strlen(*e) + 1;
+        if (total + len <= cap) { memcpy(out + total, *e, len); }
+        total += len;
+    }
+    pthread_mutex_unlock(&g_env_mu);
+    return (int64_t)total;
+}
+
 int32_t bp_unsetenv(const uint8_t *k, size_t klen) {
     char *kb = (char *)malloc(klen + 1);
     if (!kb) { errno = ENOMEM; return -1; }
@@ -535,34 +576,24 @@ int32_t bp_unsetenv(const uint8_t *k, size_t klen) {
     return (int32_t)r;
 }
 
-static int bp_double_to_tv(double d, struct timeval *tv) {
-    if (!isfinite(d) || d < 0.0 || d > 1e15) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (d == 0.0) {
-        tv->tv_sec = 0;
-        tv->tv_usec = 0;
-        return 0;
-    }
-    time_t sec = (time_t)d;
-    long usec = (long)((d - (double)sec) * 1000000.0 + 0.5);
-    if (usec >= 1000000L) { sec += 1; usec -= 1000000L; }
-    if (sec == 0 && usec == 0) { usec = 1; }
-    tv->tv_sec = sec;
-    tv->tv_usec = usec;
-    return 0;
+/* The kernel rejects the negative tv_usec of a negative time. */
+static struct timeval us_to_timeval(int64_t us) {
+    struct timeval tv = {
+        .tv_sec = (time_t)(us / 1000000),
+        .tv_usec = (suseconds_t)(us % 1000000),
+    };
+    return tv;
 }
 
-int32_t bp_setitimer(int32_t which, double val, double interval,
+/* Sets a timer to microseconds. Stores the old value and interval in
+ * seconds. */
+int32_t bp_setitimer(int32_t which, int64_t value, int64_t interval,
                      double *out_old, size_t out_len) {
-    struct itimerval nv, ov;
-    memset(&nv, 0, sizeof(nv));
-    memset(&ov, 0, sizeof(ov));
-    if (bp_double_to_tv(val, &nv.it_value) != 0
-        || bp_double_to_tv(interval, &nv.it_interval) != 0) {
-        return -1;
-    }
+    struct itimerval nv = {
+        .it_value = us_to_timeval(value),
+        .it_interval = us_to_timeval(interval),
+    };
+    struct itimerval ov = { 0 };
     int r = setitimer((int)which, &nv, &ov);
     if (r == 0 && out_old != NULL && out_len >= 2) {
         out_old[0] = (double)ov.it_value.tv_sec + (double)ov.it_value.tv_usec * 1e-6;
@@ -682,17 +713,6 @@ int32_t bp_dup2_inh(int32_t fd, int32_t fd2, int32_t inheritable) {
         }
     } while (r < 0 && errno == EINTR);
     return (int32_t)r;
-}
-
-int32_t bp_mkfifo(const uint8_t *path, size_t len, uint32_t mode) {
-    if (len == 0 || len >= 4096) {
-        errno = (len == 0) ? ENOENT : ENAMETOOLONG;
-        return -1;
-    }
-    char buf[4096];
-    memcpy(buf, path, len);
-    buf[len] = '\0';
-    return (int32_t)mkfifo(buf, (mode_t)mode);
 }
 
 int32_t bp_fchown(int32_t fd, int64_t uid, int64_t gid) {
@@ -928,6 +948,8 @@ double bp_cbrt(double x) { return cbrt(x); }
 double bp_erf(double x) { return erf(x); }
 double bp_pow(double x, double y) { return pow(x, y); }
 double bp_log(double x) { return log(x); }
+double bp_log2(double x) { return log2(x); }
+double bp_log10(double x) { return log10(x); }
 double bp_log1p(double x) { return log1p(x); }
 double bp_atan2(double y, double x) { return atan2(y, x); }
 double bp_asinh(double x) { return asinh(x); }

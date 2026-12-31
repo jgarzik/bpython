@@ -179,14 +179,14 @@ fn sel_run_poll(w: World, mut t: Thread, fds: [i32], masks: [i64],
     let start = std.sys.Clock.now()
     let ready_count: i32 = 0
     loop {
-        if is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
+        if is_signal_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
             || FcntlHost.peek_shim_signals() != 0) {
             signal_deliver_pending(w, mut t)?
         }
         let sliced = false
         let eff_ms: i32 = match timeout_ns {
             .None => {
-                if is_main_thread(w, t) {
+                if is_signal_thread(w, t) {
                     sliced = true
                     50i32
                 } else {
@@ -200,7 +200,7 @@ fn sel_run_poll(w: World, mut t: Thread, fds: [i32], masks: [i64],
                 } else {
                     let rem = total - elapsed
                     let ms = sel_ns_to_ms_ceil(rem)
-                    if is_main_thread(w, t) && ms > 50i32 {
+                    if is_signal_thread(w, t) && ms > 50i32 {
                         sliced = true
                         50i32
                     } else if rem > (ms.to_u64() * 1_000_000u64) {
@@ -212,7 +212,7 @@ fn sel_run_poll(w: World, mut t: Thread, fds: [i32], masks: [i64],
                 }
             }
         }
-        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
+        if is_signal_thread(w, t) { FcntlHost.signal_update_main_tid() }
         thread_detach(w, mut t)
         let rc: Result<i32, std.os.Errno> = try {
             Result.Ok(PosixExtHost.poll_fds(fds, evs.view_of(),
@@ -235,7 +235,8 @@ fn sel_run_poll(w: World, mut t: Thread, fds: [i32], masks: [i64],
                 }
             }
         }
-        if interrupted || (is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
+        if interrupted || (is_signal_thread(w, t)
+            && (ld_acq(w, G_SIG_PENDING) != 0
             || FcntlHost.peek_shim_signals() != 0)) {
             signal_deliver_pending(w, mut t)?
             if !interrupted && ready_count > 0 { break }
@@ -301,25 +302,43 @@ fn sel_collect_list(w: World, mut t: Thread, seq: Val) -> (Vec<Val>, Vec<i32>)
     (objs, fds)
 }
 
-fn sel_parse_timeout_sec(w: World, mut t: Thread, v: Val) -> Option<u64>
+/// Replaces the TypeError for a timeout of the wrong type.
+fn sel_timeout_error(w: World, mut t: Thread, message: str) -> PyErr
+    needs { Sys } {
+    if !err_is(w, t, T_TYPE_ERROR) { return PyErr {} }
+    err_clear(w, mut t)
+    type_error(w, mut t, message)
+}
+
+/// The timeout of `select`, or none to wait forever.
+fn sel_select_timeout(w: World, mut t: Thread, v: Val) -> Option<u64>
     needs { Sys } fails { PyErr } {
+    if v.bits == NONE.bits { return .None }
+    let ns = try { time_of_seconds(w, mut t, v, .Timeout)? } catch {
+        PyErr { .. } => fail sel_timeout_error(w, mut t,
+            "timeout must be a float or None"),
+    }
+    if ns < 0 { fail value_error(w, mut t, "timeout must be non-negative") }
+    .Some(ns.to_u64())
+}
+
+/// The timeout of `poll`, in milliseconds, or that of `epoll.poll`, in
+/// seconds. A negative one means to wait forever.
+fn sel_poll_timeout(w: World, mut t: Thread, v: Val, in_seconds: bool)
+    -> Option<u64> needs { Sys } fails { PyErr } {
     if v.bits == 0 || v.bits == NONE.bits { return .None }
-    let f = if is_int(w, v) { int_to_f64(w, mut t, v)? }
-        else if has_flag(w, v, TPF_FLOAT) { float_val(w, v) }
-        else {
-            fail type_error(w, mut t,
-                "timeout must be a float or None")
-        }
-    if f.is_nan() {
-        fail value_error(w, mut t, "timeout must be non-negative")
+    let ns = try {
+        if in_seconds { time_of_seconds(w, mut t, v, .Timeout)? }
+            else { time_of_milliseconds(w, mut t, v, .Timeout)? }
+    } catch {
+        PyErr { .. } => fail sel_timeout_error(w, mut t,
+            "timeout must be an integer or None"),
     }
-    if f < 0.0 {
-        fail value_error(w, mut t, "timeout must be non-negative")
+    let ms = time_ceil_div(ns, 1_000_000)
+    if ms < std.i32.MIN.to_i64() || ms > std.i32.MAX.to_i64() {
+        fail overflow_error(w, mut t, "timeout is too large")
     }
-    if f.is_infinite() { return .None }
-    if f > 9_000_000_000.0 { return .None }
-    let ns = (f * 1_000_000_000.0).to_u64()
-    .Some(ns)
+    if ns < 0 { .None } else { .Some(ns.to_u64()) }
 }
 
 // @func select.select
@@ -333,7 +352,7 @@ pub fn select_select_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let (xobjs, xfds) = sel_collect_list(w, mut t, arg(w, args, 2))?
     defer { for i in 0..xobjs.len() { decref(w, mut t, xobjs[i]) } }
     let timeout_ns: Option<u64> = if args.n == 4 {
-        sel_parse_timeout_sec(w, mut t, arg(w, args, 3))?
+        sel_select_timeout(w, mut t, arg(w, args, 3))?
     } else {
         .None
     }
@@ -369,14 +388,14 @@ pub fn select_select_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let start = std.sys.Clock.now()
     let ready_count: i32 = 0
     loop {
-        if is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
+        if is_signal_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
             || FcntlHost.peek_shim_signals() != 0) {
             signal_deliver_pending(w, mut t)?
         }
         let sliced = false
         let eff_us: i64 = match timeout_ns {
             .None => {
-                if is_main_thread(w, t) {
+                if is_signal_thread(w, t) {
                     sliced = true
                     50_000i64
                 } else {
@@ -390,7 +409,7 @@ pub fn select_select_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 } else {
                     let rem = total - elapsed
                     let us = (rem + 999u64) / 1_000u64
-                    if is_main_thread(w, t) && us > 50_000u64 {
+                    if is_signal_thread(w, t) && us > 50_000u64 {
                         sliced = true
                         50_000i64
                     } else if us > 1_000_000_000_000u64 {
@@ -402,7 +421,7 @@ pub fn select_select_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 }
             }
         }
-        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
+        if is_signal_thread(w, t) { FcntlHost.signal_update_main_tid() }
         thread_detach(w, mut t)
         let rc: Result<i32, std.os.Errno> = try {
             Result.Ok(PosixExtHost.select_fds(uniq_fds.view_of(),
@@ -428,7 +447,8 @@ pub fn select_select_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 }
             }
         }
-        if interrupted || (is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
+        if interrupted || (is_signal_thread(w, t)
+            && (ld_acq(w, G_SIG_PENDING) != 0
             || FcntlHost.peek_shim_signals() != 0)) {
             signal_deliver_pending(w, mut t)?
             if !interrupted && ready_count > 0 { break }
@@ -583,40 +603,8 @@ pub fn poll_unregister_m(w: World, mut t: Thread, slf: Val, fd_obj: Val) -> Val
 pub fn poll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "poll", 0, 1)?
-    let timeout_ns: Option<u64> = if args.n == 0
-        || arg(w, args, 0).bits == NONE.bits {
-        .None
-    } else {
-        let tv = arg(w, args, 0)
-        if is_int(w, tv) {
-            let (ms_i, fits) = int_as_i64(w, tv)
-            if !fits || ms_i > 2_147_483_647 || ms_i < -2_147_483_648 {
-                fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
-                    "timeout is too large")
-            }
-            if ms_i < 0 { .None }
-            else { .Some((ms_i.to_u64()) * 1_000_000u64) }
-        } else if has_flag(w, tv, TPF_FLOAT) {
-            let ms = float_val(w, tv)
-            if ms.is_nan() {
-                fail value_error(w, mut t, "timeout cannot be NaN")
-            }
-            if ms.is_infinite() || ms > 2_147_483_647.0
-                || ms < -2_147_483_648.0 {
-                fail raise_msg(w, mut t, T_OVERFLOW_ERROR,
-                    "timeout is too large")
-            }
-            if ms < 0.0 { .None }
-            else if ms == 0.0 { .Some(0u64) }
-            else {
-                let ns_f = ms * 1_000_000.0
-                let ns_u = ns_f.to_u64()
-                .Some(if ns_u == 0 { 1u64 } else { ns_u })
-            }
-        } else {
-            fail type_error(w, mut t, "timeout must be a float or None")
-        }
-    }
+    let timeout_ns = sel_poll_timeout(w, mut t, arg_or_null(w, args, 0),
+        false)?
     if !mem_cas(w, slf.bits + POLL_RUNNING, 0, 1) {
         fail raise_msg(w, mut t, T_RUNTIME_ERROR,
             "concurrent poll() invocation")
@@ -872,25 +860,8 @@ pub fn epoll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let out_args: [Val; 2] = [NULL, NULL]
     unpack_args(w, mut t, args, "poll", [S_TIMEOUT, S_MAXEVENTS], 0, 2, 0,
         mut out_args)?
-    let to_v = out_args[0]
     let max_v = out_args[1]
-    let timeout_ns: Option<u64> = if to_v.bits == 0 || to_v.bits == NONE.bits {
-        .None
-    } else {
-        let sec = if is_int(w, to_v) { int_to_f64(w, mut t, to_v)? }
-            else if has_flag(w, to_v, TPF_FLOAT) { float_val(w, to_v) }
-            else { fail type_error(w, mut t, "timeout must be a float or None") }
-        if sec.is_nan() { fail value_error(w, mut t, "timeout cannot be NaN") }
-        if sec.is_infinite() || sec > 2_147_483.647 || sec < -2_147_483.648 {
-            fail raise_msg(w, mut t, T_OVERFLOW_ERROR, "timeout is too large")
-        }
-        if sec < 0.0 { .None }
-        else if sec == 0.0 { .Some(0u64) }
-        else {
-            let ns_u = (sec * 1_000_000_000.0).to_u64()
-            .Some(if ns_u == 0 { 1u64 } else { ns_u })
-        }
-    }
+    let timeout_ns = sel_poll_timeout(w, mut t, out_args[0], true)?
     let maxevents: u64 = if max_v.bits == 0 { 1023u64 } else {
         let m = as_ssize(w, mut t, max_v, T_OVERFLOW_ERROR)?
         if m == 0 || m < -1 {
@@ -912,7 +883,7 @@ pub fn epoll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let start = std.sys.Clock.now()
     let nfds: i32 = 0
     loop {
-        if is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
+        if is_signal_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
             || FcntlHost.peek_shim_signals() != 0) {
             signal_deliver_pending(w, mut t)?
         }
@@ -920,7 +891,7 @@ pub fn epoll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         let sliced = false
         let eff_ms: i32 = match timeout_ns {
             .None => {
-                if is_main_thread(w, t) {
+                if is_signal_thread(w, t) {
                     sliced = true
                     50i32
                 } else {
@@ -934,7 +905,7 @@ pub fn epoll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 } else {
                     let rem = total - elapsed
                     let ms = sel_ns_to_ms_ceil(rem)
-                    if is_main_thread(w, t) && ms > 50i32 {
+                    if is_signal_thread(w, t) && ms > 50i32 {
                         sliced = true
                         50i32
                     } else if rem > (ms.to_u64() * 1_000_000u64) {
@@ -946,7 +917,7 @@ pub fn epoll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 }
             }
         }
-        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
+        if is_signal_thread(w, t) { FcntlHost.signal_update_main_tid() }
         thread_detach(w, mut t)
         let rc: Result<i32, std.os.Errno> = try {
             Result.Ok(PosixExtHost.epoll_wait(epfd, mut out_fds, mut out_evs,
@@ -969,7 +940,8 @@ pub fn epoll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 }
             }
         }
-        if interrupted || (is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
+        if interrupted || (is_signal_thread(w, t)
+            && (ld_acq(w, G_SIG_PENDING) != 0
             || FcntlHost.peek_shim_signals() != 0)) {
             signal_deliver_pending(w, mut t)?
             if !interrupted && nfds > 0 { break }

@@ -1,0 +1,470 @@
+/// Instances of `_ctypes` types: memory they own or look into, the objects
+/// they keep alive, and what all of them can do
+/// (`PyCData_Type` in `Modules/_ctypes/_ctypes.c`).
+namespace bpython
+
+// ---- layout -----------------------------------------------------------
+
+pub const CD_PTR: u64 = 3         // C address of the data
+pub const CD_NEEDSFREE: u64 = 4   // 1 if the object owns that memory
+pub const CD_SIZE: u64 = 5        // bytes at CD_PTR
+pub const CD_LENGTH: u64 = 6
+pub const CD_INDEX: u64 = 7       // where in CD_BASE this object lies
+pub const CD_EXPORTS: u64 = 8     // buffers taken from the object
+pub const CD_BASE: u64 = 9        // object whose memory this one looks into
+pub const CD_OBJECTS: u64 = 10    // `_objects`
+pub const CD_RETIRED: u64 = 11    // list of capsules of blocks before resize()
+pub const CDATA_WORDS: u64 = 12
+
+// @setup
+pub fn ctypes_data_setup(w: World) {
+    type_spec(w, T_STG_INFO, STG_WORDS, PRE_GC,
+        TPF_NO_INSTANCES | TPF_DOTTED)
+    type_spec(w, T_CAPSULE, CAPSULE_WORDS, PRE_PLAIN, TPF_NO_INSTANCES)
+    type_spec(w, T_CDATA, CDATA_WORDS, PRE_GC,
+        TPF_BASETYPE | TPF_WEAKREFABLE | TPF_DOTTED)
+}
+
+@inline
+pub fn is_cdata(w: World, v: Val) -> bool {
+    type_is_subtype(w, type_of(w, v), T_CDATA)
+}
+
+/// Whether a type was made by the metatype `meta`, as CPython's
+/// `PyC...TypeObject_Check`.
+pub fn is_ctype_of(w: World, v: Val, meta: u64) -> bool {
+    is_type(w, v) && type_is_subtype(w, type_of(w, v), meta)
+}
+
+/// True for `c_int`, `c_void_p` and such, whose values turn into Python
+/// objects on access; false for classes derived from them.
+fn ct_converts(w: World, tp: u64) -> bool {
+    !(type_is_subtype(w, type_of(w, ptr(tp)), T_CT_SIMPLE_TYPE)
+        && ld(w, tp + TP_BASE) != T_CT_SIMPLE)
+}
+
+/// The accessors to use for a value of type `tp` that is handed to Python,
+/// or 0 if Python gets an instance of the type.
+pub fn ct_value_access(w: World, tp: u64) -> u64 {
+    let stg = ld(w, tp + TP_STG)
+    if stg == 0 || !ct_converts(w, tp) { return 0 }
+    ld(w, stg + STG_ACCESS)
+}
+
+// ---- creation ---------------------------------------------------------
+
+/// The layout of a type that gets an instance, which settles its fields.
+fn ct_final_layout(w: World, mut t: Thread, tp: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    let stg = ld(w, tp + TP_STG)
+    if stg == 0 { fail type_error(w, mut t, "abstract class") }
+    let _ = mem_or(w, stg + STG_FLAGS, STGF_FINAL)
+    stg
+}
+
+fn cdata_alloc(w: World, mut t: Thread, tp: u64, stg: u64) -> u64
+    needs { Sys } {
+    let a = type_alloc(w, mut t, tp, 0)
+    st(w, a + CD_SIZE, ld(w, stg + STG_SIZE))
+    st(w, a + CD_LENGTH, ld(w, stg + STG_LENGTH))
+    a
+}
+
+/// A new instance that owns zeroed memory.
+pub fn cdata_new(w: World, mut t: Thread, tp: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let stg = ct_final_layout(w, mut t, tp)?
+    let address = CtypesHost.alloc(ld(w, stg + STG_SIZE))
+    if address == 0 { fail raise_bare(w, mut t, T_MEMORY_ERROR) }
+    let a = cdata_alloc(w, mut t, tp, stg)
+    st(w, a + CD_PTR, address)
+    st(w, a + CD_NEEDSFREE, 1)
+    ptr(a)
+}
+
+/// An instance for memory that someone else owns.
+pub fn cdata_at(w: World, mut t: Thread, tp: u64, address: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if audit_active(w) {
+        let v = int_from_u64(w, mut t, address)
+        defer decref(w, mut t, v)
+        audit1(w, mut t, "ctypes.cdata", v)?
+    }
+    let stg = ct_final_layout(w, mut t, tp)?
+    let a = cdata_alloc(w, mut t, tp, stg)
+    st(w, a + CD_PTR, address)
+    ptr(a)
+}
+
+/// An instance for a part of the memory of `base`; or, without a base, for
+/// a copy of what is at `address`.
+pub fn cdata_from_base(w: World, mut t: Thread, tp: u64, base: Val, index: i64,
+    address: u64) -> Val needs { Sys } fails { PyErr } {
+    if base.bits == 0 {
+        let v = cdata_new(w, mut t, tp)?
+        CtypesHost.copy(ld(w, v.bits + CD_PTR), address,
+            ld(w, v.bits + CD_SIZE))
+        return v
+    }
+    let stg = ct_final_layout(w, mut t, tp)?
+    let a = cdata_alloc(w, mut t, tp, stg)
+    st(w, a + CD_PTR, address)
+    sti(w, a + CD_INDEX, index)
+    stv(w, a + CD_BASE, newref(w, t, base))
+    ptr(a)
+}
+
+// @slot T_CT_STRUCTURE.tp_new
+// @slot T_CT_UNION.tp_new
+// @slot T_CT_ARRAY.tp_new
+// @slot T_CT_SIMPLE.tp_new
+pub fn cdata_tp_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    cdata_new(w, mut t, tp.bits)?
+}
+
+/// The address and size of an instance's value. A resize in another thread
+/// publishes the new block before its size, and that block is never smaller
+/// than the old one; so the size, read first, always fits the block.
+pub fn cdata_extent(w: World, a: u64) -> (u64, u64) {
+    let size = ld_acq(w, a + CD_SIZE)
+    (ld_acq(w, a + CD_PTR), size)
+}
+
+/// Gives an instance `size` bytes. Python may still look at the old block
+/// through a buffer or from another thread, and then it stays until the
+/// object goes away.
+pub fn cdata_resize(w: World, mut t: Thread, a: u64, size: u64)
+    needs { Sys } fails { PyErr } {
+    let lk = obj_lock(w, mut t, a)
+    defer obj_unlock(w, mut t, a, lk)
+    let old = ld(w, a + CD_PTR)
+    let old_size = ld(w, a + CD_SIZE)
+    let fresh = CtypesHost.alloc(std.num.max(size, old_size))
+    if fresh == 0 { fail raise_bare(w, mut t, T_MEMORY_ERROR) }
+    CtypesHost.copy(fresh, old, if old_size < size { old_size } else { size })
+    st_rel(w, a + CD_PTR, fresh)
+    st_rel(w, a + CD_SIZE, size)
+    if ld(w, a + CD_EXPORTS) == 0 && ld(w, G_THREADED) == 0 {
+        CtypesHost.free(old)
+        return
+    }
+    if ld(w, a + CD_RETIRED) == 0 {
+        stv(w, a + CD_RETIRED, list_new(w, mut t))
+    }
+    let capsule = ct_capsule_of(w, mut t, old)
+    list_append(w, mut t, ld(w, a + CD_RETIRED), capsule)
+    decref(w, mut t, capsule)
+}
+
+// @slot T_CDATA.tp_traverse
+pub fn cdata_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + CD_OBJECTS))
+    out.push(ld(w, a + CD_BASE))
+}
+
+/// Drops what the instance keeps alive. Unlike CPython this leaves the
+/// memory alone, so an object that a cycle still reaches stays safe to use.
+// @slot T_CDATA.tp_clear
+pub fn cdata_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + CD_OBJECTS)
+}
+
+// @slot T_CDATA.tp_dealloc
+pub fn cdata_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    if ld(w, a + CD_NEEDSFREE) != 0 { CtypesHost.free(ld(w, a + CD_PTR)) }
+    clear_slot(w, mut t, a + CD_OBJECTS)
+    clear_slot(w, mut t, a + CD_BASE)
+    clear_slot(w, mut t, a + CD_RETIRED)
+    obj_free(w, mut t, a)
+}
+
+// ---- objects kept alive -----------------------------------------------
+
+/// The object at the root of a chain of bases, which keeps references for
+/// all of them. Makes its `_objects` if it has none.
+fn cdata_container(w: World, mut t: Thread, a: u64) -> u64 needs { Sys } {
+    let root = a
+    while ld(w, root + CD_BASE) != 0 { root = ld(w, root + CD_BASE) }
+    let lk = obj_lock(w, mut t, root)
+    defer obj_unlock(w, mut t, root, lk)
+    if ld(w, root + CD_OBJECTS) == 0 {
+        stv(w, root + CD_OBJECTS,
+            if ld(w, root + CD_LENGTH) != 0 { dict_new(w, mut t) }
+            else { NONE })
+    }
+    root
+}
+
+/// What keeps the data of an instance valid, a new reference.
+pub fn cdata_kept(w: World, mut t: Thread, v: Val) -> Val needs { Sys } {
+    let root = cdata_container(w, mut t, v.bits)
+    let lk = obj_lock(w, mut t, root)
+    defer obj_unlock(w, mut t, root, lk)
+    newref(w, t, ldv(w, root + CD_OBJECTS))
+}
+
+/// The `_objects` that a cast of `v` gets, a new reference. An object with
+/// its own memory shares its dict, so what it keeps later serves both. A part
+/// of another object has none; CPython leaves such a cast without anything
+/// that keeps the memory, and here it gets a new dict.
+pub fn cdata_kept_dict(w: World, mut t: Thread, v: Val) -> Val
+    needs { Sys } {
+    let a = v.bits
+    if ld(w, a + CD_BASE) != 0 { return dict_new(w, mut t) }
+    let _ = cdata_container(w, mut t, a)
+    let lk = obj_lock(w, mut t, a)
+    defer obj_unlock(w, mut t, a, lk)
+    if ld(w, a + CD_OBJECTS) == NONE.bits {
+        stv(w, a + CD_OBJECTS, dict_new(w, mut t))
+    }
+    newref(w, t, ldv(w, a + CD_OBJECTS))
+}
+
+/// The dict key for `index` of an object: the indexes on the way to the
+/// root in hexadecimal.
+fn cdata_keep_key(w: World, mut t: Thread, a: u64, index: i64) -> Val
+    needs { Sys } fails { PyErr } {
+    let key = std.text.fmt_hex_u64(index.to_u64() & 0xFFFF_FFFF, 1)
+    let cur = a
+    while ld(w, cur + CD_BASE) != 0 {
+        if key.len() > 239 {
+            fail value_error(w, mut t, "ctypes object structure too deep")
+        }
+        let part = ld(w, cur + CD_INDEX) & 0xFFFF_FFFF
+        key = "$key:${std.text.fmt_hex_u64(part, 1)}"
+        cur = ld(w, cur + CD_BASE)
+    }
+    str_new(w, mut t, key)
+}
+
+/// Makes `v` keep the new reference `keep` alive for its part `index`.
+pub fn cdata_keep(w: World, mut t: Thread, v: Val, index: i64, keep: Val)
+    needs { Sys } fails { PyErr } {
+    if keep.bits == NONE.bits { return }
+    let root = cdata_container(w, mut t, v.bits)
+    let objects = cdata_kept(w, mut t, v)
+    defer decref(w, mut t, objects)
+    if !is_exact(w, objects, T_DICT) {
+        let lk = obj_lock(w, mut t, root)
+        let old = ldv(w, root + CD_OBJECTS)
+        stv(w, root + CD_OBJECTS, keep)
+        obj_unlock(w, mut t, root, lk)
+        decref(w, mut t, old)
+        return
+    }
+    defer decref(w, mut t, keep)
+    let key = cdata_keep_key(w, mut t, v.bits, index)?
+    defer decref(w, mut t, key)
+    dict_set(w, mut t, objects.bits, key, keep)?
+}
+
+// ---- access to parts --------------------------------------------------
+
+/// The Python view of a value of type `tp` inside `src`.
+pub fn cdata_get(w: World, mut t: Thread, tp: u64, access: u64, src: Val,
+    index: i64, size: u64, address: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if access != 0 { return ct_get(w, mut t, access, address, size)? }
+    let own = ct_value_access(w, tp)
+    if own != 0 { return ct_get(w, mut t, own, address, size)? }
+    cdata_from_base(w, mut t, tp, src, index, address)?
+}
+
+/// Stores `value` as part `index` of `dst`, which has type `tp`.
+pub fn cdata_set(w: World, mut t: Thread, dst: Val, tp: u64, access: u64,
+    value: Val, index: i64, size: u64, address: u64)
+    needs { Sys } fails { PyErr } {
+    if !is_cdata(w, dst) { fail type_error(w, mut t, "not a ctype instance") }
+    let keep = cdata_store(w, mut t, tp, access, value, size, address)?
+    cdata_keep(w, mut t, dst, index, keep)?
+}
+
+/// Stores a value and returns a new reference to what it needs.
+fn cdata_store(w: World, mut t: Thread, tp: u64, access: u64, value: Val,
+    size: u64, address: u64) -> Val needs { Sys } fails { PyErr } {
+    if access != 0 { return ct_set(w, mut t, access, address, value, size)? }
+    if !is_cdata(w, value) {
+        return cdata_store_object(w, mut t, tp, value, size, address)?
+    }
+    if obj_is_instance(w, mut t, value, ptr(tp))? {
+        CtypesHost.copy(address, ld(w, value.bits + CD_PTR), size)
+        return cdata_kept(w, mut t, value)
+    }
+
+    let is_pointer = is_ctype_of(w, ptr(tp), T_CT_POINTER_TYPE)
+    if is_pointer && type_is_subtype(w, type_of(w, value), T_CT_ARRAY)
+        && ld(w, stg_of(w, value) + STG_PROTO)
+            == ld(w, ld(w, tp + TP_STG) + STG_PROTO) {
+        // The pointer needs the array itself and not only what that keeps.
+        ct_store_ptr(address, ld(w, value.bits + CD_PTR))
+        let kept = cdata_kept(w, mut t, value)
+        defer decref(w, mut t, kept)
+        return tuple2(w, mut t, kept, value)
+    }
+    let want = type_name(w, tp)
+    fail type_error2(w, mut t, "incompatible types, ${tname(w, value)} ",
+            "instance instead of $want instance")
+}
+
+fn cdata_store_object(w: World, mut t: Thread, tp: u64, value: Val, size: u64,
+    address: u64) -> Val needs { Sys } fails { PyErr } {
+    let stg = ld(w, tp + TP_STG)
+    let access = if stg == 0 { 0 } else { ld(w, stg + STG_ACCESS) }
+    if access != 0 { return ct_set(w, mut t, access, address, value, size)? }
+
+    let name = type_name(w, tp)
+    if has_flag(w, value, TPF_TUPLE) {
+        let made = try { call_tuple_dict(w, mut t, ptr(tp), value, NULL)? }
+        catch {
+            PyErr { .. } => {
+                fail ct_extend_error(w, mut t, T_RUNTIME_ERROR, "($name) ")
+            }
+        }
+        defer decref(w, mut t, made)
+        return cdata_store(w, mut t, tp, 0, made, size, address)?
+    }
+    if value.bits == NONE.bits && is_ctype_of(w, ptr(tp), T_CT_POINTER_TYPE) {
+        ct_store_ptr(address, 0)
+        return NONE
+    }
+    fail type_error(w, mut t,
+        "expected $name instance, got ${tname(w, value)}")
+}
+
+/// Replaces the current exception by one of type `tp` whose text starts with
+/// `prefix` and tells the class and text of the old one.
+pub fn ct_extend_error(w: World, mut t: Thread, tp: u64, prefix: str) -> PyErr
+    needs { Sys } {
+    let exc = err_take(mut t)
+    defer decref(w, mut t, exc)
+    let text = try {
+        let s = obj_str(w, mut t, exc)?
+        defer decref(w, mut t, s)
+        str_text(w, s.bits)
+    } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            "???"
+        }
+    }
+    raise_msg(w, mut t, tp, "$prefix${tname(w, exc)}: $text")
+}
+
+// ---- what every instance can do ---------------------------------------
+
+// @slot T_CDATA.tp_hash
+pub fn cdata_hash(w: World, mut t: Thread, a: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    fail type_error(w, mut t, "unhashable type")
+}
+
+/// The type of the innermost items of an array type, or the type itself.
+fn ct_item_type(w: World, tp: u64) -> u64 {
+    let cur = tp
+    while is_ctype_of(w, ptr(cur), T_CT_ARRAY_TYPE) {
+        cur = ld(w, ld(w, cur + TP_STG) + STG_PROTO)
+    }
+    cur
+}
+
+fn stg_shape_vec(w: World, stg: u64) -> Vec<i64> {
+    let n = ld(w, stg + STG_NDIM)
+    let shape: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n { shape.push(tuple_get(w, ld(w, stg + STG_SHAPE), i).int()) }
+    shape
+}
+
+// @slot T_CDATA.bf_getbuffer
+pub fn cdata_getbuffer(w: World, mut t: Thread, a: Val, mut buf: PyBuf,
+    flags: u64) needs { Sys } {
+    let stg = stg_of(w, a)
+    let item = ld(w, ct_item_type(w, type_of(w, a)) + TP_STG)
+    let itemsize = ld(w, item + STG_SIZE)
+    let shape = stg_shape_vec(w, stg)
+    let strides: Vec<i64> = Vec.filled(shape.len(), 0i64)
+    let step = itemsize.to_i64()
+    for k in 0..shape.len() {
+        let i = shape.len() - 1 - k
+        strides[i] = step
+        step *= shape[i]
+    }
+
+    let lk = obj_lock(w, mut t, a.bits)
+    let size = ld(w, a.bits + CD_SIZE)
+    buf.base = if size > 0 { ld(w, a.bits + CD_PTR) | RAW_MEM_TAG } else { 0 }
+    st(w, a.bits + CD_EXPORTS, ld(w, a.bits + CD_EXPORTS) + 1)
+    obj_unlock(w, mut t, a.bits, lk)
+
+    buf.obj = newref(w, t, a)
+    buf.off = 0
+    buf.len = size
+    buf.itemsize = itemsize
+    buf.readonly = false
+    buf.ndim = shape.len()
+    buf.format = str_new(w, mut t, stg_format(w, stg))
+    buf.shape = shape
+    buf.strides = strides
+    buf.internal = NULL
+}
+
+// @slot T_CDATA.bf_releasebuffer
+pub fn cdata_releasebuffer(w: World, mut t: Thread, a: Val, buf: PyBuf)
+    needs { Sys } {
+    let _ = mem_add(w, a.bits + CD_EXPORTS, 0xFFFF_FFFF_FFFF_FFFF)
+}
+
+// @meth0 T_CDATA.__ctypes_from_outparam__
+pub fn cdata_from_outparam(w: World, mut t: Thread, slf: Val) -> Val {
+    newref(w, t, slf)
+}
+
+// @meth0 T_CDATA.__reduce__
+pub fn cdata_reduce(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let flags = ld(w, stg_of(w, slf) + STG_FLAGS)
+    if (flags & (STGF_ISPOINTER | STGF_HASPOINTER)) != 0 {
+        fail value_error(w, mut t,
+            "ctypes objects containing pointers cannot be pickled")
+    }
+    let module = import_module(w, mut t, "_ctypes")?
+    defer decref(w, mut t, module)
+    let unpickle = getattr_id(w, mut t, module, S_CT_UNPICKLE)?
+    defer decref(w, mut t, unpickle)
+    let dict = getattr_id(w, mut t, slf, SD_DICT)?
+    defer decref(w, mut t, dict)
+    let (at, size) = cdata_extent(w, slf.bits)
+    let data = bytes_new(w, mut t,
+        ct_read(at, size))
+    defer decref(w, mut t, data)
+
+    let state = tuple2(w, mut t, dict, data)
+    defer decref(w, mut t, state)
+    let args = tuple2(w, mut t, ptr(type_of(w, slf)), state)
+    defer decref(w, mut t, args)
+    tuple2(w, mut t, unpickle, args)
+}
+
+// @meth T_CDATA.__setstate__
+pub fn cdata_setstate(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    check_args_tuple(w, mut t, args, "function", 2, 2)?
+    let dict = arg(w, args, 0)
+    if !has_flag(w, dict, TPF_DICT) {
+        fail type_error(w, mut t,
+            "argument 1 must be dict, not ${mod_type_name(w, dict)}")
+    }
+    let data = bytes_like_vec(w, mut t, arg(w, args, 1))?
+    let (at, room) = cdata_extent(w, slf.bits)
+    ct_write(at, data[0..std.num.min(data.len(), room)])
+
+    let mine = getattr_id(w, mut t, slf, SD_DICT)?
+    defer decref(w, mut t, mine)
+    if !has_flag(w, mine, TPF_DICT) {
+        fail type_error2(w, mut t, "${tname(w, slf)}.__dict__ must be a ",
+            "dictionary, not ${tname(w, mine)}")
+    }
+    dict_merge(w, mut t, mine.bits, dict)?
+    NONE
+}

@@ -3,7 +3,6 @@
 namespace bpython
 
 const THREAD_TIMEOUT_MAX: f64 = 9_223_372_036.0
-const THREAD_NS_PER_SEC: f64 = 1_000_000_000.0
 const THREAD_MIN_STACK: i64 = 32_768
 const THREAD_MIN_OS_STACK: u64 = 262_144
 
@@ -66,34 +65,22 @@ fn parse_acquire_args(w: World, mut t: Thread, args: Args, name: str)
     } else {
         obj_truth(w, mut t, out[0])?
     }
-    let timeout: f64 = -1.0
-    if out[1].bits != 0 {
-        timeout = as_f64(w, mut t, out[1])?
+    let unset = -1_000_000_000i64
+    let timeout = if out[1].bits == 0 { unset } else {
+        time_of_seconds(w, mut t, out[1], .Timeout)?
     }
-    if !blocking && timeout != -1.0 {
+    if !blocking && timeout != unset {
         fail value_error(w, mut t,
             "can't specify a timeout for a non-blocking call")
     }
-    if timeout.is_nan() {
+    if timeout == unset { return (blocking, -1) }
+    if timeout < 0 {
         fail value_error(w, mut t, "timeout value must be positive")
     }
-    if timeout < 0.0 && timeout != -1.0 {
-        fail value_error(w, mut t, "timeout value must be positive")
+    if time_exceeds_lock_max(timeout) {
+        fail overflow_error(w, mut t, "timeout value is too large")
     }
-    if timeout == -1.0 {
-        return (blocking, -1)
-    }
-    if timeout.is_infinite() || timeout > THREAD_TIMEOUT_MAX {
-        fail overflow_error(w, mut t,
-            "timestamp out of range for platform time_t")
-    }
-    let ns_f = timeout * THREAD_NS_PER_SEC
-    let ns: i64 = if ns_f >= 9223372036854775807.0 {
-        std.i64.MAX
-    } else {
-        ns_f.to_i64()
-    }
-    (blocking, ns)
+    (blocking, timeout)
 }
 
 /// Word-memory lock acquire over `(a, wait_slot, held_slot)` where
@@ -110,7 +97,7 @@ priv fn word_lock_acquire(w: World, mut t: Thread, a: u64, wait_slot: u64,
     if mem_cas(w, held_slot, 0, 1) { return true }
     if !blocking || timeout_ns == 0 { return false }
 
-    let is_main = intr && is_main_thread(w, t)
+    let is_main = intr && is_signal_thread(w, t)
     let pump_active = true
     if is_main && (ld_acq(w, G_EVAL_BREAKER) & EB_CHILD_SIG) != 0 {
         pump_active = signal_ensure_pump(w, t)
@@ -354,7 +341,33 @@ pub fn lock_try_acquire_raw(w: World, mut t: Thread, a: u64) -> bool
 }
 
 pub fn lock_release_raw(w: World, a: u64) -> bool {
+    if (ld(w, a + OB_SHARED) & OBF_ENDS_THREAD) != 0
+        && ld_acq(w, a + LOCK_HELD) != 0 {
+        let _ = mem_or(w, a + OB_SHARED, OBF_THREAD_ENDED)
+    }
     word_lock_release(w, a, a + LOCK_SEM, a + LOCK_HELD)
+}
+
+/// Acquires a lock for Python code, which signals may interrupt.
+fn lock_take(w: World, mut t: Thread, a: u64, blocking: bool,
+    timeout_ns: i64) -> bool needs { Sys } fails { PyErr } {
+    let taken = word_lock_acquire(w, mut t, a, a + LOCK_SEM, a + LOCK_HELD,
+        blocking, timeout_ns, true)?
+    if taken && (ld(w, a + OB_SHARED) & OBF_ENDS_THREAD) != 0 {
+        t.end_lock_held = a
+    }
+    taken
+}
+
+/// Whether the lock is taken. The lock from `_set_sentinel()` tells the end
+/// of a thread: once released, it goes from one thread in `join()` to the
+/// next, while `threading` asserts right after the release that it is free.
+/// With a GIL no other thread can take it in between. So from then on only
+/// the thread that holds the lock sees it as taken.
+fn lock_is_held(w: World, t: Thread, a: u64) -> bool {
+    if ld_acq(w, a + LOCK_HELD) == 0 { return false }
+    (ld_acq(w, a + OB_SHARED) & OBF_THREAD_ENDED) == 0
+        || t.end_lock_held == a
 }
 
 // @slot T_LOCK.tp_dealloc
@@ -367,11 +380,7 @@ pub fn lock_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
 pub fn lock_repr(w: World, mut t: Thread, v: Val) -> Val
     needs { Sys } {
     let a = v.bits
-    let state = if ld_acq(w, a + LOCK_HELD) != 0 {
-        "locked"
-    } else {
-        "unlocked"
-    }
+    let state = if lock_is_held(w, t, a) { "locked" } else { "unlocked" }
     let tp = obj_type(w, a)
     str_new(w, mut t, "<$state ${type_name(w, tp)} object at ${addr_text(a)}>")
 }
@@ -380,12 +389,7 @@ pub fn lock_repr(w: World, mut t: Thread, v: Val) -> Val
 pub fn lock_acquire(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     let (blocking, timeout_ns) = parse_acquire_args(w, mut t, args, "acquire")?
-    let a = slf.bits
-    if word_lock_acquire(w, mut t, a, a + LOCK_SEM, a + LOCK_HELD, blocking,
-        timeout_ns, true)? {
-        return TRUE
-    }
-    FALSE
+    bool_val(lock_take(w, mut t, slf.bits, blocking, timeout_ns)?)
 }
 
 // @meth T_LOCK.acquire_lock
@@ -397,6 +401,7 @@ pub fn lock_acquire_lock(w: World, mut t: Thread, slf: Val, args: Args)
 // @meth0 T_LOCK.release
 pub fn lock_release(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
+    if t.end_lock_held == slf.bits { t.end_lock_held = 0 }
     if !lock_release_raw(w, slf.bits) {
         fail raise_msg(w, mut t, T_RUNTIME_ERROR, "release unlocked lock")
     }
@@ -412,7 +417,7 @@ pub fn lock_release_lock(w: World, mut t: Thread, slf: Val) -> Val
 // @meth0 T_LOCK.locked
 pub fn lock_locked(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
-    bool_val(ld_acq(w, slf.bits + LOCK_HELD) != 0)
+    bool_val(lock_is_held(w, t, slf.bits))
 }
 
 // @meth0 T_LOCK.locked_lock
@@ -424,9 +429,7 @@ pub fn lock_locked_lock(w: World, mut t: Thread, slf: Val) -> Val
 // @meth0 T_LOCK.__enter__
 pub fn lock_enter(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
-    let a = slf.bits
-    let _ = word_lock_acquire(w, mut t, a, a + LOCK_SEM, a + LOCK_HELD,
-        true, -1, true)?
+    let _ = lock_take(w, mut t, slf.bits, true, -1)?
     TRUE
 }
 
@@ -441,6 +444,7 @@ pub fn lock_at_fork_reinit(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } {
     let a = slf.bits
     st(w, a + LOCK_SEM, 0)
+    let _ = mem_and(w, a + OB_SHARED, ~OBF_THREAD_ENDED)
     st_rel(w, a + LOCK_HELD, 0)
     NONE
 }
@@ -951,7 +955,7 @@ fn py_reaper_entry(move arg: ReaperArg) needs { Sys } {
 /// Ensures the lazy background reaper thread is running and returns a shared
 /// `Sink` to submit newly spawned worker `Thread<()>` handles without holding
 /// the reaper mutex across `Thread.spawn` or `Sink.send`.
-fn world_reap_ensure_sink(owner: WorldOwner)
+pub fn world_reap_ensure_sink(owner: WorldOwner)
     -> std.Result<std.sync.Sink<std.sys.Thread<()>>, ()> needs { Sys } {
     std.sync.Shared.with(owner.reap_slot, { m =>
         m.with { mut state =>
@@ -988,6 +992,24 @@ fn world_reap_ensure_sink(owner: WorldOwner)
             .Ok(std.sync.Sink.share(state.active[0].sink))
         }
     })
+}
+
+/// Lets the reaper join a thread when that has finished.
+pub fn thread_hand_to_reaper(w: World,
+    sink: std.sync.Sink<std.sys.Thread<()>>, move th: std.sys.Thread<()>)
+    needs { Sys } {
+    let _ = mem_add(w, G_REAP_UNJOINED, 1)
+    match std.sync.Sink.send(sink, move th) {
+        .Ok(_) => (),
+        .Err(e) => {
+            let back = match move e {
+                .Full { item } => move item,
+                .Closed { item } => move item,
+            }
+            let _ = std.sys.Thread.join(move back)
+            let _ = mem_add(w, G_REAP_UNJOINED, 0xFFFF_FFFF_FFFF_FFFF)
+        }
+    }
 }
 
 /// Prompts `bp-reaper` to join finished worker OS threads promptly so their
@@ -1170,18 +1192,7 @@ pub fn thread_start_new_thread(w: World, mut t: Thread, slf: Val, args: Args)
     let warg = WorkerArg { owner: WorldOwner.share(t.world_owner[0]), job: job }
     match std.sys.Thread.spawn(move warg, opts, py_thread_entry) {
         .Ok(th) => {
-            let _ = mem_add(w, G_REAP_UNJOINED, 1)
-            match std.sync.Sink.send(sink, move th) {
-                .Ok(_) => (),
-                .Err(e) => {
-                    let back = match move e {
-                        .Full { item } => move item,
-                        .Closed { item } => move item,
-                    }
-                    let _ = std.sys.Thread.join(move back)
-                    let _ = mem_add(w, G_REAP_UNJOINED, 0xFFFF_FFFF_FFFF_FFFF)
-                }
-            }
+            thread_hand_to_reaper(w, sink, move th)
             std.sync.Sink.release(move sink)
         }
         .Err(err) => {
@@ -1235,6 +1246,7 @@ pub fn thread_allocate(w: World, mut t: Thread, slf: Val) -> Val
 pub fn thread_set_sentinel(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let lk = lock_new_raw(w, mut t)?
+    let _ = mem_or(w, lk.bits + OB_SHARED, OBF_ENDS_THREAD)
     let old = t.sentinel_lock
     t.sentinel_lock = newref(w, t, lk)
     decref(w, mut t, old)
@@ -1281,13 +1293,13 @@ pub fn thread_stack_size(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 // @func0 _thread.daemon_threads_allowed
 pub fn thread_daemon_allowed(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } {
-    TRUE
+    bool_val((ld(w, G_INTERP_LIMITS) & INTERP_NO_DAEMON) == 0)
 }
 
 // @func0 _thread._is_main_interpreter
 pub fn thread_is_main_interp(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } {
-    TRUE
+    bool_val(ld(w, G_INTERP_ID) == 0)
 }
 
 // @func _thread.interrupt_main

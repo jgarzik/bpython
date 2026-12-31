@@ -1,0 +1,566 @@
+/// Subinterpreters.
+///
+/// Every interpreter has a heap of its own, so none of its objects can be
+/// seen from another one. What crosses the border is copied in `Shareable`
+/// form. The table of the interpreters is in `ProcState`.
+///
+/// An interpreter has a main `Thread`. While nobody uses it, it is parked
+/// in the table, detached from its heap. To run code, an OS thread that
+/// belongs to another interpreter detaches its own `Thread` and continues
+/// with the parked one, on the same native stack.
+namespace bpython
+
+/// Seconds to wait for the OS threads of an interpreter that ends.
+const INTERP_END_WAIT: u64 = 5
+const INTERP_MIN_HEAP_WORDS: u64 = 1 << 22  // 32 MiB
+
+/// A value on its way from one interpreter to another.
+pub enum Shareable {
+    None,
+    Int(i64),
+    Bytes(Vec<u8>),
+    /// UTF-8 in which surrogates have three bytes.
+    Str(Vec<u8>),
+    /// The id and end of a `ChannelID`, and whether it becomes an object of
+    /// the high-level module.
+    Channel(u64, i64, bool),
+}
+
+/// A global variable for a script.
+pub struct SharedItem {
+    pub name: Vec<u8>
+    pub value: Shareable
+}
+
+/// How a script ended.
+pub enum ScriptEnd {
+    Done,
+    /// The main thread of the interpreter is in use.
+    Busy,
+    /// `str(type(exc))` and `str(exc)` of what it raised.
+    Raised(Vec<u8>, Vec<u8>),
+    /// It raised something that cannot be described, and why.
+    Unclear(str),
+}
+
+// ---- the table -----------------------------------------------------------
+
+fn interp_position(tb: ProcTable, id: u64) -> std.Option<u64> {
+    for i in 0..tb.interps.len() {
+        if tb.interps[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn interp_exists(t: Thread, id: u64) -> bool {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb => interp_position(tb, id).is_some() }
+    })
+}
+
+pub fn interp_is_running(t: Thread, id: u64) -> bool {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            match interp_position(tb, id) {
+                .Some(i) => tb.interps[i].running,
+                .None => false,
+            }
+        }
+    })
+}
+
+pub fn interp_ids(t: Thread) -> Vec<u64> {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            let out: Vec<u64> = []
+            for i in 0..tb.interps.len() { out.push(tb.interps[i].id) }
+            out
+        }
+    })
+}
+
+/// Reserves the main thread of the running interpreter `id` for code that
+/// another of its own threads runs. Returns false when it is in use.
+fn interp_claim(t: Thread, id: u64) -> bool {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            match interp_position(tb, id) {
+                .Some(i) => {
+                    if tb.interps[i].running { return false }
+                    tb.interps[i].running = true
+                    true
+                }
+                .None => false,
+            }
+        }
+    })
+}
+
+/// Takes the main thread of an interpreter out of the table, unless it is
+/// in use.
+fn interp_checkout(t: Thread, id: u64) -> std.Option<Thread> {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            match interp_position(tb, id) {
+                .Some(i) => {
+                    if tb.interps[i].running { return .None }
+                    try {
+                        let th = tb.interps[i].idle.pop_linear()?
+                        tb.interps[i].running = true
+                        .Some(move th)
+                    } catch { std.NotFound => .None }
+                }
+                .None => .None,
+            }
+        }
+    })
+}
+
+/// Says that code in the interpreter `id` is done. Returns whether the
+/// interpreter has to end, because nothing refers to it any more.
+fn interp_release_claim(t: Thread, id: u64) -> bool {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            match interp_position(tb, id) {
+                .Some(i) => {
+                    tb.interps[i].running = false
+                    tb.interps[i].owned && tb.interps[i].refs == 0
+                }
+                .None => false,
+            }
+        }
+    })
+}
+
+/// Puts a main thread back into the table.
+fn interp_checkin(t: Thread, id: u64, move child: Thread) needs { Sys } {
+    let slot: Vec<Thread> = []
+    slot.push_linear(move child)
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            try {
+                let th = slot.pop_linear()?
+                match interp_position(tb, id) {
+                    .Some(i) => tb.interps[i].idle.push_linear(move th),
+                    .None => tb.lost.push_linear(move th),
+                }
+            } catch {
+                std.NotFound => fatal("no main thread to put back")
+            }
+        }
+    })
+    for th in move slot { Thread.release(move th) }
+}
+
+// ---- references ------------------------------------------------------------
+
+/// Counts one more `InterpreterID` for an interpreter. Returns false when
+/// there is no such interpreter.
+pub fn interp_id_incref(t: Thread, id: u64) -> bool {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            match interp_position(tb, id) {
+                .Some(i) => {
+                    tb.interps[i].refs += 1
+                    true
+                }
+                .None => false,
+            }
+        }
+    })
+}
+
+/// Counts one `InterpreterID` less, and ends the interpreter with the last
+/// one if `create()` made it.
+pub fn interp_id_decref(w: World, mut t: Thread, id: u64) needs { Sys } {
+    let last = std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            match interp_position(tb, id) {
+                .Some(i) => {
+                    if tb.interps[i].refs == 0 { return false }
+                    tb.interps[i].refs -= 1
+                    tb.interps[i].refs == 0 && tb.interps[i].owned
+                }
+                .None => false,
+            }
+        }
+    })
+    if last { let _ = interp_destroy(w, mut t, id) }
+}
+
+pub fn interp_set_owned(t: Thread, id: u64) {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            match interp_position(tb, id) {
+                .Some(i) => { tb.interps[i].owned = true }
+                .None => (),
+            }
+        }
+    })
+}
+
+// ---- switching -------------------------------------------------------------
+
+/// Continues as `child`, the main thread of the interpreter `cw`, on the
+/// native stack of `t`.
+fn interp_switch_in(w: World, mut t: Thread, cw: World, mut child: Thread)
+    needs { Sys } {
+    child.native_depth = t.native_depth
+    child.native_depth_max = t.native_depth_max
+    child.eval_native_max = t.eval_native_max
+    thread_detach(w, mut t)
+    thread_attach(cw, mut child)
+    thread_state_adopt(cw, child)
+}
+
+fn interp_switch_out(w: World, mut t: Thread, cw: World, mut child: Thread) {
+    thread_detach(cw, mut child)
+    thread_attach(w, mut t)
+}
+
+// ---- create ----------------------------------------------------------------
+
+/// The size of a new heap. A process with a limited address space gives each
+/// interpreter at most a quarter of what is left. Returns 0 if that is too
+/// little.
+fn interp_heap_words() -> u64 needs { Sys } {
+    let share = FcntlHost.address_room() / 32
+    let words = HEAP_WORDS
+    while words > share { words /= 2 }
+    if words < INTERP_MIN_HEAP_WORDS { 0 } else { words }
+}
+
+/// Makes an interpreter with the limits `INTERP_*`. Returns its id.
+pub fn interp_create(w: World, mut t: Thread, limits: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    audit0(w, mut t, "cpython.PyInterpreterState_New")?
+    let heap_words = interp_heap_words()
+    if heap_words == 0 {
+        fail runtime_error(w, mut t, "interpreter creation failed")
+    }
+    let id = std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            let id = tb.next_id
+            tb.next_id += 1
+            tb.interps.push_linear(Interp {
+                id, refs: 0, owned: false, running: true, idle: [],
+            })
+            id
+        }
+    })
+    let env = try {
+        std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(),
+            world_env_entries_bytes(w))?
+    } catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    let owner = WorldOwner.new_in(heap_words, move env,
+        std.sync.Shared.share(t.world_owner[0].proc))
+    let view = WorldOwner.share(owner)
+    let child = Thread.new_with_owner(1, move owner)
+    child.native_depth = t.native_depth
+    child.native_depth_max = t.native_depth_max
+    child.eval_native_max = t.eval_native_max
+    thread_detach(w, mut t)
+    let ok = std.sync.Shared.with(view.inner, { cw =>
+        std.sync.Shared.with(view.proc, { p =>
+            interp_start(cw, mut child, p.config, id, limits)
+        })
+    })
+    thread_attach(w, mut t)
+    WorldOwner.release(move view)
+    interp_checkin(t, id, move child)
+    let _ = interp_release_claim(t, id)
+    if !ok {
+        let _ = interp_destroy(w, mut t, id)
+        fail runtime_error(w, mut t, "interpreter creation failed")
+    }
+    id
+}
+
+/// Starts the new interpreter `cw` and leaves its thread detached.
+fn interp_start(cw: World, mut child: Thread, cfg: StartConfig, id: u64,
+    limits: u64) -> bool needs { Sys } {
+    st(cw, G_INTERP_ID, id)
+    st(cw, G_INTERP_LIMITS, limits)
+    interp_boot(cw, mut child, cfg)
+    let ok = interp_boot_site(cw, mut child, cfg) == 0
+    let builtins = dict_copy(cw, mut child, ld(cw, G_BUILTINS))
+    stv(cw, G_INIT_BUILTINS, builtins)
+    let m = main_module_new(cw, mut child, MAIN_LDR_BUILTIN, NULL)
+    decref(cw, mut child, m)
+    thread_detach(cw, mut child)
+    ok
+}
+
+// ---- run -------------------------------------------------------------------
+
+/// Runs a script in the `__main__` module of an interpreter.
+pub fn interp_run_script(w: World, mut t: Thread, id: u64, script: str,
+    shared: [SharedItem]) -> ScriptEnd needs { Sys } {
+    if id == ld(w, G_INTERP_ID) {
+        if !interp_claim(t, id) { return .Busy }
+        let end = script_run(w, mut t, script, shared)
+        let _ = interp_release_claim(t, id)
+        return end
+    }
+    match interp_checkout(t, id) {
+        .Some(th) => interp_run_as(w, mut t, id, move th, script, shared),
+        .None => .Busy,
+    }
+}
+
+fn interp_run_as(w: World, mut t: Thread, id: u64, move child: Thread,
+    script: str, shared: [SharedItem]) -> ScriptEnd needs { Sys } {
+    let view = WorldOwner.share(child.world_owner[0])
+    let end = std.sync.Shared.with(view.inner, { cw =>
+        interp_switch_in(w, mut t, cw, mut child)
+        let end = script_run(cw, mut child, script, shared)
+        interp_switch_out(w, mut t, cw, mut child)
+        end
+    })
+    WorldOwner.release(move view)
+    interp_checkin(t, id, move child)
+    if interp_release_claim(t, id) { let _ = interp_destroy(w, mut t, id) }
+    end
+}
+
+fn script_run(w: World, mut t: Thread, script: str, shared: [SharedItem])
+    -> ScriptEnd needs { Sys } {
+    try {
+        script_eval(w, mut t, script, shared)?
+        .Done
+    } catch {
+        PyErr { .. } => {
+            let exc = err_take(mut t)
+            defer decref(w, mut t, exc)
+            script_describe(w, mut t, exc)
+        }
+    }
+}
+
+fn script_eval(w: World, mut t: Thread, script: str, shared: [SharedItem])
+    needs { Sys } fails { PyErr } {
+    let key = str_new(w, mut t, "__main__")
+    let m = dict_get_str(w, t, ld(w, G_SYS_MODULES), key)
+    decref(w, mut t, key)
+    if m.bits == 0 {
+        fail runtime_error(w, mut t, "interpreter has no __main__ module")
+    }
+    defer decref(w, mut t, m)
+    let d = module_dict(w, mut t, m.bits)
+    for i in 0..shared.len() {
+        let name = str_from_utf8(w, mut t, shared[i].name.view_of())
+        defer decref(w, mut t, name)
+        let value = shareable_load(w, mut t, shared[i].value)?
+        defer decref(w, mut t, value)
+        dict_set(w, mut t, d, name, value)?
+    }
+    let code = compile_str(w, mut t, script, "<string>", PARSE_EXEC, 0, -1)?
+    defer decref(w, mut t, code)
+    let r = eval_code(w, mut t, code, ptr(d), ptr(d))?
+    decref(w, mut t, r)
+}
+
+/// The exception as text, since the object cannot leave its interpreter.
+fn script_describe(w: World, mut t: Thread, exc: Val) -> ScriptEnd
+    needs { Sys } {
+    let name = script_text(w, mut t, ptr(type_of(w, exc)))
+    match move name {
+        .Err(at) => return .Unclear("unable to $at exception type name"),
+        .Ok(n) => match script_text(w, mut t, exc) {
+            .Err(at) => .Unclear("unable to $at exception message"),
+            .Ok(msg) => .Raised(move n, move msg),
+        },
+    }
+}
+
+/// `str(v)` in UTF-8 up to the first NUL, or which step failed.
+fn script_text(w: World, mut t: Thread, v: Val) -> Result<Vec<u8>, str>
+    needs { Sys } {
+    let s = try { obj_str(w, mut t, v)? } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            return .Err("format")
+        }
+    }
+    defer decref(w, mut t, s)
+    if str_has_surrogate(w, s.bits) { return .Err("encode and copy") }
+    let buf = std.bytes.Bytes.new()
+    str_utf8(w, s.bits, mut buf)
+    .Ok(bytes_until_nul(buf.view_of()))
+}
+
+pub fn bytes_until_nul(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        if s[i] == 0 { break }
+        out.push(s[i])
+    }
+    out
+}
+
+// ---- what can cross --------------------------------------------------------
+
+/// Whether values of the type of `v` can cross.
+pub fn shareable_type(w: World, v: Val) -> bool {
+    v.bits == NONE.bits || v.is_int() || is_exact(w, v, T_INT)
+        || is_exact(w, v, T_BYTES) || is_exact(w, v, T_STR)
+        || is_exact(w, v, T_CHANNEL_ID)
+}
+
+/// Copies a value out of its interpreter. Fails with a ValueError for a
+/// type that cannot cross, as `_PyObject_GetCrossInterpreterData` does.
+pub fn shareable_store(w: World, mut t: Thread, v: Val) -> Shareable
+    needs { Sys } fails { PyErr } {
+    if v.bits == NONE.bits { return .None }
+    if v.is_int() || is_exact(w, v, T_INT) {
+        let (n, fits) = int_as_i64(w, v)
+        if fits { return .Int(n) }
+        fail raise_msg(w, mut t, T_OVERFLOW_ERROR, "try sending as bytes")
+    }
+    if is_exact(w, v, T_BYTES) { return .Bytes(bytes_like_vec(w, mut t, v)?) }
+    if is_exact(w, v, T_STR) {
+        let buf = std.bytes.Bytes.new()
+        str_utf8(w, v.bits, mut buf)
+        return .Str(buf.view_of().to_vec())
+    }
+    if is_exact(w, v, T_CHANNEL_ID) { return channel_id_share(w, v) }
+    let s = obj_str(w, mut t, v)?
+    defer decref(w, mut t, s)
+    fail value_error(w, mut t,
+        "${str_text(w, s.bits)} does not support cross-interpreter data")
+}
+
+pub fn shareable_load(w: World, mut t: Thread, x: Shareable) -> Val
+    needs { Sys } fails { PyErr } {
+    match x {
+        .None => NONE,
+        .Int(n) => int_from_i64(w, mut t, n),
+        .Bytes(b) => bytes_new(w, mut t, b.view_of()),
+        .Str(b) => str_from_utf8(w, mut t, b.view_of()),
+        .Channel(id, end, resolve) => channel_id_load(w, mut t, id, end,
+            resolve)?,
+    }
+}
+
+// ---- end -------------------------------------------------------------------
+
+/// Ends an interpreter that is not in use, and removes it from the table.
+/// Returns false when it is in use.
+pub fn interp_destroy(w: World, mut t: Thread, id: u64) -> bool
+    needs { Sys } {
+    match interp_checkout(t, id) {
+        .Some(th) => {
+            interp_end(w, mut t, id, move th)
+            true
+        }
+        .None => false,
+    }
+}
+
+fn interp_end(w: World, mut t: Thread, id: u64, move child: Thread)
+    needs { Sys } {
+    let view = WorldOwner.share(child.world_owner[0])
+    let quiet = std.sync.Shared.with(view.inner, { cw =>
+        interp_switch_in(w, mut t, cw, mut child)
+        let builtins = ldv(cw, G_INIT_BUILTINS)
+        st(cw, G_INIT_BUILTINS, 0)
+        let _ = interp_shutdown(cw, mut child, builtins)
+        err_clear(cw, mut child)
+        thread_detach(cw, mut child)
+        let quiet = interp_wait_threads(cw)
+        thread_attach(w, mut t)
+        quiet
+    })
+    WorldOwner.release(move view)
+    channels_drop_interp(t, id)
+    interp_forget(t, id)
+    if quiet {
+        Thread.release(move child)
+    } else {
+        // Its other threads still use the heap.
+        interp_checkin(t, id, move child)
+    }
+}
+
+/// Waits until no other OS thread uses the heap of an interpreter that has
+/// ended. Returns false when some still do, such as daemon threads.
+fn interp_wait_threads(cw: World) -> bool needs { Sys } {
+    if ld_acq(cw, G_CT_PUMP) != 0 { return false }
+    let deadline = std.sys.Clock.now().wrapping_add(
+        INTERP_END_WAIT * 1_000_000_000)
+    while ld_acq(cw, G_REAP_UNJOINED) != 0 {
+        if ld_acq(cw, G_THREAD_COUNT) != 0 { return false }
+        if std.sys.Clock.now() >= deadline { return false }
+        cw.reap_sem.release(1)
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000 })
+    }
+    true
+}
+
+/// Removes the entry of an interpreter whose main thread is checked out.
+fn interp_forget(t: Thread, id: u64) {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb =>
+            let keep: Vec<Interp> = []
+            while tb.interps.len() > 0 {
+                try {
+                    let entry = tb.interps.pop_linear()?
+                    if entry.id == id {
+                        let Interp { idle, .. } = move entry
+                        for th in move idle { tb.lost.push_linear(move th) }
+                    } else {
+                        keep.push_linear(move entry)
+                    }
+                } catch { std.NotFound => break }
+            }
+            while keep.len() > 0 {
+                try { tb.interps.push_linear(keep.pop_linear()?) }
+                    catch { std.NotFound => break }
+            }
+            for x in move keep { tb.interps.push_linear(move x) }
+        }
+    })
+}
+
+/// Ends what is left when the main interpreter ends.
+pub fn interps_end_all(w: World, mut t: Thread) needs { Sys } {
+    for id in interp_ids(t) {
+        if id != 0 { let _ = interp_destroy(w, mut t, id) }
+    }
+}
+
+/// Forks while no other thread uses the table, so that it is not left
+/// locked in the child. Returns the pid, and with `pty` its descriptor.
+pub fn interps_fork(t: Thread, pty: bool) -> (i32, i32)
+    needs { Sys } fails { std.os.Errno } {
+    let r: Result<(i32, i32), std.os.Errno> =
+        std.sync.Shared.with(t.world_owner[0].proc, { p =>
+            p.table.with { mut _ => raw_fork(pty) }
+        })
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail e,
+    }
+}
+
+fn raw_fork(pty: bool) -> Result<(i32, i32), std.os.Errno> needs { Sys } {
+    let fd: Vec<i32> = [-1]
+    try {
+        let pid = if pty {
+            PosixExtHost.forkpty(mut fd)?
+        } else {
+            PosixExtHost.fork()?
+        }
+        .Ok((pid, fd[0]))
+    } catch { e => .Err(e) }
+}
+
+/// Drops the interpreters that nobody runs in a forked child: all but the
+/// main one and the one that forked. Their heaps stay, since a lock or a
+/// counter in them may be in any state.
+pub fn interps_after_fork(w: World, t: Thread) {
+    let own = ld(w, G_INTERP_ID)
+    for id in interp_ids(t) {
+        if id != 0 && id != own { interp_forget(t, id) }
+    }
+}

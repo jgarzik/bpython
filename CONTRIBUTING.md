@@ -18,7 +18,7 @@ idioms and limits relevant to this code base.
 ```sh
 sudo apt-get install -y \
   zlib1g-dev libssl-dev libsqlite3-dev libbz2-dev liblzma-dev \
-  libexpat1-dev libpython3.12-testsuite
+  libexpat1-dev libffi-dev libncurses-dev libpython3.12-testsuite
 ```
 
 ## Build and test
@@ -43,6 +43,15 @@ python3.12 tools/gen_float_cases.py --check
 python3.12 tools/gen_codec_vectors.py --check
 python3.12 tools/check_str_cases.py
 cc -std=c11 -Wall -Wextra -Wpedantic -Werror -fsyntax-only src/ffi/*.c
+cc -std=gnu11 -O2 -o /tmp/stack_switch_test \
+  tests/ffi/stack_switch_test.c -lffi -lpthread && /tmp/stack_switch_test
+```
+
+`nis` is missing from the reference Pythons, so a test of its own runs it
+over a stand-in `libnsl`:
+
+```sh
+./bpython tests/ffi/nis_test.py
 ```
 
 bpython compiles `.py` source files directly and also loads CPython 3.12
@@ -95,6 +104,7 @@ around an interpreter bug; fix the interpreter instead.
 | `src/core/` | Word memory, allocator, refcounting, sync/STW, GC, bigint, thread state |
 | `src/pyo/` | Object model and built-in types |
 | `src/modules/` | Native standard-library extension modules and `mod_util.blood` |
+| `src/capi/` | The C API: twins of objects, calls, and the loader of extension modules |
 | `src/ffi/` | Isolated C11 FFI shims for system C libraries and OS syscalls |
 | `src/comp/` | Lexer, parser, AST, symbol table, and bytecode compiler |
 | `src/vm/` | Startup, REPL, frames, eval loop, marshal, built-in functions, importlib |
@@ -179,6 +189,7 @@ pub fn list_m_append(w: World, mut t: Thread, slf: Val, x: Val) -> Val
 | `@meth0 T_X.name` | `slf: Val) -> Val`, no arguments |
 | `@meth1 T_X.name` | `slf: Val, a: Val) -> Val`, one argument |
 | `@func mod.name`, `@func0`, `@func1` | same as `@meth` forms; `slf` is the module |
+| `@capi int PyX_Name(object, ssize)` | `w`, `mut t`, then one parameter each: a C API function (`tools/gen_capi.py` lists the kinds) |
 | `@getter T_X.name` | `slf: Val) -> Val` |
 | `@setter T_X.name` | `slf: Val, v: Val)`; `v` is `NULL` for delete |
 | `@slot T_X.slot` | slot's signature class, listed in `tools/gen.py` |

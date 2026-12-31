@@ -1,0 +1,333 @@
+/// Extension modules: loading a shared object, and making the module that its
+/// `PyModuleDef` describes (`Python/importdl.c`, `Objects/moduleobject.c`).
+/// The structs stay in C memory, where the extension may still change them.
+namespace bpython
+
+// PyModuleDef, by byte offset
+const DEF_INDEX: u64 = 24
+const DEF_DOC: u64 = 48
+const DEF_SIZE: u64 = 56
+const DEF_METHODS: u64 = 64
+const DEF_SLOTS: u64 = 72
+const DEF_TRAVERSE: u64 = 80
+const DEF_CLEAR: u64 = 88
+const DEF_FREE: u64 = 96
+
+// PyModuleDef_Slot
+const SLOT_VALUE: u64 = 8
+const SLOT_BYTES: u64 = 16
+
+const SLOT_CREATE: i64 = 1
+const SLOT_EXEC: i64 = 2
+const SLOT_MULTIPLE_INTERPRETERS: i64 = 3
+
+// Values of the slot for multiple interpreters
+const INTERPRETERS_MAIN_ONLY: u64 = 0
+const INTERPRETERS_SHARED_GIL: u64 = 1
+const INTERPRETERS_OWN_GIL: u64 = 2
+
+/// What the slots of a module definition ask for.
+@derive(Copy)
+struct ModuleSlots {
+    /// The C function that makes the module, or 0.
+    pub create: u64
+    pub has_exec: bool
+    pub interpreters: u64
+}
+
+fn c_word(address: u64) -> u64 needs { Sys } { CtypesHost.load(address, 8) }
+
+fn c_int(address: u64) -> i64 needs { Sys } {
+    let raw = CtypesHost.load(address, 4).to_i64()
+    if raw >= 1 << 31 { raw - (1 << 32) } else { raw }
+}
+
+/// The file name endings of extension modules, in the order of the search.
+pub fn extension_suffixes() -> Vec<str> needs { Sys } {
+    [".cpython-312-${sys_multiarch()}.so", ".abi3.so", ".so"]
+}
+
+/// The name of the init function for the module `name` as its two parts:
+/// `PyInit` and what is behind the last dot, or `PyInitU` and that in Punycode.
+fn module_init_name(w: World, mut t: Thread, name: Val) -> (str, str)
+    needs { Sys } fails { PyErr } {
+    let full = str_text(w, name.bits)
+    let start: u64 = 0
+    for i in 0..full.len() {
+        if full.byte(i) == '.' { start = i + 1 }
+    }
+    let short = full[start..full.len()].clone()
+    let part = str_new(w, mut t, short)
+    defer decref(w, mut t, part)
+    if str_is_ascii(w, part.bits) {
+        return ("PyInit", short.replace("-", "_"))
+    }
+    let codec = str_new(w, mut t, "punycode")
+    defer decref(w, mut t, codec)
+    let encoded = call_method1(w, mut t, part, S_ENCODE, codec)?
+    defer decref(w, mut t, encoded)
+    let text = std.text.from_utf8_lossy(ct_bytes_vec(w, encoded))
+    ("PyInitU", text.replace("-", "_"))
+}
+
+/// Checks the slots of the definition at `def`, as
+/// `PyModule_FromDefAndSpec2` does.
+fn module_slots_read(w: World, mut t: Thread, def: u64, name: str)
+    -> ModuleSlots needs { Sys } fails { PyErr } {
+    if c_word(def + DEF_SIZE).to_i64() < 0 {
+        fail raise_msg2(w, mut t, T_SYSTEM_ERROR,
+            "module $name: m_size may not be negative ",
+            "for multi-phase initialization")
+    }
+    let out = ModuleSlots { create: 0, has_exec: false,
+        interpreters: INTERPRETERS_SHARED_GIL }
+    let says_interpreters = false
+    let at = c_word(def + DEF_SLOTS)
+    while at != 0 {
+        let id = c_int(at)
+        let value = c_word(at + SLOT_VALUE)
+        if id == 0 { break }
+        if id == SLOT_CREATE {
+            if out.create != 0 {
+                fail raise_msg(w, mut t, T_SYSTEM_ERROR,
+                    "module $name has multiple create slots")
+            }
+            out.create = value
+        } else if id == SLOT_EXEC {
+            out.has_exec = true
+        } else if id == SLOT_MULTIPLE_INTERPRETERS {
+            if says_interpreters {
+                fail raise_msg2(w, mut t, T_SYSTEM_ERROR,
+                    "module $name has more than one ",
+                    "'multiple interpreters' slots")
+            }
+            says_interpreters = true
+            out.interpreters = value
+        } else {
+            fail raise_msg(w, mut t, T_SYSTEM_ERROR,
+                "module $name uses unknown slot ID $id")
+        }
+        at += SLOT_BYTES
+    }
+    out
+}
+
+/// Fails if this interpreter only loads modules that support it, and one with
+/// these slots does not.
+fn module_check_interpreter(w: World, mut t: Thread, slots: ModuleSlots,
+    name: str) needs { Sys } fails { PyErr } {
+    let isolated = (ld(w, G_INTERP_LIMITS) & INTERP_ISOLATED) == INTERP_ISOLATED
+    let fits = match slots.interpreters {
+        INTERPRETERS_MAIN_ONLY => false,
+        INTERPRETERS_OWN_GIL => true,
+        _ => !isolated,
+    }
+    if !fits { interp_refuse_module(w, mut t, name)? }
+}
+
+// ---- loading -----------------------------------------------------------
+
+/// Makes the module that `spec` describes from its shared object.
+pub fn c_module_create(w: World, mut t: Thread, spec: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let name = getattr_id(w, mut t, spec, S_NAME)?
+    defer decref(w, mut t, name)
+    if !is_str(w, name) {
+        fail type_error(w, mut t, "spec.name must be a string")
+    }
+    let path = getattr_id(w, mut t, spec, S_ORIGIN)?
+    defer decref(w, mut t, path)
+    audit5(w, mut t, "import", name, path, NONE, NONE, NONE)?
+
+    capi_start(w, mut t)?
+    let (prefix, short) = module_init_name(w, mut t, name)?
+    let library = c_library_open(w, mut t, name, path)?
+    let init: u64 = 0
+    let _ = CtypesHost.dlsym(library, c_string("${prefix}_$short"), mut init)
+    if init == 0 {
+        let symbol = "(${prefix}_$short)"
+        fail import_error(w, mut t, T_IMPORT_ERROR,
+            "dynamic module does not define module export function $symbol",
+            name, path)
+    }
+
+    let made = c_call(w, mut t, init, [])
+    c_module_check_init(w, mut t, made, short)?
+    if ct_load_ptr(made + CO_TYPE) != object_id(T_MODULE_DEF) {
+        fail raise_msg(w, mut t, T_SYSTEM_ERROR,
+            "initialization of $short did not return an extension module")
+    }
+    c_module_from_def(w, mut t, made, spec, name)?
+}
+
+fn c_library_open(w: World, mut t: Thread, name: Val, path: Val) -> u64
+    needs { Sys } fails { PyErr } {
+    let file = mod_fspath_bytes(w, mut t, path)?
+    // Without a slash the loader would search its own directories.
+    if !file.contains('/') {
+        let here: Vec<u8> = ['.', '/']
+        for b in file { here.push(b) }
+        file = move here
+    }
+    file.push(0)
+    let library = CtypesHost.dlopen(file, ldi(w, G_DLOPEN_FLAGS).to_i32())
+    if library != 0 { return library }
+    let _ = ct_linker_error(w, mut t, T_IMPORT_ERROR, "unknown dlopen() error")
+    let e = t.exc.bits
+    set_slot(w, mut t, e + EXC_X1, newref(w, t, name))
+    set_slot(w, mut t, e + EXC_X2, newref(w, t, path))
+    fail PyErr {}
+}
+
+/// Checks what the init function of the module `name` returned.
+fn c_module_check_init(w: World, mut t: Thread, made: u64, name: str)
+    needs { Sys } fails { PyErr } {
+    if made == 0 {
+        if t.exc.bits != 0 { fail PyErr {} }
+        fail raise_msg2(w, mut t, T_SYSTEM_ERROR, "initialization of $name ",
+            "failed without raising an exception")
+    }
+    if t.exc.bits != 0 {
+        fail c_error_from_cause(w, mut t,
+            "initialization of $name raised unreported exception")
+    }
+    if ct_load_ptr(made + CO_TYPE) == 0 {
+        fail raise_msg2(w, mut t, T_SYSTEM_ERROR, "init function of $name ",
+            "returned uninitialized object")
+    }
+}
+
+/// Makes a module by multi-phase initialization, up to the point where its
+/// code can run.
+fn c_module_from_def(w: World, mut t: Thread, def: u64, spec: Val, name: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    let text = str_text(w, name.bits)
+    let slots = module_slots_read(w, mut t, def, text)?
+    module_check_interpreter(w, mut t, slots, text)?
+
+    let m = if slots.create == 0 { module_new(w, mut t, name) }
+        else { c_module_run_create(w, mut t, slots.create, spec, def, text)? }
+    errdefer decref(w, mut t, m)
+    if type_is_subtype(w, type_of(w, m), T_MODULE) {
+        st(w, m.bits + MOD_DEF, def)
+        st(w, m.bits + MOD_STATE, 0)
+    } else {
+        module_check_foreign(w, mut t, def, slots, text)?
+    }
+    c_module_add_functions(w, mut t, m, name, ct_load_ptr(def + DEF_METHODS))?
+    let doc = ct_load_ptr(def + DEF_DOC)
+    if doc != 0 {
+        let v = str_new(w, mut t, c_text(doc))
+        defer decref(w, mut t, v)
+        obj_setattr(w, mut t, m, nm(w, SD_DOC), v)?
+    }
+    m
+}
+
+fn c_module_run_create(w: World, mut t: Thread, create: u64, spec: Val,
+    def: u64, name: str) -> Val needs { Sys } fails { PyErr } {
+    let spec_at = c_borrow(w, mut t, spec)
+    let made = c_call(w, mut t, create, [spec_at, def])
+    if made == 0 && t.exc.bits == 0 {
+        fail raise_msg2(w, mut t, T_SYSTEM_ERROR, "creation of module $name ",
+            "failed without setting an exception")
+    }
+    if made == 0 { fail PyErr {} }
+    let m = c_take(w, mut t, made)
+    if t.exc.bits != 0 {
+        decref(w, mut t, m)
+        fail c_error_from_cause(w, mut t,
+            "creation of module $name raised unreported exception")
+    }
+    m
+}
+
+/// Fails if the definition needs a real module, and the object that its
+/// create slot made is none.
+fn module_check_foreign(w: World, mut t: Thread, def: u64, slots: ModuleSlots,
+    name: str) needs { Sys } fails { PyErr } {
+    if c_word(def + DEF_SIZE) != 0 || c_word(def + DEF_TRAVERSE) != 0
+        || c_word(def + DEF_CLEAR) != 0 || c_word(def + DEF_FREE) != 0 {
+        fail raise_msg2(w, mut t, T_SYSTEM_ERROR, "module $name is not a ",
+            "module object, but requests module state")
+    }
+    if slots.has_exec {
+        fail raise_msg2(w, mut t, T_SYSTEM_ERROR,
+            "module $name specifies execution slots, but did not create ",
+            "a ModuleType instance")
+    }
+}
+
+/// Adds the functions of the `PyMethodDef` array at `methods` to a module.
+fn c_module_add_functions(w: World, mut t: Thread, m: Val, name: Val,
+    methods: u64) needs { Sys } fails { PyErr } {
+    let def = methods
+    while def != 0 && ct_load_ptr(def + ML_NAME) != 0 {
+        if (CtypesHost.load(def + ML_FLAGS, 4) & (ML_CLASS | ML_STATIC)) != 0 {
+            fail value_error(w, mut t,
+                "module functions cannot set METH_CLASS or METH_STATIC")
+        }
+        let f = c_function_new(w, mut t, def, m, name)
+        defer decref(w, mut t, f)
+        obj_setattr(w, mut t, m, ldv(w, f.bits + BF_NAME), f)?
+        def += ML_BYTES
+    }
+}
+
+/// Runs the code of a module that `c_module_create` made.
+pub fn c_module_exec(w: World, mut t: Thread, m: Val)
+    needs { Sys } fails { PyErr } {
+    let name = module_name_text(w, mut t, m.bits)
+    let def = ld(w, m.bits + MOD_DEF)
+    // Even an empty state tells that the module ran.
+    let state = CtypesHost.alloc(c_word(def + DEF_SIZE))
+    if state == 0 { fail raise_bare(w, mut t, T_MEMORY_ERROR) }
+    st(w, m.bits + MOD_STATE, state)
+
+    let at = c_word(def + DEF_SLOTS)
+    while at != 0 && c_int(at) != 0 {
+        if c_int(at) == SLOT_EXEC {
+            c_module_run_exec(w, mut t, c_word(at + SLOT_VALUE), m, name)?
+        }
+        at += SLOT_BYTES
+    }
+}
+
+fn c_module_run_exec(w: World, mut t: Thread, function: u64, m: Val,
+    name: str) needs { Sys } fails { PyErr } {
+    let module_at = c_borrow(w, mut t, m)
+    let status = c_call(w, mut t, function, [module_at])
+    let failed = (status & 0xFFFF_FFFF) != 0
+    if failed && t.exc.bits == 0 {
+        fail raise_msg2(w, mut t, T_SYSTEM_ERROR, "execution of module $name ",
+            "failed without setting an exception")
+    }
+    if failed { fail PyErr {} }
+    if t.exc.bits != 0 {
+        fail c_error_from_cause(w, mut t,
+            "execution of module $name raised unreported exception")
+    }
+}
+
+/// Frees what a module that goes away has in C memory.
+pub fn c_module_free(w: World, mut t: Thread, m: u64) needs { Sys } {
+    let def = ld(w, m + MOD_DEF)
+    let state = ld(w, m + MOD_STATE)
+    let free = c_word(def + DEF_FREE)
+    if free != 0 && (c_word(def + DEF_SIZE).to_i64() <= 0 || state != 0) {
+        let _ = c_call(w, mut t, free, [object_id(m)])
+    }
+    CtypesHost.free(state)
+}
+
+/// Marks a definition as an object and gives it a number.
+// @capi pointer PyModuleDef_Init(pointer)
+pub fn capi_module_def_init(w: World, mut t: Thread, def: u64) -> u64
+    needs { Sys } {
+    if c_word(def + DEF_INDEX) == 0 {
+        ct_store_ptr(def + CO_REFS, 1)
+        ct_store_ptr(def + CO_TYPE, object_id(T_MODULE_DEF))
+        ct_store_ptr(def + DEF_INDEX, mem_add(w, G_CAPI, 1))
+    }
+    def
+}
