@@ -7,12 +7,12 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,367 / 1,417** (96.5%,
+Current state: `tools/difftest.py` passes **1,372 / 1,421** (96.6%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
 `tools/run_cpython_tests.py` passes **34,687** cases across **406**
 suites. Remaining:
 
-- 50 differential failures in `tests/passing.txt`'s complement.
+- 49 differential failures in `tests/passing.txt`'s complement.
 - Bytecode: about 40% of stdlib functions compile to exactly CPython's
   code. The largest gaps are `LOAD_FAST` for locals known to be assigned
   (bpython emits `LOAD_FAST_CHECK`), jumps on `not x` and `x is None`, and
@@ -53,7 +53,7 @@ suites. Remaining:
 
 Every one of these is part of Python 3.12 and wanted. In order:
 
-1. Small legacy modules: `audioop`, `ossaudiodev`, `nis`.
+1. `nis`, over the `libnsl` of the machine.
 2. `_socket`: `AF_ALG`, `AF_CAN`, `SOCK_RAW`, and name lookups through the
    C library; `getservbyname` and `getnameinfo` only know a few names.
 3. Subinterpreters: `_xxsubinterpreters`, `_xxinterpchannels`. All state

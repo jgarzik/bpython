@@ -521,6 +521,16 @@ int32_t bp_setenv(const uint8_t *k, size_t klen, const uint8_t *v, size_t vlen) 
     return (int32_t)r;
 }
 
+int64_t bp_getenv(const uint8_t *k, size_t klen, uint8_t *out, size_t cap) {
+    if (klen == 0 || k[klen - 1] != '\0') { return -1; }
+    pthread_mutex_lock(&g_env_mu);
+    const char *value = getenv((const char *)k);
+    size_t len = value != NULL ? strlen(value) : 0;
+    if (len > 0) { memcpy(out, value, len < cap ? len : cap); }
+    pthread_mutex_unlock(&g_env_mu);
+    return value != NULL ? (int64_t)len : -1;
+}
+
 int32_t bp_unsetenv(const uint8_t *k, size_t klen) {
     char *kb = (char *)malloc(klen + 1);
     if (!kb) { errno = ENOMEM; return -1; }
