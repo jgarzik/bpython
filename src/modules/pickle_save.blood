@@ -5,6 +5,10 @@ namespace bpython
 const PK_DEFAULT_PROTO: i64 = 4
 const PK_HIGHEST_PROTO: i64 = 5
 const PK_FRAME_SIZE_TARGET: u64 = 65536
+/// Most items one APPENDS or SETITEMS collects.
+const PK_BATCH: u64 = 1000
+
+fn pk_batch_len(left: u64) -> u64 { if left > PK_BATCH { PK_BATCH } else { left } }
 
 // ---- PickleBuffer layout -----------------------------------------------
 
@@ -1293,10 +1297,9 @@ fn pk_save_list(w: World, mut t: Thread, pk: u64, mut out: PkOut, v: Val,
     if n == 0 { return }
     let i: u64 = 0
     while i < n {
-        // Protocol 0 has no APPENDS: one APPEND per item. A
-        // one-item list uses APPEND; longer lists use MARK+APPENDS
-        // in batches of at most 1000, trailing single included.
-        let batch = if proto < 1 { 1 } else if n - i > 1000 { 1000 } else { n - i }
+        // Protocol 0 has no APPENDS, and a one-item list does not use
+        // it; a longer list does even for one item left over.
+        let batch = if proto < 1 { 1 } else { pk_batch_len(n - i) }
         if proto < 1 || n == 1 {
             let el = list_item(w, mut t, snap, i.to_i64())?
             defer decref(w, mut t, el)
@@ -1341,31 +1344,36 @@ fn pk_save_dict(w: World, mut t: Thread, pk: u64, mut out: PkOut, v: Val,
     }
     obj_unlock(w, mut t, v.bits, lk)
     let n = list_len(w, pairs.bits)
-    let i: u64 = 0
-    while i < n {
-        // Protocol 0 has no SETITEMS: one SETITEM per pair. A
-        // one-pair dict uses SETITEM; longer dicts use MARK+SETITEMS
-        // in batches of at most 999 (CPython flushes one early),
-        // trailing single included.
-        let batch = if proto < 1 { 1 } else if n - i > 999 { 999 } else { n - i }
-        if proto < 1 || n == 1 {
-            let pair = list_item(w, mut t, pairs, i.to_i64())?
-            defer decref(w, mut t, pair)
-            pk_save(w, mut t, pk, mut out, tuple_get(w, pair.bits, 0), depth + 1)?
-            pk_save(w, mut t, pk, mut out, tuple_get(w, pair.bits, 1), depth + 1)?
+    if n == 0 { return }
+    if proto < 1 || n == 1 {
+        for i in 0..n {
+            pk_save_pair(w, mut t, pk, mut out, pairs, i, depth)?
             pk_push_u8(mut out, 's') // SETITEM
-        } else {
-            pk_push_u8(mut out, '(') // MARK
-            for k in 0..batch {
-                let pair = list_item(w, mut t, pairs, (i + k).to_i64())?
-                defer decref(w, mut t, pair)
-                pk_save(w, mut t, pk, mut out, tuple_get(w, pair.bits, 0), depth + 1)?
-                pk_save(w, mut t, pk, mut out, tuple_get(w, pair.bits, 1), depth + 1)?
-            }
-            pk_push_u8(mut out, 'u') // SETITEMS
         }
-        i += batch
+        return
     }
+    let i: u64 = 0
+    loop {
+        let batch = pk_batch_len(n - i)
+        pk_push_u8(mut out, '(') // MARK
+        for k in 0..batch {
+            pk_save_pair(w, mut t, pk, mut out, pairs, i + k, depth)?
+        }
+        pk_push_u8(mut out, 'u') // SETITEMS
+        i += batch
+        // CPython learns that the dict is done only from a short batch,
+        // so a full last batch is followed by an empty one.
+        if batch < PK_BATCH { break }
+    }
+}
+
+/// Saves the key and the value of the 2-tuple at `i` in the list `pairs`.
+fn pk_save_pair(w: World, mut t: Thread, pk: u64, mut out: PkOut, pairs: Val,
+    i: u64, depth: u64) needs { Sys } fails { PyErr } {
+    let pair = list_item(w, mut t, pairs, i.to_i64())?
+    defer decref(w, mut t, pair)
+    pk_save(w, mut t, pk, mut out, tuple_get(w, pair.bits, 0), depth + 1)?
+    pk_save(w, mut t, pk, mut out, tuple_get(w, pair.bits, 1), depth + 1)?
 }
 
 fn pk_save_set(w: World, mut t: Thread, pk: u64, mut out: PkOut, v: Val,
@@ -1420,9 +1428,10 @@ fn pk_save_set(w: World, mut t: Thread, pk: u64, mut out: PkOut, v: Val,
     } else {
         pk_push_u8(mut out, 0x8f) // EMPTY_SET
         pk_memoize(w, mut t, pk, mut out, v)?
+        if n == 0 { return }
         let i: u64 = 0
-        while i < n {
-            let batch = if n - i > 1000 { 1000 } else { n - i }
+        loop {
+            let batch = pk_batch_len(n - i)
             pk_push_u8(mut out, '(')
             for k in 0..batch {
                 let el = list_item(w, mut t, elems, (i + k).to_i64())?
@@ -1431,6 +1440,7 @@ fn pk_save_set(w: World, mut t: Thread, pk: u64, mut out: PkOut, v: Val,
             }
             pk_push_u8(mut out, 0x90) // ADDITEMS
             i += batch
+            if batch < PK_BATCH { break }
         }
     }
 }
@@ -1531,6 +1541,42 @@ fn pk_save_dictitem_pair(w: World, mut t: Thread, pk: u64, mut out: PkOut,
     }
     pk_save(w, mut t, pk, mut out, k, depth + 1)?
     pk_save(w, mut t, pk, mut out, val, depth + 1)?
+}
+
+/// Saves the items that a reduce tuple gives as an iterator: `pairs` says
+/// whether they are the items of a dict or of a list. Unlike an exact
+/// list or dict, one item left over is stored without a mark.
+fn pk_save_items(w: World, mut t: Thread, pk: u64, mut out: PkOut, src: Val,
+    pairs: bool, depth: u64) needs { Sys } fails { PyErr } {
+    let proto = ld(w, pk + PK_PROTO).to_i64()
+    let it = obj_iter(w, mut t, src)?
+    defer decref(w, mut t, it)
+    let items = list_new(w, mut t)
+    defer decref(w, mut t, items)
+    loop {
+        let el = iter_next(w, mut t, it)?
+        if el.bits == 0 { break }
+        list_push(w, mut t, items.bits, el)
+    }
+    let n = list_len(w, items.bits)
+    let i: u64 = 0
+    while i < n {
+        let batch = if proto < 1 { 1 } else { pk_batch_len(n - i) }
+        if batch > 1 { pk_push_u8(mut out, '(') }
+        for k in 0..batch {
+            let el = list_item(w, mut t, items, (i + k).to_i64())?
+            defer decref(w, mut t, el)
+            if pairs {
+                pk_save_dictitem_pair(w, mut t, pk, mut out, el, depth)?
+            } else {
+                pk_save(w, mut t, pk, mut out, el, depth + 1)?
+            }
+        }
+        let one: u8 = if pairs { 's' } else { 'a' }
+        let many: u8 = if pairs { 'u' } else { 'e' }
+        pk_push_u8(mut out, if batch > 1 { many } else { one })
+        i += batch
+    }
 }
 
 fn pk_save_reduce(w: World, mut t: Thread, pk: u64, mut out: PkOut, obj: Val,
@@ -1654,67 +1700,10 @@ fn pk_save_reduce(w: World, mut t: Thread, pk: u64, mut out: PkOut, obj: Val,
     }
 
     if listitems.bits != NONE.bits {
-        let it = obj_iter(w, mut t, listitems)?
-        defer decref(w, mut t, it)
-        let items = list_new(w, mut t)
-        defer decref(w, mut t, items)
-        loop {
-            let el = iter_next(w, mut t, it)?
-            if el.bits == 0 { break }
-            list_push(w, mut t, items.bits, el)
-        }
-        let n = list_len(w, items.bits)
-        if n == 1 || proto < 1 {
-            for i in 0..n {
-                let el = list_item(w, mut t, items, i.to_i64())?
-                defer decref(w, mut t, el)
-                pk_save(w, mut t, pk, mut out, el, depth + 1)?
-                pk_push_u8(mut out, 'a')
-            }
-        } else if n > 1 {
-            pk_push_u8(mut out, '(')
-            for i in 0..n {
-                let el = list_item(w, mut t, items, i.to_i64())?
-                defer decref(w, mut t, el)
-                pk_save(w, mut t, pk, mut out, el, depth + 1)?
-            }
-            pk_push_u8(mut out, 'e')
-        }
+        pk_save_items(w, mut t, pk, mut out, listitems, false, depth)?
     }
-
     if dictitems.bits != NONE.bits {
-        let it = obj_iter(w, mut t, dictitems)?
-        defer decref(w, mut t, it)
-        let items = list_new(w, mut t)
-        defer decref(w, mut t, items)
-        loop {
-            let el = iter_next(w, mut t, it)?
-            if el.bits == 0 { break }
-            list_push(w, mut t, items.bits, el)
-        }
-        let n = list_len(w, items.bits)
-        if proto < 1 {
-            // Protocol 0 has no SETITEMS: one SETITEM per pair.
-            for i in 0..n {
-                let pair = list_item(w, mut t, items, i.to_i64())?
-                defer decref(w, mut t, pair)
-                pk_save_dictitem_pair(w, mut t, pk, mut out, pair, depth)?
-                pk_push_u8(mut out, 's')
-            }
-        } else if n == 1 {
-            let pair = list_item(w, mut t, items, 0)?
-            defer decref(w, mut t, pair)
-            pk_save_dictitem_pair(w, mut t, pk, mut out, pair, depth)?
-            pk_push_u8(mut out, 's')
-        } else if n > 0 {
-            pk_push_u8(mut out, '(')
-            for i in 0..n {
-                let pair = list_item(w, mut t, items, i.to_i64())?
-                defer decref(w, mut t, pair)
-                pk_save_dictitem_pair(w, mut t, pk, mut out, pair, depth)?
-            }
-            pk_push_u8(mut out, 'u')
-        }
+        pk_save_items(w, mut t, pk, mut out, dictitems, true, depth)?
     }
 
     if state.bits != NONE.bits {
