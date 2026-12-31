@@ -7,10 +7,10 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,389 / 1,437** (96.7%,
+Current state: `tools/difftest.py` passes **1,395 / 1,443** (96.7%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
-`tools/run_cpython_tests.py` passes **34,687** cases across **406**
-suites. Remaining:
+`tools/run_cpython_tests.py` passes **35,937** cases across **413**
+suites, with 11 failures and 74 errors. Remaining:
 
 - 48 differential failures in `tests/passing.txt`'s complement.
 - Bytecode: about 40% of stdlib functions compile to exactly CPython's
@@ -20,16 +20,29 @@ suites. Remaining:
 - Static type dicts: many attributes that CPython exposes as member
   descriptors are getset descriptors here, and most built-in types lack
   their `__doc__`. Extend `tools/members.txt` for the former.
-- One real CPython failure: `test_builtin`
-  `PtyTests.test_input_no_stdout_fileno`.
+- `test_importlib`: 66 errors in `extension.test_loader`. The modules
+  `_testsinglephase` and `_testmultiphase` need 41 functions and variables
+  that the C API lacks, and types that an extension defines.
+- `test_zoneinfo`: five `test_folds_and_gaps` cases get `LMT` where `GMT`
+  is expected.
+- `test_sys_settrace`: `test_try_in_try` sees other line events, in four
+  classes.
+- `test_doctest`: `test_DocTestFinder.non_Python_modules` fails.
+- Two tests in `RACY_TESTS` of the runner fail now and then. They depend on
+  the GIL to order two threads, and CPython fails them too if one is delayed.
 - Six `test_sqlite3` errors, all `_testcapi` imports, and one `test_ioctl`
   crash needing `/dev/tty`.
 - 13 audited `_testcapi` methods skipped by the runner.
   `test__xxsubinterpreters` and `test__xxinterpchannels` import
   `_testcapi`, for `get_crossinterp_data` and `restore_crossinterp_data`.
 - `test_ctypes`: one case of `test_values` needs the C tables of frozen
-  modules (`_PyImport_FrozenBootstrap`) and `_imp._frozen_module_names`. `test_threading` needs
-  `PyThreadState_SetAsyncExc` and `PyGILState_Ensure` for two cases.
+  modules (`_PyImport_FrozenBootstrap`) and `_imp._frozen_module_names`.
+  `test_threading` needs `PyThreadState_SetAsyncExc` and
+  `PyGILState_Ensure` for two cases.
+- `test_io`, which the runner does not include: about 40 failures in the
+  tests of the C classes, most of them in the `Buffered*` classes and
+  `TextIOWrapper`. In `CSignalsTest`, an alarm of one test can arrive after
+  it and end the run.
 - `threading.active_count()` grows with every C thread that calls Python
   back. CPython reuses thread idents, so a new `_DummyThread` replaces the
   one of a finished thread; bpython idents are never reused.
@@ -114,10 +127,6 @@ Pinned at Blood `0.0.28` (`package.blood`):
 An audit of the code against Blood's style guide found bugs and places
 where the type system could do work that is now done by care. In order:
 
-- Bugs with small fixes, each with a differential test first:
-  `atexit.unregister` runs finalizers under a spin lock and can hang;
-  `op_load_build_class` and two other `?? NULL` sites hide the user's
-  exception; the tokenizer leaks references when `readline` raises.
 - Startup: find a zipapp by its end-of-file directory, and never run the
   main script from an unchecked `__pycache__` file.
 - Limits: calls with more than about 65,000 arguments, the 1 GiB heap, and

@@ -45,8 +45,7 @@ See [doc/user-guide.md](doc/user-guide.md) for the command line,
 
 ## Conformance
 
-Measured on Linux x86-64, Blood `0.0.28` (CPython suite measured on
-`0.0.25`), release build, Python 3.12.3.
+Measured on Linux x86-64, Blood `0.0.28`, release build, Python 3.12.3.
 Run `python3.12 tools/run_cpython_tests.py` and
 `python3.12 tools/difftest.py` to reproduce.
 
@@ -55,14 +54,15 @@ Run `python3.12 tools/run_cpython_tests.py` and
 | `blood lint` | clean (exit 0, gated in CI) |
 | `blood test` | 455 / 455 |
 | Stdlib compile (`tools/check_stdlib_compile.py`) | 755 / 755 modules |
-| Differential (`tools/difftest.py`, `.pyc` and `--no-pyc`) | 1,389 / 1,437 and 1,388 / 1,436, 0 regressions |
-| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | 34,687 passing cases, 406 suites |
+| Differential (`tools/difftest.py`, `.pyc` and `--no-pyc`) | 1,395 / 1,443 and 1,394 / 1,442, 0 regressions |
+| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | 35,937 passing cases, 413 suites |
 
-The CPython run has one real failure (`test_builtin` pty test), six
-`_testcapi` import errors in `test_sqlite3`, and one environment-only
-crash (`test_ioctl`, no `/dev/tty`). Thirteen audited `_testcapi`
-methods are skipped transparently. See
-[doc/roadmap.md](doc/roadmap.md) for what is left.
+The CPython run has 11 failures and 74 errors in seven suites; 66 of them
+are tests in `test_importlib` that load extension modules, for which the C
+API is not complete enough. `test_ioctl` crashes where there is no
+`/dev/tty`. The runner skips 13 audited `_testcapi` methods. See
+[doc/roadmap.md](doc/roadmap.md) for what is left, and
+`tests/cpython_known_failures.txt` for the tests.
 
 ## Performance
 
