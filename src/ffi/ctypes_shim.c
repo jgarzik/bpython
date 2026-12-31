@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <ffi.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -431,9 +432,11 @@ int32_t bp_ct_call(uint64_t fn, uint64_t result_type, uint64_t result,
 /* ---- callbacks from threads that Python does not run --------------------- */
 
 /* Such a thread has no interpreter to switch to. It queues its callback and
- * sleeps until an interpreter thread has served it. */
+ * sleeps until an interpreter thread has served it. That one stands in for
+ * it, so it takes over its signal mask and hands back a changed one. */
 struct request {
     struct callback callback;
+    sigset_t mask;
     int served;
     pthread_cond_t wake;
     struct request *next;
@@ -447,6 +450,7 @@ static struct request **g_queue_tail = &g_queue_head;
 static void queue_callback(struct callback *callback) {
     struct request r = { .callback = *callback };
     pthread_cond_init(&r.wake, NULL);
+    pthread_sigmask(SIG_SETMASK, NULL, &r.mask);
     pthread_mutex_lock(&g_queue_lock);
     *g_queue_tail = &r;
     g_queue_tail = &r.next;
@@ -455,6 +459,7 @@ static void queue_callback(struct callback *callback) {
     t_errno = r.callback.error;
     pthread_mutex_unlock(&g_queue_lock);
     pthread_cond_destroy(&r.wake);
+    pthread_sigmask(SIG_SETMASK, &r.mask, NULL);
 }
 
 /* Only the forking thread lives on in a child process. */
@@ -486,19 +491,28 @@ int32_t bp_ct_next_request(uint64_t *out, size_t out_len) {
     return 1;
 }
 
-/* The thread that serves a request calls this first and then
- * bp_ct_finish_request, which wakes the sleeper; the request is gone then. */
+/* The thread that serves a request calls this first. */
 void bp_ct_begin_request(uint64_t request) {
-    t_errno = ((struct request *)ptr_of(request))->callback.error;
+    struct request *r = ptr_of(request);
+    t_errno = r->callback.error;
+    pthread_sigmask(SIG_SETMASK, &r->mask, NULL);
 }
 
+/* Wakes the sleeper; the request is gone then. */
 void bp_ct_finish_request(uint64_t request) {
     struct request *r = ptr_of(request);
-    r->callback.error = t_errno;
     pthread_mutex_lock(&g_queue_lock);
     r->served = 1;
     pthread_cond_signal(&r->wake);
     pthread_mutex_unlock(&g_queue_lock);
+}
+
+/* The end of a request that was begun. Its own state goes to the sleeper. */
+void bp_ct_end_request(uint64_t request) {
+    struct request *r = ptr_of(request);
+    r->callback.error = t_errno;
+    pthread_sigmask(SIG_SETMASK, NULL, &r->mask);
+    bp_ct_finish_request(request);
 }
 
 /* ---- closures ------------------------------------------------------------ */
@@ -512,8 +526,18 @@ struct closure {
     ffi_type *types[];
 };
 
+/* C gets zero if no Python code can run. libffi has room for an ffi_arg if
+ * the result is a smaller number, but not if it is a structure. */
+static void clear_result(const ffi_type *type, void *result) {
+    size_t size = type->size;
+    if (type->type == FFI_TYPE_VOID) { return; }
+    if (type->type != FFI_TYPE_STRUCT && size < sizeof(ffi_arg)) {
+        size = sizeof(ffi_arg);
+    }
+    memset(result, 0, size);
+}
+
 static void closure_main(ffi_cif *cif, void *result, void **args, void *user) {
-    (void)cif;
     struct closure *closure = user;
     int error = errno;
     int copy = t_errno;
@@ -522,6 +546,7 @@ static void closure_main(ffi_cif *cif, void *result, void **args, void *user) {
         closure->user, result, args, use_errno ? error : 0
     };
     if (use_errno) { t_errno = error; }
+    clear_result(cif->rtype, result);
 
     struct call *c = t_call;
     if (c != NULL) {
