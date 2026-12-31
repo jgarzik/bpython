@@ -25,7 +25,8 @@ remaining work; this document describes what exists today.
      If absent on a host, importing the module raises `ModuleNotFoundError`.
 - **Free-threaded.** Several OS threads execute Python bytecode in parallel
   without a GIL. Shared heap storage lives in an atomic word array, and
-  mutable objects synchronize with per-object locks.
+  mutable objects synchronize with per-object locks. The first use of the C
+  API turns a GIL on, since extension modules depend on it.
 - **Reference counting plus a cycle collector.** Objects are freed as soon
   as their last reference drops, matching CPython's deterministic finalizer
   semantics. Blood has no destructors, so references are managed explicitly
@@ -221,6 +222,7 @@ isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 | `nis_shim.c` | `NisHost` | Yellow Pages lookups from a `dlopen`ed libnsl |
 | `socket_shim.c` | `SocketHost` | `_socket`: name lookups of the C library, and calls with `sockaddr` bytes of any family |
 | `ctypes_shim.c` | `CtypesHost` | `libffi` calls and closures, `dlopen`, and C memory for `_ctypes` |
+| `capi_*.c` | `CapiHost` | The C API for extension modules: symbols, stubs, and argument parsing ([design](doc/c-api.md)) |
 | `expat_shim.c` | `ExpatHost` | `libexpat` XML parser with pthread callback bridge |
 | `sqlite3_shim.c` | `SqlHost` | `libsqlite3` DB-API 2.0 and callback bridge |
 | `ssl_shim.c` | `SslHost` | OpenSSL 3 `libssl`/`libcrypto` TLS sockets and certs |

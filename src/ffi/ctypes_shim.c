@@ -9,6 +9,9 @@
  * switches to C again when the Python function is done. */
 
 #define _GNU_SOURCE
+
+#include "c_stack.h"
+
 #include <dlfcn.h>
 #include <errno.h>
 #include <ffi.h>
@@ -240,6 +243,9 @@ static void *first_frame(char *top, void (*fn)(void *), void *arg) {
 #define GUARD_SIZE ((size_t)64 << 10)
 #define SPARE_STACKS 4
 
+/* The most arguments of a call of words. */
+#define MAX_WORDS 5u
+
 /* Stacks of finished calls, kept for the next ones. */
 struct stack_pool { int count; void *stacks[SPARE_STACKS]; };
 
@@ -313,10 +319,15 @@ int32_t bp_ct_set_errno(int32_t value) {
 /* What the interpreter needs to know to run a callback. */
 struct callback { uint64_t user; void *result; void **args; int error; };
 
+/* `args` holds the addresses of the arguments for libffi. In a call of words
+ * it holds the arguments themselves. */
 struct call {
     ffi_cif cif;
     void (*fn)(void);
     void *result;
+    int of_words;
+    unsigned count;
+    uint64_t word;
     uint32_t flags;
     int done;
     void *stack, *c_side, *python_side;
@@ -333,7 +344,27 @@ static _Thread_local struct call *t_call;
  * calls run on the interpreter's stack. */
 static atomic_int g_have_closures;
 
+/* Calls a function whose arguments and result are integers or pointers. */
+static uint64_t call_words(const struct call *c) {
+    typedef uint64_t w;
+    uint64_t a[MAX_WORDS] = { 0 };
+    for (unsigned i = 0; i < c->count; i++) { a[i] = address_of(c->args[i]); }
+    switch (c->count) {
+    case 0: return ((w (*)(void))c->fn)();
+    case 1: return ((w (*)(w))c->fn)(a[0]);
+    case 2: return ((w (*)(w, w))c->fn)(a[0], a[1]);
+    case 3: return ((w (*)(w, w, w))c->fn)(a[0], a[1], a[2]);
+    case 4: return ((w (*)(w, w, w, w))c->fn)(a[0], a[1], a[2], a[3]);
+    default:
+        return ((w (*)(w, w, w, w, w))c->fn)(a[0], a[1], a[2], a[3], a[4]);
+    }
+}
+
 static void run_call(struct call *c) {
+    if (c->of_words) {
+        c->word = call_words(c);
+        return;
+    }
     if (c->flags & FLAG_USE_ERRNO) { swap_errno(); }
     ffi_call(&c->cif, c->fn, c->result, c->args);
     if (c->flags & FLAG_USE_ERRNO) { swap_errno(); }
@@ -347,13 +378,15 @@ static void call_main(void *arg) {
 }
 
 /* Runs C until it returns or calls back. Returns 0 when the call is over,
- * and frees it; or 1, with the callback in out: call, user, result, args. */
+ * and frees it, with the result of a call of words in out; or 1, with the
+ * callback in out: call, user, result, args. */
 static int32_t enter_c(struct call *c, uint64_t *out) {
     c->outer = t_call;
     t_call = c;
     bp_ct_switch(&c->python_side, c->c_side);
     t_call = c->outer;
     if (c->done) {
+        out[0] = c->word;
         give_stack(c->stack);
         free(c);
         return 0;
@@ -380,6 +413,17 @@ static struct call *new_call(const uint64_t *types, size_t n,
         c->args[i] = ptr_of(values[i]);
     }
     return c;
+}
+
+/* Starts a call on a stack of its own. */
+static int32_t start_call(struct call *c, uint64_t *out) {
+    c->stack = take_stack();
+    if (c->stack == NULL) {
+        free(c);
+        return -2;
+    }
+    c->c_side = first_frame((char *)c->stack + STACK_SIZE, call_main, c);
+    return enter_c(c, out);
 }
 
 /* Calls `fn`. `values` holds the address of each argument, and `result` that
@@ -412,13 +456,20 @@ int32_t bp_ct_call(uint64_t fn, uint64_t result_type, uint64_t result,
         free(c);
         return 0;
     }
-    c->stack = take_stack();
-    if (c->stack == NULL) {
-        free(c);
-        return -2;
-    }
-    c->c_side = first_frame((char *)c->stack + STACK_SIZE, call_main, c);
-    return enter_c(c, out);
+    return start_call(c, out);
+}
+
+/* Calls `fn` with integers or pointers. Returns what enter_c returns, or -2
+ * without memory. */
+int32_t bp_ct_call_words(uint64_t fn, const uint64_t *args, size_t n,
+    uint64_t *out, size_t out_len) {
+    if (n > MAX_WORDS || out_len < 4) { return -2; }
+    struct call *c = new_call(args, n, args);
+    if (c == NULL) { return -2; }
+    c->fn = (void (*)(void))(uintptr_t)fn;
+    c->of_words = 1;
+    c->count = (unsigned)n;
+    return start_call(c, out);
 }
 
 /* ---- callbacks from threads that Python does not run --------------------- */
@@ -507,6 +558,27 @@ void bp_ct_end_request(uint64_t request) {
     bp_ct_finish_request(request);
 }
 
+static void serve_callback(struct callback *callback) {
+    struct call *c = t_call;
+    if (c != NULL) {
+        c->callback = *callback;
+        bp_ct_switch(&c->c_side, c->python_side);
+    } else {
+        queue_callback(callback);
+    }
+}
+
+void c_stack_callback(uint64_t user, void *result, void **args) {
+    struct callback callback = { user, result, args, 0 };
+    serve_callback(&callback);
+}
+
+void c_stack_expect_callbacks(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, watch_forks);
+    atomic_store(&g_have_closures, 1);
+}
+
 /* ---- closures ------------------------------------------------------------ */
 
 struct closure {
@@ -540,13 +612,7 @@ static void closure_main(ffi_cif *cif, void *result, void **args, void *user) {
     if (use_errno) { t_errno = error; }
     clear_result(cif->rtype, result);
 
-    struct call *c = t_call;
-    if (c != NULL) {
-        c->callback = callback;
-        bp_ct_switch(&c->c_side, c->python_side);
-    } else {
-        queue_callback(&callback);
-    }
+    serve_callback(&callback);
 
     /* C sees the errno that Python set with ctypes.set_errno, if it asked
      * for that, and not one that the interpreter left behind. */
@@ -581,9 +647,7 @@ uint64_t bp_ct_closure_new(uint64_t user, uint64_t result_type,
         *code = UINT64_MAX;
         return 0;
     }
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, watch_forks);
-    atomic_store(&g_have_closures, 1);
+    c_stack_expect_callbacks();
     *code = address_of(closure->code);
     return address_of(closure);
 }

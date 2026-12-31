@@ -104,6 +104,7 @@ around an interpreter bug; fix the interpreter instead.
 | `src/core/` | Word memory, allocator, refcounting, sync/STW, GC, bigint, thread state |
 | `src/pyo/` | Object model and built-in types |
 | `src/modules/` | Native standard-library extension modules and `mod_util.blood` |
+| `src/capi/` | The C API: twins of objects, calls, and the loader of extension modules |
 | `src/ffi/` | Isolated C11 FFI shims for system C libraries and OS syscalls |
 | `src/comp/` | Lexer, parser, AST, symbol table, and bytecode compiler |
 | `src/vm/` | Startup, REPL, frames, eval loop, marshal, built-in functions, importlib |
@@ -188,6 +189,7 @@ pub fn list_m_append(w: World, mut t: Thread, slf: Val, x: Val) -> Val
 | `@meth0 T_X.name` | `slf: Val) -> Val`, no arguments |
 | `@meth1 T_X.name` | `slf: Val, a: Val) -> Val`, one argument |
 | `@func mod.name`, `@func0`, `@func1` | same as `@meth` forms; `slf` is the module |
+| `@capi int PyX_Name(object, ssize)` | `w`, `mut t`, then one parameter each: a C API function (`tools/gen_capi.py` lists the kinds) |
 | `@getter T_X.name` | `slf: Val) -> Val` |
 | `@setter T_X.name` | `slf: Val, v: Val)`; `v` is `NULL` for delete |
 | `@slot T_X.slot` | slot's signature class, listed in `tools/gen.py` |

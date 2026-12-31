@@ -1,0 +1,340 @@
+/// Twins: the C structs through which extension modules see objects.
+///
+/// A twin has CPython's layout and lies at the address that `id()` gives for
+/// its object, so a `PyObject *` and an object convert into each other by
+/// arithmetic. doc/c-api.md explains the design.
+///
+/// References from C count in the twin, those from word memory in the object.
+/// One extra reference ties the two together:
+///
+/// - While word memory refers to the object, the extra one is in the twin. So
+///   C never takes the count of the twin to zero.
+/// - When the last reference from word memory goes and C still has some, the
+///   object keeps one for all of them (`OBF_C_OWNED`), and the twin has none
+///   for the object. When C drops its last one, that one goes too.
+namespace bpython
+
+// PyObject and PyVarObject, by byte offset
+const CO_REFS: u64 = 0
+const CO_TYPE: u64 = 8
+const CO_SIZE: u64 = 16
+
+const C_IMMORTAL: u64 = 0xFFFF_FFFF
+
+// PyLongObject and PyFloatObject
+const CI_TAG: u64 = 16
+const CI_DIGITS: u64 = 24
+const CI_DIGIT_BITS: u64 = 30
+const CF_VALUE: u64 = 16
+
+// PyTupleObject, PyBytesObject
+const CT_ITEMS: u64 = 24
+const CB_HASH: u64 = 24
+const CB_DATA: u64 = 32
+
+// PyASCIIObject, PyCompactUnicodeObject, PyUnicodeObject
+const CS_LENGTH: u64 = 16
+const CS_HASH: u64 = 24
+const CS_STATE: u64 = 32
+const CS_ASCII_DATA: u64 = 40
+const CS_UTF8_LENGTH: u64 = 40
+const CS_UTF8: u64 = 48
+const CS_COMPACT_DATA: u64 = 56
+const CS_DATA: u64 = 56
+
+const CSS_KIND_SHIFT: u64 = 2
+const CSS_COMPACT: u64 = 1 << 5
+const CSS_ASCII: u64 = 1 << 6
+
+// PyTypeObject
+const CTP_NAME: u64 = 24
+const CTP_FLAGS: u64 = 168
+
+// ---- making twins ------------------------------------------------------
+
+/// The twin of the heap object `a`, made if there is none yet.
+fn twin_of(w: World, mut t: Thread, a: u64) -> u64 needs { Sys } {
+    let at = object_id(a)
+    if (ld(w, a + OB_SHARED) & OBF_TWIN) != 0 { return at }
+    // Set first, since a type is its own type.
+    let _ = mem_or(w, a + OB_SHARED, OBF_TWIN)
+    ct_store_ptr(at + CO_REFS, if is_immortal(w, a) { C_IMMORTAL } else { 1 })
+    ct_store_ptr(at + CO_TYPE, twin_of(w, mut t, obj_type(w, a)))
+    twin_fill(w, mut t, a, at)
+    at
+}
+
+fn twin_fill(w: World, mut t: Thread, a: u64, at: u64) needs { Sys } {
+    let flags = type_flags(w, obj_type(w, a))
+    if (flags & TPF_STR) != 0 {
+        twin_fill_str(w, a, at)
+    } else if (flags & TPF_INT) != 0 {
+        twin_fill_int(w, a, at)
+    } else if (flags & TPF_TUPLE) != 0 {
+        twin_fill_tuple(w, mut t, a, at)
+    } else if (flags & TPF_BYTES) != 0 {
+        twin_fill_bytes(w, a, at)
+    } else if (flags & TPF_FLOAT) != 0 {
+        ct_store_ptr(at + CF_VALUE, ld(w, a + FLOAT_VALUE))
+    } else if (flags & TPF_LIST) != 0 {
+        ct_store_ptr(at + CO_SIZE, list_len(w, a))
+    } else if (flags & TPF_TYPE) != 0 {
+        twin_fill_type(w, mut t, a, at)
+    }
+}
+
+fn twin_fill_int(w: World, a: u64, at: u64) needs { Sys } {
+    let bits = int_bits(w, ptr(a))
+    let limbs = ld(w, a + INT_INFO) >> 1
+    let n = (bits + CI_DIGIT_BITS - 1) / CI_DIGIT_BITS
+    for i in 0..n {
+        let from = i * CI_DIGIT_BITS
+        let limb = from / 64
+        let shift = from % 64
+        let digit = ld(w, a + INT_LIMBS + limb) >> shift
+        if shift > 64 - CI_DIGIT_BITS && limb + 1 < limbs {
+            digit |= ld(w, a + INT_LIMBS + limb + 1) << (64 - shift)
+        }
+        CtypesHost.store(at + CI_DIGITS + i * 4, 4, digit & 0x3FFF_FFFF)
+    }
+    if n == 0 { CtypesHost.store(at + CI_DIGITS, 4, 0) }
+    let negative = (ld(w, a + INT_INFO) & 1) != 0
+    let sign: u64 = if n == 0 { 1 } else if negative { 2 } else { 0 }
+    ct_store_ptr(at + CI_TAG, (n << 3) | sign)
+}
+
+fn twin_fill_bytes(w: World, a: u64, at: u64) needs { Sys } {
+    let n = bytes_len(w, a)
+    ct_store_ptr(at + CO_SIZE, n)
+    ct_store_ptr(at + CB_HASH, 0xFFFF_FFFF_FFFF_FFFF)
+    c_copy_words(w, at + CB_DATA, a + BYTES_DATA, n)
+    CtypesHost.store(at + CB_DATA + n, 1, 0)
+}
+
+/// Copies `n` bytes from word memory, where they are packed as in C.
+fn c_copy_words(w: World, to: u64, from: u64, n: u64) needs { Sys } {
+    let out = std.bytes.Bytes.new()
+    wbytes_out(w, from, 0, n, mut out)
+    ct_write(to, std.bytes.Bytes.into_vec(move out))
+}
+
+/// A str keeps its characters behind the struct if there is room for them,
+/// and in a block of their own otherwise.
+fn twin_fill_str(w: World, a: u64, at: u64) needs { Sys } {
+    let n = str_len(w, a)
+    let kind = str_kind(w, a)
+    let state = kind << CSS_KIND_SHIFT
+    let data = at + CS_COMPACT_DATA
+    if str_is_ascii(w, a) && obj_type(w, a) == T_STR {
+        state |= CSS_ASCII | CSS_COMPACT
+        data = at + CS_ASCII_DATA
+    } else {
+        ct_store_ptr(at + CS_UTF8_LENGTH, 0)
+        ct_store_ptr(at + CS_UTF8, 0)
+        let room = (STR_DATA + str_data_words(n, kind)) * 8 + 8
+        if obj_type(w, a) == T_STR && CS_COMPACT_DATA + (n + 1) * kind <= room {
+            state |= CSS_COMPACT
+        } else {
+            data = CtypesHost.alloc((n + 1) * kind)
+            ct_store_ptr(at + CS_DATA, data)
+            if str_is_ascii(w, a) { state |= CSS_ASCII }
+        }
+    }
+    ct_store_ptr(at + CS_LENGTH, n)
+    ct_store_ptr(at + CS_HASH, 0xFFFF_FFFF_FFFF_FFFF)
+    ct_store_ptr(at + CS_STATE, state)
+    c_copy_words(w, data, a + STR_DATA, n * kind)
+    CtypesHost.store(data + n * kind, kind.to_u32(), 0)
+}
+
+fn twin_fill_tuple(w: World, mut t: Thread, a: u64, at: u64)
+    needs { Sys } {
+    let n = tuple_len(w, a)
+    ct_store_ptr(at + CO_SIZE, n)
+    for i in 0..n {
+        let item = twin_item(w, mut t, tuple_get(w, a, i))
+        ct_store_ptr(at + CT_ITEMS + i * 8, item)
+    }
+}
+
+/// What the twin of a container has for the item `v`. The object keeps heap
+/// objects alive, but the twin owns the struct of a number.
+fn twin_item(w: World, mut t: Thread, v: Val) -> u64 needs { Sys } {
+    if v.is_ptr() { twin_of(w, mut t, v.bits) } else { c_number(w, mut t, v) }
+}
+
+fn twin_fill_type(w: World, mut t: Thread, a: u64, at: u64) needs { Sys } {
+    let text = c_string(type_name(w, a))
+    let block = CtypesHost.alloc(text.len())
+    ct_write(block, text)
+    ct_store_ptr(at + CTP_NAME, block)
+    ct_store_ptr(at + CTP_FLAGS, type_c_flags(w, a))
+}
+
+/// The address and length of a str's UTF-8 text, made on first use.
+pub fn twin_str_utf8(w: World, mut t: Thread, a: u64) -> (u64, u64)
+    needs { Sys } fails { PyErr } {
+    let at = twin_of(w, mut t, a)
+    let state = ct_load_ptr(at + CS_STATE)
+    if (state & (CSS_ASCII | CSS_COMPACT)) == (CSS_ASCII | CSS_COMPACT) {
+        return (at + CS_ASCII_DATA, str_len(w, a))
+    }
+    let known = ct_load_ptr(at + CS_UTF8)
+    if known != 0 { return (known, ct_load_ptr(at + CS_UTF8_LENGTH)) }
+    let out = std.bytes.Bytes.new()
+    utf8_encode(w, mut t, a, NULL, mut out)?
+    out.push_byte(0)
+    let text = std.bytes.Bytes.into_vec(move out)
+    let block = CtypesHost.alloc(text.len())
+    if block == 0 { fail raise_bare(w, mut t, T_MEMORY_ERROR) }
+    ct_write(block, text)
+    ct_store_ptr(at + CS_UTF8_LENGTH, text.len() - 1)
+    ct_store_ptr(at + CS_UTF8, block)
+    (block, text.len() - 1)
+}
+
+/// Leaves the content of the new object `a` to C, which writes it into the
+/// twin before it passes the object to anybody.
+pub fn twin_let_c_fill(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let _ = twin_of(w, mut t, a)
+    let _ = mem_or(w, a + OB_SHARED, OBF_C_FILLS)
+}
+
+/// Copies what C wrote into the twin of `a`.
+@cold
+fn twin_finish(w: World, a: u64) needs { Sys } {
+    let _ = mem_and(w, a + OB_SHARED, ~OBF_C_FILLS)
+    let n = bytes_len(w, a)
+    bytes_in(w, a + BYTES_DATA, 0, ct_read(object_id(a) + CB_DATA, n))
+}
+
+// ---- the end of twins --------------------------------------------------
+
+/// Called when word memory has dropped its last reference to `a`. Returns
+/// false if C still has some, so that the object must stay.
+@cold
+pub fn twin_release(w: World, mut t: Thread, a: u64) -> bool
+    needs { Sys } {
+    let at = object_id(a)
+    let refs = ct_load_ptr(at + CO_REFS)
+    if refs > 1 {
+        ct_store_ptr(at + CO_REFS, refs - 1)
+        let _ = mem_or(w, a + OB_SHARED, OBF_C_OWNED)
+        st_rel(w, a + OB_REF, 1)
+        return false
+    }
+    let _ = mem_and(w, a + OB_SHARED, ~(OBF_TWIN | OBF_C_OWNED))
+    twin_empty(w, mut t, a, at)
+    true
+}
+
+/// Frees what a twin owns.
+fn twin_empty(w: World, mut t: Thread, a: u64, at: u64) needs { Sys } {
+    let flags = type_flags(w, obj_type(w, a))
+    if (flags & TPF_STR) != 0 {
+        let state = ct_load_ptr(at + CS_STATE)
+        if (state & (CSS_ASCII | CSS_COMPACT)) == (CSS_ASCII | CSS_COMPACT) {
+            return
+        }
+        CtypesHost.free(ct_load_ptr(at + CS_UTF8))
+        if (state & CSS_COMPACT) == 0 {
+            CtypesHost.free(ct_load_ptr(at + CS_DATA))
+        }
+    } else if (flags & TPF_TUPLE) != 0 {
+        for i in 0..tuple_len(w, a) {
+            let item = ct_load_ptr(at + CT_ITEMS + i * 8)
+            if !is_object_id(item) { c_drop(w, mut t, item) }
+        }
+    } else if (flags & TPF_TYPE) != 0 {
+        CtypesHost.free(ct_load_ptr(at + CTP_NAME))
+    }
+}
+
+/// Called when C has dropped its last reference to a twin.
+// @capi void _PyBp_Dealloc(pointer)
+pub fn twin_dropped(w: World, mut t: Thread, address: u64) needs { Sys } {
+    let a = object_with_id(address)
+    if (ld(w, a + OB_SHARED) & OBF_C_OWNED) == 0 {
+        fatal("C code dropped a reference that it did not own")
+    }
+    let _ = mem_and(w, a + OB_SHARED, ~OBF_C_OWNED)
+    ct_store_ptr(address + CO_REFS, 1)
+    decref(w, mut t, ptr(a))
+}
+
+/// How many references C has to `a` that the object's own count leaves out.
+@inline
+pub fn twin_refs(w: World, a: u64) -> u64 needs { Sys } {
+    if (ld(w, a + OB_SHARED) & OBF_TWIN) == 0 { return 0 }
+    let refs = ct_load_ptr(object_id(a) + CO_REFS)
+    if refs == C_IMMORTAL { 0 } else { refs - 1 }
+}
+
+// ---- references that cross the border ----------------------------------
+
+/// The C struct of a number that is no object, with a reference to it.
+fn c_number(w: World, mut t: Thread, v: Val) -> u64 needs { Sys } {
+    if v.is_int() {
+        return CapiHost.number(twin_of(w, mut t, T_INT), v.int())
+    }
+    CapiHost.real(twin_of(w, mut t, T_FLOAT), v.f64())
+}
+
+/// Hands the reference `v` over to C.
+pub fn c_new(w: World, mut t: Thread, v: Val) -> u64 needs { Sys } {
+    if v.bits == 0 { return 0 }
+    if !v.is_ptr() { return c_number(w, mut t, v) }
+    let at = twin_of(w, mut t, v.bits)
+    let refs = ct_load_ptr(at + CO_REFS)
+    if refs != C_IMMORTAL { ct_store_ptr(at + CO_REFS, refs + 1) }
+    decref(w, mut t, v)
+    at
+}
+
+/// Shows C an object that something else keeps alive. The struct of a number
+/// lives until the C function that runs now returns.
+pub fn c_borrow(w: World, mut t: Thread, v: Val) -> u64 needs { Sys } {
+    if v.bits == 0 { return 0 }
+    if v.is_ptr() { return twin_of(w, mut t, v.bits) }
+    let at = c_number(w, mut t, v)
+    t.c_numbers.push(at)
+    at
+}
+
+/// The object behind a `PyObject *`, borrowed.
+pub fn c_val(w: World, mut t: Thread, address: u64) -> Val needs { Sys } {
+    if address == 0 { return NULL }
+    if is_object_id(address) {
+        let a = object_with_id(address)
+        if (ld(w, a + OB_SHARED) & OBF_C_FILLS) != 0 { twin_finish(w, a) }
+        return ptr(a)
+    }
+    if ct_load_ptr(address + CO_TYPE) == object_id(T_FLOAT) {
+        return fimm(std.f64.from_bits(ct_load_ptr(address + CF_VALUE)))
+    }
+    imm(CapiHost.number_value(address))
+}
+
+/// Takes over a reference from C.
+pub fn c_take(w: World, mut t: Thread, address: u64) -> Val needs { Sys } {
+    let v = newref(w, t, c_val(w, mut t, address))
+    c_drop(w, mut t, address)
+    v
+}
+
+/// Drops a reference of C, as `Py_XDECREF` does.
+pub fn c_drop(w: World, mut t: Thread, address: u64) needs { Sys } {
+    if address == 0 { return }
+    let refs = ct_load_ptr(address + CO_REFS)
+    if refs == C_IMMORTAL { return }
+    ct_store_ptr(address + CO_REFS, refs - 1)
+    if refs != 1 { return }
+    if is_object_id(address) { twin_dropped(w, mut t, address) }
+    else { CtypesHost.free(address) }
+}
+
+/// The UTF-8 text at `address`; none for NULL.
+pub fn c_text(address: u64) -> str needs { Sys } {
+    if address == 0 { return "" }
+    std.text.from_utf8_lossy(ct_read(address, CtypesHost.strlen(address)))
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate src/gen/*.blood.
+"""Generate src/gen/*.blood and the C API stubs in src/ffi.
 
 Safe Blood has no table of function pointers that may fail or use a
 service, so every native function gets a number and a `match` arm that
@@ -11,6 +11,7 @@ name strings all come from here, so each is stated once:
     tools/members.txt member descriptors of static types
     tools/heap_types.txt static types that Python code sees as heap types
     tools/own_slots.txt  slots a static type declares like its base's
+    tools/capi_data.txt  objects that C extension modules link to
     src/**/*.blood    `// @...` annotations in front of native functions,
                       and every `S_NAME` / `SD_NAME` token used
 
@@ -24,6 +25,7 @@ A function may carry several annotations, on the lines before `pub fn`:
     // @setup                   a `fn(w: World)` that declares static types
     // @modinit module          a `fn(w, mut t, d: u64)` that may fail and
                                 adds a native module's other attributes
+    // @capi signature          a function of the C API; see gen_capi.py
 
 A name constant needs no declaration: `S_APPEND` is "append" and `SD_INIT`
 is "__init__".
@@ -34,6 +36,8 @@ Run from the repository root: python3 tools/gen.py [--check]
 import re
 import sys
 from pathlib import Path
+
+import gen_capi
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
@@ -391,6 +395,7 @@ class Natives:
         self.members = []        # (type, name, offset expr)
         self.setups = []         # functions that declare static types
         self.modinits = {}       # module -> (fn, has_fails)
+        self.capi = []           # (signature, fn, has_fails)
 
     def collect(self, names):
         for annots, fn, has_fails, path in scan_annotations():
@@ -401,6 +406,9 @@ class Natives:
                     "put it in src/pyo/testsupport.blood")
             if annots == [("setup", "")]:
                 self.setups.append(fn)
+                continue
+            if all(k == "capi" for k, _ in annots):
+                self.capi += [(arg, fn, has_fails) for _, arg in annots]
                 continue
             if all(k == "member" for k, _ in annots):
                 for _, arg in annots:
@@ -668,6 +676,8 @@ def main():
         emit(GEN / "natives.blood", gen_natives(nat, names), check),
         emit(GEN / "frozen.blood", gen_frozen(), check),
     ]
+    changed += [emit(path, text, check) for path, text
+                in gen_capi.render(nat.capi, ROOT, HEADER, die)]
     print(f"gen.py: {len(nat.ids)} natives, {len(names)} names, "
           f"{sum(changed)} file(s) rewritten")
 

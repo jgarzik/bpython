@@ -123,6 +123,7 @@ DEFAULT_SUITES = [
     "test.test_coroutines",
     "test.test_cprofile",
     "test.test_csv",
+    "test.test_ctypes",
     "test.test_dataclasses",
     "test.test_datetime",
     "test.test_dbm",
@@ -501,6 +502,11 @@ CAPI_SKIP_TESTS: dict[str, list[str]] = {
     ],
 }
 
+# CPython's own extension modules for its test suite, which bpython loads as
+# they were compiled, and where Debian's libpython3.12-testsuite has them.
+TEST_EXTENSIONS = ["_ctypes_test"]
+EXTENSION_DIR = Path("/usr/lib/python3.12/lib-dynload")
+
 # Extra test.support resources required by individual suites, on top of
 # the global resources selected by --network / --bigmem.
 SUITE_RESOURCES = {
@@ -521,9 +527,17 @@ def normalize_name(name: str) -> str:
     return f"test.{name}"
 
 
+def link_extensions(target: Path) -> None:
+    """Links the test extensions into `target`, away from the other modules
+    of the system's Python."""
+    target.mkdir()
+    for name in TEST_EXTENSIONS:
+        for path in EXTENSION_DIR.glob(f"{name}.*.so"):
+            (target / path.name).symlink_to(path)
+
+
 def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None = None) -> dict:
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(ROOT / "stdlib")
     if mod == "test.test_curses":
         env["TERM"] = "xterm-256color"
     res_list = resources if resources is not None else ["cpu"]
@@ -554,7 +568,12 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(
         prefix="bpython-test-", ignore_cleanup_errors=True
-    ) as workdir:
+    ) as workdir, tempfile.TemporaryDirectory(
+        prefix="bpython-ext-"
+    ) as extdir:
+        extensions = Path(extdir) / "modules"
+        link_extensions(extensions)
+        env["PYTHONPATH"] = f"{ROOT / 'stdlib'}{os.pathsep}{extensions}"
         with subprocess.Popen(
             [str(bpython), "-B", "-c", runner, mod],
             cwd=workdir,

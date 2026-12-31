@@ -1,0 +1,101 @@
+# C API design
+
+How bpython runs extension modules that were compiled for CPython 3.12. The
+target is binary compatibility: an unmodified `*.cpython-312-*.so` loads and
+works. The [roadmap](roadmap.md) says which parts exist.
+
+## What makes it hard
+
+- Extensions read object memory directly. `Py_TYPE`, `PyTuple_GET_ITEM`,
+  `PyUnicode_DATA`, `Py_INCREF` and others are macros compiled into them.
+- bpython objects live in word memory, where no C pointer can go, and small
+  ints are not objects at all.
+- C code from 3.12 expects a GIL. bpython has none.
+
+## Symbols
+
+The Blood toolchain links no dynamic symbols into the executable. The shim
+builds a small shared object in memory at the first use of the C API and loads
+it with `RTLD_GLOBAL`. Its symbols are absolute (`SHN_ABS`), with the addresses
+that functions and data have in the running program. Extensions bind to them
+directly, and the scheme needs no code per architecture, no file and no linker
+on the host. It needs glibc 2.28 or later.
+
+## Twins
+
+An object that C has seen has a *twin*: a C struct with CPython's layout.
+Twin and object stay together until both die, so a borrowed reference is
+valid exactly as long as in CPython.
+
+The twin of an object is at the address that `id()` gives for it. The first
+use of the C API maps memory for the whole heap at the base of those
+addresses, and the system commits only the pages that twins touch. So
+`PyObject *` and object convert into each other by arithmetic, without a
+table, and `id(x)` is the pointer, as in CPython.
+
+- **Room.** A twin may use as many bytes as the object has in word memory,
+  and the word in front of the next object. That is enough for all structs
+  that macros read, except for large ints, whose blocks have some words to
+  spare for this, and heap types, which need larger blocks. What has no fixed
+  size, like the item array of a `list`, is allocated separately.
+- **Address range.** The base is below the area where Linux places libraries
+  and stacks, so the range is free in practice. If it is not, the first
+  import of an extension fails with `ImportError`.
+- **Subinterpreters.** Each heap has a base of its own.
+
+An object has two counts. References from word memory count in the object,
+and those from C in the twin's `ob_refcnt`, because `Py_INCREF` is a macro. One
+more reference ties the two together:
+
+- **While word memory refers to the object,** the extra reference is in the
+  twin. So C code that drops its own references never gets to zero.
+- **When the last reference from word memory goes** and C still has some, the
+  extra one changes sides: the object keeps one that stands for all of C's.
+  It stays an ordinary live object, for weak references too.
+- **When C drops its last one then,** `Py_DECREF` calls `_Py_Dealloc`, and the
+  object loses the extra one too. It dies unless word memory has taken a new
+  reference meanwhile.
+- **The cycle collector** adds the references from C to an object's count, and
+  calls `tp_traverse` of extension types to find those that come from other
+  objects.
+
+Ints that are not heap objects get a twin per conversion. The twins of small
+ints, `None`, `True` and `False` are immortal. When C borrows an int, the
+twin lives until the C function that runs now returns.
+
+Content follows the type:
+
+| Type | Twin holds |
+|------|------------|
+| `str`, `bytes`, `float`, `int`, `complex` | a copy, made with the twin |
+| `tuple` | twins of its items |
+| `list` | twins of its items, compared again on the way into C |
+| `dict`, `set` and others | the header and the length |
+| type | a `PyTypeObject`, whose slots lead back into the interpreter |
+| instance of an extension type | the only copy of its C fields |
+
+## Calls
+
+- **Into C.** As for `_ctypes`, C runs on a second stack of the thread. No C
+  frame lies below running Blood code.
+- **Out of C.** An API function that needs the interpreter stores its number
+  and arguments and switches stacks. Functions that only read a twin stay in
+  C. So do those with variable arguments, which take their arguments apart in
+  C and call simpler functions.
+- **Slots.** A slot of an extension type calls the C function in the
+  `PyTypeObject` of the nearest base that has one. A slot of a built-in type
+  is a C function that runs the slot of the nearest built-in base, so
+  `PyLong_Type.tp_repr(self)` works in a C subclass of `int`.
+
+## Threads
+
+The first use of the C API turns a GIL on (`src/core/gil.blood`), like the
+free-threaded build of CPython 3.13 does for extensions that do not say they
+can do without. A thread holds it exactly as long as it is attached. So it
+gives the lock up in `Py_BEGIN_ALLOW_THREADS`, wherever the interpreter detaches
+a thread that may block, and at the eval breaker when another thread waits.
+Programs that never use the C API never take it.
+
+Turning it on for one module would not be enough: any thread may drop the last
+reference to an object that C code also refers to, and must read the twin's
+count for that.

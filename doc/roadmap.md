@@ -7,7 +7,7 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,385 / 1,433** (96.7%,
+Current state: `tools/difftest.py` passes **1,388 / 1,436** (96.7%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
 `tools/run_cpython_tests.py` passes **34,687** cases across **406**
 suites. Remaining:
@@ -27,9 +27,9 @@ suites. Remaining:
 - 13 audited `_testcapi` methods skipped by the runner.
   `test__xxsubinterpreters` and `test__xxinterpchannels` import
   `_testcapi`, for `get_crossinterp_data` and `restore_crossinterp_data`.
-- `test_ctypes`: 177 cases pass; 20 of its modules import `_ctypes_test`,
-  a C extension. `test_threading` needs `PyThreadState_SetAsyncExc` and
-  `PyGILState_Ensure` from `ctypes.pythonapi` for two cases.
+- `test_ctypes`: two cases of `test_values` need `Py_OptimizeFlag` and
+  `_PyImport_FrozenBootstrap` from `ctypes.pythonapi`. `test_threading` needs
+  `PyThreadState_SetAsyncExc` and `PyGILState_Ensure` for two cases.
 - `threading.active_count()` grows with every C thread that calls Python
   back. CPython reuses thread idents, so a new `_DummyThread` replaces the
   one of a finished thread; bpython idents are never reused.
@@ -56,9 +56,18 @@ suites. Remaining:
 
 Every one of these is part of Python 3.12 and wanted. In order:
 
-1. The C API and extension modules: `Python.h`, `PyObject *` handles over
-   word-memory objects, `_testcapi`, `_ctypes_test`, `ctypes.pythonapi`.
-   The callbacks and the second C stack of `_ctypes` carry over.
+1. The rest of the C API ([design](c-api.md)). Extension modules with
+   multi-phase initialization load, but only a few functions exist, those of
+   `_ctypes_test` among them. Missing are:
+   - single-phase initialization, and extension modules in subinterpreters;
+   - types that an extension defines, and the slots of built-in types;
+   - lists that C code changes through macros, and `tp_traverse` in the
+     cycle collector;
+   - references from C in the shortcuts for frames and `tee` objects that
+     have only one reference;
+   - all functions that `_testcapi`, `_testinternalcapi`, `_testbuffer`,
+     `_testclinic`, `_testmultiphase`, `_testsinglephase`, `xxlimited` and
+     `xxsubtype` import, about 690 in total.
 2. `_tkinter` with `tkinter` and `idlelib`.
 
 ## 2. Performance

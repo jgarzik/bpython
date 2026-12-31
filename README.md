@@ -22,8 +22,8 @@ threads with no GIL.
 - Fast on Linux x86-64, correct on Linux AArch64.
 - Run CPython's standard library unmodified.
 
-Everything in Python 3.12 is in scope. What is still missing, such as the
-C API, is on the [roadmap](doc/roadmap.md).
+Everything in Python 3.12 is in scope. What is still missing, such as most of
+the C API, is on the [roadmap](doc/roadmap.md).
 
 ## Quick start
 
@@ -53,9 +53,9 @@ Run `python3.12 tools/run_cpython_tests.py` and
 | Check | Result |
 |-------|--------|
 | `blood lint` | clean (exit 0, gated in CI) |
-| `blood test` | 452 / 452 |
+| `blood test` | 455 / 455 |
 | Stdlib compile (`tools/check_stdlib_compile.py`) | 755 / 755 modules |
-| Differential (`tools/difftest.py`, `.pyc` and `--no-pyc`) | 1,353 / 1,414 and 1,352 / 1,413, 0 regressions |
+| Differential (`tools/difftest.py`, `.pyc` and `--no-pyc`) | 1,388 / 1,436 and 1,387 / 1,435, 0 regressions |
 | CPython `Lib/test/` (`tools/run_cpython_tests.py`) | 34,687 passing cases, 406 suites |
 
 The CPython run has one real failure (`test_builtin` pty test), six

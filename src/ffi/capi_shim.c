@@ -1,0 +1,186 @@
+/* The C side of the C API: the memory where extension modules see objects,
+ * the way from an API function into the interpreter, and the numbers that are
+ * no objects in the interpreter. src/capi has the other side. */
+#define _GNU_SOURCE
+
+#include "capi.h"
+
+#include "c_stack.h"
+#include "capi_symbols.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+static void *ptr_of(uint64_t address) { return (void *)(uintptr_t)address; }
+static uint64_t address_of(const void *p) { return (uint64_t)(uintptr_t)p; }
+
+/* ---- memory of the twins ------------------------------------------------- */
+
+/* The interpreter's objects and their twins lie in this range. */
+static uint64_t g_heap_start, g_heap_end;
+
+/* Maps memory for the twins of a heap. The system fills in the pages that
+ * are used. Returns whether the range was free. */
+int32_t bp_capi_map(uint64_t start, uint64_t size) {
+    void *got = mmap(ptr_of(start), (size_t)size, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE,
+        -1, 0);
+    if (got == MAP_FAILED) { return 0; }
+    if (got != ptr_of(start)) {
+        /* A kernel older than the flag takes the address as a hint. */
+        (void)munmap(got, (size_t)size);
+        return 0;
+    }
+    g_heap_start = start;
+    g_heap_end = start + size;
+    return 1;
+}
+
+static int in_heap(const void *p) {
+    uint64_t at = address_of(p);
+    return at >= g_heap_start && at < g_heap_end;
+}
+
+/* ---- into the interpreter ------------------------------------------------ */
+
+/* Marks the number of an API function, as against a ctypes callback. */
+#define API_CALL (UINT64_C(1) << 63)
+
+uint64_t capi_call(uint32_t id, const uint64_t *args) {
+    uint64_t result = 0;
+    void **words = (void **)(uintptr_t)args;
+    c_stack_callback(API_CALL | id, &result, words);
+    return result;
+}
+
+/* ---- symbols ------------------------------------------------------------- */
+
+PyObject *capi_none;
+
+static struct capi_symbol *g_symbols;
+static size_t g_count, g_room;
+
+static int add_symbol(const char *name, uint64_t address, int is_data) {
+    if (g_count == g_room) {
+        size_t room = g_room == 0 ? 1024 : g_room * 2;
+        struct capi_symbol *more = realloc(g_symbols, room * sizeof(*more));
+        if (more == NULL) { return 0; }
+        g_symbols = more;
+        g_room = room;
+    }
+    g_symbols[g_count++] = (struct capi_symbol){ name, address, is_data };
+    return 1;
+}
+
+/* Adds a data symbol: the object at `address`, or a variable that points to
+ * it. The name ends in a NUL that its length includes. */
+int32_t bp_capi_add_data(const uint8_t *name, size_t len, uint64_t address,
+    uint32_t by_pointer) {
+    char *copy = malloc(len);
+    uint64_t *cell = by_pointer ? malloc(sizeof(*cell)) : NULL;
+    if (copy == NULL || (by_pointer && cell == NULL)) {
+        free(copy);
+        free(cell);
+        return 0;
+    }
+    memcpy(copy, name, len);
+    if (strcmp(copy, "_Py_NoneStruct") == 0) { capi_none = ptr_of(address); }
+    if (cell != NULL) {
+        *cell = address;
+        address = address_of(cell);
+    }
+    return add_symbol(copy, address, 1);
+}
+
+/* Offers all functions and the data symbols added before to the extensions
+ * that are loaded from now on. */
+int32_t bp_capi_publish(void) {
+    for (const struct capi_symbol *s = capi_function_symbols; s->name; s++) {
+        if (!add_symbol(s->name, s->address, 0)) { return 0; }
+    }
+    if (capi_symbols_load(g_symbols, g_count) == NULL) { return 0; }
+    c_stack_expect_callbacks();
+    return 1;
+}
+
+/* ---- numbers that are no objects ----------------------------------------- */
+
+#define SMALL_MIN (-5)
+#define SMALL_MAX 256
+
+static struct number g_small[SMALL_MAX - SMALL_MIN + 1];
+
+static void fill_number(struct number *n, uint64_t type, uint64_t refs,
+    int64_t value) {
+    uint64_t size = value < 0 ? 0 - (uint64_t)value : (uint64_t)value;
+    uint64_t digits = size >> 30 != 0 ? 2 : size != 0;
+    uint64_t sign = value < 0 ? 2 : value == 0;
+    n->head.refs = refs;
+    n->head.type = ptr_of(type);
+    n->tag = digits << 3 | sign;
+    n->digits[0] = (uint32_t)(size & 0x3fffffff);
+    n->digits[1] = (uint32_t)(size >> 30);
+}
+
+/* The C struct of an int of up to 60 bits, with one reference for the
+ * caller, or 0 without memory. Small ones live for ever. */
+uint64_t bp_capi_number(uint64_t type, int64_t value) {
+    if (value >= SMALL_MIN && value <= SMALL_MAX) {
+        struct number *small = &g_small[value - SMALL_MIN];
+        if (small->head.refs == 0) {
+            fill_number(small, type, CAPI_IMMORTAL, value);
+        }
+        return address_of(small);
+    }
+    struct number *n = malloc(sizeof(*n));
+    if (n != NULL) { fill_number(n, type, 1, value); }
+    return address_of(n);
+}
+
+int64_t bp_capi_number_value(uint64_t address) {
+    const struct number *n = ptr_of(address);
+    int64_t size = (int64_t)n->digits[0];
+    if (n->tag >> 3 > 1) { size |= (int64_t)n->digits[1] << 30; }
+    if (n->tag >> 3 == 0) { size = 0; }
+    return (n->tag & 3) == 2 ? -size : size;
+}
+
+/* The same for a float. */
+uint64_t bp_capi_real(uint64_t type, double value) {
+    struct real *r = malloc(sizeof(*r));
+    if (r != NULL) {
+        *r = (struct real){ { 1, ptr_of(type) }, value };
+    }
+    return address_of(r);
+}
+
+/* ---- the end of an object ------------------------------------------------ */
+
+/* C dropped its last reference. Outside of the heap there are the numbers
+ * from above, and static objects of extensions, which stay. */
+void capi__Py_Dealloc(PyObject *v) {
+    if (in_heap(v)) {
+        capi__PyBp_Dealloc(v);
+    } else if (in_heap(v->type)) {
+        free(v);
+    }
+}
+
+/* ---- text ---------------------------------------------------------------- */
+
+int capi_PyOS_vsnprintf(char *out, size_t size, const char *format,
+    va_list args) {
+    int n = vsnprintf(out, size, format, args);
+    if (size > 0) { out[size - 1] = '\0'; }
+    return n;
+}
+
+int capi_PyOS_snprintf(char *out, size_t size, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    int n = capi_PyOS_vsnprintf(out, size, format, args);
+    va_end(args);
+    return n;
+}
