@@ -62,6 +62,7 @@ DEFAULT_SUITES = [
     "test.test_asyncio.test_unix_events",
     "test.test_asyncio.test_waitfor",
     "test.test_atexit",
+    "test.test_audioop",
     "test.test_audit",
     "test.test_augassign",
     "test.test_base64",
