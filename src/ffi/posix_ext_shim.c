@@ -1533,37 +1533,52 @@ int32_t bp_nl_langinfo(int32_t item, uint8_t *out, size_t cap) {
 }
 
 /* The strings below end in a NUL that their length includes; a length of 0
- * stands for NULL. */
+ * stands for NULL. libintl returns pointers into storage that a call on
+ * another thread may free, so each result is copied under the lock. */
+
+/* Copies `s`, or returns -1 for NULL, then unlocks. Keeps errno. */
+static int32_t bp_copy_and_unlock(const char *s, uint8_t *out, size_t cap) {
+    int saved = errno;
+    int32_t len = s != NULL ? bp_copy_text(s, out, cap) : -1;
+    pthread_mutex_unlock(&g_locale_mu);
+    errno = saved;
+    return len;
+}
 
 int32_t bp_dcgettext(const uint8_t *domain, size_t domain_len,
     const uint8_t *msg, size_t msg_len, int32_t category, uint8_t *out,
     size_t cap) {
     (void)msg_len;
     const char *d = domain_len > 0 ? (const char *)domain : NULL;
-    return bp_copy_text(dcgettext(d, (const char *)msg, category), out, cap);
+    pthread_mutex_lock(&g_locale_mu);
+    const char *s = dcgettext(d, (const char *)msg, category);
+    return bp_copy_and_unlock(s, out, cap);
 }
 
 int32_t bp_textdomain(const uint8_t *domain, size_t domain_len, uint8_t *out,
     size_t cap) {
+    pthread_mutex_lock(&g_locale_mu);
     const char *s = textdomain(domain_len > 0 ? (const char *)domain : NULL);
-    return s != NULL ? bp_copy_text(s, out, cap) : -1;
+    return bp_copy_and_unlock(s, out, cap);
 }
 
 int32_t bp_bindtextdomain(const uint8_t *domain, size_t domain_len,
     const uint8_t *dir, size_t dir_len, uint8_t *out, size_t cap) {
     (void)domain_len;
+    pthread_mutex_lock(&g_locale_mu);
     const char *s = bindtextdomain((const char *)domain,
         dir_len > 0 ? (const char *)dir : NULL);
-    return s != NULL ? bp_copy_text(s, out, cap) : -1;
+    return bp_copy_and_unlock(s, out, cap);
 }
 
 /* Returns -1 when no codeset is bound, which is not an error. */
 int32_t bp_bind_textdomain_codeset(const uint8_t *domain, size_t domain_len,
     const uint8_t *codeset, size_t codeset_len, uint8_t *out, size_t cap) {
     (void)domain_len;
+    pthread_mutex_lock(&g_locale_mu);
     const char *s = bind_textdomain_codeset((const char *)domain,
         codeset_len > 0 ? (const char *)codeset : NULL);
-    return s != NULL ? bp_copy_text(s, out, cap) : -1;
+    return bp_copy_and_unlock(s, out, cap);
 }
 
 int32_t bp_setlocale(int32_t cat, int32_t has_val, const uint8_t *val,

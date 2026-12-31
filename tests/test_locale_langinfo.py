@@ -4,6 +4,7 @@ import locale
 import os
 import struct
 import tempfile
+import threading
 
 
 def t(f, *args, **kwargs):
@@ -80,6 +81,31 @@ for args in (("dom",), ("", None), ("dom", 1), (None, None), ("dom", "/tmp/x"),
 for args in (("dom",), ("dom", None), ("dom", "UTF-8"), ("dom", None), ("dom", 1),
              (None, "x")):
     t(_locale.bind_textdomain_codeset, *args)
+
+print("-- threads")
+# libintl frees a name when another call replaces it, so a result must be
+# copied before any other thread can make such a call.
+torn = []
+
+
+def rebind(k):
+    for i in range(5000):
+        name = f"dom{k}_{i % 7}" + "x" * (i % 50)
+        directory = "/nonexistent/" + name
+        if _locale.textdomain(name) != name:
+            torn.append(name)
+        if _locale.bindtextdomain("shared", directory) != directory:
+            torn.append(directory)
+        if not _locale.bindtextdomain("shared", None).startswith("/nonexistent/dom"):
+            torn.append("binding")
+
+
+threads = [threading.Thread(target=rebind, args=(k,)) for k in range(6)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print(torn[:3])
 
 print("-- documentation")
 for name, f in sorted(vars(_locale).items()):
