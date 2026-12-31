@@ -209,6 +209,7 @@ DEFAULT_SUITES = [
     "test.test_inspect",
     "test.test_int",
     "test.test_int_literal",
+    "test.test_interpreters",
     "test.test_ioctl",
     "test.test_ipaddress",
     "test.test_isinstance",

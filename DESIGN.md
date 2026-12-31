@@ -62,6 +62,31 @@ counters, thread-local allocator freelists, held lock stack, and a
 deallocation trash queue. Each OS thread enters `Shared.with` once at
 thread entry, so hot-path `ld`/`st` operate directly on `w.mem`.
 
+## Subinterpreters
+
+An interpreter is a `World` of its own (`src/vm/interp.blood`). Isolation
+follows from the word memory: an address means nothing in another heap, so no
+object can leak, and interpreters share no lock while they run.
+
+What belongs to the process is in `ProcState`: the start configuration, and
+behind one mutex the table of interpreters and the channels
+(`src/vm/channels.blood`). It holds no Python values. Two rules keep it safe:
+
+- No Python code runs while the table is locked.
+- A value crosses as `Shareable`, a plain Blood copy. The receiver makes a
+  new object from it.
+
+The main `Thread` of an idle interpreter is parked in the table. To run a
+script, an OS thread detaches from its own heap and continues as the parked
+`Thread`, on the same native stack, so recursion limits hold across the
+border. A second caller finds the table entry marked as running and gets
+"interpreter already running".
+
+An interpreter that ends joins its threads first. If daemon threads remain,
+its heap stays mapped, since they may still use it. Signals and the limits of
+fork, exec and imports are tied to the interpreter id (`G_INTERP_ID`) and to
+flags (`G_INTERP_LIMITS`) in each heap.
+
 ## Values
 
 A Python value is one NaN-boxed 64-bit word (`Val`, `src/core/val.blood`):
