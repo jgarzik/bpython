@@ -9,6 +9,7 @@ name strings all come from here, so each is stated once:
     tools/types.txt   static built-in types, in address order
     tools/names.txt   static names whose text is not derivable
     tools/members.txt member descriptors of static types
+    tools/heap_types.txt static types that Python code sees as heap types
     tools/own_slots.txt  slots a static type declares like its base's
     src/**/*.blood    `// @...` annotations in front of native functions,
                       and every `S_NAME` / `SD_NAME` token used
@@ -199,6 +200,16 @@ def read_members(names):
             add_name(names, name_const(name, names), name)
             members.append((owner, name, offset))
     return members
+
+
+def read_heap_types():
+    """The `(type, mutable)` pairs of heap_types.txt."""
+    out = []
+    for line in (ROOT / "tools/heap_types.txt").read_text().splitlines():
+        words = line.split("#")[0].split()
+        if words:
+            out.append((words[0], "true" if "mutable" in words else "false"))
+    return out
 
 
 def read_names():
@@ -536,9 +547,6 @@ def gen_install(nat, names):
         out.append(f"    type_def_method(w, mut t, {owner}, "
                    f"{name_const(name, names)}, {const},\n"
                    f"        {METH_KINDS[kind]}, {how[flag]})")
-    for owner, name, off in nat.members:
-        out.append(f"    type_def_member(w, mut t, {owner}, "
-                   f"{name_const(name, names)}, {off})")
     for owner, name, offset in nat.members:
         out.append(f"    type_def_member(w, mut t, {owner}, "
                    f"{name_const(name, names)},\n        {offset})")
@@ -546,6 +554,8 @@ def gen_install(nat, names):
         setter = nat.setters.get((owner, name), "0")
         out.append(f"    type_def_getset(w, mut t, {owner}, "
                    f"{name_const(name, names)},\n        {getter}, {setter})")
+    for owner, mutable in nat.heap_types:
+        out.append(f"    type_show_as_heap(w, mut t, {owner}, {mutable})")
     out.append("}\n")
     out.append("/// Adds a native module's functions to its dict. Returns "
                "false for a\n/// module with no native functions.")
@@ -647,6 +657,7 @@ def main():
     nat.collect(names)
     nat.slots += read_own_slots(nat.slots, read_types())
     nat.members = read_members(names)
+    nat.heap_types = read_heap_types()
     for owner, name, _ in nat.members:
         if (owner, name) in nat.getters:
             die(f"{owner}.{name} is both a member and a getter")
