@@ -18,7 +18,7 @@ remaining work; this document describes what exists today.
      `posix_spawn*`/xattr/stat/uid/gid/sched/pty/eventfd/sendfile/exec
      ops, async-signal-safe `_posixsubprocess`, `pwd`/`grp`, `termios`,
      `syslog`, `locale`, `signal`, `time`, `_posixshmem`,
-     `_multiprocessing` `SemLock`, and `AF_UNIX`/`SCM_RIGHTS` sockets).
+     `_multiprocessing` `SemLock`, and sockets of every family).
   2. *Runtime-`dlopen` optional libraries* (`RTLD_LAZY | RTLD_LOCAL`, zero
      build-time header or link-time dependency): `libgdbm` (`_gdbm`),
      `libgdbm_compat` (`_dbm`), and `libreadline`/`libedit` (`readline`).

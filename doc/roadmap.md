@@ -34,7 +34,7 @@ suites. Remaining:
 - Unrun `regrtest` candidates: `test_capi`, `test_cext`, `test_cppext`,
   `test_embed`, `test_xxlimited`, `test_interpreters`,
   `test__xxsubinterpreters`, `test__xxinterpchannels`, `test_decimal`,
-  `test_io`, `test_socket`, `test_import`, `test_dis`, `test_marshal`,
+  `test_io`, `test_import`, `test_dis`, `test_marshal`,
   `test_monitoring`, `test_faulthandler`, `test_gdb`, `test_idle`,
   `test_tkinter`, `test_ttk`, `test_turtle`, `test_dtrace`,
   `test_lltrace`, `test_peepholer`, `test_perfmaps`, `test_asdl_parser`,
@@ -43,6 +43,9 @@ suites. Remaining:
   `test_math_property`, `test_bytes`, `test_call`, `test_fileutils`,
   `test_devpoll`, `test_kqueue`, `test_launcher`, `test_sysconfig`, plus
   Windows and legacy suites.
+- Most native functions, methods and types have no `__doc__`. A table made
+  from CPython could fill them all, as `socket_docs.blood` does for one
+  module.
 - Opt-in local tiers: `--network` (live-network suites) and
   `--bigmem` (multi-GB `test_bigmem`, `test_largefile`,
   `test_bigaddrspace`, `test_zipfile64`), never enabled in CI.
@@ -53,15 +56,13 @@ suites. Remaining:
 
 Every one of these is part of Python 3.12 and wanted. In order:
 
-1. `_socket`: `AF_ALG`, `AF_CAN`, `SOCK_RAW`, and name lookups through the
-   C library; `getservbyname` and `getnameinfo` only know a few names.
-2. Subinterpreters: `_xxsubinterpreters`, `_xxinterpchannels`. All state
+1. Subinterpreters: `_xxsubinterpreters`, `_xxinterpchannels`. All state
    lives in one `World`, so an interpreter can be a second `World`; objects
    must not cross between them.
-3. The C API and extension modules: `Python.h`, `PyObject *` handles over
+2. The C API and extension modules: `Python.h`, `PyObject *` handles over
    word-memory objects, `_testcapi`, `_ctypes_test`, `ctypes.pythonapi`.
    The callbacks and the second C stack of `_ctypes` carry over.
-4. `_tkinter` with `tkinter` and `idlelib`.
+3. `_tkinter` with `tkinter` and `idlelib`.
 
 ## 2. Performance
 

@@ -334,6 +334,7 @@ DEFAULT_SUITES = [
     "test.test_slice",
     "test.test_smtplib",
     "test.test_sndhdr",
+    "test.test_socket",
     "test.test_socketserver",
     "test.test_sort",
     "test.test_source_encoding",
@@ -481,6 +482,9 @@ CAPI_SKIP_TESTS: dict[str, list[str]] = {
     ],
     "test.test_os": [
         "test.test_os.ForkTests.test_fork_warns_when_non_python_thread_exists",
+    ],
+    "test.test_socket": [
+        "test.test_socket.GeneralModuleTests.test_getaddrinfo_int_port_overflow",
     ],
     "test.test_sys": [
         "test.test_sys.SysModuleTest.test_getallocatedblocks",

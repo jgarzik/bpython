@@ -136,14 +136,6 @@ uint64_t bp_ct_basic_type(uint32_t code) {
     }
 }
 
-int32_t bp_ct_type_kind(uint64_t type) {
-    return ((const ffi_type *)ptr_of(type))->type;
-}
-
-int32_t bp_ct_is_struct(uint64_t type) {
-    return bp_ct_type_kind(type) == FFI_TYPE_STRUCT;
-}
-
 /* Builds the type of a structure from those of its elements, in one block
  * that bp_ct_free releases. Returns 0 if memory is short. */
 uint64_t bp_ct_struct_type(const uint64_t *elements, size_t n, uint64_t size,

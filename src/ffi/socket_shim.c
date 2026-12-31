@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <linux/can.h>
 #include <linux/if_alg.h>
 #include <linux/if_packet.h>
@@ -19,6 +20,7 @@
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,12 +28,16 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
-/* The layouts that socket_addr.blood writes. */
+/* The layouts that the Blood side writes and reads. */
 _Static_assert(offsetof(struct sockaddr_un, sun_path) == 2
     && sizeof(struct sockaddr_un) == 110, "sockaddr_un");
+_Static_assert(offsetof(struct cmsghdr, cmsg_level) == 8
+    && offsetof(struct cmsghdr, cmsg_type) == 12
+    && CMSG_LEN(0) == 16 && CMSG_SPACE(1) == 24, "cmsghdr");
 _Static_assert(offsetof(struct sockaddr_in, sin_addr) == 4
     && sizeof(struct sockaddr_in) == 16, "sockaddr_in");
 _Static_assert(offsetof(struct sockaddr_in6, sin6_flowinfo) == 4
@@ -368,4 +374,173 @@ int32_t bp_so_socket_interface_name(int32_t fd, int32_t index, uint8_t *out,
     if (ioctl(fd, SIOCGIFNAME, &request) != 0) { return 0; }
     request.ifr_name[sizeof(request.ifr_name) - 1] = '\0';
     return copy_text(request.ifr_name, out, cap);
+}
+
+/* ---- sockets ------------------------------------------------------------- */
+
+/* These return a negated errno if they fail. An address is the bytes of a
+ * sockaddr; `address_len` gets the length that the kernel gave, which may be
+ * longer than the room there was. */
+
+static int64_t result(int64_t res) { return res < 0 ? -(int64_t)errno : res; }
+
+int64_t bp_so_socket(int32_t family, int32_t type, int32_t protocol) {
+    return result(socket(family, type | SOCK_CLOEXEC, protocol));
+}
+
+int64_t bp_so_pair(int32_t family, int32_t type, int32_t protocol,
+    int32_t *fds, size_t count) {
+    int pair[2];
+    if (count < 2) { return -EINVAL; }
+    if (socketpair(family, type | SOCK_CLOEXEC, protocol, pair) < 0) {
+        return result(-1);
+    }
+    fds[0] = pair[0];
+    fds[1] = pair[1];
+    return 0;
+}
+
+int64_t bp_so_set_blocking(int32_t fd, int32_t blocking) {
+    int nonblocking = !blocking;
+    return result(ioctl(fd, FIONBIO, &nonblocking));
+}
+
+/* Waits for a socket. Returns 0 if the time ran out. */
+int64_t bp_so_poll(int32_t fd, int32_t writing, int32_t ms) {
+    struct pollfd wait = { .fd = fd, .events = writing ? POLLOUT : POLLIN };
+    return result(poll(&wait, 1, ms));
+}
+
+int64_t bp_so_bind(int32_t fd, const uint8_t *address, size_t len) {
+    return result(bind(fd, (const struct sockaddr *)address, (socklen_t)len));
+}
+
+int64_t bp_so_connect(int32_t fd, const uint8_t *address, size_t len) {
+    return result(connect(fd, (const struct sockaddr *)address,
+        (socklen_t)len));
+}
+
+/* How a connection that was made in the background went. */
+int64_t bp_so_connect_result(int32_t fd) {
+    int err = 0;
+    socklen_t size = sizeof(err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &size) < 0) {
+        return result(-1);
+    }
+    return err == EISCONN ? 0 : -(int64_t)err;
+}
+
+int64_t bp_so_listen(int32_t fd, int32_t backlog) {
+    return result(listen(fd, backlog));
+}
+
+int64_t bp_so_shutdown(int32_t fd, int32_t how) {
+    return result(shutdown(fd, how));
+}
+
+/* Does not ask for the address if there is no room for one. */
+int64_t bp_so_accept(int32_t fd, uint8_t *address, size_t cap,
+    int32_t *address_len) {
+    socklen_t len = (socklen_t)cap;
+    int res = accept4(fd, cap > 0 ? (struct sockaddr *)address : NULL,
+        cap > 0 ? &len : NULL, SOCK_CLOEXEC);
+    *address_len = (int32_t)len;
+    return result(res);
+}
+
+int64_t bp_so_name(int32_t fd, uint8_t *address, size_t cap,
+    int32_t *address_len) {
+    socklen_t len = (socklen_t)cap;
+    int res = getsockname(fd, (struct sockaddr *)address, &len);
+    *address_len = (int32_t)len;
+    return result(res);
+}
+
+int64_t bp_so_peer(int32_t fd, uint8_t *address, size_t cap,
+    int32_t *address_len) {
+    socklen_t len = (socklen_t)cap;
+    int res = getpeername(fd, (struct sockaddr *)address, &len);
+    *address_len = (int32_t)len;
+    return result(res);
+}
+
+/* An option of length 0 has a null pointer and the length `null_len`. */
+int64_t bp_so_set_option(int32_t fd, int32_t level, int32_t name,
+    const uint8_t *value, size_t len, uint32_t null_len) {
+    return result(setsockopt(fd, level, name, len > 0 ? value : NULL,
+        len > 0 ? (socklen_t)len : (socklen_t)null_len));
+}
+
+/* Returns the length of the option. */
+int64_t bp_so_get_option(int32_t fd, int32_t level, int32_t name,
+    uint8_t *value, size_t cap) {
+    socklen_t len = (socklen_t)cap;
+    int res = getsockopt(fd, level, name, value, &len);
+    return res < 0 ? result(res) : (int64_t)len;
+}
+
+int64_t bp_so_send(int32_t fd, const uint8_t *data, size_t len,
+    int32_t flags) {
+    return result(send(fd, data, len, flags));
+}
+
+int64_t bp_so_send_to(int32_t fd, const uint8_t *data, size_t len,
+    int32_t flags, const uint8_t *address, size_t address_len) {
+    return result(sendto(fd, data, len, flags,
+        (const struct sockaddr *)address, (socklen_t)address_len));
+}
+
+int64_t bp_so_recv(int32_t fd, uint8_t *data, size_t cap, int32_t flags) {
+    return result(recv(fd, data, cap, flags));
+}
+
+int64_t bp_so_recv_from(int32_t fd, uint8_t *data, size_t cap, int32_t flags,
+    uint8_t *address, size_t address_cap, int32_t *address_len) {
+    socklen_t len = (socklen_t)address_cap;
+    ssize_t res = recvfrom(fd, data, cap, flags,
+        (struct sockaddr *)address, &len);
+    *address_len = (int32_t)len;
+    return result(res);
+}
+
+/* Sends `data`, `control` and to `address`; the last two may be empty. The
+ * caller had the data in `parts` pieces, of which the kernel has a limit. */
+int64_t bp_so_send_message(int32_t fd, const uint8_t *data, size_t len,
+    uint64_t parts, const uint8_t *control, size_t control_len,
+    const uint8_t *address, size_t address_len, int32_t flags) {
+    struct iovec piece = { .iov_base = (void *)data, .iov_len = len };
+    struct msghdr message = {
+        .msg_name = address_len > 0 ? (void *)address : NULL,
+        .msg_namelen = (socklen_t)address_len,
+        .msg_iov = &piece,
+        .msg_iovlen = parts > 0 ? 1 : 0,
+        .msg_control = control_len > 0 ? (void *)control : NULL,
+        .msg_controllen = control_len,
+    };
+    if (parts > IOV_MAX) { return -EMSGSIZE; }
+    return result(sendmsg(fd, &message, flags));
+}
+
+/* Stores the lengths of the control data and of the address, and the flags
+ * of the message, in `got`. */
+int64_t bp_so_recv_message(int32_t fd, uint8_t *data, size_t cap,
+    uint64_t parts, uint8_t *control, size_t control_cap, uint8_t *address,
+    size_t address_cap, int32_t flags, int32_t *got, size_t got_count) {
+    struct iovec piece = { .iov_base = data, .iov_len = cap };
+    struct msghdr message = {
+        .msg_name = address,
+        .msg_namelen = (socklen_t)address_cap,
+        .msg_iov = &piece,
+        .msg_iovlen = parts > 0 ? 1 : 0,
+        .msg_control = control_cap > 0 ? control : NULL,
+        .msg_controllen = control_cap,
+    };
+    if (parts > IOV_MAX) { return -EMSGSIZE; }
+    ssize_t res = recvmsg(fd, &message, flags);
+    if (res >= 0 && got_count >= 3) {
+        got[0] = (int32_t)message.msg_controllen;
+        got[1] = (int32_t)message.msg_namelen;
+        got[2] = message.msg_flags;
+    }
+    return result(res);
 }

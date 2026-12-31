@@ -788,7 +788,8 @@ pub fn ssl_ctx_wrap_socket_m(w: World, mut t: Thread, slf: Val,
     if !type_is_subtype(w, type_of(w, p[0]), T_SOCKET) {
         fail type_error(w, mut t, "sock must be a socket object")
     }
-    let fd = sock_require_fd(w, mut t, p[0].bits)?
+    let fd = sock_fd(w, p[0].bits)
+    if fd < 0 { fail sock_raise_errno(w, mut t, 9) }
     let srv: i32 = if p[1].bits != 0 && obj_truth(w, mut t, p[1])? {
         1i32
     } else { 0i32 }
@@ -854,12 +855,35 @@ pub fn ssl_obj_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
     obj_free(w, mut t, a)
 }
 
-fn ssl_sock_timeout_info(w: World, a: u64) -> (bool, i32, f64) {
+/// Whether an SSL object has a socket, its descriptor, and the time until
+/// which an operation that starts now may wait: 0 if it does not wait here.
+fn ssl_sock_timeout_info(w: World, a: u64) -> (bool, i32, u64)
+    needs { std.sys.Clock } {
     let sock = ldv(w, a + SSLO_SOCK)
-    if sock.bits == 0 { return (false, -1i32, -1.0) }
-    let fd = ld(w, sock.bits + SOCK_FD).to_i32()
-    let to = f64.from_bits(ld(w, sock.bits + SOCK_TIMEOUT))
-    (true, fd, to)
+    if sock.bits == 0 { return (false, -1i32, 0) }
+    let timeout = sock_timeout(w, sock.bits)
+    let until = if timeout > 0 {
+        std.sys.Clock.now() + timeout.to_u64()
+    } else { 0 }
+    (true, sock_fd(w, sock.bits), until)
+}
+
+/// Waits until the socket of an SSL object is ready for what OpenSSL wants.
+/// Raises TimeoutError at `until`; `what` names the operation.
+fn ssl_wait_ready(w: World, mut t: Thread, a: u64, rc: i32, until: u64,
+    what: str) needs { Sys } fails { PyErr } {
+    let sock = ldv(w, a + SSLO_SOCK)
+    loop {
+        let res = sock_wait(w, mut t, sock.bits, rc == BP_SSL_WANT_WRITE,
+            true, until)
+        if res == 0 { return }
+        if res == SOCK_TIMED_OUT {
+            fail raise_msg(w, mut t, T_TIMEOUT_ERROR,
+                "The $what operation timed out")
+        }
+        if res != EINTR_RESULT { let _ = sock_check(w, mut t, res)? }
+        signal_deliver_pending(w, mut t)?
+    }
 }
 
 fn ssl_drain_msg_cb(w: World, mut t: Thread, slf: Val)
@@ -1033,11 +1057,11 @@ pub fn ssl_obj_handshake_m(w: World, mut t: Thread, slf: Val,
     check_args(w, mut t, args, "do_handshake", 0, 0)?
     let a = slf.bits
     let soh = ld(w, a + SSLO_H)
-    let (is_sock, fd, to) = ssl_sock_timeout_info(w, a)
+    let (is_sock, fd, until) = ssl_sock_timeout_info(w, a)
     if is_sock && fd < 0 {
         fail io_os_error_errno(w, mut t, 9, "Bad file descriptor", NULL)
     }
-    let use_nb = is_sock && fd >= 0 && to > 0.0
+    let use_nb = is_sock && fd >= 0 && until > 0
     let prev_nb: i32 = if use_nb {
         SslHost.set_fd_nonblock(fd, 1i32)
     } else { -1i32 }
@@ -1050,7 +1074,7 @@ pub fn ssl_obj_handshake_m(w: World, mut t: Thread, slf: Val,
         let rc = ssl_do_hs_once(w, mut t, slf)?
         if rc == BP_SSL_OK { return NONE }
         if use_nb && (rc == BP_SSL_WANT_READ || rc == BP_SSL_WANT_WRITE) {
-            sock_wait_ready(w, mut t, fd, rc == BP_SSL_WANT_WRITE, to)?
+            ssl_wait_ready(w, mut t, a, rc, until, "handshake")?
             continue
         }
         fail ssl_raise_obj_err(w, mut t, soh, rc)
@@ -1074,11 +1098,11 @@ pub fn ssl_obj_read_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         fail overflow_error(w, mut t, "Python int too large to convert to C int")
     }
 
-    let (is_sock, fd, to) = ssl_sock_timeout_info(w, a)
+    let (is_sock, fd, until) = ssl_sock_timeout_info(w, a)
     if is_sock && fd < 0 {
         fail io_os_error_errno(w, mut t, 9, "Bad file descriptor", NULL)
     }
-    let use_nb = is_sock && fd >= 0 && to > 0.0
+    let use_nb = is_sock && fd >= 0 && until > 0
     let prev_nb: i32 = if use_nb {
         SslHost.set_fd_nonblock(fd, 1i32)
     } else { -1i32 }
@@ -1114,7 +1138,7 @@ pub fn ssl_obj_read_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 return int_from_u64(w, mut t, got)
             }
             if use_nb && (rc == BP_SSL_WANT_READ || rc == BP_SSL_WANT_WRITE) {
-                sock_wait_ready(w, mut t, fd, rc == BP_SSL_WANT_WRITE, to)?
+                ssl_wait_ready(w, mut t, a, rc, until, "read")?
                 continue
             }
             fail ssl_raise_obj_err(w, mut t, soh, rc)
@@ -1137,7 +1161,7 @@ pub fn ssl_obj_read_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             return bytes_new(w, mut t, vw[0..got])
         }
         if use_nb && (rc == BP_SSL_WANT_READ || rc == BP_SSL_WANT_WRITE) {
-            sock_wait_ready(w, mut t, fd, rc == BP_SSL_WANT_WRITE, to)?
+            ssl_wait_ready(w, mut t, a, rc, until, "read")?
             continue
         }
         fail ssl_raise_obj_err(w, mut t, soh, rc)
@@ -1152,11 +1176,11 @@ pub fn ssl_obj_write_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let soh = ld(w, a + SSLO_H)
     let data = ssl_buf_copy(w, mut t, arg(w, args, 0))?
     if data.len() == 0 { return imm(0) }
-    let (is_sock, fd, to) = ssl_sock_timeout_info(w, a)
+    let (is_sock, fd, until) = ssl_sock_timeout_info(w, a)
     if is_sock && fd < 0 {
         fail io_os_error_errno(w, mut t, 9, "Bad file descriptor", NULL)
     }
-    let use_nb = is_sock && fd >= 0 && to > 0.0
+    let use_nb = is_sock && fd >= 0 && until > 0
     let prev_nb: i32 = if use_nb {
         SslHost.set_fd_nonblock(fd, 1i32)
     } else { -1i32 }
@@ -1175,7 +1199,7 @@ pub fn ssl_obj_write_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             return int_from_i64(w, mut t, out_n[0].to_i64())
         }
         if use_nb && (rc == BP_SSL_WANT_READ || rc == BP_SSL_WANT_WRITE) {
-            sock_wait_ready(w, mut t, fd, rc == BP_SSL_WANT_WRITE, to)?
+            ssl_wait_ready(w, mut t, a, rc, until, "write")?
             continue
         }
         fail ssl_raise_obj_err(w, mut t, soh, rc)
@@ -1188,11 +1212,11 @@ pub fn ssl_obj_shutdown_m(w: World, mut t: Thread, slf: Val,
     check_args(w, mut t, args, "shutdown", 0, 0)?
     let a = slf.bits
     let soh = ld(w, a + SSLO_H)
-    let (is_sock, fd, to) = ssl_sock_timeout_info(w, a)
+    let (is_sock, fd, until) = ssl_sock_timeout_info(w, a)
     if is_sock && fd < 0 {
         fail io_os_error_errno(w, mut t, 9, "Bad file descriptor", NULL)
     }
-    let use_nb = is_sock && fd >= 0 && to > 0.0
+    let use_nb = is_sock && fd >= 0 && until > 0
     let prev_nb: i32 = if use_nb {
         SslHost.set_fd_nonblock(fd, 1i32)
     } else { -1i32 }
@@ -1211,7 +1235,9 @@ pub fn ssl_obj_shutdown_m(w: World, mut t: Thread, slf: Val,
             return if sock.bits != 0 { newref(w, t, sock) } else { NONE }
         }
         if use_nb && (rc == BP_SSL_WANT_READ || rc == BP_SSL_WANT_WRITE) {
-            sock_wait_ready(w, mut t, fd, rc == BP_SSL_WANT_WRITE, to)?
+            let what = if rc == BP_SSL_WANT_READ { "read" }
+                else { "write" }
+            ssl_wait_ready(w, mut t, a, rc, until, what)?
             continue
         }
         fail ssl_raise_obj_err(w, mut t, soh, rc)

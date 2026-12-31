@@ -694,17 +694,6 @@ int32_t bp_dup2_inh(int32_t fd, int32_t fd2, int32_t inheritable) {
     return (int32_t)r;
 }
 
-int32_t bp_mkfifo(const uint8_t *path, size_t len, uint32_t mode) {
-    if (len == 0 || len >= 4096) {
-        errno = (len == 0) ? ENOENT : ENAMETOOLONG;
-        return -1;
-    }
-    char buf[4096];
-    memcpy(buf, path, len);
-    buf[len] = '\0';
-    return (int32_t)mkfifo(buf, (mode_t)mode);
-}
-
 int32_t bp_fchown(int32_t fd, int64_t uid, int64_t gid) {
     if (uid < -1 || uid > 0xFFFFFFFFLL || gid < -1 || gid > 0xFFFFFFFFLL) {
         errno = EINVAL;
