@@ -2412,7 +2412,7 @@ int32_t bp_ssl_get_cert_chain(uint64_t soh, int32_t verified, uint8_t *buf,
             sbuf_put_i32(&sb, 0);
         }
     }
-    if (sb.data == NULL && total_certs > 0) {
+    if (sb.data == NULL) {
         return -1;
     }
     size_t need = sb.len;
