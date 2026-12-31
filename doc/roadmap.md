@@ -7,7 +7,7 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,397 / 1,445** (96.7%,
+Current state: `tools/difftest.py` passes **1,399 / 1,447** (96.7%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
 `tools/run_cpython_tests.py` passes **35,946** cases across **413**
 suites, with 11 failures and 66 errors. Remaining:
@@ -21,8 +21,8 @@ suites, with 11 failures and 66 errors. Remaining:
   descriptors are getset descriptors here, and most built-in types lack
   their `__doc__`. Extend `tools/members.txt` for the former.
 - `test_importlib`: 58 errors in `extension.test_loader`. The module
-  `_testmultiphase` needs 20 functions and variables that the C API lacks,
-  and types that an extension defines.
+  `_testmultiphase` needs types that an extension defines, and the five functions
+  for them.
 - `test_zoneinfo`: five `test_folds_and_gaps` cases get `LMT` where `GMT`
   is expected.
 - `test_sys_settrace`: `test_try_in_try` sees other line events, in four
@@ -72,7 +72,7 @@ Every one of these is part of Python 3.12 and wanted. In order:
 1. The rest of the C API ([design](c-api.md)). Extension modules load with
    both kinds of initialization, but only a few functions exist: those that
    `_ctypes_test` and `_testsinglephase` import, and most of those for
-   modules. Missing are:
+   modules, dicts and errors. Missing are:
    - extension modules in more than one interpreter of a process;
    - types that an extension defines, and the slots of built-in types;
    - the formats of `PyArg_ParseTuple` other than `s`, `z`, `i`, `l` and `O`,
@@ -81,7 +81,7 @@ Every one of these is part of Python 3.12 and wanted. In order:
      cycle collector;
    - references from C in the shortcuts for frames and `tee` objects that
      have only one reference;
-   - 575 of the 627 functions and variables that `_testcapi`,
+   - 543 of the 627 functions and variables that `_testcapi`,
      `_testinternalcapi`, `_testbuffer`, `_testclinic`, `_testmultiphase`,
      `_testsinglephase`, `xxlimited` and `xxsubtype` import.
 2. `_tkinter` with `tkinter` and `idlelib`.

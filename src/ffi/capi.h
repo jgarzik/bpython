@@ -48,6 +48,48 @@ struct tuple {
     PyObject *items[];
 };
 
+/* A str. The state has the size of a character from bit 2 on. Behind that is
+ * whether the characters follow the struct, and whether they are ASCII. */
+struct text {
+    PyObject head;
+    Py_ssize_t length, hash;
+    uint32_t state;
+    /* only without ASCII */
+    Py_ssize_t utf8_length;
+    char *utf8;
+    void *data;     /* only if the characters are elsewhere */
+};
+
+#define CAPI_TEXT_COMPACT (1u << 5)
+#define CAPI_TEXT_ASCII (1u << 6)
+
+_Static_assert(offsetof(struct text, utf8_length) == 40, "ASCII data");
+_Static_assert(offsetof(struct text, data) == 56, "compact data");
+
+static inline unsigned capi_text_kind(const struct text *s) {
+    return s->state >> 2 & 7;
+}
+
+static inline int capi_text_is_ascii(const struct text *s) {
+    return (s->state & CAPI_TEXT_ASCII) != 0;
+}
+
+static inline const void *capi_text_data(const struct text *s) {
+    if ((s->state & CAPI_TEXT_COMPACT) == 0) { return s->data; }
+    return capi_text_is_ascii(s) ? (const void *)&s->utf8_length : &s->data;
+}
+
+/* What Argument Clinic makes for a function with keyword arguments. */
+struct capi_parser {
+    int initialized;
+    const char *format;
+    const char *const *keywords;    /* ends with NULL */
+    const char *function, *message;
+    int unnamed, least, most;
+    PyObject *names;
+    struct capi_parser *next;
+};
+
 /* An int with 30 bits in a digit. The tag has the number of digits above
  * three bits, of which the lower two are the sign: 0 for a positive number,
  * 1 for zero, 2 for a negative one. */

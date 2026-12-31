@@ -26,7 +26,8 @@ import re
 
 SIGNATURE = re.compile(r"^(\w+) (\w+)\(([\w, ]*)\)$")
 C_FUNCTION = re.compile(
-    r"^((?:const )?\w+ \**)capi_(_?Py\w+)\(([^;{]*)\) \{", re.M)
+    r"^((?:const )?(?:struct )?\w+ (?:\*(?:const )?)*)"
+    r"capi_(_?Py\w+)\(([^;{]*)\) \{", re.M)
 
 # kind -> (C type, how C makes a word of `x`, how Blood reads the word at `x`)
 ARGS = {
