@@ -9,8 +9,8 @@ run.
 
 Current state: `tools/difftest.py` passes **1,394 / 1,442** (96.7%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
-`tools/run_cpython_tests.py` passes **34,687** cases across **406**
-suites. Remaining:
+`tools/run_cpython_tests.py` passes **35,956** cases across **413**
+suites, with 48 failures and 16 errors. Remaining:
 
 - 48 differential failures in `tests/passing.txt`'s complement.
 - Bytecode: about 40% of stdlib functions compile to exactly CPython's
@@ -20,16 +20,25 @@ suites. Remaining:
 - Static type dicts: many attributes that CPython exposes as member
   descriptors are getset descriptors here, and most built-in types lack
   their `__doc__`. Extend `tools/members.txt` for the former.
-- One real CPython failure: `test_builtin`
-  `PtyTests.test_input_no_stdout_fileno`.
+- `test_importlib`: 36 failures and 8 errors, all in `extension.test_loader`
+  and `extension.test_finder`. They load `_testsinglephase` and
+  `_testmultiphase`, which the runner does not provide.
+- `test_zoneinfo`: five `test_folds_and_gaps` cases get `LMT` where `GMT`
+  is expected.
+- `test_sys_settrace`: `test_try_in_try` sees other line events, in four
+  classes.
+- One failure each: `test_builtin` `PtyTests.test_input_no_stdout_fileno`
+  and `test_doctest` `test_DocTestFinder.non_Python_modules`.
+- The runner exits 0 when suites fail, so its exit status gates nothing.
 - Six `test_sqlite3` errors, all `_testcapi` imports, and one `test_ioctl`
   crash needing `/dev/tty`.
 - 13 audited `_testcapi` methods skipped by the runner.
   `test__xxsubinterpreters` and `test__xxinterpchannels` import
   `_testcapi`, for `get_crossinterp_data` and `restore_crossinterp_data`.
 - `test_ctypes`: one case of `test_values` needs the C tables of frozen
-  modules (`_PyImport_FrozenBootstrap`) and `_imp._frozen_module_names`. `test_threading` needs
-  `PyThreadState_SetAsyncExc` and `PyGILState_Ensure` for two cases.
+  modules (`_PyImport_FrozenBootstrap`) and `_imp._frozen_module_names`.
+  `test_threading` needs `PyThreadState_SetAsyncExc` and
+  `PyGILState_Ensure` for two cases.
 - `threading.active_count()` grows with every C thread that calls Python
   back. CPython reuses thread idents, so a new `_DummyThread` replaces the
   one of a finished thread; bpython idents are never reused.
