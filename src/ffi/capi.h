@@ -14,6 +14,17 @@ typedef struct object PyObject;
 typedef struct type PyTypeObject;
 typedef int64_t Py_ssize_t;
 
+/* Nanoseconds. */
+typedef int64_t _PyTime_t;
+
+/* What time.get_clock_info() tells. */
+typedef struct {
+    const char *implementation;
+    int monotonic;
+    int adjustable;
+    double resolution;
+} _Py_clock_info_t;
+
 struct object {
     uint64_t refs;
     PyTypeObject *type;

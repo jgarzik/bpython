@@ -1,0 +1,211 @@
+/// Extension modules with single-phase initialization: their init function
+/// returns the module itself (`Python/import.c`).
+///
+/// Such a module may keep its state in static C variables, so it is not
+/// simply loaded a second time. The size in its definition tells what happens
+/// instead: with -1, the new module gets a copy of the attributes that the
+/// first one had after its start; otherwise the init function runs again.
+namespace bpython
+
+const SIZE_ONE_START: i64 = -1
+
+/// Runs an init function for the module with the full name `name`, which
+/// PyModule_Create2 reads. Returns what the function did.
+fn c_module_run_init(w: World, mut t: Thread, init: u64, name: str) -> u64
+    needs { Sys } {
+    let outer = std.mem.replace(mut t.c_package, name.clone())
+    let made = c_call(w, mut t, init, [])
+    t.c_package = move outer
+    made
+}
+
+/// The name for a module that calls itself `name`. An init function only
+/// knows the part behind the last dot.
+pub fn c_module_full_name(mut t: Thread, name: str) -> str {
+    if t.c_package.contains(".") && mod_tail(t.c_package) == name {
+        return std.mem.take(mut t.c_package)
+    }
+    name.clone()
+}
+
+// ---- the first time ----------------------------------------------------
+
+/// Registers a new module, and all that is needed to load it again.
+fn c_module_remember(w: World, mut t: Thread, m: Val, init: u64, name: Val,
+    path: Val) needs { Sys } fails { PyErr } {
+    let def = ld(w, m.bits + MOD_DEF)
+    let attributes = module_dict(w, mut t, m.bits)
+    ct_store_ptr(def + DEF_INIT, init)
+    dict_set_str(w, mut t, attributes, nm(w, SD_FILE), path)
+    dict_set(w, mut t, ld(w, G_SYS_MODULES), name, m)?
+    c_module_set_current(w, mut t, def, m)?
+
+    let starts_once = c_word(def + DEF_SIZE).to_i64() == SIZE_ONE_START
+    if starts_once {
+        c_module_drop_copy(w, mut t, def)
+        let copy = dict_copy(w, mut t, attributes)
+        ct_store_ptr(def + DEF_COPY, c_new(w, mut t, copy))
+    }
+    if starts_once || ld(w, G_INTERP_ID) == 0 {
+        c_module_cache_add(t, c_module_cache_key(w, path, name), def)
+    }
+}
+
+fn c_module_cache_key(w: World, path: Val, name: Val) -> str {
+    "${str_text(w, path.bits)}\0${str_text(w, name.bits)}"
+}
+
+fn c_module_cache_add(t: Thread, move key: str, def: u64) {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb => tb.single_phase.insert(key.clone(), def) }
+    })
+}
+
+/// The definition for a key in the table of the process, or 0.
+fn c_module_cache_get(t: Thread, key: str) -> u64 {
+    std.sync.Shared.with(t.world_owner[0].proc, { p =>
+        p.table.with { mut tb => tb.single_phase.lookup(key) ?? 0 }
+    })
+}
+
+fn c_module_drop_copy(w: World, mut t: Thread, def: u64) needs { Sys } {
+    let copy = c_word(def + DEF_COPY)
+    ct_store_ptr(def + DEF_COPY, 0)
+    c_drop(w, mut t, copy)
+}
+
+// ---- the next times ----------------------------------------------------
+
+/// The module `name` from the file `path` if that was loaded before by
+/// single-phase initialization, or NULL.
+fn c_module_load_again(w: World, mut t: Thread, name: Val, path: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let def = c_module_cache_get(t, c_module_cache_key(w, path, name))
+    if def == 0 { return NULL }
+    let text = str_text(w, name.bits)
+    interp_refuse_module(w, mut t, text)?
+    // Fails if the definition refers to objects of another interpreter.
+    capi_start(w, mut t)?
+
+    let starts_once = c_word(def + DEF_SIZE).to_i64() == SIZE_ONE_START
+    // The copy goes away when the interpreter ends.
+    if starts_once && c_word(def + DEF_COPY) == 0 { return NULL }
+    let m = if starts_once {
+        c_module_from_copy(w, mut t, def, name)?
+    } else {
+        c_module_start_again(w, mut t, def, name)?
+    }
+    errdefer decref(w, mut t, m)
+    c_module_set_current(w, mut t, def, m)?
+    if ld(w, G_VERBOSE) != 0 {
+        let file = repr_text(w, mut t, path)?
+        let line = "import $text # previously loaded ($file)\n"
+        write_to_stderr(w, mut t, std.bytes.of_str(line))
+    }
+    m
+}
+
+/// Copies the attributes from the first start into the module that is in
+/// `sys.modules`, or into a new one.
+fn c_module_from_copy(w: World, mut t: Thread, def: u64, name: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let modules = ld(w, G_SYS_MODULES)
+    let m = dict_get(w, mut t, modules, name)?
+    if m.bits == 0 || !is_module(w, m) {
+        decref(w, mut t, m)
+        m = module_new(w, mut t, name)
+        errdefer decref(w, mut t, m)
+        dict_set(w, mut t, modules, name, m)?
+    }
+    errdefer decref(w, mut t, m)
+    let copy = c_val(w, mut t, c_word(def + DEF_COPY))
+    let attributes = module_dict(w, mut t, m.bits)
+    dict_update(w, mut t, attributes, copy)?
+    m
+}
+
+fn c_module_start_again(w: World, mut t: Thread, def: u64, name: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    // Without the full name: CPython has the same gap.
+    let made = c_call(w, mut t, c_word(def + DEF_INIT), [])
+    c_module_check_init(w, mut t, made, str_text(w, name.bits))?
+    let m = c_take(w, mut t, made)
+    errdefer decref(w, mut t, m)
+    dict_set(w, mut t, ld(w, G_SYS_MODULES), name, m)?
+    m
+}
+
+// ---- the current module of a definition --------------------------------
+
+/// Makes `m` the module that PyState_FindModule finds.
+fn c_module_set_current(w: World, mut t: Thread, def: u64, m: Val)
+    needs { Sys } fails { PyErr } {
+    let current = ct_global_dict(w, mut t, G_CAPI_MODULES)
+    let _ = capi_module_def_init(w, mut t, def)
+    dict_set(w, mut t, current, c_module_number(def), m)?
+}
+
+fn c_module_number(def: u64) -> Val needs { Sys } {
+    imm(c_word(def + DEF_INDEX).to_i64())
+}
+
+/// The module whose functions run now, for those that are not told.
+// @capi borrowed PyState_FindModule(pointer)
+pub fn capi_state_find(w: World, mut t: Thread, def: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if c_word(def + DEF_SLOTS) != 0 || ld(w, G_CAPI_MODULES) == 0 {
+        return NULL
+    }
+    let current = ld(w, G_CAPI_MODULES)
+    let m = dict_get(w, mut t, current, c_module_number(def))?
+    decref(w, mut t, m)
+    m
+}
+
+// @capi int PyState_AddModule(object, pointer)
+pub fn capi_state_add(w: World, mut t: Thread, m: Val, def: u64) -> i64
+    needs { Sys } fails { PyErr } {
+    if def == 0 { fatal("PyState_AddModule: module definition is NULL") }
+    if c_word(def + DEF_SLOTS) != 0 {
+        fail raise_msg(w, mut t, T_SYSTEM_ERROR,
+            "PyState_AddModule called on module with slots")
+    }
+    let known = capi_state_find(w, mut t, def)?
+    if known.bits != 0 && known.bits == m.bits {
+        fatal("PyState_AddModule: module already added")
+    }
+    c_module_set_current(w, mut t, def, m)?
+    0
+}
+
+// @capi int PyState_RemoveModule(pointer)
+pub fn capi_state_remove(w: World, mut t: Thread, def: u64) -> i64
+    needs { Sys } fails { PyErr } {
+    if c_word(def + DEF_SLOTS) != 0 {
+        fail raise_msg(w, mut t, T_SYSTEM_ERROR,
+            "PyState_RemoveModule called on module with slots")
+    }
+    if c_word(def + DEF_INDEX) == 0 {
+        fatal("PyState_RemoveModule: invalid module index")
+    }
+    let current = ct_global_dict(w, mut t, G_CAPI_MODULES)
+    let _ = dict_del(w, mut t, current, c_module_number(def))?
+    0
+}
+
+/// Drops the modules that only the C API still refers to, at the end of an
+/// interpreter.
+pub fn c_modules_forget(w: World, mut t: Thread) needs { Sys } {
+    let current = ld(w, G_CAPI_MODULES)
+    if current == 0 { return }
+    for item in dict_items_now(w, mut t, current) {
+        let def = if is_module(w, item.value) {
+            ld(w, item.value.bits + MOD_DEF)
+        } else { 0 }
+        if def != 0 { c_module_drop_copy(w, mut t, def) }
+        dict_item_drop(w, mut t, item)
+    }
+    dict_clear(w, mut t, current)
+    let _ = gc_collect_gen(w, mut t, 2)
+    err_clear(w, mut t)
+}

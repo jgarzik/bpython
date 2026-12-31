@@ -148,11 +148,12 @@ def stubs(functions, written):
            "#include <string.h>", "",
            "#define WORD(p) ((uint64_t)(uintptr_t)(p))",
            "#define OBJECT(word) ((void *)(uintptr_t)(word))", ""]
-    if any("double" in (f.result, *f.args) for f in functions):
+    if any("double" in f.args for f in functions):
         out += ["static inline uint64_t capi_bits(double v) {",
                 "    uint64_t bits;", "    memcpy(&bits, &v, sizeof(bits));",
-                "    return bits;", "}", "",
-                "static inline double capi_double(uint64_t bits) {",
+                "    return bits;", "}", ""]
+    if any(f.result == "double" for f in functions):
+        out += ["static inline double capi_double(uint64_t bits) {",
                 "    double v;", "    memcpy(&v, &bits, sizeof(v));",
                 "    return v;", "}", ""]
     out += [f.stub(i) for i, f in enumerate(functions)]

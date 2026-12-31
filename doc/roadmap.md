@@ -7,10 +7,10 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,395 / 1,443** (96.7%,
+Current state: `tools/difftest.py` passes **1,397 / 1,445** (96.7%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
-`tools/run_cpython_tests.py` passes **35,937** cases across **413**
-suites, with 11 failures and 74 errors. Remaining:
+`tools/run_cpython_tests.py` passes **35,946** cases across **413**
+suites, with 11 failures and 66 errors. Remaining:
 
 - 48 differential failures in `tests/passing.txt`'s complement.
 - Bytecode: about 40% of stdlib functions compile to exactly CPython's
@@ -20,9 +20,9 @@ suites, with 11 failures and 74 errors. Remaining:
 - Static type dicts: many attributes that CPython exposes as member
   descriptors are getset descriptors here, and most built-in types lack
   their `__doc__`. Extend `tools/members.txt` for the former.
-- `test_importlib`: 66 errors in `extension.test_loader`. The modules
-  `_testsinglephase` and `_testmultiphase` need 41 functions and variables
-  that the C API lacks, and types that an extension defines.
+- `test_importlib`: 58 errors in `extension.test_loader`. The module
+  `_testmultiphase` needs 20 functions and variables that the C API lacks,
+  and types that an extension defines.
 - `test_zoneinfo`: five `test_folds_and_gaps` cases get `LMT` where `GMT`
   is expected.
 - `test_sys_settrace`: `test_try_in_try` sees other line events, in four
@@ -69,20 +69,21 @@ suites, with 11 failures and 74 errors. Remaining:
 
 Every one of these is part of Python 3.12 and wanted. In order:
 
-1. The rest of the C API ([design](c-api.md)). Extension modules with
-   multi-phase initialization load, but only a few functions exist, those of
-   `_ctypes_test` among them. Missing are:
-   - single-phase initialization, and extension modules in subinterpreters;
+1. The rest of the C API ([design](c-api.md)). Extension modules load with
+   both kinds of initialization, but only a few functions exist: those that
+   `_ctypes_test` and `_testsinglephase` import, and most of those for
+   modules. Missing are:
+   - extension modules in more than one interpreter of a process;
    - types that an extension defines, and the slots of built-in types;
-   - the formats of `PyArg_ParseTuple` other than `s`, `z`, `i` and `O`, which
-     fail with `SystemError`;
+   - the formats of `PyArg_ParseTuple` other than `s`, `z`, `i`, `l` and `O`,
+     which fail with `SystemError`;
    - lists that C code changes through macros, and `tp_traverse` in the
      cycle collector;
    - references from C in the shortcuts for frames and `tee` objects that
      have only one reference;
-   - all functions that `_testcapi`, `_testinternalcapi`, `_testbuffer`,
-     `_testclinic`, `_testmultiphase`, `_testsinglephase`, `xxlimited` and
-     `xxsubtype` import, about 690 in total.
+   - 575 of the 627 functions and variables that `_testcapi`,
+     `_testinternalcapi`, `_testbuffer`, `_testclinic`, `_testmultiphase`,
+     `_testsinglephase`, `xxlimited` and `xxsubtype` import.
 2. `_tkinter` with `tkinter` and `idlelib`.
 
 ## 2. Performance

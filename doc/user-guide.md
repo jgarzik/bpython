@@ -82,4 +82,6 @@ taken under the lock. `os.fork()` is safe from multiple threads.
 
 Importing an extension module, or calling a function of
 `ctypes.pythonapi`, turns a GIL on for the rest of the process. Threads then
-take turns as in CPython, at the pace of `sys.setswitchinterval()`.
+take turns as in CPython, at the pace of `sys.setswitchinterval()`. Only one
+interpreter of a process can use extension modules; in a second one, their
+import fails with `ImportError`.

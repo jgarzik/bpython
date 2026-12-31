@@ -43,7 +43,9 @@ table, and `id(x)` is the pointer, as in CPython.
   practice. If it is not, the first import of an extension fails with
   `ImportError`. Only addresses within the heap's size count as objects; any
   other is C memory, such as the struct of a number.
-- **Subinterpreters.** Each heap has a base of its own.
+- **Subinterpreters.** Each heap needs a base of its own. That does not exist
+  yet: the first interpreter that uses the C API is the only one that can, and
+  the import of an extension fails in any other with `ImportError`.
 
 An object has two counts. References from word memory count in the object,
 and those from C in the twin's `ob_refcnt`, because `Py_INCREF` is a macro. One
@@ -84,6 +86,27 @@ Content follows the type:
   and arguments and switches stacks. Functions that only read a twin stay in
   C. So do those with variable arguments, which take their arguments apart in
   C and call simpler functions.
+
+## Modules
+
+An init function returns either a definition or a module.
+
+- **A definition** means multi-phase initialization. The interpreter makes the
+  module, and may make any number of them.
+- **A module** means single-phase initialization
+  (`src/capi/single_phase.blood`). The process remembers the definition
+  under the file and the full name, and uses it when the module is imported
+  again. If the size of its state is -1, a new module gets a copy of the
+  attributes that the first one had after its start. Otherwise the init
+  function runs again.
+
+The init function knows its module by the last part of the name only. So the
+thread keeps the full name while the function runs, and `PyModule_Create2`
+takes it from there.
+
+`PyState_FindModule` finds the module that was last made from a definition.
+That table belongs to the interpreter. The copy of the attributes is in
+`m_copy` of the definition, as in CPython.
 
 ## Extension types
 

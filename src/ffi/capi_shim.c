@@ -173,6 +173,17 @@ void capi__Py_Dealloc(PyObject *v) {
     }
 }
 
+/* ---- Py_XINCREF and Py_XDECREF as functions ------------------------------ */
+
+void capi_Py_IncRef(PyObject *v) {
+    if (v != NULL && v->refs != CAPI_IMMORTAL) { v->refs++; }
+}
+
+void capi_Py_DecRef(PyObject *v) {
+    if (v == NULL || v->refs == CAPI_IMMORTAL) { return; }
+    if (--v->refs == 0) { capi__Py_Dealloc(v); }
+}
+
 /* ---- text ---------------------------------------------------------------- */
 
 int capi_PyOS_vsnprintf(char *out, size_t size, const char *format,

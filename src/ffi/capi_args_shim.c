@@ -19,7 +19,7 @@ struct parser {
  * like the modifier in "s#" or "O!", changes how many places follow and what
  * they are, so nothing may be stored before this is clear. */
 static int is_supported(const char *format) {
-    size_t known = strspn(format, "sziO|");
+    size_t known = strspn(format, "szilO|");
     return format[known] == '\0' || format[known] == ':'
         || format[known] == ';';
 }
@@ -103,9 +103,14 @@ static int parse_text(struct parser *p, PyObject *v, const char **out,
     return 1;
 }
 
+static int parse_long(PyObject *v, long *out) {
+    *out = capi_PyLong_AsLong(v);
+    return *out != -1 || capi_PyErr_Occurred() == NULL;
+}
+
 static int parse_int(PyObject *v, int *out) {
-    int64_t n = capi_PyLong_AsLong(v);
-    if (n == -1 && capi_PyErr_Occurred() != NULL) { return 0; }
+    long n;
+    if (!parse_long(v, &n)) { return 0; }
     if (n > INT_MAX || n < INT_MIN) {
         capi__PyBp_OverflowError(n > 0
             ? "signed integer is greater than maximum"
@@ -125,6 +130,8 @@ static int parse_one(struct parser *p, PyObject *v, va_list *places) {
         return parse_text(p, v, va_arg(*places, const char **), letter == 'z');
     case 'i':
         return parse_int(v, va_arg(*places, int *));
+    case 'l':
+        return parse_long(v, va_arg(*places, long *));
     case 'O':
         *va_arg(*places, PyObject **) = v;
         return 1;
