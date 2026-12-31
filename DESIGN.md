@@ -151,7 +151,10 @@ built-in function objects store numeric ids.
 `tools/gen.py` inspects each native signature and emits `?` only when the
 target declares `fails`. The same generator emits `src/gen/types.blood`
 from `tools/types.txt` and `src/gen/names.blood` from `tools/names.txt`
-plus scanned `S_`/`SD_` name tokens.
+plus scanned `S_`/`SD_` name tokens. Two more tables shape what a static
+type's `__dict__` shows: `tools/members.txt` lists its member
+descriptors, and `tools/own_slots.txt` the slots it declares although its
+base has the same ones.
 
 ## Source compiler (`src/comp/`)
 
