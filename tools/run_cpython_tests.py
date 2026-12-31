@@ -510,11 +510,15 @@ CAPI_SKIP_TESTS: dict[str, list[str]] = {
 # Tests that depend on the GIL to order two threads: CPython fails them too if
 # the other thread is delayed. They pass most of the time here.
 RACY_TESTS = {
+    # Ten threads run `call_count += 1` of the same Mock.
+    "test.test_asyncio.test_threads.ToThreadTests.test_to_thread_concurrent",
     # The result wakes the caller before the pool counts the worker as idle.
     "test.test_concurrent_futures.test_process_pool."
     "ProcessPoolSpawnProcessPoolExecutorTest.test_idle_process_reuse_one",
     # The server's cleanup closes the socket that the client still uses.
     "test.test_socket.NetworkConnectionAttributesTest.testSourceAddress",
+    # It looks at a thread that may not have raised its exception yet.
+    "test.test_sys.SysModuleTest.test_current_exceptions",
 }
 
 # CPython's own extension modules for its test suite, which bpython loads as
