@@ -7,7 +7,7 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,401 / 1,449** (96.7%,
+Current state: `tools/difftest.py` passes **1,403 / 1,451** (96.7%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
 `tools/run_cpython_tests.py` passes **35,946** cases across **413**
 suites, with 11 failures and 66 errors. Remaining:
