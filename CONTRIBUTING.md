@@ -47,6 +47,13 @@ cc -std=gnu11 -O2 -o /tmp/stack_switch_test \
   tests/ffi/stack_switch_test.c -lffi -lpthread && /tmp/stack_switch_test
 ```
 
+`nis` is missing from the reference Pythons, so a test of its own runs it
+over a stand-in `libnsl`:
+
+```sh
+./bpython tests/ffi/nis_test.py
+```
+
 bpython compiles `.py` source files directly and also loads CPython 3.12
 `.pyc` files from `__pycache__`:
 

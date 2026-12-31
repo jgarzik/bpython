@@ -53,16 +53,15 @@ suites. Remaining:
 
 Every one of these is part of Python 3.12 and wanted. In order:
 
-1. `nis`, over the `libnsl` of the machine.
-2. `_socket`: `AF_ALG`, `AF_CAN`, `SOCK_RAW`, and name lookups through the
+1. `_socket`: `AF_ALG`, `AF_CAN`, `SOCK_RAW`, and name lookups through the
    C library; `getservbyname` and `getnameinfo` only know a few names.
-3. Subinterpreters: `_xxsubinterpreters`, `_xxinterpchannels`. All state
+2. Subinterpreters: `_xxsubinterpreters`, `_xxinterpchannels`. All state
    lives in one `World`, so an interpreter can be a second `World`; objects
    must not cross between them.
-4. The C API and extension modules: `Python.h`, `PyObject *` handles over
+3. The C API and extension modules: `Python.h`, `PyObject *` handles over
    word-memory objects, `_testcapi`, `_ctypes_test`, `ctypes.pythonapi`.
    The callbacks and the second C stack of `_ctypes` carry over.
-5. `_tkinter` with `tkinter` and `idlelib`.
+4. `_tkinter` with `tkinter` and `idlelib`.
 
 ## 2. Performance
 
