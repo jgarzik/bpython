@@ -52,7 +52,7 @@ Run `python3.12 tools/run_cpython_tests.py` and
 | Check | Result |
 |-------|--------|
 | `blood lint` | clean (exit 0, gated in CI) |
-| `blood test` | 455 / 455 |
+| `blood test` | 456 / 456 |
 | Stdlib compile (`tools/check_stdlib_compile.py`) | 755 / 755 modules |
 | Differential (`tools/difftest.py`, `.pyc` and `--no-pyc`) | 1,406 / 1,454 and 1,405 / 1,453, 0 regressions |
 | CPython `Lib/test/` (`tools/run_cpython_tests.py`) | 36,005 passing cases, 413 suites |

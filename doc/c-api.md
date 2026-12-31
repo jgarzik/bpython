@@ -157,6 +157,11 @@ gives the lock up in `Py_BEGIN_ALLOW_THREADS`, wherever the interpreter detaches
 a thread that may block, and at the eval breaker when another thread waits.
 Programs that never use the C API never take it.
 
+An isolated interpreter has a GIL of its own. All others share one, since their
+extensions may use the same static variables. A thread that waits for the
+shared lock asks all of these interpreters for it, as it cannot tell which one
+has it.
+
 Turning it on for one module would not be enough: any thread may drop the last
 reference to an object that C code also refers to, and must read the twin's
 count for that.

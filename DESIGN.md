@@ -67,7 +67,9 @@ thread entry, so hot-path `ld`/`st` operate directly on `w.mem`.
 
 An interpreter is a `World` of its own (`src/vm/interp.blood`). Isolation
 follows from the word memory: an address means nothing in another heap, so no
-object can leak, and interpreters share no lock while they run.
+object can leak, and interpreters share no lock while they run. The exception
+is a GIL for those that load extension modules without being isolated
+([doc/c-api.md](doc/c-api.md)).
 
 What belongs to the process is in `ProcState`: the start configuration, and
 behind one mutex the table of interpreters and the channels
