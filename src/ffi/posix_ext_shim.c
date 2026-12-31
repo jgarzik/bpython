@@ -1130,6 +1130,10 @@ int32_t bp_unix_bind(int32_t fd, const uint8_t *addr, size_t alen) {
     return (bind(fd, (struct sockaddr *)&su, slen) == 0) ? 0 : -1;
 }
 
+int32_t bp_sethostname(const uint8_t *name, size_t len) {
+    return sethostname((const char *)name, len);
+}
+
 int32_t bp_unix_connect(int32_t fd, const uint8_t *addr, size_t alen) {
     struct sockaddr_un su;
     memset(&su, 0, sizeof(su));
