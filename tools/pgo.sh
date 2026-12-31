@@ -9,7 +9,7 @@
 # bp_pgo_write. Stage 3: rebuild with --pgo=use=<merged profdata>.
 set -e
 OUT=${1:-bpython}
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 WORK=$(mktemp -d)
 # The instrumented binary must sit next to stdlib/ to find it.

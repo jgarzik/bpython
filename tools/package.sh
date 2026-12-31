@@ -14,7 +14,7 @@ set -eu
 
 VER=${1:?usage: tools/package.sh <version> <outdir>}
 OUT=${2:?usage: tools/package.sh <version> <outdir>}
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 test -x ./bpython || { echo "package: ./bpython not built" >&2; exit 1; }
 
