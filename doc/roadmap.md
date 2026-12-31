@@ -77,6 +77,34 @@ Pinned at Blood `0.0.28` (`package.blood`):
 - Enable `blood test --release --tsan` in CI and update CI caching
   for `~/.cache/blood/v1/ws/`.
 
+## 5. Blood idiom audit
+
+An audit of the code against Blood's style guide found bugs and places
+where the type system could do work that is now done by care. In order:
+
+- Bugs with small fixes, each with a differential test first:
+  `atexit.unregister` runs finalizers under a spin lock and can hang;
+  `G_CURSES_DEFAULT_COLORS` and `G_REAP_FLUSH_REQ` share a slot;
+  `op_load_build_class` and two other `?? NULL` sites hide the user's
+  exception; the tokenizer leaks references when `readline` raises.
+- Startup: find a zipapp by its end-of-file directory, and never run the
+  main script from an unchecked `__pycache__` file.
+- Limits: calls with more than about 65,000 arguments, the 1 GiB heap, and
+  exhaustion that ends the process instead of raising `MemoryError`.
+- Quadratic time: scope and symbol lookup in `symtable.blood`, exception
+  regions in `emit.blood`, `s += x` on a local, and full collections that
+  come too often. Add a scaling check with each fix.
+- Types for closed sets and ids: `G_*` slots as an `Ordinal` enum, typed
+  AST ids, `Option` in place of flags and sentinels, handles for FFI
+  pointers.
+- `linear` lock guards and a `detached` wrapper, then a benchmarked trial
+  of `linear` owned references in one module.
+- Methods in place of name prefixes for `Parser`, `Lexer`, `AstArena` and
+  `Emitter`, together with the visibility sweep of section 4. This needs
+  a change to the prefix rule in `CONTRIBUTING.md`.
+- Merge copied helpers and narrow `needs { Sys }` where code never touches
+  Python objects, as files are changed.
+
 ## Known platform and stdlib limits
 
 - **Allocator page return:** freed blocks recycle across threads
