@@ -38,9 +38,11 @@ table, and `id(x)` is the pointer, as in CPython.
   that macros read, except for large ints, whose blocks have some words to
   spare for this, and heap types, which need larger blocks. What has no fixed
   size, like the item array of a `list`, is allocated separately.
-- **Address range.** The base is below the area where Linux places libraries
-  and stacks, so the range is free in practice. If it is not, the first
-  import of an extension fails with `ImportError`.
+- **Address range.** The base is far below the 16 TiB in which Linux places
+  libraries, stacks and mapped memory at random, so the range is free in
+  practice. If it is not, the first import of an extension fails with
+  `ImportError`. Only addresses within the heap's size count as objects; any
+  other is C memory, such as the struct of a number.
 - **Subinterpreters.** Each heap has a base of its own.
 
 An object has two counts. References from word memory count in the object,
