@@ -115,6 +115,29 @@ objects = (py_object * 3)(1, 2.5, "x")
 print(list(objects))
 print(ctypes._cast is not None, ctypes.cast(objects, c_void_p).value != 0)
 
+print("argument formats")
+parse = pythonapi.PyArg_ParseTuple
+parse.restype = c_int
+
+
+def parsed(values, form, *places):
+    try:
+        parse(py_object(values), c_char_p(form), *places)
+    except (SystemError, TypeError):
+        return "refused"
+    return "parsed"
+
+
+text, number = c_char_p(b"old"), c_int(77)
+first, second = ctypes.byref(text), ctypes.byref(number)
+print(parsed(("new", 5), b"si:name", first, second), text.value, number)
+print(parsed((), b"|s", first), text.value)
+print(parsed((5,), b"?", first), parsed(("new",), b"s%", first))
+# The size is a Py_ssize_t only for modules that say so, and these do not.
+print(parsed(("new",), b"s#", first, second), number)
+# The place in front of an object is the type that it must have.
+print(parsed((5,), b"O!", py_object(str), first), str)
+
 print("callbacks")
 callback = PYFUNCTYPE(py_object, py_object)(lambda v: [v, v])
 print(callback(5), callback("text"), callback(None))

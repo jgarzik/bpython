@@ -61,6 +61,8 @@ Every one of these is part of Python 3.12 and wanted. In order:
    `_ctypes_test` among them. Missing are:
    - single-phase initialization, and extension modules in subinterpreters;
    - types that an extension defines, and the slots of built-in types;
+   - the formats of `PyArg_ParseTuple` other than `s`, `z`, `i` and `O`, which
+     fail with `SystemError`;
    - lists that C code changes through macros, and `tp_traverse` in the
      cycle collector;
    - references from C in the shortcuts for frames and `tee` objects that

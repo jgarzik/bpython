@@ -15,6 +15,15 @@ struct parser {
     char error[256];
 };
 
+/* Whether each unit of the format is one that parse_one knows. Any other,
+ * like the modifier in "s#" or "O!", changes how many places follow and what
+ * they are, so nothing may be stored before this is clear. */
+static int is_supported(const char *format) {
+    size_t known = strspn(format, "sziO|");
+    return format[known] == '\0' || format[known] == ':'
+        || format[known] == ';';
+}
+
 static int count_arguments(const char *format, int *least) {
     int count = 0;
     *least = -1;
@@ -64,11 +73,7 @@ static int wrong_argument(const struct parser *p) {
             p->function != NULL ? p->function : "",
             p->function != NULL ? "() " : "", p->index, p->error);
     }
-    if (p->error[0] == '(') {
-        capi__PyBp_SystemError(text);
-    } else {
-        capi__PyBp_TypeError(text);
-    }
+    capi__PyBp_TypeError(text);
     return 0;
 }
 
@@ -123,9 +128,7 @@ static int parse_one(struct parser *p, PyObject *v, va_list *places) {
     case 'O':
         *va_arg(*places, PyObject **) = v;
         return 1;
-    default:
-        (void)snprintf(p->error, sizeof(p->error),
-            "(impossible<bad format char>)");
+    default:    /* is_supported has ruled it out */
         return 0;
     }
 }
@@ -134,6 +137,13 @@ int capi_PyArg_VaParse(PyObject *args, const char *format, va_list places) {
     if (args == NULL || !capi_is(args, CAPI_FLAG_TUPLE)) {
         capi__PyBp_SystemError(
             "new style getargs format but argument is not a tuple");
+        return 0;
+    }
+    if (!is_supported(format)) {
+        char text[256];
+        (void)snprintf(text, sizeof(text), "bad format string: %.200s",
+            format);
+        capi__PyBp_SystemError(text);
         return 0;
     }
     struct parser p = { .format = format };
@@ -149,7 +159,7 @@ int capi_PyArg_VaParse(PyObject *args, const char *format, va_list places) {
     va_copy(left, places);
     int ok = 1;
     for (Py_ssize_t i = 0; ok && i < tuple->size; i++) {
-        if (*p.format == '|') { p.format++; }
+        while (*p.format == '|') { p.format++; }
         p.index = (int)i + 1;
         ok = parse_one(&p, tuple->items[i], &left);
     }
