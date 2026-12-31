@@ -43,6 +43,8 @@ python3.12 tools/gen_float_cases.py --check
 python3.12 tools/gen_codec_vectors.py --check
 python3.12 tools/check_str_cases.py
 cc -std=c11 -Wall -Wextra -Wpedantic -Werror -fsyntax-only src/ffi/*.c
+cc -std=gnu11 -O2 -o /tmp/stack_switch_test \
+  tests/ffi/stack_switch_test.c -lffi -lpthread && /tmp/stack_switch_test
 ```
 
 bpython compiles `.py` source files directly and also loads CPython 3.12

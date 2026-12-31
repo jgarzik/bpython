@@ -191,8 +191,10 @@ __asm__(
     ".size bp_ct_boot, .-bp_ct_boot\n");
 
 static void *first_frame(char *top, void (*fn)(void *), void *arg) {
-    uint64_t *sp = (uint64_t *)((uintptr_t)top & ~(uintptr_t)15) - 8;
-    memset(sp, 0, 8 * sizeof(*sp));
+    /* The switch pops all seven words, and the ABI wants the stack to be
+     * aligned at the call in bp_ct_boot. */
+    uint64_t *sp = (uint64_t *)((uintptr_t)top & ~(uintptr_t)15) - 7;
+    memset(sp, 0, 7 * sizeof(*sp));
     sp[2] = (uint64_t)(uintptr_t)fn;         /* r13 */
     sp[3] = address_of(arg);                 /* r12 */
     sp[6] = (uint64_t)(uintptr_t)bp_ct_boot; /* return address */
