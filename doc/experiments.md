@@ -1120,3 +1120,34 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   brought `difftest.py` and `difftest.py --no-pyc` into full parity at
   **1,326 / 1,409 (94.1%, 0 regressions)**, and verified zero lint warnings
   and zero memory/refcount regressions.
+
+## A C function can call Python back on the calling thread (2026-12-31)
+
+- **Hypothesis:** if a foreign call runs on a second stack of the same OS
+  thread, a `libffi` closure can switch back to the interpreter, which runs
+  the Python function and then resumes C. Blood code never has a C frame
+  above it, and no helper thread is needed.
+- **Method:** a C prototype called `qsort` through `ffi_call`, with a
+  closure as the comparison function. It checked the thread identity,
+  `errno` and the sorted result, nested calls inside callbacks, and ran on
+  four threads at once. The first version switched with `swapcontext` and
+  mapped a stack for each call; the second switched with a few lines of
+  assembly and kept finished stacks for reuse.
+- **Result:** no wrong result in 454,479 callbacks nested up to 5 deep, at
+  `-O0`, `-O2` and `-O3`. Times are per callback, nested calls included,
+  on a machine that was busy with other work:
+
+  | Version | ns per callback |
+  | --- | --- |
+  | `swapcontext`, new stack per call | 1,667 to 1,736 |
+  | Assembly switch, reused stacks | 59 to 138 |
+  | CPython 3.12.3, whole `ctypes` callback | 176 |
+
+- **Surprise:** `swapcontext` restores the signal mask, so it would undo a
+  `pthread_sigmask` made through `ctypes`. The assembly switch leaves the
+  mask and the rounding mode as C set them; a test confirms both.
+- **Conclusion:** build `_ctypes` on the assembly switch, for x86-64 and
+  arm64. A call needs the second stack only once a closure exists.
+- **Limitation:** arm64 ran under `qemu`, with a plain C callback instead of
+  `libffi`. A callback from a thread that C started is not covered; it has
+  no interpreter waiting on it and needs a thread of its own.

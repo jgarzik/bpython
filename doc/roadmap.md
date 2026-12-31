@@ -50,9 +50,9 @@ Every one of these is part of Python 3.12 and wanted. In order:
 
 1. Small legacy modules: `audioop`, `ossaudiodev`, `nis`.
 2. `_socket`: `AF_ALG`, `AF_CAN`, `SOCK_RAW`.
-3. `_ctypes` over `libffi`. First prove a callback from C into Python on
-   the calling thread (`qsort`), since the callback bridge that sqlite and
-   expat use runs C on a helper thread.
+3. `_ctypes` over `libffi`. Foreign calls run on a second stack of the
+   calling thread, so that C can call Python back; a prototype works
+   ([experiments](experiments.md)).
 4. Subinterpreters: `_xxsubinterpreters`, `_xxinterpchannels`. All state
    lives in one `World`, so an interpreter can be a second `World`; objects
    must not cross between them.
