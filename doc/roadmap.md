@@ -7,7 +7,7 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,394 / 1,442** (96.7%,
+Current state: `tools/difftest.py` passes **1,395 / 1,443** (96.7%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
 `tools/run_cpython_tests.py` passes **35,937** cases across **413**
 suites, with 11 failures and 74 errors. Remaining:
@@ -27,8 +27,7 @@ suites, with 11 failures and 74 errors. Remaining:
   is expected.
 - `test_sys_settrace`: `test_try_in_try` sees other line events, in four
   classes.
-- One failure each: `test_builtin` `PtyTests.test_input_no_stdout_fileno`
-  and `test_doctest` `test_DocTestFinder.non_Python_modules`.
+- `test_doctest`: `test_DocTestFinder.non_Python_modules` fails.
 - The runner exits 0 when suites fail, so its exit status gates nothing.
 - Six `test_sqlite3` errors, all `_testcapi` imports, and one `test_ioctl`
   crash needing `/dev/tty`.
@@ -39,6 +38,10 @@ suites, with 11 failures and 74 errors. Remaining:
   modules (`_PyImport_FrozenBootstrap`) and `_imp._frozen_module_names`.
   `test_threading` needs `PyThreadState_SetAsyncExc` and
   `PyGILState_Ensure` for two cases.
+- `test_io`, which the runner does not include: about 40 failures in the
+  tests of the C classes, most of them in the `Buffered*` classes and
+  `TextIOWrapper`. In `CSignalsTest`, an alarm of one test can arrive after
+  it and end the run.
 - `threading.active_count()` grows with every C thread that calls Python
   back. CPython reuses thread idents, so a new `_DummyThread` replaces the
   one of a finished thread; bpython idents are never reused.
