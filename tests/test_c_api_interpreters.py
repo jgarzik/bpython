@@ -1,6 +1,9 @@
 """Extension modules in several interpreters of a process."""
 import _xxsubinterpreters as interpreters
+import ctypes
 import glob
+import os
+import sys
 import threading
 
 from importlib.machinery import ExtensionFileLoader
@@ -151,3 +154,22 @@ m = load({name!r}, True)
 show(m.sum(1, i := {i}), m.int_const, m.str_const, m.look_up_self() is m)
 show(type(m.error("text")), load({name!r}, True).int_const)""")
         interpreters.destroy(one)
+
+print("memory of an object whose interpreter has ended")
+ends = os.pipe()
+one = interpreters.create(isolated=False)
+run("make", one, f"FILE = {SINGLE!r}" + PRELUDE.replace(
+    repr(FILE), "FILE") + f"""
+import os
+m = load("_testsinglephase_with_reinit", True)
+kept = [bytearray(9) for _ in range(1000)]
+os.write({ends[1]}, str(id(kept[500])).encode())""")
+address = int(os.read(ends[0], 99))
+others = [bytearray(9) for _ in range(5000)]
+if sys.implementation.name == "bpython":
+    # CPython's allocator would hand this memory out again.
+    interpreters.destroy(one)
+    free = ctypes.pythonapi.PyObject_Free
+    free.argtypes, free.restype = [ctypes.c_void_p], None
+    free(address)
+print(others == [bytearray(9)] * 5000)
