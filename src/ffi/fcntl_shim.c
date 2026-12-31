@@ -400,6 +400,15 @@ static uint64_t bp_read_vmsize_bytes(void) {
     return pages * (uint64_t)(ps > 0 ? ps : 4096L);
 }
 
+uint64_t bp_address_room(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_AS, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) {
+        return UINT64_MAX;
+    }
+    uint64_t used = bp_read_vmsize_bytes();
+    return used < rl.rlim_cur ? (uint64_t)rl.rlim_cur - used : 0;
+}
+
 int32_t bp_has_rlimit_as(void) {
     struct rlimit rl;
     if (getrlimit(RLIMIT_AS, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) {
@@ -539,6 +548,18 @@ int64_t bp_getenv(const uint8_t *k, size_t klen, uint8_t *out, size_t cap) {
     if (len > 0) { memcpy(out, value, len < cap ? len : cap); }
     pthread_mutex_unlock(&g_env_mu);
     return value != NULL ? (int64_t)len : -1;
+}
+
+int64_t bp_environ(uint8_t *out, size_t cap) {
+    size_t total = 0;
+    pthread_mutex_lock(&g_env_mu);
+    for (char **e = environ; e != NULL && *e != NULL; e++) {
+        size_t len = strlen(*e) + 1;
+        if (total + len <= cap) { memcpy(out + total, *e, len); }
+        total += len;
+    }
+    pthread_mutex_unlock(&g_env_mu);
+    return (int64_t)total;
 }
 
 int32_t bp_unsetenv(const uint8_t *k, size_t klen) {

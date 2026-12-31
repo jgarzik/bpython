@@ -1278,7 +1278,9 @@ pub fn posix_open(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             Result.Ok(v) => { fd = v; break }
             Result.Err(std.os.Errno { code }) => {
                 if code == 4 {
-                    if is_main_thread(w, t) { signal_deliver_pending(w, mut t)? }
+                    if is_signal_thread(w, t) {
+                        signal_deliver_pending(w, mut t)?
+                    }
                     continue
                 }
                 fail posix_raise_errno(w, mut t, code.to_i64(), orig, NULL)
@@ -1320,7 +1322,7 @@ pub fn posix_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     for _ in 0..cap { v.push(0) }
     let bb = std.bytes.Bytes.from_vec(move v)
     loop {
-        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
+        if is_signal_thread(w, t) { FcntlHost.signal_update_main_tid() }
         thread_detach(w, mut t)
         let r: Result<i64, std.os.Errno> = try {
             Result.Ok(FcntlHost.read(raw, mut bb.slice_mut(0, cap))?)
@@ -1328,7 +1330,7 @@ pub fn posix_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         thread_attach(w, mut t)
         match r {
             Result.Ok(got) => {
-                if is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
+                if is_signal_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
                     || FcntlHost.peek_shim_signals() != 0) {
                     signal_deliver_pending(w, mut t)?
                 }
@@ -1356,7 +1358,7 @@ pub fn posix_write(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     bytes_like_out(w, mut t, arg(w, args, 1), mut buf)?
     let view: [u8] = buf.view_of()
     loop {
-        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
+        if is_signal_thread(w, t) { FcntlHost.signal_update_main_tid() }
         thread_detach(w, mut t)
         let r: Result<i64, std.os.Errno> = try {
             Result.Ok(FcntlHost.write(raw, view)?)
@@ -1824,7 +1826,7 @@ pub fn posix_kill(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         std.os.Errno { code } => fail posix_raise_errno(w, mut t,
             code.to_i64(), NULL, NULL),
     }
-    if sig != 0i32 && is_main_thread(w, t) {
+    if sig != 0i32 && is_signal_thread(w, t) {
         signal_deliver_pending(w, mut t)?
     }
     NONE
@@ -1993,15 +1995,52 @@ fn posix_build_environ(w: World, mut t: Thread) -> Val
     needs { Sys } fails { PyErr } {
     let d = dict_new(w, mut t)
     errdefer decref(w, mut t, d)
-    let entries = world_env_entries_bytes(w)
-    for e in entries {
-        let k = bytes_new(w, mut t, e.key.view_of())
-        defer decref(w, mut t, k)
-        let v = bytes_new(w, mut t, e.value.view_of())
-        defer decref(w, mut t, v)
-        dict_set(w, mut t, d.bits, k, v)?
+    if ld(w, G_INTERP_ID) == 0 {
+        for e in world_env_entries_bytes(w) {
+            environ_put(w, mut t, d, e.key.view_of(), e.value.view_of())?
+        }
+        return d
+    }
+    // The main interpreter may have changed them since the start.
+    let raw = posix_live_environ()
+    let start: u64 = 0
+    let eq: std.Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw[i] == '=' && eq.is_none() { eq = .Some(i) }
+        if raw[i] != 0 { continue }
+        match eq {
+            .Some(e) => environ_put(w, mut t, d, raw[start..e],
+                raw[e + 1..i])?,
+            .None => (),
+        }
+        start = i + 1
+        eq = .None
     }
     d
+}
+
+/// Adds a variable, unless an earlier entry has the same name.
+fn environ_put(w: World, mut t: Thread, d: Val, name: [u8], value: [u8])
+    needs { Sys } fails { PyErr } {
+    let k = bytes_new(w, mut t, name)
+    defer decref(w, mut t, k)
+    if dict_contains(w, mut t, d.bits, k)? { return }
+    let v = bytes_new(w, mut t, value)
+    defer decref(w, mut t, v)
+    dict_set(w, mut t, d.bits, k, v)?
+}
+
+/// The `NAME=value` entries of the process, each with a NUL behind it.
+fn posix_live_environ() -> Vec<u8> needs { Sys } {
+    let raw: Vec<u8> = Vec.filled(65_536, 0u8)
+    loop {
+        let n = FcntlHost.environ_text(mut raw).to_u64()
+        if n <= raw.len() {
+            raw.truncate(n)
+            return raw
+        }
+        raw = Vec.filled(n, 0u8)
+    }
 }
 
 fn posix_have_functions(w: World, mut t: Thread) -> Val needs { Sys } {
@@ -2331,11 +2370,18 @@ pub fn atfork_run_parent(w: World, mut t: Thread) needs { Sys } {
 fn posix_fork_impl(w: World, mut t: Thread, is_pty: bool) -> Val
     needs { Sys } fails { PyErr } {
     let ev_name = if is_pty { "os.forkpty" } else { "os.fork" }
-    audit0(w, mut t, ev_name)?
     if ld(w, G_SHUTTING_DOWN) != 0 {
         fail raise_msg(w, mut t, T_RUNTIME_ERROR,
             "can't fork at interpreter shutdown")
     }
+    if is_pty && ld(w, G_INTERP_ID) != 0 {
+        fail runtime_error(w, mut t, "fork not supported for subinterpreters")
+    }
+    if (ld(w, G_INTERP_LIMITS) & INTERP_NO_FORK) != 0 {
+        fail runtime_error(w, mut t,
+            "fork not supported for isolated subinterpreters")
+    }
+    audit0(w, mut t, ev_name)?
     let before = atfork_snapshot(w, mut t, G_ATFORK_BEFORE)
     defer {
         for i in 0..before.len() { decref(w, mut t, before[i]) }
@@ -2360,13 +2406,8 @@ fn posix_fork_impl(w: World, mut t: Thread, is_pty: bool) -> Val
     }
     let mt_warn = ld_acq(w, G_THREAD_COUNT) > 0
     let entered = stw_enter(w, mut t)
-    let mfd: Vec<i32> = [-1]
-    let pid_res: Result<i32, std.os.Errno> = try {
-        if is_pty {
-            Result.Ok(PosixExtHost.forkpty(mut mfd)?)
-        } else {
-            Result.Ok(PosixExtHost.fork()?)
-        }
+    let pid_res: Result<(i32, i32), std.os.Errno> = try {
+        Result.Ok(interps_fork(t, is_pty)?)
     } catch { e => Result.Err(e) }
     match pid_res {
         Result.Err(std.os.Errno { code }) => {
@@ -2376,7 +2417,7 @@ fn posix_fork_impl(w: World, mut t: Thread, is_pty: bool) -> Val
             atfork_run_parent(w, mut t)
             fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
         }
-        Result.Ok(pid) => {
+        Result.Ok((pid, pty_fd)) => {
             if pid == 0 {
                 fork_reset_child_world(w, mut t)
                 let _ = try { imp_release_lock(w, mut t, NONE)? }
@@ -2418,7 +2459,7 @@ fn posix_fork_impl(w: World, mut t: Thread, is_pty: bool) -> Val
             atfork_run_parent(w, mut t)
             if is_pty {
                 tuple_from_owned(w, mut t,
-                    [imm(pid.to_i64()), imm(mfd[0].to_i64())])
+                    [imm(pid.to_i64()), imm(pty_fd.to_i64())])
             } else {
                 imm(pid.to_i64())
             }
@@ -2632,7 +2673,9 @@ pub fn posix_sendfile(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             Result.Ok(_) => break,
             Result.Err(std.os.Errno { code }) => {
                 if code == 4 {
-                    if is_main_thread(w, t) { signal_deliver_pending(w, mut t)? }
+                    if is_signal_thread(w, t) {
+                        signal_deliver_pending(w, mut t)?
+                    }
                     continue
                 }
                 fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
@@ -2753,11 +2796,19 @@ fn posix_env_column(w: World, mut t: Thread, env_v: Val, method: u64) -> Val
     out
 }
 
+fn posix_check_exec(w: World, mut t: Thread) needs { Sys } fails { PyErr } {
+    if (ld(w, G_INTERP_LIMITS) & INTERP_NO_EXEC) != 0 {
+        fail runtime_error(w, mut t,
+            "exec not supported for isolated subinterpreters")
+    }
+}
+
 // @func posix.execv
 pub fn posix_execv(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     no_kwargs(w, mut t, args, "execv")?
     check_args(w, mut t, args, "execv", 2, 2)?
+    posix_check_exec(w, mut t)?
     let path_v = arg(w, args, 0)
     if is_int(w, path_v) {
         fail type_error2(w, mut t, "execv: path should be string, bytes or ",
@@ -2783,6 +2834,7 @@ pub fn posix_execve(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     no_kwargs(w, mut t, args, "execve")?
     check_args(w, mut t, args, "execve", 3, 3)?
+    posix_check_exec(w, mut t)?
     let path_v = arg(w, args, 0)
     let (abuf, argc) = posix_pack_argv(w, mut t, arg(w, args, 1), "execve")?
     let (ebuf, envc) = posix_pack_env(w, mut t, arg(w, args, 2), "execve")?
