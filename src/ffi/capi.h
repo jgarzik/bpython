@@ -35,12 +35,33 @@ struct type {
     Py_ssize_t size;
     const char *name;
     Py_ssize_t basic_size, item_size;
-    void *slots[15];
+    void *dealloc, *vectorcall_offset, *getattr, *setattr;
+    void **as_async;
+    void *repr;
+    void **as_number, **as_sequence, **as_mapping;
+    void *hash, *call, *str, *getattro, *setattro;
+    void **as_buffer;
     uint64_t flags;
+    void *more[16];
+    PyObject *(*alloc)(PyObject *type, Py_ssize_t items);
+    void *new;
+    void (*free)(void *v);
+    void *rest[11];
+};
+
+/* A type on the heap has its method tables behind the type itself. */
+struct heap_type {
+    struct type type;
+    void *async[4], *number[36], *mapping[3], *sequence[10], *buffer[2];
 };
 
 _Static_assert(offsetof(struct type, name) == 24, "tp_name");
+_Static_assert(offsetof(struct type, as_buffer) == 160, "tp_as_buffer");
 _Static_assert(offsetof(struct type, flags) == 168, "tp_flags");
+_Static_assert(offsetof(struct type, alloc) == 304, "tp_alloc");
+_Static_assert(offsetof(struct type, free) == 320, "tp_free");
+_Static_assert(sizeof(struct type) == 416, "PyTypeObject");
+_Static_assert(offsetof(struct heap_type, buffer) == 840, "as_buffer");
 
 struct tuple {
     PyObject head;
@@ -117,6 +138,9 @@ static inline int capi_is(const PyObject *v, uint64_t flag) {
 
 /* None, once the C API is in use. */
 extern PyObject *capi_none;
+
+/* Whether `p` is a twin, as against other C memory. */
+int capi_in_heap(const void *p);
 
 /* Runs API function `id` in the interpreter. */
 uint64_t capi_call(uint32_t id, const uint64_t *args);

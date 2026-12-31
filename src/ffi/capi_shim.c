@@ -38,7 +38,7 @@ int32_t bp_capi_map(uint64_t start, uint64_t size) {
     return 1;
 }
 
-static int in_heap(const void *p) {
+int capi_in_heap(const void *p) {
     uint64_t at = address_of(p);
     return at >= g_heap_start && at < g_heap_end;
 }
@@ -166,9 +166,9 @@ uint64_t bp_capi_real(uint64_t type, double value) {
 /* C dropped its last reference. Outside of the heap there are the numbers
  * from above, and static objects of extensions, which stay. */
 void capi__Py_Dealloc(PyObject *v) {
-    if (in_heap(v)) {
+    if (capi_in_heap(v)) {
         capi__PyBp_Dealloc(v);
-    } else if (in_heap(v->type)) {
+    } else if (capi_in_heap(v->type)) {
         free(v);
     }
 }

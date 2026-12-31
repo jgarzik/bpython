@@ -322,6 +322,7 @@ pub fn object_set_class(w: World, mut t: Thread, v: Val, cls: Val)
     incref(w, t, cls)
     st(w, v.bits + OB_TYPE, new)
     obj_unlock_leaf(w, v.bits, lk)
+    twin_update_class(w, mut t, v.bits)
     decref(w, mut t, ptr(cur))
 }
 
@@ -946,16 +947,7 @@ fn type_new_fill(w: World, mut t: Thread, tp: u64, meta: u64, base: u64,
     type_new_classcell(w, mut t, tp)?
 
     type_new_mro(w, mut t, tp, meta)?
-    let mro_v = ld(w, tp + TP_MRO)
-    let coll: u64 = 0
-    for i in 1..tuple_len(w, mro_v) {
-        let cf = type_flags(w, ld(w, mro_v + TUPLE_ITEMS + i))
-            & (TPF_SEQUENCE | TPF_MAPPING)
-        if cf != 0 {
-            coll = cf
-            break
-        }
-    }
+    let coll = type_collection_flag(w, tp)
     st(w, tp + TP_FLAGS,
         (ld(w, tp + TP_FLAGS) & ~(TPF_SEQUENCE | TPF_MAPPING)) | coll)
     type_new_dict(w, mut t, tp, plan)?
@@ -974,6 +966,18 @@ fn type_new_fill(w: World, mut t: Thread, tp: u64, meta: u64, base: u64,
     if ld(w, tp + TP_FINALIZE) != 0 {
         st(w, tp + TP_FLAGS, ld(w, tp + TP_FLAGS) | TPF_HAS_FINALIZE)
     }
+}
+
+/// The kind of collection that patterns take instances for, which is that of
+/// the first base with one.
+fn type_collection_flag(w: World, tp: u64) -> u64 {
+    let mro = ld(w, tp + TP_MRO)
+    for i in 1..tuple_len(w, mro) {
+        let kind = type_flags(w, tuple_get(w, mro, i).bits)
+            & (TPF_SEQUENCE | TPF_MAPPING)
+        if kind != 0 { return kind }
+    }
+    0
 }
 
 /// Notes the size and offsets that instances of a class have in CPython, where
@@ -1023,12 +1027,29 @@ fn static_base(w: World, tp: u64) -> u64 {
     cur
 }
 
-/// Runs `__del__` once. Returns false when it stored a new reference to
-/// the object, which then lives on.
+/// The nearest base that ends, traverses or clears its part of an instance
+/// itself, with the slot `off`: a static type, or one with a C function.
+fn slot_base(w: World, tp: u64, off: u64) -> u64 {
+    let cur = tp
+    while type_is_heap(w, cur) && !is_c_slot(ld(w, cur + off)) {
+        cur = ld(w, cur + TP_BASE)
+    }
+    cur
+}
+
+/// Notes that the finalizer of `a` runs. Returns false if it has already.
+/// Only types that take part in collection remember that.
+pub fn finalize_starts(w: World, a: u64) -> bool {
+    if (type_flags(w, obj_type(w, a)) & TPF_HAVE_GC) == 0 { return true }
+    let before = mem_or(w, a + OB_SHARED, OBF_FINALIZED)
+    (before & OBF_FINALIZED) == 0
+}
+
+/// Runs the finalizer. Returns true when it stored a new reference to the
+/// object, which then lives on.
 pub fn finalize_survives(w: World, mut t: Thread, a: u64, tp: u64) -> bool
     needs { Sys } {
-    if (ld(w, a + OB_SHARED) & OBF_FINALIZED) != 0 { return false }
-    let _ = mem_or(w, a + OB_SHARED, OBF_FINALIZED)
+    if !finalize_starts(w, a) { return false }
     st_rel(w, a + OB_REF, 1)
     call_clear(w, mut t, ld(w, tp + TP_FINALIZE), a)
     let survived = if ld(w, G_THREADED) == 0 {
@@ -1038,6 +1059,10 @@ pub fn finalize_survives(w: World, mut t: Thread, a: u64, tp: u64) -> bool
     } else {
         let before = mem_add(w, a + OB_REF, 0xFFFF_FFFF_FFFF_FFFF)
         before > 1
+    }
+    // C code may have kept a reference, too.
+    if !survived && (ld(w, a + OB_SHARED) & OBF_TWIN) != 0 {
+        survived = !twin_release(w, mut t, a)
     }
     if survived && (type_flags(w, tp) & TPF_HAVE_GC) != 0 {
         gc_track_uncounted(w, a)
@@ -1049,11 +1074,26 @@ fn subtype_slot_range(w: World, a: u64, tp: u64, base: u64) -> (u64, u64) {
     let base_sz = ld(w, base + TP_BASICSIZE)
     let tp_sz = ld(w, tp + TP_BASICSIZE)
     let n = if tp_sz > base_sz { tp_sz - base_sz } else { 0 }
-    if base == T_STR {
+    if (type_flags(w, base) & TPF_STR) != 0 {
         let start = STR_DATA + str_data_words(str_len(w, a), str_kind(w, a))
+            + (base_sz - ld(w, T_STR + TP_BASICSIZE))
         return (start, start + n)
     }
     (base_sz, tp_sz)
+}
+
+/// Clears the dict and the slots that `tp` and the types up to `base` add.
+fn subtype_clear_slots(w: World, mut t: Thread, a: u64, tp: u64, base: u64)
+    needs { Sys } {
+    let (s0, s1) = subtype_slot_range(w, a, tp, base)
+    let at = s1
+    while at > s0 {
+        at -= 1
+        clear_slot(w, mut t, a + at)
+    }
+    let flags = type_flags(w, tp)
+    if (flags & TPF_C_FIELDS) != 0 { c_fields_drop(w, mut t, a, tp, base) }
+    if (flags & TPF_MANAGED_DICT) != 0 { clear_slot(w, mut t, a - PRE_DICT) }
 }
 
 // @native dealloc
@@ -1066,55 +1106,48 @@ pub fn subtype_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
     tp = obj_type(w, a)
     gc_untrack(w, a)
     weakrefs_clear(w, mut t, a)
-    let base = static_base(w, tp)
-    let (s0, s1) = subtype_slot_range(w, a, tp, base)
-    let at = s1
-    while at > s0 {
-        at -= 1
-        clear_slot(w, mut t, a + at)
-    }
-    if (type_flags(w, tp) & TPF_MANAGED_DICT) != 0 {
-        clear_slot(w, mut t, a - PRE_DICT)
-    }
-    call_dealloc(w, mut t, ld(w, base + TP_DEALLOC), a)
-    decref(w, mut t, ptr(tp))
+    let base = slot_base(w, tp, TP_DEALLOC)
+    subtype_clear_slots(w, mut t, a, tp, base)
+    let dealloc = ld(w, base + TP_DEALLOC)
+    call_dealloc(w, mut t, dealloc, a)
+    // A C function has dropped the reference to the type itself.
+    if !is_c_slot(dealloc) { decref(w, mut t, ptr(tp)) }
+}
+
+/// Visits the dict of the instance `a`, or what is in it as long as only the
+/// instance knows the dict.
+pub fn instance_dict_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let d = ld(w, a - PRE_DICT)
+    if d == 0 { return }
+    if gc_is_tracked(w, d) { out.push(d) } else { dict_traverse(w, d, mut out) }
 }
 
 // @native traverse
-pub fn subtype_traverse(w: World, a: u64, mut out: Vec<u64>) {
+pub fn subtype_traverse(w: World, mut t: Thread, a: u64, mut out: Vec<u64>)
+    needs { Sys } {
     let tp = obj_type(w, a)
-    let base = static_base(w, tp)
+    let base = slot_base(w, tp, TP_TRAVERSE)
     let (s0, s1) = subtype_slot_range(w, a, tp, base)
     for at in s0..s1 {
         out.push(ld(w, a + at))
     }
     if (type_flags(w, tp) & TPF_MANAGED_DICT) != 0 {
-        let d = ld(w, a - PRE_DICT)
-        if d != 0 {
-            if gc_is_tracked(w, d) {
-                out.push(d)
-            } else {
-                dict_traverse(w, d, mut out)
-            }
-        }
+        instance_dict_traverse(w, a, mut out)
     }
-    out.push(tp)
-    call_traverse(w, ld(w, base + TP_TRAVERSE), a, mut out)
+    if (type_flags(w, tp) & TPF_C_FIELDS) != 0 {
+        c_fields_traverse(w, a, tp, base, mut out)
+    }
+    let traverse = ld(w, base + TP_TRAVERSE)
+    // The C function of a heap type visits the type itself.
+    if !is_c_slot(traverse) { out.push(tp) }
+    call_traverse(w, mut t, traverse, a, mut out)
 }
 
 // @native clear
 pub fn subtype_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
     let tp = obj_type(w, a)
-    let base = static_base(w, tp)
-    let (s0, s1) = subtype_slot_range(w, a, tp, base)
-    let at = s1
-    while at > s0 {
-        at -= 1
-        clear_slot(w, mut t, a + at)
-    }
-    if (type_flags(w, tp) & TPF_MANAGED_DICT) != 0 {
-        clear_slot(w, mut t, a - PRE_DICT)
-    }
+    let base = slot_base(w, tp, TP_CLEAR)
+    subtype_clear_slots(w, mut t, a, tp, base)
     let f = ld(w, base + TP_CLEAR)
     if f != 0 { call_clear(w, mut t, f, a) }
 }
@@ -1194,6 +1227,8 @@ pub fn type_dealloc(w: World, mut t: Thread, tp: u64) needs { Sys } {
     clear_slot(w, mut t, tp + TP_QUALNAME)
     clear_slot(w, mut t, tp + TP_SLOTS_OBJ)
     clear_slot(w, mut t, tp + TP_STG)
+    clear_slot(w, mut t, tp + TP_MODULE)
+    clear_slot(w, mut t, tp + TP_C_MODULE)
     obj_free(w, mut t, tp)
 }
 
@@ -1204,6 +1239,7 @@ pub fn type_traverse(w: World, tp: u64, mut out: Vec<u64>) {
     out.push(ld(w, tp + TP_BASES))
     out.push(ld(w, tp + TP_SLOTS_OBJ))
     out.push(ld(w, tp + TP_STG))
+    out.push(ld(w, tp + TP_C_MODULE))
 }
 
 /// Breaks the cycles a class forms through its own dict and order.
@@ -1216,6 +1252,7 @@ pub fn type_clear(w: World, mut t: Thread, tp: u64) needs { Sys } {
     st(w, tp + TP_MRO, 0)
     decref(w, mut t, ptr(mro))
     clear_slot(w, mut t, tp + TP_STG)
+    clear_slot(w, mut t, tp + TP_C_MODULE)
 }
 
 // @slot T_TYPE.tp_repr
@@ -1272,6 +1309,10 @@ pub fn type_set_name(w: World, mut t: Thread, tv: Val, v: Val)
     type_check_name_str(w, mut t, v)?
     audit_obj_setattr(w, mut t, tv, "__name__", v)?
     set_slot(w, mut t, tv.bits + TP_NAME, newref(w, t, v))
+    if type_is_heap(w, tv.bits) {
+        st(w, tv.bits + TP_FLAGS, ld(w, tv.bits + TP_FLAGS) & ~TPF_DOTTED)
+        twin_update_name(w, tv.bits)
+    }
     // Only dotted (ast node) types keep a dict __name__ that
     // type_get_name reads; drop it so the new TP_NAME wins.
     // Ordinary class-body __name__ entries stay for instances.
@@ -1362,20 +1403,13 @@ pub fn type_get_bases(w: World, mut t: Thread, tv: Val) -> Val
 }
 
 fn type_resync_slots(w: World, mut t: Thread, tp: u64) needs { Sys } {
+    defer twin_update_type(w, mut t, tp)
     let base = ld(w, tp + TP_BASE)
-    let mro_v = ld(w, tp + TP_MRO)
-    let coll: u64 = 0
-    for i in 1..tuple_len(w, mro_v) {
-        let cf = type_flags(w, ld(w, mro_v + TUPLE_ITEMS + i))
-            & (TPF_SEQUENCE | TPF_MAPPING)
-        if cf != 0 {
-            coll = cf
-            break
-        }
-    }
+    let coll = type_collection_flag(w, tp)
     let fl = (ld(w, tp + TP_FLAGS)
         & ~(TPF_SEQUENCE | TPF_MAPPING | TPF_HAS_FINALIZE)) | coll
     st(w, tp + TP_FLAGS, fl)
+    if (fl & TPF_C_DEFINED) != 0 { return fixup_slots(w, mut t, tp) }
     for off in TP_DEALLOC..TP_SLOTS_END {
         st(w, tp + off, ld(w, base + off))
     }
@@ -1889,6 +1923,9 @@ pub fn type_get_text_signature(w: World, mut t: Thread, tv: Val) -> Val
             }
             return NONE
         }
+    }
+    if (type_flags(w, tv.bits) & TPF_C_DEFINED) != 0 {
+        return c_type_text_signature(w, mut t, tv.bits)
     }
     let d = dict_get_str(w, t, ld(w, tv.bits + TP_DICT), nm(w, SD_DOC))
     if d.bits == 0 { return NONE }

@@ -35,9 +35,9 @@ table, and `id(x)` is the pointer, as in CPython.
 
 - **Room.** A twin may use as many bytes as the object has in word memory,
   and the word in front of the next object. That is enough for all structs
-  that macros read, except for large ints, whose blocks have some words to
-  spare for this, and heap types, which need larger blocks. What has no fixed
-  size, like the item array of a `list`, is allocated separately.
+  that macros read, except for large ints and types, whose blocks have some
+  words to spare for this. What has no fixed size, like the item array of a
+  `list`, is allocated separately.
 - **Address range.** The base is far below the 16 TiB in which Linux places
   libraries, stacks and mapped memory at random, so the range is free in
   practice. If it is not, the first import of an extension fails with
@@ -113,30 +113,40 @@ That table belongs to the interpreter. The copy of the attributes is in
 A type that C defines is a type object in word memory, plus the `PyTypeObject`
 that C code reads and writes.
 
-- **Types from a spec** have the struct as their twin. The method tables that
-  it points to are blocks of their own, so it fits.
+- **Types from a spec** (`src/capi/types.blood`) have a `PyHeapTypeObject` as
+  their twin, with the method tables inside it. The twin owns copies of the
+  doc and the members.
 - **Static types** lie in the data of the extension, not at the address of a
   twin. The type object keeps their address, and the struct keeps the type
   object in `tp_subclasses`, which only CPython itself may read. They are
   immortal.
-- **Instances** get as many words as their C struct has, or as the built-in
-  base needs, whichever is more. The base has its fields in word memory and
-  the extension has its own in the twin, so the two layouts never meet. Such a
-  twin is made with the object and stays until the object is freed.
+- **Instances** (`src/capi/instances.blood`) get as many words as their C
+  struct has, or as the built-in base needs, whichever is more. The base has
+  its fields in word memory and the extension has its own in the twin, so the
+  two layouts never meet. The C fields stay until the object is freed, even
+  while the twin has no valid head.
+- **`__dict__` and weak references** are where all objects have them. The
+  fields that a struct has for them stay NULL.
 - **The end of an instance** is up to C: the interpreter calls `tp_dealloc`,
-  and the memory goes when that calls `tp_free`.
+  and the memory goes when that calls `tp_free`. Both counts are 1 meanwhile,
+  so references that come and go do not end the object again.
 
 Slots connect both sides:
 
-- **From the interpreter to C.** For each slot that the struct defines, the
-  type object gets a native function that calls the C function in the struct
-  of the nearest base that has one.
+- **From the interpreter to C** (`src/capi/slots.blood`). The slot of a type
+  object has the number of a native function or the address of a C function.
+  Inheritance and slot wrappers treat both alike. The generated dispatch calls
+  C for a number that is no native's, so natives pay nothing for it.
 - **From C to the interpreter.** The struct of a built-in type has C functions
   that run the slot of the nearest built-in base, for calls like
   `PyList_Type.tp_init(self, ...)` in an override. The struct of a Python
   class has others, which run the slot of the object's own type.
+- **`tp_traverse`** runs while the world stands still. It gets a visitor in C
+  that notes the addresses, and the collector reads them afterwards. It never
+  calls Python code.
 
-`tools/gen_capi.py` makes both sets from the slot table of `tools/gen.py`.
+Method, member and getset descriptors keep the address of their C definition.
+The type of the descriptor stays alive with it, and so does the definition.
 
 ## Threads
 
