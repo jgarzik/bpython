@@ -20,6 +20,20 @@ bpython developers run into most often.
   Blood enum and C switch use the same numbers. Keep window and panel
   handles distinct across the service interface.
 
+## Standard library APIs at Python boundaries
+
+Search `blood map --sig 'std.enc.*'` before adding a codec. For example,
+`std.enc.hex_nibble` returns an option. The Python codec adapter maps
+a missing digit to 16 so its callers can distinguish it from 0 through 15.
+Use `std.enc.hex_digit_lower` and `std.enc.hex_digit_upper` for output.
+For seeded IEEE CRC-32, use `std.hash.crc32_from`.
+
+Use `std.enc.base64_decode_vec` for canonical input in both Python modes.
+On rejection, the Python parser handles ignored characters, partial padding
+and error precedence. Blood's lenient decoder stops at the first `=`.
+Python's default mode can continue past it, as in `b"Y=Q=="`. Keep these
+cases in `tests/test_binascii_native.py`.
+
 ## Syntax and types
 
 - `let` bindings are mutable; there is no `let mut`.

@@ -7,12 +7,18 @@ run.
 
 ## 1. Conformance burn-down
 
-CI checks 1,417 differential cases in both `.pyc` and `--no-pyc` modes.
-In the last conformance survey,
-`tools/run_cpython_tests.py` passes **36,012** cases across **413**
-suites, with 11 failures and 8 errors. Remaining:
+The [conformance table](../README.md#conformance) separates Linux CI
+from the local CPython survey. In each CI configuration, 48 runnable
+differential cases still differ from CPython. The runner excludes cases
+that fail under the reference interpreter. See `tests/passing.txt` for
+the regression floor.
 
-- 48 differential failures in `tests/passing.txt`'s complement.
+The local CPython survey at `0afc2bd` has three unexpected TLS cases.
+`test_poplib.TestPOP3Class.test_stls_context` and the `test_ssl` cases
+`test_sni_callback_raising` and `test_wrong_cert_tls13` also fail on
+`18461a1` on the same host. Investigate these alongside the known
+failures in `tests/cpython_known_failures.txt`.
+
 - Bytecode: about 40% of stdlib functions compile to exactly CPython's
   code. The largest gaps are `LOAD_FAST` for locals known to be assigned
   (bpython emits `LOAD_FAST_CHECK`), jumps on `not x` and `x is None`, and
@@ -87,14 +93,18 @@ Every one of these is part of Python 3.12 and wanted. In order:
 
 ## 2. Performance
 
-Single-threaded compute geomean is **1.00x** plain release (**1.04x**
-PGO, Blood `0.0.29`, commit `3b0dacd`); `fib_rec` (0.65x) and
-`oop_dispatch` (0.85x) lag. `mt_4threads` is 1.60x. Profile with
-`blood profile bpython.main --release --sample --lines` on
-`tools/bench.py` workloads and record results in
-[doc/experiments.md](experiments.md). Evaluate `--lto thin`,
-`--opt 3`, and PGO, and reduce per-object lock contention under
-heavy multi-threaded workloads.
+- Profile recursive call and return costs beyond simple integer guards.
+  In the [64-round comparison][calls],
+  `fib_rec` reached 0.91x CPython in plain release and 0.95x with PGO.
+- Check instance dispatch with changing receiver types and descriptors.
+  The module-level loop approached parity, but `oop_dispatch_fn` reached
+  only 0.90x in plain release.
+- Measure thread scaling across physical cores. The
+  [README](../README.md#performance) pins the benchmark to one core.
+  Use the same affinity, training inputs and reference interpreter when
+  comparing builds.
+
+[calls]: experiments.md#interpreter-specialization-and-standard-codecs
 
 Socket calls that move much data take about twice as long as CPython's: a
 call zeroes a buffer, and copies between it and the heap. Let the shim read

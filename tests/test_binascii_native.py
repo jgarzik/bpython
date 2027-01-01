@@ -85,3 +85,39 @@ for n in (0, 1, 2, 3, 44, 45):
         assert binascii.a2b_uu(u) == sample
 
 print("OK")
+
+# Padding, SIMD boundaries, binary inputs and the optional trailing newline.
+for size in [*range(68), 127, 128, 129, 255, 256, 257, 8193]:
+    payload = (bytes(range(256)) * 33)[:size]
+    encoded = binascii.b2a_base64(payload, newline=False)
+    assert len(encoded) == 4 * ((size + 2) // 3)
+    assert binascii.b2a_base64(payload) == encoded + b"\n"
+    assert binascii.a2b_base64(encoded, strict_mode=True) == payload
+    assert binascii.hexlify(payload) == payload.hex().encode("ascii")
+
+# The byte API reports malformed hex even for non-ASCII input. A non-ASCII
+# str fails before hex decoding, and odd-length byte strings fail first.
+for invalid in (b"0\xff", b"\xff", b"1g", "é0"):
+    try:
+        binascii.unhexlify(invalid)
+    except ValueError as exc:
+        print(type(exc).__name__, str(exc))
+    else:
+        raise AssertionError(invalid)
+
+# Fall back from strict RFC input to Python's permissive rules. Leading
+# padding, partial padding and embedded whitespace differ from RFC 4648.
+for data in (b"=YQ==", b"Y=Q==", b"Y Q==", b"YQ==junk", b"YR=="):
+    print(binascii.a2b_base64(data))
+for data in (b"=YQ==", b"Y Q==", b"YQ==junk", b"YQ"):
+    try:
+        binascii.a2b_base64(data, strict_mode=True)
+    except binascii.Error as exc:
+        print(str(exc))
+    else:
+        raise AssertionError(data)
+
+for size in range(65):
+    data = bytes(range(size))
+    for seed in (0, 1, 0xFFFFFFFF):
+        print(binascii.crc32(data, seed))

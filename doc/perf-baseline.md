@@ -1,8 +1,16 @@
-# Performance baseline
+# Historical performance baseline
+
+These results describe the Blood 0.0.26 experiments. For current numbers,
+see the [README](../README.md#performance) and the
+[measurement protocol][protocol].
+The new regression checks compare two bpython revisions. The tables
+below compare bpython with CPython.
+
+[protocol]: experiments.md#interpreter-specialization-and-standard-codecs
 
 Measured 2026-12-29 on Intel Core Ultra 9 285K, Blood 0.0.26,
 CPython 3.12.3, pinned to core 0. pyperformance 1.14.0 / pyperf 2.11.
-Reproduce with `python3.12 tools/bench_perf.py` (pyperf subset) and
+The original runs used `python3.12 tools/bench_perf.py` (pyperf subset) and
 `python3.12 tools/bench.py` (startup + op costs). Ratios are
 CPython time / bpython time; below 1.0x means bpython is slower.
 
@@ -30,8 +38,7 @@ CPython time / bpython time; below 1.0x means bpython is slower.
 | function-level geomean | 0.63x |
 | single-operation geomean | 0.56x |
 
-Startup is already close after embedding the bootstrap modules;
-the interpreter itself is the gap.
+The baseline showed a larger gap in compute workloads than in startup.
 
 ## After Phases 1-6
 
@@ -41,7 +48,7 @@ the interpreter itself is the gap.
 - Subscript/iteration fast paths: op geomean 0.88x -> 1.03x on
   the 7-workload set.
 
-## Deferred
+## Questions deferred at the checkpoint
 
 - Light frames (Phase 7): the frame pool already serves the hot
   path; full light frames need frame-object materialization
@@ -62,12 +69,11 @@ the interpreter itself is the gap.
 | fannkuch | 0.28x | 0.61x |
 | **Geomean (11)** | **0.29x** | **0.39x** |
 
-Below the 0.6x gate for richards and nbody: a JIT or heap
-redesign is on the table next.
+Both `richards` and `nbody` fell below the 0.6x target at this checkpoint.
 
 ## Phase 7 verdict
 
 Borrowing `F_CODE` on pool-hit frames is unsafe: replacing
 `__code__` mid-call frees the code the frame still points at.
-The pool-hit path already avoids allocation; light frames need
-a snapshot-on-materialize design, not a borrow.
+A pool hit avoids allocation. A lazy frame must retain its original
+code when materialized.
