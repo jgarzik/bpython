@@ -179,33 +179,42 @@ priv struct PkOut {
     priv frame: Vec<u8>,
     priv framing: bool,
     priv write_fn: Val,
-    // A large (>= 64 KiB) payload was just written unframed; the next
-    // frame of >= 4 bytes is emitted as a FRAME (CPython write_large_bytes).
-    priv large_pending: bool,
 }
 
-priv fn pk_out_new(write_fn: Val, proto: i64) -> PkOut {
-    PkOut { buf: [], frame: [], framing: proto >= 4, write_fn: write_fn,
-        large_pending: false }
+priv fn PkOut.new(write_fn: Val, proto: i64) -> PkOut {
+    PkOut { buf: Vec.with_capacity(32), frame: [], framing: proto >= 4,
+        write_fn: write_fn }
 }
 
 priv fn PkOut.push_u8(mut out: PkOut, b: u8) {
     if out.framing { out.frame.push(b) } else { out.buf.push(b) }
 }
 
-// Header for a large payload: flush the pending frame (as a FRAME when
-// >= 4 bytes, else raw), then write the header directly to buf.
-priv fn PkOut.push_large_header(mut out: PkOut, hdr: [u8]) {
-    if out.framing {
-        if out.frame.len() >= 4 {
-            let _ = out.commit_frame(true)
+// Large payloads bypass framing. A file sees the preceding frame and
+// opcode header in one write, then the payload in a separate write.
+priv fn PkOut.write_payload(mut out: PkOut, w: World, mut t: Thread,
+    header: Vec<u8>, data: Vec<u8>) needs { Sys } fails { PyErr } {
+    if data.len() < PK_FRAME_SIZE_TARGET {
+        if out.framing {
+            out.frame.append_copy(header)
+            out.frame.append_copy(data)
         } else {
-            for b in out.frame { out.buf.push(b) }
-            out.frame.clear()
+            out.buf.append_copy(header)
+            out.buf.append_copy(data)
         }
-        out.large_pending = false
+        return
     }
-    for b in hdr { out.buf.push(b) }
+    out.commit_frame(true)
+    out.buf.append_copy(header)
+    if out.write_fn.is_null() {
+        out.buf.append_copy(data)
+        return
+    }
+    pk_flush_to_file(w, mut t, mut out)?
+    let payload = bytes_new(w, mut t, data.view_of())
+    defer decref(w, mut t, payload)
+    let result = call1(w, mut t, out.write_fn, payload)?
+    decref(w, mut t, result)
 }
 
 priv fn PkOut.push_slice(mut out: PkOut, s: [u8]) {
@@ -213,10 +222,9 @@ priv fn PkOut.push_slice(mut out: PkOut, s: [u8]) {
     // pending small frame bytes (the opcode header) join the payload.
     if out.framing && s.len() >= PK_FRAME_SIZE_TARGET {
         // Flush pending frame bytes (opcode header) raw, then payload.
-        for b in out.frame { out.buf.push(b) }
+        out.buf.append_copy(out.frame)
         out.frame.clear()
         for b in s { out.buf.push(b) }
-        out.large_pending = true
         return
     }
     if out.framing {
@@ -251,13 +259,13 @@ priv fn PkOut.commit_frame(mut out: PkOut, force: bool) -> bool {
     if flen == 0 { return false }
     if !force && flen < PK_FRAME_SIZE_TARGET { return false }
     if force && flen < 4 {
-        for b in out.frame { out.buf.push(b) }
+        out.buf.append_copy(out.frame)
         out.frame.clear()
         return true
     }
     out.buf.push(0x95) // FRAME
     out.buf.push_u64_le(flen)
-    for b in out.frame { out.buf.push(b) }
+    out.buf.append_copy(out.frame)
     out.frame.clear()
     true
 }
@@ -815,22 +823,14 @@ priv fn pk_save_bytes(w: World, mut t: Thread, pk: u64, mut out: PkOut, v: Val)
         hdr.push(n.to_u8())
     } else if proto >= 4 && n > 0xffff_ffff {
         hdr.push(0x8e) // BINBYTES8
-        for sh in 0..8 { hdr.push(((n >> (sh * 8)) & 0xff).to_u8()) }
+        hdr.push_u64_le(n)
     } else {
         hdr.push('B') // BINBYTES
-        for sh in 0..4 { hdr.push(((n >> (sh * 8)) & 0xff).to_u8()) }
-    }
-    if out.framing && n >= PK_FRAME_SIZE_TARGET {
-        out.push_large_header(hdr.view_of())
-    } else {
-        for b in hdr { out.push_u8(b) }
+        hdr.push_u32_le(n.to_u32())
     }
     let bs: Vec<u8> = Vec.with_capacity(n)
     for i in 0..n { bs.push(bytes_get(w, v.bits, i)) }
-    out.push_slice(bs.view_of())
-    if out.framing && n >= PK_FRAME_SIZE_TARGET {
-        pk_flush_to_file(w, mut t, mut out)?
-    }
+    out.write_payload(w, mut t, hdr, bs)?
     pk_memoize(w, mut t, pk, mut out, v)?
 }
 
@@ -868,20 +868,12 @@ priv fn pk_save_str(w: World, mut t: Thread, pk: u64, mut out: PkOut, v: Val)
             hdr.push(blen.to_u8())
         } else if proto >= 4 && blen > 0xffff_ffff {
             hdr.push(0x8d) // BINUNICODE8
-            for sh in 0..8 { hdr.push(((blen >> (sh * 8)) & 0xff).to_u8()) }
+            hdr.push_u64_le(blen)
         } else {
             hdr.push('X') // BINUNICODE
-            for sh in 0..4 { hdr.push(((blen >> (sh * 8)) & 0xff).to_u8()) }
+            hdr.push_u32_le(blen.to_u32())
         }
-        if out.framing && blen >= PK_FRAME_SIZE_TARGET {
-            out.push_large_header(hdr.view_of())
-        } else {
-            for b in hdr { out.push_u8(b) }
-        }
-        out.push_slice(u8s.view_of())
-        if out.framing && blen >= PK_FRAME_SIZE_TARGET {
-            pk_flush_to_file(w, mut t, mut out)?
-        }
+        out.write_payload(w, mut t, hdr, u8s)?
     } else {
         // Protocol 0: raw-unicode-escape with \u000a / \u000d / \u001a / \u005c escaped
         out.push_u8('V')
@@ -1481,16 +1473,8 @@ priv fn pk_save_bytearray(w: World, mut t: Thread, pk: u64, mut out: PkOut,
         return
     }
     let hdr: Vec<u8> = [0x96] // BYTEARRAY8
-    for sh in 0..8 { hdr.push(((bs.len() >> (sh * 8)) & 0xff).to_u8()) }
-    if out.framing && bs.len() >= PK_FRAME_SIZE_TARGET {
-        out.push_large_header(hdr.view_of())
-    } else {
-        for b in hdr { out.push_u8(b) }
-    }
-    out.push_slice(bs.view_of())
-    if out.framing && bs.len() >= PK_FRAME_SIZE_TARGET {
-        pk_flush_to_file(w, mut t, mut out)?
-    }
+    hdr.push_u64_le(bs.len())
+    out.write_payload(w, mut t, hdr, bs)?
     pk_memoize(w, mut t, pk, mut out, v)?
 }
 
@@ -2043,7 +2027,7 @@ pub fn pk_dump_m(w: World, mut t: Thread, slf: Val, obj: Val) -> Val
     let write = OwnedRef.retain(w, t, ldv(w, slf.bits + PK_WRITE))
     defer OwnedRef.release(move write, w, mut t)
     let proto = ld(w, slf.bits + PK_PROTO).to_i64()
-    let out = pk_out_new(write.borrow(), proto)
+    let out = PkOut.new(write.borrow(), proto)
     pk_dump_impl(w, mut t, slf.bits, obj, mut out)?
     NONE
 }
@@ -2131,7 +2115,7 @@ pub fn pickle_dump_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     st(w, a + PK_INITED, 1)
     gc_track(w, a)
     defer decref(w, mut t, ptr(a))
-    let out = pk_out_new(write_fn, proto)
+    let out = PkOut.new(write_fn, proto)
     pk_dump_impl(w, mut t, a, obj, mut out)?
     NONE
 }
@@ -2199,7 +2183,7 @@ pub fn pickle_dumps_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     st(w, a + PK_INITED, 1)
     gc_track(w, a)
     defer decref(w, mut t, ptr(a))
-    let out = pk_out_new(NULL, proto)
+    let out = PkOut.new(NULL, proto)
     pk_dump_impl(w, mut t, a, obj, mut out)?
     bytes_new(w, mut t, out.buf.view_of())
 }
