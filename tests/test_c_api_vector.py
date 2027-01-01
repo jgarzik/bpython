@@ -22,3 +22,12 @@ with tempfile.TemporaryDirectory() as tmp:
     print(optional(1, 2))
     dll.configure(optional)
     print(optional(1, 2))
+
+    dll.configure_swap.argtypes = c.py_object,
+    dll.configure_swap.restype = None
+    dll.configure_swap(call)
+    values = [[], 1234]
+    call(values)
+    print(values)
+    call(values)
+    print(values)

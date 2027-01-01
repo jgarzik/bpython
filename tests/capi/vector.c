@@ -59,3 +59,19 @@ PyObject *make_fallback(void) {
     } spec = {"native.Optional", 24, 0, 1 << 11, slots};
     return PyType_FromSpec(&spec);
 }
+
+static PyObject *swap(PyObject *self, PyObject **args, size_t n,
+                      PyObject *names) {
+    (void)n;
+    (void)names;
+    PyObject **items = *(PyObject ***)((char *)args[0] + 24);
+    PyObject *first = items[0];
+    items[0] = items[1];
+    items[1] = first;
+    Py_IncRef(self);
+    return self;
+}
+
+void configure_swap(PyObject *obj) {
+    *(void **)((char *)obj + 16) = (void *)swap;
+}
