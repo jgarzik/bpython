@@ -130,7 +130,9 @@ separately and groups `test_lib2to3` as one module. Keep every listed
 module in the denominator, including platform-specific and unselected
 ones. Report successful modules with skips separately. A failure, error,
 crash or timeout takes precedence over skips and known-failure filters.
-Keep case counts separate because unselected modules have no case totals.
+Use module outcomes for the headline. Unselected modules have no case
+totals, and `unittest` can report multiple skipped subtests for a single
+test method. The skip column includes those subtests.
 
 Run `python3.12 tools/run_cpython_tests.py --network` for live network
 tests or use `--bigmem` for multi-gigabyte memory and file tests. Both

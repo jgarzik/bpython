@@ -769,10 +769,12 @@ def coverage_suites() -> tuple[list[str], int]:
 def coverage_counts(rows, total):
     """Count modules before applying the known-failure and race filters."""
     clean = partial = empty = failed = 0
+    # unittest counts skipped subtests individually. Their count can
+    # exceed testsRun even when some methods passed.
     for row in rows:
         if row["status"] != "OK":
             failed += 1
-        elif not row["passed"]:
+        elif not row["ran"]:
             empty += 1
         elif row["skipped"]:
             partial += 1
@@ -878,7 +880,7 @@ def main() -> int:
         )
         print(
             f"\nCPython modules: {clean}/{total} passed without skips, "
-            f"{partial} passed with skips, {empty} empty or all skipped, "
+            f"{partial} OK with skips, {empty} ran no tests, "
             f"{failed_count} failed, {missing} unselected"
         )
     if args.update:
