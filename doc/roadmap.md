@@ -25,7 +25,6 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
 - Static type dicts: many attributes that CPython exposes as member
   descriptors are getset descriptors here, and most built-in types lack
   their `__doc__`. Extend `tools/members.txt` for the former.
-- `test_doctest`: `test_DocTestFinder.non_Python_modules` fails.
 - Five tests in `RACY_TESTS` of the runner fail now and then. They depend on
   the GIL to order two threads, and CPython fails them too if one is delayed.
 - Six `test_sqlite3` errors, all `_testcapi` imports, and one `test_ioctl`
@@ -54,9 +53,8 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
   `test_math_property`, `test_bytes`, `test_call`, `test_fileutils`,
   `test_devpoll`, `test_kqueue`, `test_launcher`, `test_sysconfig`, plus
   Windows and legacy suites.
-- Most native functions, methods and types have no `__doc__`. A table made
-  from CPython could fill them all, as `socket_docs.blood` does for one
-  module.
+- Extend the generated built-in and socket documentation to other native
+  modules. Check why `DocTestFinder` includes `builtins.open` here.
 - Opt-in local tiers: `--network` (live-network suites) and
   `--bigmem` (multi-GB `test_bigmem`, `test_largefile`,
   `test_bigaddrspace`, `test_zipfile64`), never enabled in CI.
