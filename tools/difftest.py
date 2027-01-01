@@ -4,6 +4,7 @@ under bpython, and compare standard output and exit status.
 
     python3.12 tools/difftest.py            # run all, enforce the floor
     python3.12 tools/difftest.py NAME...    # run the named tests, verbose
+    python3.12 tools/difftest.py --gaps DIR # report cases outside the floor
     python3.12 tools/difftest.py --update   # rewrite tests/passing.txt
 
 tests/passing.txt lists the tests that must pass. A listed test that
@@ -15,6 +16,7 @@ import argparse
 import concurrent.futures
 import difflib
 import os
+from pathlib import Path
 import py_compile
 import shutil
 import signal
@@ -142,8 +144,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("names", nargs="*", help="tests to run (default: all)")
     ap.add_argument("--bpython", default=os.path.join(ROOT, "bpython"))
-    ap.add_argument("--update", action="store_true",
-                    help="rewrite tests/passing.txt from this run")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--update", action="store_true",
+                      help="rewrite tests/passing.txt from this run")
+    mode.add_argument("--gaps", type=Path, metavar="DIR",
+                      help="run unlisted tests and save each diff in a new DIR")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--progress", action="store_true",
                     help="print periodic progress and slow test notices")
@@ -155,42 +160,49 @@ def main():
     if not os.path.exists(args.bpython):
         sys.exit(f"difftest: {args.bpython} not found; build it first")
 
+    floor = read_floor()
+    names = [n.removesuffix(".py") for n in args.names] or all_cases()
+    if args.gaps:
+        if args.names:
+            ap.error("--gaps selects all unlisted tests and takes no names")
+        names = [n for n in names if n not in floor]
+        try:
+            args.gaps.mkdir()
+        except OSError as exc:
+            ap.error(str(exc))
+
     no_pyc = args.no_pyc or sys.dont_write_bytecode
     if no_pyc:
         clear_test_pycache()
     else:
         compile_helpers()
-    names = [n.removesuffix(".py") for n in args.names] or all_cases()
     results = []
-    if args.progress:
-        t_start = time.monotonic()
-        done = 0
-        total = len(names)
-        with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-            futs = {}
-            for n in names:
-                futs[pool.submit(run_case, n, args.bpython, no_pyc)] = (n, time.monotonic())
-            for fut in concurrent.futures.as_completed(futs):
-                n, _ = futs[fut]
-                res = fut.result()
-                results.append(res)
-                done += 1
-                if done % 200 == 0 or done == total:
-                    print(f"[{done}/{total}] {time.monotonic() - t_start:.1f}s "
-                          f"(latest: {n})", flush=True)
-        results.sort(key=lambda r: r[0])
-    else:
-        with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-            results = list(pool.map(lambda n: run_case(n, args.bpython, no_pyc), names))
+    start = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        futures = [pool.submit(run_case, n, args.bpython, no_pyc)
+                   for n in names]
+        for future in concurrent.futures.as_completed(futures):
+            name, ok, report = future.result()
+            if args.gaps and ok is False:
+                (args.gaps / name).write_text(report + "\n", encoding="utf-8")
+            results.append((name, ok, report))
+            done = len(results)
+            if args.progress and (done % 200 == 0 or done == len(names)):
+                elapsed = time.monotonic() - start
+                print(f"[{done}/{len(names)}] {elapsed:.1f}s "
+                      f"(latest: {name})", flush=True)
+    results.sort(key=lambda r: r[0])
 
     passed = {n for n, ok, _ in results if ok}
     unusable = sorted(n for n, ok, _ in results if ok is None)
-    floor = read_floor()
     regressions = sorted(n for n, ok, _ in results if ok is False and n in floor)
     gained = sorted(passed - floor)
     for name, ok, report in results:
         if ok is False and (args.names or name in floor):
             print(f"FAIL {name}\n{report}\n")
+    if args.gaps:
+        count = len(results) - len(unusable) - len(passed)
+        print(f"{count} differences written to {args.gaps}")
     if unusable:
         print("skipped, fail under CPython: " + " ".join(unusable))
     if args.update and not args.names:
