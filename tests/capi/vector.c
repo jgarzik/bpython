@@ -41,3 +41,21 @@ PyObject *make_type(void) {
 void configure(PyObject *obj) {
     *(void **)((char *)obj + 16) = (void *)vector;
 }
+
+static PyObject *fallback(PyObject *self, PyObject *args, PyObject *kw) {
+    (void)self;
+    (void)kw;
+    Py_IncRef(args);
+    return args;
+}
+
+PyObject *make_fallback(void) {
+    struct slot slots[] = {{72, members}, {50, (void *)fallback}, {0}};
+    struct {
+        const char *name;
+        int size, itemsize;
+        unsigned flags;
+        struct slot *slots;
+    } spec = {"native.Optional", 24, 0, 1 << 11, slots};
+    return PyType_FromSpec(&spec);
+}

@@ -16,3 +16,9 @@ with tempfile.TemporaryDirectory() as tmp:
     call = dll.make_type()()
     dll.configure(call)
     print(call() is call, call(2345), call(1, abc=2))
+
+    dll.make_fallback.restype = c.py_object
+    optional = dll.make_fallback()()
+    print(optional(1, 2))
+    dll.configure(optional)
+    print(optional(1, 2))

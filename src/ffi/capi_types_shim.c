@@ -5,6 +5,7 @@
 #include "capi_slots.h"
 
 #include <errno.h>
+#include <ffi.h>
 #include <limits.h>
 #include <locale.h>
 #include <math.h>
@@ -477,4 +478,57 @@ void capi__Py_FatalErrorFunc(const char *func, const char *message) {
     fprintf(stderr, "Fatal Python error: %s: %s\n",
             func ? func : "<unknown>", message ? message : "<no message>");
     abort();
+}
+/* A Blood builtin has no PyMethodDef of its own. Direct callers pass
+ * only the receiver, so bind the callable in a libffi closure. */
+struct builtin_def {
+    char *name;
+    void *entry;
+    int flags;
+    char *doc;
+    char *owned_doc;
+    ffi_closure *closure;
+    ffi_cif cif;
+};
+
+static void invoke_builtin(ffi_cif *cif, void *result, void **args, void *fn) {
+    (void)cif;
+    *(PyObject **)result = capi_PyObject_Call(fn, *(PyObject **)args[1],
+                                              *(PyObject **)args[2]);
+}
+
+void bp_capi_builtin(uint64_t address, uint64_t name, uint64_t doc) {
+    static ffi_type *args[] = {
+        &ffi_type_pointer, &ffi_type_pointer, &ffi_type_pointer
+    };
+    struct builtin_def *def = calloc(1, sizeof(*def));
+    if (!def) abort();
+    def->name = (char *)(uintptr_t)name;
+    def->owned_doc = def->doc = (char *)(uintptr_t)doc;
+    def->flags = 3; /* METH_VARARGS | METH_KEYWORDS */
+    def->closure = ffi_closure_alloc(sizeof(ffi_closure), &def->entry);
+    void *fn = (void *)(uintptr_t)address;
+    if (!def->closure ||
+        ffi_prep_cif(&def->cif, FFI_DEFAULT_ABI, 3, &ffi_type_pointer,
+                     args) != FFI_OK ||
+        ffi_prep_closure_loc(def->closure, &def->cif, invoke_builtin,
+                             fn, def->entry) != FFI_OK) {
+        abort();
+    }
+    memcpy((char *)fn + 16, &def, sizeof(def));
+    PyObject *(*vector)(PyObject *, const void *, uint64_t, PyObject *) =
+        capi_PyObject_Vectorcall;
+    memcpy((char *)fn + 48, &vector, sizeof(vector));
+}
+
+void bp_capi_free_builtin(uint64_t address) {
+    struct builtin_def *def = (struct builtin_def *)(uintptr_t)address;
+    ffi_closure_free(def->closure);
+    free(def->name);
+    free(def->owned_doc);
+    free(def);
+}
+
+uint64_t bp_capi_vector_adapter(void) {
+    return (uint64_t)(uintptr_t)capi_PyVectorcall_Call;
 }
