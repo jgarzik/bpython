@@ -65,3 +65,12 @@ t(m.close)
 for name in ("get", "set", "controls", "set_recsrc", "fileno", "__enter__", "__exit__"):
     print(name, end=" ")
     t(getattr(m, name))
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always", DeprecationWarning)
+    import audioop
+    import spwd
+
+for warning in caught:
+    print(str(warning.message), os.path.basename(warning.filename),
+          warning.lineno)
