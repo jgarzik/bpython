@@ -60,3 +60,33 @@ def caller(n):
 
 
 print(caller(2))
+
+
+def flexible(n, *extra):
+    if n <= 0:
+        return n
+    return extra
+
+
+def required(n, *, flag):
+    if n <= 0:
+        return n
+    return flag
+
+
+def pair(n, m=4):
+    if n <= 0:
+        return n
+    return n + m
+
+
+for _ in range(50):
+    assert pair(-1) == -1
+
+print(flexible(1, 2, 3), pair(2))
+for code in (required.__code__, flexible.__code__, clamp.__code__):
+    pair.__code__ = code
+    try:
+        print(pair(-1))
+    except TypeError:
+        print("missing keyword")
