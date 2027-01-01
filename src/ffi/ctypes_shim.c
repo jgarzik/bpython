@@ -303,22 +303,33 @@ static struct stack_pool *thread_pool(void) {
     return pool;
 }
 
-static void *take_stack(void) {
+static void *take_stack(size_t *size) {
+    *size = STACK_SIZE;
     struct stack_pool *pool = thread_pool();
     if (pool != NULL && pool->count > 0) { return pool->stacks[--pool->count]; }
     void *stack = mmap(NULL, STACK_SIZE, PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_NORESERVE, -1, 0);
+    /* RLIMIT_AS can tighten after startup. Keep the guard even when
+     * only a smaller, single-use stack fits the remaining address space. */
+    if (stack == MAP_FAILED && errno == ENOMEM) {
+        *size = (size_t)512 << 10;
+        stack = mmap(NULL, *size, PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_NORESERVE, -1, 0);
+    }
     if (stack == MAP_FAILED) { return NULL; }
-    (void)mprotect(stack, GUARD_SIZE, PROT_NONE);
+    if (mprotect(stack, GUARD_SIZE, PROT_NONE) != 0) {
+        munmap(stack, *size);
+        return NULL;
+    }
     return stack;
 }
 
-static void give_stack(void *stack) {
+static void give_stack(void *stack, size_t size) {
     struct stack_pool *pool = thread_pool();
-    if (pool != NULL && pool->count < SPARE_STACKS) {
+    if (size == STACK_SIZE && pool != NULL && pool->count < SPARE_STACKS) {
         pool->stacks[pool->count++] = stack;
     } else {
-        munmap(stack, STACK_SIZE);
+        munmap(stack, size);
     }
 }
 
@@ -363,6 +374,7 @@ struct call {
     int reports_state;
     void *thread_state;
     int transition;
+    size_t stack_size;
     void *stack, *c_side, *python_side;
     struct call *outer;
     struct callback callback;
@@ -484,7 +496,7 @@ static int32_t enter_c(struct call *c, uint64_t *out) {
     if (c->reports_state) out[4] = address_of(c->thread_state);
     if (c->done) {
         out[0] = c->word;
-        give_stack(c->stack);
+        give_stack(c->stack, c->stack_size);
         free(c);
         return 0;
     }
@@ -522,12 +534,13 @@ static struct call *new_call(const uint64_t *types, size_t n,
 /* Starts a call on a stack of its own. */
 static int32_t start_call(struct call *c, uint64_t *out) {
     c->attached = c->of_words || (c->flags & FLAG_PYTHONAPI);
-    c->stack = take_stack();
+    c->stack = take_stack(&c->stack_size);
     if (c->stack == NULL) {
         free(c);
         return -2;
     }
-    c->c_side = first_frame((char *)c->stack + STACK_SIZE, call_main, c);
+    c->c_side = first_frame((char *)c->stack + c->stack_size,
+        call_main, c);
     return enter_c(c, out);
 }
 
