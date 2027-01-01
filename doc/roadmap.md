@@ -65,8 +65,6 @@ failures in `tests/cpython_known_failures.txt`.
 - Opt-in local tiers: `--network` (live-network suites) and
   `--bigmem` (multi-GB `test_bigmem`, `test_largefile`,
   `test_bigaddrspace`, `test_zipfile64`), never enabled in CI.
-- Unit tests for pure-Blood helpers (`Val`, allocator,
-  `decimal_core`, `math_special`, `hashlib_core`).
 
 ### Missing modules and subsystems
 
