@@ -320,3 +320,9 @@ int capi_PyOS_snprintf(char *out, size_t size, const char *format, ...) {
     va_end(args);
     return n;
 }
+
+Py_complex capi_PyComplex_AsCComplex(PyObject *value) {
+    Py_complex result = {-1.0, 0.0};
+    capi__PyBp_ComplexParts(value, &result);
+    return result;
+}

@@ -14,6 +14,11 @@ typedef struct object PyObject;
 typedef struct type PyTypeObject;
 typedef int64_t Py_ssize_t;
 
+typedef struct {
+    double real;
+    double imag;
+} Py_complex;
+
 /* Nanoseconds. */
 typedef int64_t _PyTime_t;
 
