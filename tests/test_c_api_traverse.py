@@ -54,3 +54,13 @@ convert.argtypes = ct.py_object,
 convert.restype = ct.c_double
 print(convert(fresh), float(fresh))
 print(probe.reuse())
+
+# A native factory may initialize both halves of a complex subclass.
+from c_types import from_bases, spec
+
+Pair = from_bases(spec("probe.Pair", basicsize=32), (complex,))
+native = allocate(Pair, 0)
+ct.c_double.from_address(id(native) + 16).value = 3.5
+ct.c_double.from_address(id(native) + 24).value = -4.5
+assert kind(native) is Pair
+print(complex(native))
