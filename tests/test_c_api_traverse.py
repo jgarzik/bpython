@@ -42,3 +42,15 @@ print(id(external) == address)
 probe.grow_base.restype = None
 probe.grow_base()
 print(id(external) == address)
+
+# Native scalar factories initialize the payload after allocation.
+allocate = ct.pythonapi.PyType_GenericAlloc
+allocate.argtypes = ct.py_object, ct.c_ssize_t
+allocate.restype = ct.py_object
+fresh = allocate(Scalar, 0)
+ct.c_double.from_address(id(fresh) + 16).value = 4.25
+convert = ct.pythonapi.PyFloat_AsDouble
+convert.argtypes = ct.py_object,
+convert.restype = ct.c_double
+print(convert(fresh), float(fresh))
+print(probe.reuse())

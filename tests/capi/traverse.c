@@ -29,3 +29,31 @@ void grow_base(void) {
     base.slots[4] = 64;
     PyType_Modified(&base);
 }
+
+extern void *PyType_GenericAlloc(Type *, intptr_t);
+extern void *PyObject_Init(void *, Type *);
+extern void Py_DecRef(void *);
+extern void PyObject_Free(void *);
+
+static void *cached;
+
+static void save(void *obj) {
+    cached = obj;
+}
+
+/* Cython keeps deallocated helper objects on a per-type free list. */
+int reuse(void) {
+    static Type helper = {{[0] = 1, [3] = (uintptr_t)"probe.Helper",
+                           [4] = 16, [6] = (uintptr_t)save}};
+    if (PyType_Ready(&helper)) return 0;
+    void *obj = PyType_GenericAlloc(&helper, 0);
+    if (!obj) return 0;
+    Py_DecRef(obj);
+    if (cached != obj) return 0;
+    cached = 0;
+    Py_DecRef(PyObject_Init(obj, &helper));
+    if (cached != obj) return 0;
+    PyObject_Free(cached);
+    cached = 0;
+    return 1;
+}
