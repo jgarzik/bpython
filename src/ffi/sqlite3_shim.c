@@ -195,7 +195,11 @@ static int bp_sql_yield(bp_sql_conn_t *c, int32_t ev_kind) {
         return 0;
     }
     struct sql_pending op = { .conn = c, .parent = pending };
-    c_stack_callback((uint64_t)ev_kind, &op, NULL);
+    /* Both stacks share this thread. The frame stays live while the
+     * interpreter runs the callback, including any nested SQL. */
+    pending = &op;
+    c_stack_callback((uint64_t)ev_kind, NULL, NULL);
+    pending = op.parent;
     return 1;
 }
 
@@ -206,13 +210,10 @@ static int32_t sql_resume(bp_sql_conn_t *c, uint64_t fn, uint64_t arg) {
     if (fn) {
         rc = bp_ct_call_words(fn, &arg, 1, out, 4);
     } else {
-        struct sql_pending *op = pending;
-        pending = op->parent;
-        rc = bp_ct_resume(op->handle, out, 4);
+        rc = bp_ct_resume(pending->handle, out, 4);
     }
     active = NULL;
     if (rc <= 0) return rc;
-    pending = (struct sql_pending *)(uintptr_t)out[2];
     pending->handle = out[0];
     return (int32_t)out[1];
 }
