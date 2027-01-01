@@ -167,6 +167,7 @@ pub struct SymTable {
     priv scope_index: Map<ScopeKey, u32>
     pub blocks: Vec<ScopeBlock>
     pub future_flags: u64
+    pub future_imports: u64
     pub allow_top_await: bool
     pub filename: str
 }
@@ -270,10 +271,8 @@ priv struct StBuilder {
     priv in_annotation: u32
     priv tparam_ctx: TypeParameterContext
     priv alias_async_comp: Option<Span>
-    priv module_await: Option<Span>
     priv skip_ann_syms: bool
     priv except_star_loops: Vec<u32>
-    priv future_done: bool
     priv depth: u32
     priv vdepth: u32
 }
@@ -485,6 +484,7 @@ priv fn AstArena.scan_futures(arena: AstArena, w: World, mut t: Thread,
     if allow_doc && n > 0 && arena.is_docstring_stmt(body[0]) {
         i = 1
     }
+    let start = i
     while i < n {
         let st = arena.stmts.at_view(body[i])
         let is_fut = false
@@ -500,7 +500,7 @@ priv fn AstArena.scan_futures(arena: AstArena, w: World, mut t: Thread,
         if !is_fut { break }
         i += 1
     }
-    i
+    i - start
 }
 
 // ---- AST collection pass -----------------------------------------------
@@ -695,9 +695,17 @@ priv fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
         },
         .Return { value } => {
             if b.in_except_star > 0 {
+                let at = sp
+                if value is .Some(id) {
+                    let e = arena.exprs.at_view(id)
+                    match e.kind {
+                        .Constant { .. } => { at = e.span },
+                        _ => {},
+                    }
+                }
                 fail arena.syntax_error_parts(w, mut t,
                     "'break', 'continue' and 'return' cannot appear in an ",
-                    "except* block", sp)
+                    "except* block", at)
             }
             let ci = b.cur.to_u64()
             if value is .Some(id) {
@@ -793,13 +801,7 @@ priv fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
                 b.add_def(bound, SYM_IMPORT, a.span)
             }
         },
-        .ImportFrom { module, names, level } => {
-            if b.future_done && level == 0
-                && module is .Some("__future__") {
-                fail arena.syntax_error_parts(w, mut t,
-                    "from __future__ imports must occur at the beginning ",
-                    "of the file", sp)
-            }
+        .ImportFrom { names, .. } => {
             for a in names {
                 if a.name == "*" {
                     if b.st.blocks[b.cur.to_u64()].kind != .Module {
@@ -1595,10 +1597,8 @@ priv fn visit_expr_one(w: World, mut t: Thread, arena: AstArena,
             }
             // Module-level await is rejected at code generation, after
             // the symbol table has checked comprehension bindings.
-            if b.st.blocks[b.cur.to_u64()].kind == .Module
-                && !b.st.allow_top_await {
-                if b.module_await.is_none() { b.module_await = .Some(sp) }
-            } else {
+            if b.st.blocks[b.cur.to_u64()].kind != .Module
+                || b.st.allow_top_await {
                 let msg = if b.st.blocks[b.cur.to_u64()].kind == .Function {
                     "'await' outside async function"
                 } else { "'await' outside function" }
@@ -1622,11 +1622,9 @@ priv fn visit_expr_one(w: World, mut t: Thread, arena: AstArena,
                 let what = b.st.blocks[ci].comp_kind.description()
                 fail arena.binding_error(w, mut t, "'yield' inside $what", sp)
             }
-            if !is_function_like(k) || k == .TypeParameters {
-                fail arena.syntax_error(w, mut t, "'yield' outside function",
-                    sp)
+            if is_function_like(k) {
+                b.st.blocks[ci].is_generator = true
             }
-            b.st.blocks[ci].is_generator = true
             if value is .Some(id) {
                 visit_expr(w, mut t, arena, mut b, id)?
             }
@@ -1648,15 +1646,13 @@ priv fn visit_expr_one(w: World, mut t: Thread, arena: AstArena,
                 let what = b.st.blocks[ci].comp_kind.description()
                 fail arena.binding_error(w, mut t, "'yield' inside $what", sp)
             }
-            if !is_function_like(k) || k == .TypeParameters {
-                fail arena.syntax_error(w, mut t,
-                    "'yield from' outside function", sp)
-            }
-            if b.st.blocks[ci].is_async {
+            if is_function_like(k) && b.st.blocks[ci].is_async {
                 fail arena.syntax_error(w, mut t,
                     "'yield from' inside async function", sp)
             }
-            b.st.blocks[ci].is_generator = true
+            if is_function_like(k) {
+                b.st.blocks[ci].is_generator = true
+            }
         },
         .Compare { left, comparators, .. } => {
             visit_expr(w, mut t, arena, mut b, left)?
@@ -2260,6 +2256,7 @@ pub fn AstArena.symbol_table(arena: AstArena, w: World, mut t: Thread,
         blocks: [],
         scope_index: Map.new(),
         future_flags: ff,
+        future_imports: 0,
         allow_top_await: allow_await,
         filename: arena.filename.clone(),
     }
@@ -2273,10 +2270,8 @@ pub fn AstArena.symbol_table(arena: AstArena, w: World, mut t: Thread,
         in_annotation: 0,
         tparam_ctx: .None,
         alias_async_comp: .None,
-        module_await: .None,
         skip_ann_syms: false,
         except_star_loops: [],
-        future_done: false,
         depth: 0,
         vdepth: 0,
     }
@@ -2285,35 +2280,26 @@ pub fn AstArena.symbol_table(arena: AstArena, w: World, mut t: Thread,
 
     match arena.root {
         .Module { body, .. } => {
-            let fut_end = arena.scan_futures(w, mut t, body, true, mut ff)?
+            b.st.future_imports = arena.scan_futures(w, mut t, body,
+                true, mut ff)?
             b.st.future_flags = ff
-            for i in 0..body.len() {
-                if i >= fut_end { b.future_done = true }
-                visit_stmt(w, mut t, arena, mut b, body[i])?
-            }
+            visit_stmts(w, mut t, arena, mut b, body)?
         },
         .Interactive { body } => {
-            let fut_end = arena.scan_futures(w, mut t, body, false, mut ff)?
+            b.st.future_imports = arena.scan_futures(w, mut t, body,
+                false, mut ff)?
             b.st.future_flags = ff
-            for i in 0..body.len() {
-                if i >= fut_end { b.future_done = true }
-                visit_stmt(w, mut t, arena, mut b, body[i])?
-            }
+            visit_stmts(w, mut t, arena, mut b, body)?
         },
         .Expression { body } => {
-            b.future_done = true
             visit_expr(w, mut t, arena, mut b, body)?
         },
         .FunctionType { argtypes, returns } => {
-            b.future_done = true
             visit_exprs(w, mut t, arena, mut b, argtypes)?
             visit_expr(w, mut t, arena, mut b, returns)?
         },
     }
 
-    if b.module_await is .Some(bad) {
-        fail arena.syntax_error(w, mut t, "'await' outside function", bad)
-    }
     let empty_bound: Vec<str> = []
     let empty_glob: Vec<str> = []
     let root_free: Vec<str> = []
