@@ -10,6 +10,10 @@
  * `result`. */
 void c_stack_callback(uint64_t user, void *result, void **args);
 
+/* Enter and leave an attached interval within a detached ctypes call. */
+int c_stack_ensure_gil(void);
+void c_stack_release_gil(int previous);
+
 /* From now on C code may call back, so all calls use a second stack. */
 void c_stack_expect_callbacks(void);
 

@@ -297,6 +297,7 @@ static void give_stack(void *stack) {
 /* ---- calls -------------------------------------------------------------- */
 
 /* The FUNCFLAG_* values of _ctypes. */
+#define FLAG_PYTHONAPI 0x4u
 #define FLAG_USE_ERRNO 0x8u
 
 /* ctypes' own copy of errno, which get_errno and set_errno see. */
@@ -330,6 +331,8 @@ struct call {
     uint64_t word;
     uint32_t flags;
     int done;
+    int ensured;
+    int transition;
     void *stack, *c_side, *python_side;
     struct call *outer;
     struct callback callback;
@@ -339,6 +342,31 @@ struct call {
 
 /* The innermost call of this thread that runs C code on a second stack. */
 static _Thread_local struct call *t_call;
+
+/* C extensions and PyDLL enter C already attached. A CDLL call can
+ * temporarily reattach its interpreter thread. A foreign pthread has
+ * no suspended interpreter stack here: it still uses queue_callback
+ * independently for each callback. */
+int c_stack_ensure_gil(void) {
+    struct call *c = t_call;
+    if (c == NULL) { return 1; }
+    if (c->of_words || (c->flags & FLAG_PYTHONAPI) || c->ensured) {
+        return 0;
+    }
+    c->ensured = 1;
+    c->transition = 2;
+    bp_ct_switch(&c->c_side, c->python_side);
+    return 1;
+}
+
+void c_stack_release_gil(int previous) {
+    struct call *c = t_call;
+    if (previous == 1 && c != NULL && c->ensured) {
+        c->ensured = 0;
+        c->transition = 3;
+        bp_ct_switch(&c->c_side, c->python_side);
+    }
+}
 
 /* Set for good by the first closure. Before that C cannot call back, so
  * calls run on the interpreter's stack. */
@@ -379,7 +407,8 @@ static void call_main(void *arg) {
 
 /* Runs C until it returns or calls back. Returns 0 when the call is over,
  * and frees it, with the result of a call of words in out; or 1, with the
- * callback in out: call, user, result, args. */
+ * callback in out: call, user, result, args. A detached call can also
+ * request attachment (2) or detachment (3) on its interpreter stack. */
 static int32_t enter_c(struct call *c, uint64_t *out) {
     c->outer = t_call;
     t_call = c;
@@ -392,6 +421,11 @@ static int32_t enter_c(struct call *c, uint64_t *out) {
         return 0;
     }
     out[0] = address_of(c);
+    if (c->transition) {
+        int transition = c->transition;
+        c->transition = 0;
+        return transition;
+    }
     out[1] = c->callback.user;
     out[2] = address_of(c->callback.result);
     out[3] = address_of(c->callback.args);

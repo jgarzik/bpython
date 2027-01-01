@@ -77,6 +77,14 @@ int32_t bp_capi_in_heap(uint64_t address) {
 
 /* ---- into the interpreter ------------------------------------------------ */
 
+int capi_PyGILState_Ensure(void) {
+    return c_stack_ensure_gil();
+}
+
+void capi_PyGILState_Release(int previous) {
+    c_stack_release_gil(previous);
+}
+
 /* Marks the number of an API function, as against a ctypes callback. */
 #define API_CALL (UINT64_C(1) << 63)
 
