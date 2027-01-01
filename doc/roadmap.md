@@ -107,10 +107,9 @@ and write the words of a `bytes` object directly.
   getters.
 - `@forward` native and slot-table generation (`weakref.blood`,
   `typeslots.blood`) and a unified AST node table (`pyast.blood`).
-- Hoist shared module helpers into `src/modules/mod_util.blood`,
-  split oversized functions (`sre_match_inner`, `visit_stmt`,
-  `compile_expr_one`), and replace closed integer code
-  families with enums.
+- Hoist shared module helpers into `src/modules/mod_util.blood`.
+- Separate repeat and assertion handling in `sre_match_inner`.
+  Preserve capture state across failed branches and backtracking.
 - Unify duplicated `str`/`bytes` search and method logic.
 
 ## 4. Blood idiom audit
