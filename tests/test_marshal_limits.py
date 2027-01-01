@@ -35,6 +35,24 @@ loop.append(loop)
 t("loop", marshal.dumps, loop, 2)
 
 
+def recursive_tuple(version, stream):
+    root = ([], {})
+    root[0].append(root)
+    root[1]["root"] = root
+    data = marshal.dumps(root, version)
+    obj = marshal.load(io.BytesIO(data)) if stream else marshal.loads(data)
+    return obj[0][0] is obj and obj[1]["root"] is obj
+
+
+for version in (3, 4):
+    for stream in (False, True):
+        t("recursive tuple", recursive_tuple, version, stream)
+
+# The first item refers back to the tuple when the second fails.
+for tail in (b"", b"0", b"?"):
+    t("unfinished tuple", marshal.loads, b"\xa9\2[\1\0\0\0r\0\0\0\0" + tail)
+
+
 class File(io.BytesIO):
     answer = b""
 
