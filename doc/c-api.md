@@ -89,7 +89,7 @@ Content follows the type:
 |------|------------|
 | `str`, `bytes`, `float`, `int`, `complex` | a copy, made with the twin |
 | `tuple` | twins of its items; C fills a new one |
-| `list` | twins of its items, compared again on the way into C |
+| `list` | length at twin creation, without an item array |
 | `dict`, `set` and others | the header and the length |
 | type | a `PyTypeObject`, whose slots lead back into the interpreter |
 | instance of an extension type | the only copy of its C fields |
@@ -97,6 +97,19 @@ Content follows the type:
 C code fills a new `tuple` or `bytes` through macros, and the object copies the
 content when C passes it on. C may also keep a tuple to itself, in a field of a
 struct. The collector then reads the items from the twin.
+
+Use the list functions to read or change items. Direct access through list
+macros remains unsupported. `PyTuple_SetItem` takes ownership of its item,
+including on failure. A capsule borrows its name until destruction, so the
+caller must keep that string alive.
+
+## Buffer consumers
+
+`PyObject_GetBuffer` exports bytes through their twin and pins mutable
+storage so writes reach existing aliases. A private reference in
+`Py_buffer.internal` keeps the view, shape and strides alive when a consumer
+moves the descriptor. Call `PyBuffer_Release` once per successful export.
+Direct calls through native buffer slots remain unsupported.
 
 ## Calls
 

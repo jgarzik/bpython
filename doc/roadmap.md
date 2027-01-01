@@ -65,16 +65,17 @@ at build time, the extension search path and optional socket features.
 Every one of these is part of Python 3.12 and wanted. In order:
 
 1. The rest of the C API ([design](c-api.md)). Extension modules load with
-   both kinds of initialization and can define types from a spec, but only a
-   few functions exist: those that `_ctypes_test`, `_testsinglephase`,
-   `_testmultiphase` and `xxsubtype` import, and most of those for modules,
-   dicts, errors and types. Missing are:
+   both kinds of initialization and can define types from a spec.
+   [NumPy 2.6.0](experiments.md#numpy-extension-loading) still fails to
+   import. Remaining work includes
+   - raised and handled exception state, argument parsing, value building,
+     thread state and locks used by NumPy
    - a single-phase module with state size -1 in two interpreters at a time;
    - `tp_alloc`, `tp_vectorcall_offset`, `am_send` and `bf_getbuffer` of a type
      from C, which the interpreter does not call;
    - the formats of `PyArg_ParseTuple` other than `s`, `z`, `i`, `l`, `O`, `S`
      and `U`, which fail with `SystemError`;
-   - buffers of built-in types for C code, whose buffer slots are NULL;
+   - direct access to buffer slots of built-in types from C;
    - lists that C code changes through macros;
    - references from C in the shortcuts for frames and `tee` objects that
      have only one reference;

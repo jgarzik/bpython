@@ -5,6 +5,34 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
 24 cores, release builds unless noted (Blood pinned at
 0.0.25 for older entries, 0.0.20 for the earliest ones).
 
+## NumPy extension loading
+
+Can a stock NumPy 2.6.0 wheel load its core extension? Install the Linux
+x86-64 wheel in a CPython 3.12 virtual environment. From the repository
+root, set `VIRTUAL_ENV` by activating that environment and run
+
+```sh
+export PYTHONPATH="$VIRTUAL_ENV/lib/python3.12/site-packages"
+python tools/check_numpy.py --symbols
+./bpython tools/check_numpy.py --symbols
+```
+
+The probe uses GNU `nm` to count distinct Python symbols imported by
+`_multiarray_umath` and checks their visibility in the running process.
+It also imports NumPy and checks array creation, slicing, addition and
+reduction. An import failure exits with a nonzero status.
+
+| Interpreter | Symbols resolved | Import and array checks |
+|-------------|-----------------:|-------------------------|
+| CPython 3.12.16 | 325/325 | pass |
+| bpython `5ee06bf` | 110/325 | import fails |
+| bpython `a27004a` | 273/325 | import fails |
+
+At `a27004a` the loader reports `PyErr_GetRaisedException` first. The
+same error prevents pytest from collecting `test_multiarray.py` under
+bpython. Symbol resolution alone cannot verify object layouts, ownership
+or extension initialization.
+
 ## Marshal numeric identity
 
 Can data loads preserve independent numeric objects without slowing code
