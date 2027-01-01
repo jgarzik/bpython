@@ -123,8 +123,6 @@ and write the words of a `bytes` object directly.
 - Replace the reserved `AST_NONE` expression ID in optional fields
   and sparse lists. Preserve the position of missing dictionary keys
   and keyword defaults when converting to and from Python.
-- Extend the pickle reader's linear ownership checks to other modules
-  with error exits. Measure each change on the affected workload.
 - Continue separating opaque host handles from integer values at
   native boundaries. Keep raw conversions in service implementations.
 

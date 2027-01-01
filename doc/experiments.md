@@ -5,6 +5,22 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
 24 cores, release builds unless noted (Blood pinned at
 0.0.25 for older entries, 0.0.20 for the earliest ones).
 
+## Linear callback references
+
+Does pinning callback references with a linear guard stay within the
+2% budget? Against `284fb1d`, release builds with Blood 0.0.29 on
+Ubuntu 26.04 on core 0 gave these median changes in elapsed time.
+
+| Work per sample | Change |
+|---|---:|
+| 50,000 integer dumps through one file-backed Pickler | +0.50% |
+| 5,000 SQLite queries with trace and progress callbacks | -0.15% |
+| 20 local TLS handshakes with a client message callback | +0.16% |
+
+Each process warmed up once before timing. We discarded two pairs,
+then alternated interpreter order for 30 pairs per workload. The median
+of the paired ratios stayed within budget for all three workloads.
+
 ## Interpreter specialization and standard codecs
 
 Can bpython reduce the cost of recursive calls and method dispatch while
