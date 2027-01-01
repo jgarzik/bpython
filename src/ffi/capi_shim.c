@@ -314,7 +314,7 @@ void bp_capi_def_start(uint64_t address, uint64_t type) {
 void capi__Py_Dealloc(PyObject *v) {
     if (capi_in_heap(v)) {
         capi__PyBp_Dealloc(v);
-    } else if (capi_in_heap(v->type)) {
+    } else if (!capi__PyBp_DropExternal(v) && capi_in_heap(v->type)) {
         free(v);
     }
 }
