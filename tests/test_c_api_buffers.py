@@ -71,3 +71,18 @@ for _ in range(100):
     release(byref(moved))
 data.clear()
 print(len(data))
+
+# PyMemoryView_GET_BUFFER points into the object, without acquisition.
+make = pythonapi.PyMemoryView_FromObject
+make.argtypes = py_object,
+make.restype = py_object
+source = bytearray(b"abcdef")
+with make(memoryview(source)[::-2]) as m:
+    native = Buffer.from_address(id(m) + 56)
+    valid = native.obj == id(source) and native.length == 3
+    print(valid)
+    if valid:
+        print(native.format, native.ndim, native.shape[0], native.strides[0])
+        print(native.suboffsets, native.readonly)
+        c_ubyte.from_address(native.buf).value = 88
+    print(source)
