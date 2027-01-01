@@ -18,7 +18,8 @@ idioms and limits relevant to this code base.
 ```sh
 sudo apt-get install -y \
   zlib1g-dev libssl-dev libsqlite3-dev libbz2-dev liblzma-dev \
-  libexpat1-dev libffi-dev libncurses-dev libpython3.12-testsuite
+  libexpat1-dev libffi-dev libncurses-dev libpython3.12-testsuite \
+  libpython3.12-dev
 ```
 
 ## Build and test

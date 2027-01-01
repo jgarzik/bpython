@@ -68,20 +68,19 @@ Every one of these is part of Python 3.12 and wanted. In order:
 
 1. The rest of the C API ([design](c-api.md)). Extension modules load with
    both kinds of initialization and can define types from a spec, but only a
-   few functions exist: those that `_ctypes_test`, `_testsinglephase` and
-   `_testmultiphase` import, and most of those for modules, dicts, errors and
-   types. Missing are:
+   few functions exist: those that `_ctypes_test`, `_testsinglephase`,
+   `_testmultiphase` and `xxsubtype` import, and most of those for modules,
+   dicts, errors and types. Missing are:
    - a single-phase module with state size -1 in two interpreters at a time;
-   - static types (`PyType_Ready`), and the slots of built-in types, which are
-     NULL in their structs, with `PyType_GetSlot`;
    - `tp_alloc`, `tp_vectorcall_offset`, `am_send` and `bf_getbuffer` of a type
      from C, which the interpreter does not call;
-   - the formats of `PyArg_ParseTuple` other than `s`, `z`, `i`, `l` and `O`,
-     which fail with `SystemError`;
+   - the formats of `PyArg_ParseTuple` other than `s`, `z`, `i`, `l`, `O`, `S`
+     and `U`, which fail with `SystemError`;
+   - buffers of built-in types for C code, whose buffer slots are NULL;
    - lists that C code changes through macros;
    - references from C in the shortcuts for frames and `tee` objects that
      have only one reference;
-   - 519 of the 627 functions and variables that `_testcapi`,
+   - 514 of the 627 functions and variables that `_testcapi`,
      `_testinternalcapi`, `_testbuffer`, `_testclinic`, `_testmultiphase`,
      `_testsinglephase`, `xxlimited` and `xxsubtype` import.
 2. `_tkinter` with `tkinter` and `idlelib`.

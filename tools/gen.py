@@ -407,6 +407,7 @@ class Natives:
     def __init__(self):
         self.ids = []            # (const, class, fn, effects)
         self.slots = []          # (type, field, const)
+        self.slot_consts = set() # natives that slots may have
         self.methods = []        # (type, name, const, kind, flag)
         self.funcs = {}          # module -> [(name, const, kind)]
         self.getters = {}        # (type, name) -> const
@@ -454,6 +455,8 @@ class Natives:
 
     def bind(self, kind, arg, const, names, path):
         """Record one annotation and return its signature class."""
+        if kind in ("native", "slot"):
+            self.slot_consts.add(const)
         if kind == "native":
             if arg not in CLASSES:
                 die(f"{path}: unknown class {arg!r}")
@@ -490,6 +493,13 @@ class Natives:
             table[(owner, name)] = const
             return "unary" if kind == "getter" else "setter"
         die(f"{path}: unknown annotation @{kind}")
+
+
+def c_slot_natives(nat):
+    """(number, class, constant) of the natives that C code may call."""
+    return [(i + 1, cls, const)
+            for i, (const, cls, _, _) in enumerate(nat.ids)
+            if const in nat.slot_consts and cls in gen_capi.SLOT_CLASSES]
 
 
 def blood_str(text):
@@ -702,7 +712,8 @@ def main():
         emit(GEN / "frozen.blood", gen_frozen(), check),
     ]
     changed += [emit(path, text, check) for path, text
-                in gen_capi.render(nat.capi, SLOTS, ROOT, HEADER, die)]
+                in gen_capi.render(nat.capi, SLOTS, c_slot_natives(nat),
+                                   ROOT, HEADER, die)]
     print(f"gen.py: {len(nat.ids)} natives, {len(names)} names, "
           f"{sum(changed)} file(s) rewritten")
 

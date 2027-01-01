@@ -1,0 +1,192 @@
+/// Types that C code defines with a static `PyTypeObject`.
+///
+/// The struct lies in the data of the extension, not at the address of a
+/// twin. So the type object keeps its address (`TP_C_STRUCT`), and the struct
+/// has a number for which each interpreter knows its type object. All
+/// interpreters make that from a copy of what the extension put in the struct,
+/// since the first one fills in the rest. Such types are immortal, like those
+/// of the interpreter.
+namespace bpython
+
+/// The type object for the struct at `address`, or 0 if this interpreter has
+/// none yet.
+fn c_static_known(w: World, number: u64) -> u64 {
+    let known = ld(w, G_C_TYPES)
+    if known == 0 || number >= list_len(w, known) { return 0 }
+    let v = list_get(w, known, number)
+    if v.bits == NONE.bits { 0 } else { v.bits }
+}
+
+fn c_static_remember(w: World, mut t: Thread, number: u64, tp: u64)
+    needs { Sys } {
+    if ld(w, G_C_TYPES) == 0 { stv(w, G_C_TYPES, list_new(w, mut t)) }
+    let known = ld(w, G_C_TYPES)
+    while list_len(w, known) <= number { list_append(w, mut t, known, NONE) }
+    stv(w, ld(w, known + LIST_BUF) + number, ptr(tp))
+}
+
+/// The type whose struct is at `address`. It is made ready if it is not.
+pub fn c_static_type(w: World, mut t: Thread, address: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    if is_twin_place(address) { return c_val(w, mut t, address).bits }
+    let original = CapiHost.type_original(address)
+    if original == 0 { fail raise_bare(w, mut t, T_MEMORY_ERROR) }
+    let number = CapiHost.type_number(original)
+    let known = c_static_known(w, number)
+    if known != 0 { return known }
+    errdefer CapiHost.type_forget(address)
+    let tp = c_static_make(w, mut t, address, original)?
+    c_static_remember(w, mut t, number, tp)
+    tp
+}
+
+/// The object for a `PyObject *` that is neither a twin nor a number: a
+/// static type of an extension. C code may pass one before it calls
+/// `PyType_Ready`, or in another interpreter than it did.
+@cold
+pub fn c_static_val(w: World, mut t: Thread, address: u64) -> Val
+    needs { Sys } {
+    let meta = c_word(address + CO_TYPE)
+    if meta != 0 && (c_word(meta + CTP_FLAGS) & PYF_TYPE_SUBCLASS) == 0 {
+        fatal("C code used a static object that is no type")
+    }
+    let raised = err_take(mut t)
+    let tp = try { c_static_type(w, mut t, address)? } catch {
+        PyErr { .. } => {
+            fatal("a static type of an extension cannot be made ready")
+            0
+        }
+    }
+    let _ = err_restore(w, mut t, raised)
+    ptr(tp)
+}
+
+// @capi int PyType_Ready(pointer)
+pub fn capi_type_ready(w: World, mut t: Thread, address: u64) -> i64
+    needs { Sys } fails { PyErr } {
+    let _ = c_static_type(w, mut t, address)?
+    0
+}
+
+// ---- reading the struct ------------------------------------------------
+
+/// What the struct says, in the form of a spec without a list of slots.
+fn static_spec(w: World, mut t: Thread, at: u64) -> TypeSpec
+    needs { Sys } fails { PyErr } {
+    let name = c_word(at + CTP_NAME)
+    if name == 0 {
+        fail raise_msg(w, mut t, T_SYSTEM_ERROR,
+            "Type does not define the tp_name field.")
+    }
+    TypeSpec { at: 0, name: c_text(name), flags: c_word(at + CTP_FLAGS),
+        doc: c_word(at + CTP_DOC), members: c_word(at + CTP_MEMBERS),
+        getset: c_word(at + CTP_GETSET), methods: c_word(at + CTP_METHODS),
+        member_count: 0, dict_offset: c_word(at + CTP_DICT_OFFSET),
+        weak_offset: c_word(at + CTP_WEAK_OFFSET),
+        vectorcall_offset: c_word(at + CTP_VECTORCALL_OFFSET) }
+}
+
+fn static_struct_base(w: World, mut t: Thread, at: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    let base = c_word(at + CTP_BASE)
+    if base == 0 { T_OBJECT } else { c_static_type(w, mut t, base)? }
+}
+
+fn static_sizes(w: World, at: u64, base: u64) -> TypeSizes needs { Sys } {
+    let total = c_word(at + CTP_SIZE)
+    let items = c_word(at + CTP_ITEMSIZE)
+    TypeSizes {
+        total: if total == 0 { ld(w, base + TP_C_SIZE) } else { total },
+        items: if items == 0 { ld(w, base + TP_C_ITEMSIZE) } else { items },
+        own_part: 0,
+    }
+}
+
+/// Copies the functions in the struct to the slots of the type.
+fn static_take_slots(w: World, tp: u64, at: u64) needs { Sys } {
+    for i in 1..C_TYPE_SLOTS.len() / 2 {
+        let word = C_TYPE_SLOTS[i * 2]
+        if word == 0 { continue }
+        let value = c_slot_field(at, i)
+        if value == 0 { continue }
+        let id = c_slot_id(i.to_i64(), value)
+        if id != 0 { st(w, tp + word, id) }
+    }
+}
+
+/// The dict that C code put in the struct, or a new one.
+fn static_dict(w: World, mut t: Thread, at: u64) -> Val needs { Sys } {
+    let given = c_word(at + CTP_DICT)
+    if is_object_id(w, given) { newref(w, t, c_val(w, mut t, given)) }
+    else { dict_new(w, mut t) }
+}
+
+// ---- making the type ---------------------------------------------------
+
+fn c_static_make(w: World, mut t: Thread, at: u64, original: u64) -> u64
+    needs { Sys } fails { PyErr } {
+    let spec = static_spec(w, mut t, original)?
+    let base = static_struct_base(w, mut t, original)?
+    let given = c_word(original + CO_TYPE)
+    let meta = if given == 0 { obj_type(w, base) }
+        else { c_static_type(w, mut t, given)? }
+
+    let tp = type_alloc(w, mut t, meta, 0)
+    obj_immortalize(w, tp)
+    let _ = mem_or(w, tp + OB_SHARED, OBF_C_STATIC)
+    st(w, tp + TP_C_STRUCT, at)
+    st(w, tp + TP_BASE, base)
+    stv(w, tp + TP_BASES, tuple1(w, mut t, ptr(base)))
+    c_type_set_name(w, mut t, tp, spec.name)
+    c_type_set_layout(w, tp, base, spec, static_sizes(w, original, base))
+    static_take_slots(w, tp, original)
+    static_set_flags(w, tp, base)
+    stv(w, tp + TP_DICT, static_dict(w, mut t, original))
+
+    type_new_mro(w, mut t, tp, meta)?
+    static_check_mro(w, mut t, tp)?
+    c_type_fill_dict(w, mut t, tp, at, spec)?
+    c_type_inherit(w, mut t, tp, base)
+    c_type_check_gc(w, mut t, tp, spec.name)?
+    static_write_back(w, mut t, tp, at, base)
+    type_add_subclass(w, mut t, base, tp)
+    tp
+}
+
+/// A static type cannot change, and has no instances if neither it nor its
+/// base says how to make them.
+fn static_set_flags(w: World, tp: u64, base: u64) {
+    let flags = (ld(w, tp + TP_FLAGS) & ~TPF_HEAPTYPE) | TPF_IMMUTABLE
+    if ld(w, tp + TP_NEW) == 0 && base == T_OBJECT { flags |= TPF_NO_INSTANCES }
+    st(w, tp + TP_FLAGS, flags)
+}
+
+fn static_check_mro(w: World, mut t: Thread, tp: u64)
+    needs { Sys } fails { PyErr } {
+    let mro = ld(w, tp + TP_MRO)
+    for i in 0..tuple_len(w, mro) {
+        let above = tuple_get(w, mro, i).bits
+        if !type_is_heap(w, above) { continue }
+        let name = type_name(w, above)
+        fail type_error2(w, mut t,
+            "type '${type_name(w, tp)}' is not dynamically allocated but ",
+            "its base type '$name' is dynamically allocated")
+    }
+}
+
+/// Puts into the struct what the type has from its base. The dict and the
+/// tuples are those of the first interpreter.
+fn static_write_back(w: World, mut t: Thread, tp: u64, at: u64, base: u64)
+    needs { Sys } {
+    ct_store_ptr(at + CO_REFS, C_IMMORTAL)
+    ct_store_ptr(at + CO_TYPE, twin_of(w, mut t, obj_type(w, tp)))
+    let base_at = twin_of(w, mut t, base)
+    ct_store_ptr(at + CTP_BASE, base_at)
+    ct_store_ptr(at + CTP_SIZE, ld(w, tp + TP_C_SIZE))
+    ct_store_ptr(at + CTP_ITEMSIZE, ld(w, tp + TP_C_ITEMSIZE))
+    ct_store_ptr(at + CTP_WEAK_OFFSET, ld(w, tp + TP_C_WEAK))
+    ct_store_ptr(at + CTP_DICT_OFFSET, ld(w, tp + TP_C_DICT))
+    twin_fill_slots(w, tp, at)
+    CapiHost.type_inherit(at, base_at)
+    if c_word(at + CTP_MRO) == 0 { twin_fill_links(w, mut t, tp, at) }
+}

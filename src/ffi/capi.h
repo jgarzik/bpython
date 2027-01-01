@@ -46,7 +46,8 @@ struct type {
     PyObject *(*alloc)(PyObject *type, Py_ssize_t items);
     void *new;
     void (*free)(void *v);
-    void *rest[11];
+    void *is_gc;
+    void *rest[10];
 };
 
 /* A type on the heap has its method tables behind the type itself. */
@@ -60,6 +61,7 @@ _Static_assert(offsetof(struct type, as_buffer) == 160, "tp_as_buffer");
 _Static_assert(offsetof(struct type, flags) == 168, "tp_flags");
 _Static_assert(offsetof(struct type, alloc) == 304, "tp_alloc");
 _Static_assert(offsetof(struct type, free) == 320, "tp_free");
+_Static_assert(offsetof(struct type, is_gc) == 328, "tp_is_gc");
 _Static_assert(sizeof(struct type) == 416, "PyTypeObject");
 _Static_assert(offsetof(struct heap_type, buffer) == 840, "as_buffer");
 
@@ -125,8 +127,10 @@ struct real {
     double value;
 };
 
+#define CAPI_TYPE_READY (1ul << 12)
 #define CAPI_FLAG_LONG (1ul << 24)
 #define CAPI_FLAG_TUPLE (1ul << 26)
+#define CAPI_FLAG_BYTES (1ul << 27)
 #define CAPI_FLAG_STR (1ul << 28)
 
 static inline int capi_is(const PyObject *v, uint64_t flag) {

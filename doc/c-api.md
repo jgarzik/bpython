@@ -73,11 +73,15 @@ Content follows the type:
 | Type | Twin holds |
 |------|------------|
 | `str`, `bytes`, `float`, `int`, `complex` | a copy, made with the twin |
-| `tuple` | twins of its items |
+| `tuple` | twins of its items; C fills a new one |
 | `list` | twins of its items, compared again on the way into C |
 | `dict`, `set` and others | the header and the length |
 | type | a `PyTypeObject`, whose slots lead back into the interpreter |
 | instance of an extension type | the only copy of its C fields |
+
+C code fills a new `tuple` or `bytes` through macros, and the object copies the
+content when C passes it on. C may also keep a tuple to itself, in a field of a
+struct. The collector then reads the items from the twin.
 
 ## Calls
 
@@ -133,10 +137,13 @@ that C code reads and writes.
 - **Types from a spec** (`src/capi/types.blood`) have a `PyHeapTypeObject` as
   their twin, with the method tables inside it. The twin owns copies of the
   doc and the members.
-- **Static types** lie in the data of the extension, not at the address of a
-  twin. The type object keeps their address, and the struct keeps the type
-  object in `tp_subclasses`, which only CPython itself may read. They are
-  immortal.
+- **Static types** (`src/capi/static_types.blood`) lie in the data of the
+  extension, not at the address of a twin. The type object keeps their address,
+  which is also their `id()`. All interpreters share the struct, but each has a
+  type object of its own for it. They make that from a copy of the struct as
+  the extension wrote it, because the first one fills in inherited slots. Its
+  `tp_dict`, `tp_bases` and `tp_mro` stay those of the first interpreter.
+  Static types are immortal.
 - **Instances** (`src/capi/instances.blood`) get as many words as their C
   struct has, or as the built-in base needs, whichever is more. The base has
   its fields in word memory and the extension has its own in the twin, so the
@@ -154,13 +161,19 @@ Slots connect both sides:
   object has the number of a native function or the address of a C function.
   Inheritance and slot wrappers treat both alike. The generated dispatch calls
   C for a number that is no native's, so natives pay nothing for it.
-- **From C to the interpreter.** The struct of a built-in type has C functions
-  that run the slot of the nearest built-in base, for calls like
-  `PyList_Type.tp_init(self, ...)` in an override. The struct of a Python
-  class has others, which run the slot of the object's own type.
+- **From C to the interpreter** (`src/capi/native_slots.blood`). There is one
+  generated C function for each native function that a slot can have. So
+  `PyList_Type.tp_init(self, ...)` in an override runs exactly the function of
+  `list`, and equal slots have equal addresses. Extensions copy such addresses
+  into their own types. There they turn back into natives.
 - **`tp_traverse`** runs while the world stands still. It gets a visitor in C
   that notes the addresses, and the collector reads them afterwards. It never
-  calls Python code.
+  calls Python code. If C passes the visitor on to a native `tp_traverse`, no
+  twins are made, since each would add a reference.
+
+The structs of built-in types do not show everything: `tp_methods`,
+`tp_members`, `tp_getset`, `tp_doc` and the buffer slots are NULL. More types
+than in CPython have a `tp_clear`.
 
 Method, member and getset descriptors keep the address of their C definition.
 The type of the descriptor stays alive with it, and so does the definition.

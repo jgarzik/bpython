@@ -19,7 +19,7 @@ struct parser {
  * like the modifier in "s#" or "O!", changes how many places follow and what
  * they are, so nothing may be stored before this is clear. */
 static int is_supported(const char *format) {
-    size_t known = strspn(format, "szilO|");
+    size_t known = strspn(format, "szilOSU|");
     return format[known] == '\0' || format[known] == ':'
         || format[known] == ';';
 }
@@ -103,6 +103,13 @@ static int parse_text(struct parser *p, PyObject *v, const char **out,
     return 1;
 }
 
+static int parse_object(struct parser *p, PyObject *v, PyObject **out,
+    unsigned long flag, const char *wanted) {
+    if (!capi_is(v, flag)) { return must_be(p, wanted, v); }
+    *out = v;
+    return 1;
+}
+
 static int parse_long(PyObject *v, long *out) {
     *out = capi_PyLong_AsLong(v);
     return *out != -1 || capi_PyErr_Occurred() == NULL;
@@ -135,6 +142,12 @@ static int parse_one(struct parser *p, PyObject *v, va_list *places) {
     case 'O':
         *va_arg(*places, PyObject **) = v;
         return 1;
+    case 'S':
+        return parse_object(p, v, va_arg(*places, PyObject **),
+            CAPI_FLAG_BYTES, "bytes");
+    case 'U':
+        return parse_object(p, v, va_arg(*places, PyObject **),
+            CAPI_FLAG_STR, "str");
     default:    /* is_supported has ruled it out */
         return 0;
     }

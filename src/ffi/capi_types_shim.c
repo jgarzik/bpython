@@ -1,8 +1,10 @@
 /* Types and their instances: the functions behind tp_alloc, tp_new and
  * tp_free, and a visitor that notes what a tp_traverse shows it. */
 #include "capi.h"
+#include "capi_slots.h"
 
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -45,6 +47,15 @@ PyObject *capi_PyObject_SelfIter(PyObject *v) {
     return v;
 }
 
+/* The `tp_iternext` of a Python class without `__next__`. */
+PyObject *capi__PyObject_NextNotImplemented(PyObject *v) {
+    char text[256];
+    (void)snprintf(text, sizeof(text), "'%.200s' object is not iterable",
+        v->type->name);
+    capi__PyBp_TypeError(text);
+    return NULL;
+}
+
 /* ---- for the interpreter ------------------------------------------------- */
 
 void bp_capi_clear(uint64_t start, uint64_t size) {
@@ -64,16 +75,161 @@ void bp_capi_type_start(uint64_t address) {
     t->type.free = capi_PyObject_Free;
 }
 
-/* Functions of the API that extensions use as slots and that the interpreter
- * has too. src/capi/types.blood knows them by these numbers. */
-uint64_t bp_capi_slot_function(uint32_t which) {
-    switch (which) {
-    case 0: return address_of((void *)(uintptr_t)capi_PyObject_GenericGetAttr);
-    case 1: return address_of((void *)(uintptr_t)capi_PyObject_GenericSetAttr);
-    case 2:
-        return address_of((void *)(uintptr_t)capi_PyObject_HashNotImplemented);
-    default: return 0;
+static int is_empty(void *const *table, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (table[i] != NULL) { return 0; }
     }
+    return 1;
+}
+
+#define COUNT(table) (sizeof(table) / sizeof(*(table)))
+
+/* Takes the tables without a function from a static type, which has none in
+ * CPython either. */
+void bp_capi_type_trim(uint64_t address) {
+    struct heap_type *t = (struct heap_type *)(uintptr_t)address;
+    if (is_empty(t->async, COUNT(t->async))) { t->type.as_async = NULL; }
+    if (is_empty(t->number, COUNT(t->number))) { t->type.as_number = NULL; }
+    if (is_empty(t->mapping, COUNT(t->mapping))) { t->type.as_mapping = NULL; }
+    if (is_empty(t->sequence, COUNT(t->sequence))) {
+        t->type.as_sequence = NULL;
+    }
+    if (is_empty(t->buffer, COUNT(t->buffer))) { t->type.as_buffer = NULL; }
+}
+
+/* The address of the field of a type that has this offset in a type on the
+ * heap, or 0 if it is in a table that the type does not have. */
+uint64_t bp_capi_type_field(uint64_t address, uint64_t offset) {
+    struct type *t = (struct type *)(uintptr_t)address;
+    const struct { size_t start; void **table; } tables[] = {
+        { offsetof(struct heap_type, buffer), t->as_buffer },
+        { offsetof(struct heap_type, sequence), t->as_sequence },
+        { offsetof(struct heap_type, mapping), t->as_mapping },
+        { offsetof(struct heap_type, number), t->as_number },
+        { offsetof(struct heap_type, async), t->as_async },
+    };
+    for (size_t i = 0; i < COUNT(tables); i++) {
+        if (offset < tables[i].start) { continue; }
+        if (tables[i].table == NULL) { return 0; }
+        return address_of(tables[i].table) + offset - tables[i].start;
+    }
+    return address + offset;
+}
+
+/* Gives a static type of an extension what it has from its base as a whole:
+ * the tables that it does not have itself, and how its memory is managed. */
+void bp_capi_type_inherit(uint64_t address, uint64_t base_address) {
+    struct type *t = (struct type *)(uintptr_t)address;
+    const struct type *base = (struct type *)(uintptr_t)base_address;
+    if (t->as_async == NULL) { t->as_async = base->as_async; }
+    if (t->as_number == NULL) { t->as_number = base->as_number; }
+    if (t->as_mapping == NULL) { t->as_mapping = base->as_mapping; }
+    if (t->as_sequence == NULL) { t->as_sequence = base->as_sequence; }
+    if (t->as_buffer == NULL) { t->as_buffer = base->as_buffer; }
+    if (t->alloc == NULL) { t->alloc = base->alloc; }
+    if (t->free == NULL) { t->free = base->free; }
+    if (t->is_gc == NULL) { t->is_gc = base->is_gc; }
+}
+
+/* A static type as its extension defines it. To make it ready changes the
+ * struct, which all interpreters share and may do at the same time. */
+struct original {
+    struct original *next;
+    struct type *type;
+    uint64_t number;    /* counts the static types of this process from 1 on */
+    struct heap_type copy;
+};
+
+static void copy_table(void **to, size_t size, void **table, void ***field) {
+    if (table == NULL) { return; }
+    memcpy(to, table, size);
+    *field = to;
+}
+
+static void copy_type(struct heap_type *to, const struct type *t) {
+    to->type = *t;
+    copy_table(to->async, sizeof(to->async), t->as_async, &to->type.as_async);
+    copy_table(to->number, sizeof(to->number), t->as_number,
+        &to->type.as_number);
+    copy_table(to->mapping, sizeof(to->mapping), t->as_mapping,
+        &to->type.as_mapping);
+    copy_table(to->sequence, sizeof(to->sequence), t->as_sequence,
+        &to->type.as_sequence);
+    copy_table(to->buffer, sizeof(to->buffer), t->as_buffer,
+        &to->type.as_buffer);
+}
+
+static pthread_mutex_t originals_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct original *originals;
+
+/* The place that links to the original of a type, or the end of the list. */
+static struct original **find_original(uint64_t address) {
+    struct original **o = &originals;
+    while (*o != NULL && address_of((*o)->type) != address) {
+        o = &(*o)->next;
+    }
+    return o;
+}
+
+static struct original *new_original(struct type *t) {
+    static uint64_t last;
+    struct original *o = calloc(1, sizeof(*o));
+    if (o == NULL) { return NULL; }
+    o->type = t;
+    o->number = ++last;
+    copy_type(&o->copy, t);
+    return o;
+}
+
+/* The address of the copy of a static type, which the first call for the type
+ * makes, or 0 without memory. */
+uint64_t bp_capi_type_original(uint64_t address) {
+    pthread_mutex_lock(&originals_lock);
+    struct original **o = find_original(address);
+    if (*o == NULL) { *o = new_original((struct type *)(uintptr_t)address); }
+    uint64_t copy = *o == NULL ? 0 : address_of(&(*o)->copy);
+    pthread_mutex_unlock(&originals_lock);
+    return copy;
+}
+
+/* The number of the static type with this copy. */
+uint64_t bp_capi_type_number(uint64_t original) {
+    const char *copy = (const char *)(uintptr_t)original;
+    const void *o = copy - offsetof(struct original, copy);
+    return ((const struct original *)o)->number;
+}
+
+/* Lets C code repair a type that could not be made ready. The copy stays in
+ * memory, as another thread may read it. */
+void bp_capi_type_forget(uint64_t address) {
+    pthread_mutex_lock(&originals_lock);
+    struct original **o = find_original(address);
+    if (*o != NULL && ((*o)->type->flags & CAPI_TYPE_READY) == 0) {
+        *o = (*o)->next;
+    }
+    pthread_mutex_unlock(&originals_lock);
+}
+
+/* The C function for the native with this number in a slot, or 0. */
+uint64_t bp_capi_slot_function(uint64_t native) {
+    return native < capi_slot_count ? capi_slot_functions[native] : 0;
+}
+
+/* The native behind a C function that came from bp_capi_slot_function(), or 0
+ * for one of an extension. */
+uint64_t bp_capi_slot_native(uint64_t function) {
+    for (const struct capi_slot_name *s = capi_slot_names; s->address; s++) {
+        if (s->address == function) { return s->native; }
+    }
+    for (uint64_t i = 0; i < capi_slot_count; i++) {
+        if (capi_slot_functions[i] == function) { return i; }
+    }
+    return 0;
+}
+
+/* What stands for a missing `__next__`. */
+uint64_t bp_capi_slot_no_next(void) {
+    return WORD(capi__PyObject_NextNotImplemented);
 }
 
 /* ---- tp_traverse --------------------------------------------------------- */
@@ -111,6 +267,16 @@ uint64_t bp_capi_visitor(void) {
     g_visitor.visit = visit;
     g_visitor.count = 0;
     return address_of(&g_visitor);
+}
+
+/* Whether a tp_traverse of C passes on the visitor of the collector. */
+int32_t bp_capi_is_visitor(uint64_t function) {
+    return function == address_of((void *)(uintptr_t)visit);
+}
+
+/* Notes an object like a visit from C. */
+void bp_capi_visit(uint64_t visitor, uint64_t item) {
+    (void)visit((PyObject *)(uintptr_t)item, (void *)(uintptr_t)visitor);
 }
 
 void bp_capi_visited(void) { pthread_mutex_unlock(&g_visitor_lock); }
