@@ -1,7 +1,19 @@
-# PyTraceMalloc_Track / Untrack, reached through _testcapi: traces kept per
-# (domain, address), beside the allocator's own domain-0 blocks.
+"""Exercise the tracing ABI directly, including raw address keys."""
+import threading
 import tracemalloc
-import _testcapi
+from ctypes import c_int, c_size_t, c_uint, c_void_p, py_object, pythonapi
+
+
+def bind(name, result, *args):
+    func = pythonapi[name]
+    func.argtypes = args
+    func.restype = result
+    return func
+
+
+record = bind("PyTraceMalloc_Track", c_int, c_uint, c_size_t, c_size_t)
+remove = bind("PyTraceMalloc_Untrack", c_int, c_uint, c_size_t)
+lookup = bind("_PyTraceMalloc_GetTraceback", py_object, c_uint, c_size_t)
 
 DOMAIN = 5
 obj = object()
@@ -15,53 +27,49 @@ def domain_size(domain):
 
 
 def track(size):
-    _testcapi.tracemalloc_track(DOMAIN, ptr, size)   # the line recorded
+    assert record(DOMAIN, ptr, size) == 0
 
 
-# Not tracing: both entries refuse, and there is no traceback.
-for call, args in ((_testcapi.tracemalloc_track, (DOMAIN, ptr, 10)),
-                   (_testcapi.tracemalloc_untrack, (DOMAIN, ptr))):
-    try:
-        call(*args)
-    except RuntimeError as e:
-        print("refused:", e)
-print(_testcapi.tracemalloc_get_traceback(DOMAIN, ptr))
-
+print(record(DOMAIN, ptr, 10), remove(DOMAIN, ptr), lookup(DOMAIN, ptr))
 tracemalloc.start(4)
 track(123)
-tb = _testcapi.tracemalloc_get_traceback(DOMAIN, ptr)
+tb = lookup(DOMAIN, ptr)
 print(len(tb), tb[0][1] == track.__code__.co_firstlineno + 1)
 print(domain_size(DOMAIN))
 
-# The same address in another domain is another trace.
-_testcapi.tracemalloc_track(DOMAIN + 1, ptr, 7)
+assert record(DOMAIN + 1, ptr, 7) == 0
 print(domain_size(DOMAIN), domain_size(DOMAIN + 1))
-
-# A second track replaces the first.
 track(50)
 print(domain_size(DOMAIN))
 
-_testcapi.tracemalloc_untrack(DOMAIN, ptr)
-_testcapi.tracemalloc_untrack(DOMAIN, ptr)       # absent: not an error
-print(_testcapi.tracemalloc_get_traceback(DOMAIN, ptr), domain_size(DOMAIN))
+assert remove(DOMAIN, ptr) == 0
+assert remove(DOMAIN, ptr) == 0
+print(lookup(DOMAIN, ptr), domain_size(DOMAIN))
 print(domain_size(DOMAIN + 1))
-
-# The domain-0 trace of the object itself is untouched by any of that.
 print(tracemalloc.get_object_traceback(obj) is None)
 
-_testcapi.test_pymem_alloc0()
+# Force a resize with keys that include both 0 and 1.
+for key in range(1024):
+    assert record(42, key, 1) == 0
+print(domain_size(42), all(lookup(42, key) for key in range(1024)))
+for key in range(1024):
+    assert remove(42, key) == 0
+print(domain_size(42))
 
-# gh-128679's race, spelled out (the oracle predates the _testcapi helper):
-# stop() while other threads track and untrack.
-import threading
+# Exercise the six zero-size allocations checked by test_pymem_alloc0.
+for prefix in ("PyMem_Raw", "PyMem_", "PyObject_"):
+    release = bind(prefix + "Free", None, c_void_p)
+    for name, args in (("Malloc", (0,)), ("Calloc", (0, 0))):
+        alloc = bind(prefix + name, c_void_p, *([c_size_t] * len(args)))
+        block = alloc(*args)
+        assert block
+        release(block)
 
 
+# gh-128679: stop tracing while workers add and remove traces.
 def worker():
-    try:
-        _testcapi.tracemalloc_track(123, 10, 1)
-        _testcapi.tracemalloc_untrack(123, 10)
-    except RuntimeError:
-        pass
+    assert record(123, 10, 1) in (0, -2)
+    assert remove(123, 10) in (0, -2)
 
 
 threads = [threading.Thread(target=worker) for _ in range(50)]
@@ -70,4 +78,4 @@ for t in threads:
 tracemalloc.stop()
 for t in threads:
     t.join()
-print(tracemalloc.is_tracing(), _testcapi.tracemalloc_get_traceback(123, 10))
+print(tracemalloc.is_tracing(), lookup(123, 10))

@@ -11,6 +11,32 @@
 static uint64_t address_of(const void *p) { return (uint64_t)(uintptr_t)p; }
 
 /* ---- memory of instances ------------------------------------------------- */
+/* CPython returns distinct freeable blocks even for zero-sized requests. */
+static void *allocate(size_t count, size_t width, int zero) {
+    if (!count || !width) count = width = 1;
+    if (count > PTRDIFF_MAX / width) return NULL;
+    return zero ? calloc(count, width) : malloc(count * width);
+}
+
+void *capi_PyMem_RawMalloc(size_t n) { return allocate(1, n, 0); }
+void *capi_PyMem_Malloc(size_t n) { return allocate(1, n, 0); }
+void *capi_PyObject_Malloc(size_t n) { return allocate(1, n, 0); }
+
+void *capi_PyMem_RawCalloc(size_t n, size_t width) {
+    return allocate(n, width, 1);
+}
+
+void *capi_PyMem_Calloc(size_t n, size_t width) {
+    return allocate(n, width, 1);
+}
+
+void *capi_PyObject_Calloc(size_t n, size_t width) {
+    return allocate(n, width, 1);
+}
+
+void capi_PyMem_RawFree(void *p) { free(p); }
+void capi_PyMem_Free(void *p) { free(p); }
+
 
 /* Extensions free other memory with this too, from PyObject_Malloc(). */
 void capi_PyObject_Free(void *v) {
