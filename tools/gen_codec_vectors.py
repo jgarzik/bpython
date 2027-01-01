@@ -578,7 +578,7 @@ def blood_source(cases, per_table):
         text = (b"".join(chunk) + b"\xff").hex()
         lines = "\n".join("    " + text[i:i + 72]
                           for i in range(0, len(text), 72))
-        parts.append(f'\nconst CODEC_VECTORS_{k}: str = """\n{lines}\n'
+        parts.append(f'\npriv const CODEC_VECTORS_{k}: str = """\n{lines}\n'
                      f'    """\n')
     for k, chunk in enumerate(tables):
         parts.append(f'''

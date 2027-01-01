@@ -116,9 +116,6 @@ and write the words of a `bytes` object directly.
 
 Pinned at Blood `0.0.29` (`package.blood`):
 
-- Run `blood rewrite --pass explicit-visibility` (or a scripted
-  sweep) for explicit `pub`/`priv` before bare visibility flips to
-  private.
 - Enable `blood test --release --tsan` in CI and update CI caching
   for `~/.cache/blood/v1/ws/`.
 
@@ -140,8 +137,7 @@ where the type system could do work that is now done by care. In order:
 - `linear` lock guards and a `detached` wrapper, then a benchmarked trial
   of `linear` owned references in one module.
 - Methods in place of name prefixes for `Parser`, `Lexer`, `AstArena` and
-  `Emitter`, together with the visibility sweep of section 4. This needs
-  a change to the prefix rule in `CONTRIBUTING.md`.
+  `Emitter`. This needs a change to the prefix rule in `CONTRIBUTING.md`.
 - Merge copied helpers and narrow `needs { Sys }` where code never touches
   Python objects, as files are changed.
 

@@ -7,8 +7,8 @@ bpython developers run into most often.
 ## Syntax and types
 
 - `let` bindings are mutable; there is no `let mut`.
-- Prefer explicit `pub` or `priv` on top-level items (bare items currently
-  parse as public, and `priv` keeps test-only helpers from triggering
+- Mark every top-level item and struct field explicitly `pub` or `priv`
+  (`priv` keeps internal and test-only helpers from triggering
   `unwired_export` in `blood lint`).
 - A bare literal with no type from context is refused: write
   `let n: u64 = 0`.
