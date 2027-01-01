@@ -193,22 +193,35 @@ pub fn set_add_entry(w: World, mut t: Thread, s: u64, key: Val, hash: i64)
         decref(w, mut t, key)
         return
     }
+    defer ObjectGuard.release(move lk, w, mut t)
     let unused = ld(w, e + SE_KEY) == 0
-    if unused { st(w, s + SET_GEN, ld(w, s + SET_GEN) + 1) }
+    let used = ld(w, s + SET_USED) + 1
+    let fill = ld(w, s + SET_FILL) + 1
+    let resize = unused && fill * 5 >= ld(w, s + SET_MASK) * 3
+    // Check before publishing the key. On failure errdefer still owns it.
+    if resize { set_check_room(w, mut t, set_roomy_size(used))? }
+    if unused {
+        st(w, s + SET_GEN, ld(w, s + SET_GEN) + 1)
+        st(w, s + SET_FILL, fill)
+    }
     st(w, e + SE_KEY, key.bits)
     sti(w, e + SE_HASH, hash)
-    let used = ld(w, s + SET_USED) + 1
     st(w, s + SET_USED, used)
-    if !unused {
-        ObjectGuard.release(move lk, w, mut t)
-        return
+    if resize { set_table_resize(w, mut t, s, set_roomy_size(used)) }
+}
+
+priv fn set_table_size(minused: u64) -> u64 {
+    let size = SET_MINSIZE
+    while size <= minused { size <<= 1 }
+    size
+}
+
+priv fn set_check_room(w: World, mut t: Thread, minused: u64)
+    needs { Sys } fails { PyErr } {
+    if minused >= std.i64.MAX.to_u64() / SE_WORDS {
+        fail raise_bare(w, mut t, T_MEMORY_ERROR)
     }
-    let fill = ld(w, s + SET_FILL) + 1
-    st(w, s + SET_FILL, fill)
-    if fill * 5 >= ld(w, s + SET_MASK) * 3 {
-        set_table_resize(w, mut t, s, set_roomy_size(used))
-    }
-    ObjectGuard.release(move lk, w, mut t)
+    seq_need_words(w, mut t, set_table_size(minused) * SE_WORDS)?
 }
 
 /// The size to ask `set_table_resize` for when a table has filled up
@@ -281,8 +294,7 @@ pub fn set_table_resize(w: World, mut t: Thread, s: u64, minused: u64)
     let lk = obj_lock(w, mut t, s)
     defer ObjectGuard.release(move lk, w, mut t)
     st(w, s + SET_GEN, ld(w, s + SET_GEN) + 1)
-    let newsize = SET_MINSIZE
-    while newsize <= minused { newsize <<= 1 }
+    let newsize = set_table_size(minused)
     let old = ld(w, s + SET_TABLE)
     let oldsize = ld(w, s + SET_MASK) + 1
     let small = s + SET_SMALL
@@ -470,93 +482,53 @@ pub fn set_snapshot(w: World, mut t: Thread, other: u64) -> Vec<(Val, i64)> {
     out
 }
 
-/// Copies `other` slot for slot into `s` when `s` is empty, the tables
-/// match in size, and `other` has no dummies: inserting the keys again
-/// would move collided keys and change iteration order. Returns false, and
-/// changes nothing, otherwise.
-priv fn set_merge_same_table(w: World, mut t: Thread, s: u64,
-    other: u64) -> bool {
+/// Reserve for a bulk update before the first insertion. An empty set
+/// can use clean insertion, which never resizes during the copy.
+priv fn set_reserve_merge(w: World, mut t: Thread, s: u64, n: u64, clean: bool)
+    needs { Sys } fails { PyErr } {
+    let lk = obj_lock(w, mut t, s)
+    defer ObjectGuard.release(move lk, w, mut t)
+    let fill = ld(w, s + SET_FILL)
+    let mask = ld(w, s + SET_MASK)
+    if (fill + n) * 5 < mask * 3 && (!clean || mask + 1 >= n * 2) {
+        return
+    }
+    let want = (ld(w, s + SET_USED) + n) * 2
+    set_check_room(w, mut t, want)?
+    set_table_resize(w, mut t, s, want)
+}
+
+/// Copy directly while both sets are locked. Clean insertion never calls
+/// Python and avoids a second allocation for a snapshot of all the keys.
+priv fn set_merge_empty(w: World, mut t: Thread, s: u64,
+    other: u64) -> bool needs { Sys } fails { PyErr } {
     if ld(w, s + SET_FILL) != 0 { return false }
-    // Always the lower address first, or `a |= b` could wait forever for
-    // `b |= a` in another thread.
+    // Lock in address order even when two threads merge opposite ways.
     let (first, second) = if s < other { (s, other) } else { (other, s) }
     let lk1 = obj_lock(w, mut t, first)
+    defer ObjectGuard.release(move lk1, w, mut t)
     let lk2 = obj_lock(w, mut t, second)
-    let same = ld(w, s + SET_FILL) == 0
-        && ld(w, other + SET_MASK) == ld(w, s + SET_MASK)
-        && ld(w, other + SET_FILL) == ld(w, other + SET_USED)
-    if same { set_merge_copy(w, t, s, other) }
-    ObjectGuard.release(move lk2, w, mut t)
-    ObjectGuard.release(move lk1, w, mut t)
-    same
+    defer ObjectGuard.release(move lk2, w, mut t)
+    if ld(w, s + SET_FILL) != 0 { return false }
+    let n = ld(w, other + SET_USED)
+    if n == 0 { return true }
+    // Matching clean tables must preserve collided keys' iteration order.
+    if ld(w, other + SET_MASK) == ld(w, s + SET_MASK)
+        && ld(w, other + SET_FILL) == n {
+        set_merge_copy(w, t, s, other)
+    } else {
+        set_reserve_merge(w, mut t, s, n, true)?
+        set_merge_clean(w, t, s, other)
+    }
+    true
 }
 
 /// Adds every key of the set `other` to the set `s`.
 pub fn set_merge(w: World, mut t: Thread, s: u64, other: u64)
     needs { Sys } fails { PyErr } {
-    if other == s { return }
-    if set_merge_same_table(w, mut t, s, other) { return }
+    if other == s || set_merge_empty(w, mut t, s, other)? { return }
     let snap = set_snapshot(w, mut t, other)
-    let n = snap.len()
-    if n == 0 { return }
-    // One resize now, expecting few keys in common, not one per growth.
-    if (ld(w, s + SET_FILL) + n) * 5 >= ld(w, s + SET_MASK) * 3 {
-        set_table_resize(w, mut t, s, (ld(w, s + SET_USED) + n) * 2)
-    }
-    // Empty destination: rebuild cleanly from the snapshot. Forward
-    // insertion order is preserved (probe layout depends on it).
-    // Re-check emptiness under the lock: a thread may have populated
-    // `s` since the probe above.
-    let lk = obj_lock(w, mut t, s)
-    if ld(w, s + SET_FILL) == 0 {
-        let table = ld(w, s + SET_TABLE)
-        let mask = ld(w, s + SET_MASK)
-        if mask + 1 < n * 2 {
-            ObjectGuard.release(move lk, w, mut t)
-            set_table_resize(w, mut t, s, n * 2)
-            let lk2 = obj_lock(w, mut t, s)
-            if ld(w, s + SET_FILL) == 0 {
-                let table = ld(w, s + SET_TABLE)
-                let mask = ld(w, s + SET_MASK)
-                for (k, h) in snap {
-                    set_insert_clean(w, table, mask, k.bits, h.to_u64())
-                }
-                st(w, s + SET_GEN, ld(w, s + SET_GEN) + 1)
-                st(w, s + SET_FILL, n)
-                st(w, s + SET_USED, n)
-                ObjectGuard.release(move lk2, w, mut t)
-                return
-            }
-            ObjectGuard.release(move lk2, w, mut t)
-        } else {
-            for (k, h) in snap {
-                set_insert_clean(w, table, mask, k.bits, h.to_u64())
-            }
-            st(w, s + SET_GEN, ld(w, s + SET_GEN) + 1)
-            st(w, s + SET_FILL, n)
-            st(w, s + SET_USED, n)
-            ObjectGuard.release(move lk, w, mut t)
-            return
-        }
-    } else {
-        ObjectGuard.release(move lk, w, mut t)
-    }
-    let i: u64 = 0
-    try {
-        while i < snap.len() {
-            let (k, h) = snap[i]
-            set_add_entry(w, mut t, s, k, h)?
-            decref(w, mut t, k)
-            i += 1
-        }
-    } catch { PyErr { .. } => {
-        while i < snap.len() {
-            let (k, _) = snap[i]
-            decref(w, mut t, k)
-            i += 1
-        }
-        fail PyErr {}
-    } }
+    set_merge_snapshot(w, mut t, s, snap)?
 }
 
 /// Adds the keys of an exact dict, with the hashes the dict holds.
@@ -572,14 +544,16 @@ priv fn set_update_dict(w: World, mut t: Thread, s: u64, d: u64)
         snap.push((newref(w, t, ldv(w, e + E_KEY)), ldi(w, e + E_HASH)))
     }
     ObjectGuard.release(move lk, w, mut t)
-    let n = snap.len()
-    if (ld(w, s + SET_FILL) + n) * 5 >= ld(w, s + SET_MASK) * 3 {
-        set_table_resize(w, mut t, s, (ld(w, s + SET_USED) + n) * 2)
-    }
+    set_merge_snapshot(w, mut t, s, snap)?
+}
+
+priv fn set_merge_snapshot(w: World, mut t: Thread, s: u64, snap: [(Val, i64)])
+    needs { Sys } fails { PyErr } {
     // Forward index loop: on a `?` failure only the unconsumed tail
     // is decrefed, so no key is decrefed twice.
     let i: u64 = 0
     try {
+        set_reserve_merge(w, mut t, s, snap.len(), false)?
         while i < snap.len() {
             let (k, h) = snap[i]
             set_add_entry(w, mut t, s, k, h)?
