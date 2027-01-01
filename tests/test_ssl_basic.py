@@ -271,6 +271,22 @@ try:
 except ssl.SSLError as e:
     show_error("sni refused", e)
 
+# Deliver the server's fatal alert to the client after the callback fails.
+for alert in (ssl.ALERT_DESCRIPTION_HANDSHAKE_FAILURE,
+              ssl.ALERT_DESCRIPTION_BAD_CERTIFICATE,
+              ssl.ALERT_DESCRIPTION_UNKNOWN_CA):
+    sctx = server_context()
+    sctx.sni_callback = lambda obj, name, ctx: alert
+    p = Pair(client_context(), sctx)
+    try:
+        p.handshake()
+    except ssl.SSLError:
+        p.shuttle()
+        try:
+            p.client.do_handshake()
+        except ssl.SSLError as e:
+            show_error("client alert", e)
+
 # --- session reuse, over TLS 1.2 so the session exists after the handshake ---
 
 sctx = server_context()

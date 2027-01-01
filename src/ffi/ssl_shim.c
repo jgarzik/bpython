@@ -792,6 +792,27 @@ static const char *bp_ssl_short_lib(unsigned long e, char *tmp, size_t tcap) {
     return raw;
 }
 
+/* OpenSSL 3.5 changed the text prefix from "sslv3" to "ssl/tls".
+ * Python exposes the stable symbolic reason even when the message changes. */
+static const char *bp_ssl_v3_alert(int reason) {
+#define ALERT(name) case SSL_R_SSLV3_ALERT_##name: return "SSLV3_ALERT_" #name
+    switch (reason) {
+        ALERT(BAD_CERTIFICATE);
+        ALERT(BAD_RECORD_MAC);
+        ALERT(CERTIFICATE_EXPIRED);
+        ALERT(CERTIFICATE_REVOKED);
+        ALERT(CERTIFICATE_UNKNOWN);
+        ALERT(DECOMPRESSION_FAILURE);
+        ALERT(HANDSHAKE_FAILURE);
+        ALERT(ILLEGAL_PARAMETER);
+        ALERT(NO_CERTIFICATE);
+        ALERT(UNEXPECTED_MESSAGE);
+        ALERT(UNSUPPORTED_CERTIFICATE);
+        default: return NULL;
+    }
+#undef ALERT
+}
+
 static void bp_ssl_format_err(unsigned long e,
                               char *lib_out, size_t lib_cap,
                               char *reason_out, size_t reason_cap,
@@ -827,13 +848,16 @@ static void bp_ssl_format_err(unsigned long e,
         }
     }
     up_rsn[ui] = '\0';
+    const char *symbol = ERR_GET_LIB(e) == ERR_LIB_SSL
+        ? bp_ssl_v3_alert(ERR_GET_REASON(e)) : NULL;
+    if (!symbol) symbol = up_rsn;
     if (reason_out && reason_cap) {
-        snprintf(reason_out, reason_cap, "%s", up_rsn);
+        snprintf(reason_out, reason_cap, "%s", symbol);
     }
     if (msg_out && msg_cap) {
         snprintf(msg_out, msg_cap, "[%s: %s] %s",
                  lib,
-                 ui ? up_rsn : "UNKNOWN",
+                 *symbol ? symbol : "UNKNOWN",
                  rsn ? rsn : "unknown error");
     }
 }

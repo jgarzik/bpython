@@ -13,11 +13,10 @@ differential cases still differ from CPython. The runner excludes cases
 that fail under the reference interpreter. See `tests/passing.txt` for
 the regression floor.
 
-The local CPython survey at `0afc2bd` has three unexpected TLS cases.
-`test_poplib.TestPOP3Class.test_stls_context` and the `test_ssl` cases
-`test_sni_callback_raising` and `test_wrong_cert_tls13` also fail on
-`18461a1` on the same host. Investigate these alongside the known
-failures in `tests/cpython_known_failures.txt`.
+The TLS 1.3 test `test_ssl.ThreadedTests.test_wrong_cert_tls13` can
+receive a connection reset before the client reads the certificate
+alert. Reproduce both outcomes when testing the socket error path.
+See `tests/cpython_known_failures.txt` for other outstanding cases.
 
 - Bytecode: about 40% of stdlib functions compile to exactly CPython's
   code. The largest gaps are `LOAD_FAST` for locals known to be assigned
