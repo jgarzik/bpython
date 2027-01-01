@@ -27,8 +27,8 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
   to cover them.
 - Five tests in `RACY_TESTS` of the runner fail now and then. They depend on
   the GIL to order two threads, and CPython fails them too if one is delayed.
-- Six `test_sqlite3` errors, all `_testcapi` imports, and one `test_ioctl`
-  crash needing `/dev/tty`.
+- Six `test_sqlite3` suites import `_testcapi` through `test_dbapi`.
+  They need `INT_MAX` and `ULLONG_MAX` for blob boundary tests.
 - 13 audited `_testcapi` methods skipped by the runner.
   `test__xxsubinterpreters` and `test__xxinterpchannels` import
   `_testcapi`, for `get_crossinterp_data` and `restore_crossinterp_data`.
