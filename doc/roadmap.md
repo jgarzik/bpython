@@ -112,14 +112,7 @@ and write the words of a `bytes` object directly.
   families with enums.
 - Unify duplicated `str`/`bytes` search and method logic.
 
-## 4. Blood toolchain follow-up
-
-Pinned at Blood `0.0.29` (`package.blood`):
-
-- Enable `blood test --release --tsan` in CI and update CI caching
-  for `~/.cache/blood/v1/ws/`.
-
-## 5. Blood idiom audit
+## 4. Blood idiom audit
 
 An audit of the code against Blood's style guide found bugs and places
 where the type system could do work that is now done by care. In order:
