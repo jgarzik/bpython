@@ -125,8 +125,10 @@ interpreter instead.
 | `stdlib/` | Unmodified CPython 3.12 `Lib/`; never edit |
 | `tests/` | Differential tests and helper modules |
 
-Everything lives in the single namespace `bpython`. Prefix helpers by the
-type or module they belong to (`list_append`, `dict_get`, `str_len`).
+Everything lives in the single namespace `bpython`. Put operations on their
+owning type and call them through the receiver (`p.eat(kind)`). Use a
+module prefix for free functions when the receiver alone cannot name the
+operation. Preserve names required by native dispatch and FFI bindings.
 
 ## Code style
 

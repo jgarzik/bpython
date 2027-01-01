@@ -33,8 +33,9 @@ bpython developers run into most often.
   verbatim and does not interpolate.
 - A slice of a `str` kept in a local needs `let s: view str = x[a..b]`.
   Copy out of a borrowed view with `"${x[a..b]}"`.
-- Every `fn` shares the package namespace `bpython`, so prefix helpers by
-  module or type.
+- Put helpers on the type they operate on. A private method is local to
+  its file. Free functions share the package namespace `bpython`, so
+  qualify them by subject when needed.
 - `const` integer arrays live in static data and type-check quickly even
   at tens of thousands of entries.
 - `for k in a..b` binds `u64`; convert with `k.to_i64()` when signed.
