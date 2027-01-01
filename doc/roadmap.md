@@ -7,11 +7,11 @@ run.
 
 ## 1. Conformance burn-down
 
-The [conformance table](../README.md#conformance) separates Linux CI
-from the local CPython survey. At `1747b3a`, one runnable case
-differed from CPython in each CI configuration. The runner excludes
-cases that fail under the reference interpreter. See `tests/passing.txt`
-for the regression floor.
+The [conformance table](../README.md#conformance) counts all modules
+in CPython's test inventory. The separate
+[project checks](../README.md#project-regression-checks) show one
+runnable difference in each Linux CI configuration at `b049592`. See
+`tests/passing.txt` for the regression floor.
 
 `test_memory_exhausted` checks whether the interpreter recovers after
 many small allocations, including cycles and allocations in a worker
