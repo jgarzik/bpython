@@ -63,3 +63,20 @@ except RuntimeError as exc:
         assign(other, None)
         print(getattr(other, attr))
 print(sys.exception())
+
+# Cython inspects the active exception when constructing a traceback.
+touch = api("PyObject_Type", obj, obj)
+try:
+    raise KeyError("first")
+except KeyError as cause:
+    try:
+        raise RuntimeError("outer") from cause
+    except RuntimeError as exc:
+        touch(exc)
+        for offset, value in ((24, exc.args), (40, exc.__traceback__),
+                              (48, exc.__context__), (56, exc.__cause__)):
+            print(ct.c_void_p.from_address(id(exc) + offset).value == id(value))
+        print(ct.c_ubyte.from_address(id(exc) + 64).value)
+        exc.__traceback__ = None
+        touch(exc)
+        print(ct.c_void_p.from_address(id(exc) + 40).value is None)
