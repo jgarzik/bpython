@@ -13,6 +13,26 @@ cases differed from CPython in each CI configuration. The runner excludes
 cases that fail under the reference interpreter. See `tests/passing.txt` for
 the regression floor.
 
+After the cursor and POSIX fixes, the local CPython 3.12.3 comparison
+has the following gaps outside the regression floor. Each file appears
+once under its primary subject. A file can exercise several defects.
+
+| Area | Files | Example |
+| --- | ---: | --- |
+| Compiler and tokenization | 12 | Named expressions in loop targets |
+| Builtins and descriptors | 9 | Keyword names and type attributes |
+| Tracing and diagnostics | 6 | C call events and trace positions |
+| Native modules and serialization | 4 | Pickle reductions and CSV |
+| POSIX and subprocess | 3 | Spawn arguments and audit events |
+| Memory limits | 3 | Allocation failure and heap growth |
+| Startup and streams | 3 | Buffered I/O at interpreter shutdown |
+| Mixed regression tests | 2 | Earlier review cases |
+
+Run a file by name with `python3.12 tools/difftest.py test_walrus_places`
+to see the first differences. The local reference also differs on
+`math.acosh` rounding, executable location and the zlib version check.
+These three remain in the regression floor for CI.
+
 The TLS 1.3 test `test_ssl.ThreadedTests.test_wrong_cert_tls13` can
 receive a connection reset before the client reads the certificate
 alert. When the peer closes before the first write, bpython and
@@ -28,10 +48,16 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
 - Static type dicts: many attributes that CPython exposes as member
   descriptors are getset descriptors here. Extend `tools/members.txt`
   to cover them.
+- `test_idle_thread_reuse` can submit another task after the future
+  publishes its result and before the worker signals that it is idle.
+  Holding workers at that point produces three threads on both runtimes.
 - Five tests in `RACY_TESTS` of the runner fail now and then. They depend on
   the GIL to order two threads, and CPython fails them too if one is delayed.
 - Six `test_sqlite3` suites import `_testcapi` through `test_dbapi`.
-  They need `INT_MAX` and `ULLONG_MAX` for blob boundary tests.
+  They need `INT_MAX` and `ULLONG_MAX` for blob boundary tests. Supplying
+  those constants in an isolated run exposed further differences in
+  transaction rollback, tracing and callbacks. Keep the cursor reentry
+  check in `test_sqlite3_reentry` independent of that extension.
 - 13 audited `_testcapi` methods skipped by the runner.
   `test__xxsubinterpreters` and `test__xxinterpchannels` import
   `_testcapi`, for `get_crossinterp_data` and `restore_crossinterp_data`.
