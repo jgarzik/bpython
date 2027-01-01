@@ -553,3 +553,16 @@ int capi_PyErr_WarnFormat(PyObject *category, Py_ssize_t level,
     capi_Py_DecRef(text);
     return rc;
 }
+
+/* Limited API clients use these out-of-line versions of the macros. */
+void capi__Py_IncRef(PyObject *obj) {
+    capi_Py_IncRef(obj);
+}
+
+void capi__Py_DecRef(PyObject *obj) {
+    capi_Py_DecRef(obj);
+}
+
+Py_ssize_t capi_PyVectorcall_NARGS(uint64_t nargsf) {
+    return (Py_ssize_t)(nargsf & (UINT64_MAX >> 1));
+}

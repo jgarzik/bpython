@@ -76,7 +76,10 @@ memory, CPU features and optional packages affect which tests run.
 For example, adding Cython 3.3.2 and the C++ headers enabled 28 more
 cases across `_core/tests/test_cython.py` and `random/tests/test_extending.py`.
 Both interpreters passed all 28 in a separate run. Three cases still
-required a newer Python, CFFI or Numba.
+required a newer Python, CFFI or Numba. With Cython available,
+`_core/tests/test_limited_api.py` also passed all 56 subtests covering
+C and Cython builds for different Python and NumPy API targets. Pytest
+counts these under one test ID in the table above.
 
 ## Marshal numeric identity
 
