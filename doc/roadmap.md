@@ -46,8 +46,11 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
   one of a finished thread; bpython idents are never reused.
 - `test_pickle_native_engine` still differs on cyclic objects in fast
   mode, persistent IDs, invalid reductions and file reads.
+- In `test_marshal`, `InstancingTestCase.testInt` and `testFloat` expect
+  version 2 to decode equal numbers as distinct objects. Equal immediate
+  values share identity in bpython. See [the value layout](../DESIGN.md).
 - Unrun `regrtest` candidates: `test_capi`, `test_cext`, `test_cppext`,
-  `test_embed`, `test_xxlimited`, `test_io`, `test_import`, `test_dis`, `test_marshal`,
+  `test_embed`, `test_xxlimited`, `test_io`, `test_import`, `test_dis`,
   `test_monitoring`, `test_faulthandler`, `test_gdb`, `test_idle`,
   `test_tkinter`, `test_ttk`, `test_turtle`, `test_dtrace`,
   `test_lltrace`, `test_peepholer`, `test_perfmaps`, `test_asdl_parser`,

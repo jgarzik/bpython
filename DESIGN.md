@@ -346,7 +346,7 @@ CPython's unmodified `importlib._bootstrap`,
 populate `sys.meta_path`, `sys.path_hooks`, and standard `ModuleSpec`
 machinery, with PEP 578 `sys.audit` hooks active across startup, imports,
 compilation, and runtime events. Both `.py` source files (compiled by
-`src/comp/`) and up-to-date `__pycache__/*.cpython-312.pyc` files are
+`src/comp/`) and up-to-date `__pycache__/*.bpython-2-312.pyc` files are
 supported.
 
 `tools/gen.py` compiles frozen modules from the vendored sources.
