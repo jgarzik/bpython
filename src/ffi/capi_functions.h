@@ -262,6 +262,7 @@ PyObject *capi_PyUnicode_AsEncodedString(PyObject *a0, const void *a1, const voi
 PyObject *capi_PyUnicode_AsLatin1String(PyObject *a0);
 void *capi_PyUnicode_AsUCS4(PyObject *a0, const void *a1, Py_ssize_t a2, int a3);
 void *capi_PyUnicode_AsUCS4Copy(PyObject *a0);
+void *capi_PyUnicode_AsUTF8(PyObject *a0);
 void *capi_PyUnicode_AsUTF8AndSize(PyObject *a0, const void *a1);
 PyObject *capi_PyUnicode_AsUTF8String(PyObject *a0);
 int capi_PyUnicode_Compare(PyObject *a0, PyObject *a1);
@@ -317,8 +318,10 @@ void capi__PyBp_WrongKeyword(PyObject *a0, const void *a1, const char *a2);
 PyObject *capi__PyBp_Zone(PyObject *a0, PyObject *a1);
 PyObject *capi__PyDict_GetItem_KnownHash(PyObject *a0, PyObject *a1, Py_ssize_t a2);
 PyObject *capi__PyDict_NewPresized(Py_ssize_t a0);
+PyObject *capi__PyDict_Pop(PyObject *a0, PyObject *a1, PyObject *a2);
 int capi__PyDict_SetItem_KnownHash(PyObject *a0, PyObject *a1, PyObject *a2, Py_ssize_t a3);
 void capi__PyErr_BadInternalCall(const char *a0, int a1);
+int capi__PyLong_AsByteArray(PyObject *a0, const void *a1, uint64_t a2, int a3, int a4);
 int capi__PyLong_AsInt(PyObject *a0);
 PyObject *capi__PyLong_Copy(PyObject *a0);
 int capi__PyLong_Sign(PyObject *a0);
