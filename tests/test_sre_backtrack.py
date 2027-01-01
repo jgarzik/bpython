@@ -49,3 +49,15 @@ for pattern in (r"(a?)*", r"(a?)*?", r"(a?)*+", r"(?<=(a))(b)"):
 # Repeat depth must use the matcher stack even with nested assertions.
 match = re.fullmatch(r"(?:(?=a)(a))+b", "a" * 20000 + "b")
 print(captures(match))
+
+# One positional subject must use the same bounds as the keyword form.
+pattern = re.compile(r"(?=(\w+))([a-z]+)(?:_(\w+))*:(\d+)$")
+subject = "start_of_line:4742"
+for method in (pattern.match, pattern.fullmatch, pattern.search):
+    print(captures(method(subject)))
+    print(captures(method(string=subject)))
+    print(captures(method(subject, 0, len(subject))))
+    print(captures(method(subject, endpos=5)))
+print(pattern.findall(subject), pattern.findall(string=subject))
+print([captures(m) for m in pattern.finditer(subject)])
+print([captures(m) for m in pattern.finditer(string=subject)])
