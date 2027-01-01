@@ -9,25 +9,43 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
 
 Do the optional AST fields, callback guards and native conversions stay
 within the 2% elapsed time budget? We compared plain release builds of
-`a6fbacc` and `51e5deb` with Blood 0.0.29 on Ubuntu 26.04 x86-64.
+`a6fbacc` and `4617376` with Blood 0.0.29 on Ubuntu 26.04 x86-64.
 Both ran on core 0. Each process ran its workload once before timing.
 Order alternated within pairs. We discarded the first two pairs and
 report the median of the next 30 ratios. Negative values mean less time.
 
 | Work per sample | Change |
 |---|---:|
-| Compile 100 simple functions 30 times | -1.95% |
-| 5,000 Decimal additions, multiplies, divides and quantizes | -29.58% |
-| 50,000 integer dumps through one file-backed Pickler | -58.16% |
-| 5,000 SQLite queries with trace and progress callbacks | +0.49% |
-| 20 local TLS handshakes with a client message callback | -0.47% |
-| 80 pairs of BLAKE2b and BLAKE2s digests of 64 KiB | -13.96% |
+| Compile 100 simple functions 30 times | -5.22% |
+| 5,000 Decimal additions, multiplies, divides and quantizes | -42.24% |
+| 50,000 integer dumps through one file-backed Pickler | -58.60% |
+| 5,000 SQLite queries with trace and progress callbacks | +0.20% |
+| 20 local TLS handshakes with a client message callback | -0.23% |
+| 80 pairs of BLAKE2b and BLAKE2s digests of 64 KiB | -14.05% |
 
 The Decimal loop evaluated `((a + b) * a / b).quantize(c)` with inputs
 `123.4`, `9.87` and `0.01`. Counting digits from bit length avoided many
 temporary strings. The Pickler used an in-memory file. Looking up its
 optional reducer directly avoids constructing an exception for every
 missing hook. These measurements cover only the operations listed.
+
+At `d2391ac` we also compared 41 pyperformance variants with
+`a6fbacc`. Eight alternating pairs per variant flagged four slowdowns
+above 2%. We confirmed those four with 20 pairs and repeated them with
+20 pairs at `4617376`. Both builds in each pair used the same core and
+loop count. Each worker warmed up once and supplied the median of three
+timed values. The table reports the median of paired elapsed time ratios.
+
+| Variant | Before | After |
+|---|---:|---:|
+| `base16_small` | +3.32% | -1.47% |
+| `base64_small` | +22.80% | -10.96% |
+| `urlsafe_base64_small` | +16.27% | -3.62% |
+| `telco` | +11.13% | -5.55% |
+
+Exact bytes now bypass buffer acquisition. Decimal addition can skip
+alignment for equal scales and signs. Finalization returns early when
+the context needs no rounding, clamping or exponent adjustment.
 
 ## Linear callback references
 
