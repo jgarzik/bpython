@@ -50,11 +50,15 @@ void *capi__PyThreadState_UncheckedGet(void) {
     return c_stack_attached() ? capi_PyThreadState_Get() : NULL;
 }
 
-int64_t capi_PyInterpreterState_GetID(void *interpreter) {
-    if (interpreter == capi_PyInterpreterState_Main()) return 0;
+void *capi_PyInterpreterState_Get(void) {
     void *current;
     memcpy(&current, (char *)capi_PyThreadState_Get() + 16, sizeof(current));
-    if (interpreter && interpreter == current)
+    return current;
+}
+
+int64_t capi_PyInterpreterState_GetID(void *interpreter) {
+    if (interpreter == capi_PyInterpreterState_Main()) return 0;
+    if (interpreter && interpreter == capi_PyInterpreterState_Get())
         return capi__PyBp_CurrentInterpreterID();
     capi__PyBp_SystemError("interpreter is not active on this thread");
     return -1;
