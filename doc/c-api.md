@@ -27,6 +27,15 @@ can reject the object at `dlopen` because it assumes the object needs an
 executable stack. `tests/test_c_extension.py` checks that loading an
 extension leaves the main thread's stack permissions unchanged.
 
+## Allocation traces
+
+Extensions can call `PyTraceMalloc_Track` and `PyTraceMalloc_Untrack`.
+Each domain has independent address keys, including addresses 0 and 1.
+Tracking an existing key replaces its size and traceback. Both calls
+return -2 when tracing is disabled. The VM allocator uses domain 0.
+The [domain test](../tests/test_tracemalloc_domains.py) exercises the
+ABI through `ctypes.pythonapi` on both interpreters.
+
 ## Twins
 
 An object that C has seen has a *twin*: a C struct with CPython's layout.

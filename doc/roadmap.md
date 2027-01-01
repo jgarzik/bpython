@@ -8,30 +8,26 @@ run.
 ## 1. Conformance burn-down
 
 The [conformance table](../README.md#conformance) separates Linux CI
-from the local CPython survey. At `58bf66f`, nine runnable
-cases differed from CPython in each CI configuration. The runner excludes
-cases that fail under the reference interpreter. See `tests/passing.txt` for
-the regression floor.
+from the local CPython survey. At `1162c74`, one runnable case
+differed from CPython in each CI configuration. The runner excludes
+cases that fail under the reference interpreter. See `tests/passing.txt`
+for the regression floor.
 
-At `11b07bb`, the local CPython 3.12.3 comparison has four cases
-outside the regression floor.
-
-| Test | Remaining work |
-| --- | --- |
-| `test_syntax_error_places` | Match diagnostic precedence and spans |
-| `test_perf_trampoline` | Map live native frames for Linux perf |
-| `test_memory_exhausted` | Recover after many small allocations |
-| `test_out_of_memory_growth` | Report allocation failures during growth |
+`test_memory_exhausted` checks whether the interpreter recovers after
+many small allocations, including cycles and allocations in a worker
+thread. Lowering the address-space limit below the existing heap
+reservation leaves no room for some native allocations. The VM needs
+enough space to raise `MemoryError`, unwind and continue executing.
 
 The upstream 3.12.16 CSV suite expects an escaped leading decimal
 point to allow numeric conversion under `QUOTE_NONNUMERIC`. The local
 3.12.3 reference treats that field as a string.
 
 Run `python3.12 tools/difftest.py --gaps DIR` to collect current differences
-in a new directory. Run `python3.12 tools/difftest.py test_syntax_error_places`
-to see the first differences. The local reference also differs on
-`math.acosh` rounding, executable location and the zlib version check.
-These three remain in the regression floor for CI.
+in a new directory. Run `python3.12 tools/difftest.py test_memory_exhausted`
+to inspect the remaining case. Local comparisons also depend on whether
+the interpreter is installed under its prefix, the zlib headers used
+at build time, the extension search path and optional socket features.
 
 The TLS 1.3 test `test_ssl.ThreadedTests.test_wrong_cert_tls13` can
 receive a connection reset before the client reads the certificate

@@ -45,18 +45,18 @@ See [doc/user-guide.md](doc/user-guide.md) for the command line,
 
 ## Conformance
 
-[Linux CI at `58bf66f`][ci] used Blood `0.0.29`. Both architectures
+[Linux CI at `1162c74`][ci] used Blood `0.0.29`. Both architectures
 passed lint and reported zero regressions against the differential
 test floor.
 
-[ci]: https://github.com/jgarzik/bpython/actions/runs/53175721174
+[ci]: https://github.com/jgarzik/bpython/actions/runs/53177516218
 
 | Check | x86-64 | AArch64 |
 |-------|-------:|--------:|
-| Blood unit tests | 467 / 467 | 467 / 467 |
+| Blood unit tests | 468 / 468 | 468 / 468 |
 | Stdlib modules compiled | 755 / 755 | 755 / 755 |
-| Differential, default | 1,495 / 1,504 | 1,493 / 1,502 |
-| Differential, `--no-pyc` | 1,494 / 1,503 | 1,493 / 1,502 |
+| Differential, default | 1,502 / 1,503 | 1,502 / 1,503 |
+| Differential, `--no-pyc` | 1,503 / 1,504 | 1,502 / 1,503 |
 
 At `16dbd87`, a local Ubuntu 26.04 x86-64 run of
 `python3.12 tools/run_cpython_tests.py --jobs 6` covered 414 suites.
