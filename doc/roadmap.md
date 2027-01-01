@@ -8,7 +8,7 @@ run.
 ## 1. Conformance burn-down
 
 The [conformance table](../README.md#conformance) separates Linux CI
-from the local CPython survey. At `1162c74`, one runnable case
+from the local CPython survey. At `1747b3a`, one runnable case
 differed from CPython in each CI configuration. The runner excludes
 cases that fail under the reference interpreter. See `tests/passing.txt`
 for the regression floor.

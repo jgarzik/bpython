@@ -45,24 +45,25 @@ See [doc/user-guide.md](doc/user-guide.md) for the command line,
 
 ## Conformance
 
-[Linux CI at `1162c74`][ci] used Blood `0.0.29`. Both architectures
+[Linux CI at `1747b3a`][ci] used Blood `0.0.29`. Both architectures
 passed lint and reported zero regressions against the differential
 test floor.
 
-[ci]: https://github.com/jgarzik/bpython/actions/runs/53177516218
+[ci]: https://github.com/jgarzik/bpython/actions/runs/53190626951
 
 | Check | x86-64 | AArch64 |
 |-------|-------:|--------:|
 | Blood unit tests | 468 / 468 | 468 / 468 |
 | Stdlib modules compiled | 755 / 755 | 755 / 755 |
-| Differential, default | 1,502 / 1,503 | 1,502 / 1,503 |
-| Differential, `--no-pyc` | 1,503 / 1,504 | 1,502 / 1,503 |
+| Differential, default | 1,505 / 1,506 | 1,505 / 1,506 |
+| Differential, `--no-pyc` | 1,506 / 1,507 | 1,505 / 1,506 |
 
-At `16dbd87`, a local Ubuntu 26.04 x86-64 run of
-`python3.12 tools/run_cpython_tests.py --jobs 6` covered 414 suites.
-It recorded 36,737 passes, 2,232 skips, one failure and eight errors.
-The TLS 1.3 certificate test received a connection reset before it
-could read the alert.
+At `1747b3a`, a local Ubuntu 26.04 x86-64 run of
+`python3.12 tools/run_cpython_tests.py --jobs 6` covered 415 suites.
+It recorded 36,784 passes, 2,246 skips, four failures and eight errors.
+The [known failures](tests/cpython_known_failures.txt) account for ten
+of these cases, including two version 2 marshal identity checks. The
+other two were the CSV quoting difference and the TLS 1.3 reset race.
 See the [roadmap](doc/roadmap.md#1-conformance-burn-down) for remaining
 differences and host dependencies.
 
