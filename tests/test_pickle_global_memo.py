@@ -1,4 +1,5 @@
 """STACK_GLOBAL module identity and legacy keyword constructors."""
+import copyreg
 import pickle
 import pickletools
 
@@ -31,3 +32,11 @@ def identity(value):
 for proto in (4, 5):
     for value in (Item, identity):
         print(pickle.dumps([value.__qualname__, value], proto))
+
+for code in (1, 256, 65536):
+    copyreg.add_extension(__name__, "Item", code)
+    try:
+        for proto in (2, 3, 4, 5):
+            print(pickle.dumps([Item, Item], proto))
+    finally:
+        copyreg.remove_extension(__name__, "Item", code)

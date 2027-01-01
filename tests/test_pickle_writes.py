@@ -30,3 +30,23 @@ for raw in (bytes(65536), bytearray(65536)):
         assert len(stream.parts) == 3
         pair = pickle.loads(pickle.dumps([value, value], protocol=5))
         assert pair[0] is pair[1]
+
+# READONLY_BUFFER only wraps writable sources.
+for value in (b"abc", memoryview(b"abc"), pickle.PickleBuffer(b"abc"),
+              bytearray(b"abc"), memoryview(bytearray(b"abc"))):
+    result = pickle.loads(b"\x80\x05\x97\x98.", buffers=[value])
+    assert memoryview(result).readonly
+    assert (result is value) == memoryview(value).readonly
+
+
+class Shrink:
+    def __reduce__(self):
+        del items[offset + 1:]
+        return int, (7,)
+
+
+for proto in range(6):
+    for offset in (0, 1, 999, 1000):
+        items = [0] * offset + [Shrink(), 8, 9]
+        restored = pickle.loads(pickle.dumps(items, proto))
+        assert restored == [0] * offset + [7]
