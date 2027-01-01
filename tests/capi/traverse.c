@@ -57,3 +57,41 @@ int reuse(void) {
     cached = 0;
     return 1;
 }
+
+extern void *PyObject_Malloc(uintptr_t);
+
+static int released;
+
+static void dispose(void *obj) {
+    ++released;
+    PyObject_Free(obj);
+}
+
+/* A native helper may never cross the Python boundary at all. */
+int local_helper(void) {
+    static Type type = {{[0] = 1, [3] = (uintptr_t)"probe.Local",
+                         [4] = 16, [6] = (uintptr_t)dispose}};
+    if (PyType_Ready(&type)) return 0;
+    void *obj = PyObject_Malloc(16);
+    if (!obj) return 0;
+    Py_DecRef(PyObject_Init(obj, &type));
+    return released;
+}
+
+extern void *PyTuple_New(int64_t);
+extern void *PyObject_CallObject(void *, void *);
+
+/* A native packer can reuse its private argument storage between calls. */
+int repeated_call(void *fn, void *a, void *b) {
+    void **args = PyTuple_New(1);
+    if (!args) return -1;
+    args[3] = a;
+    void *first = PyObject_CallObject(fn, args);
+    args[3] = b;
+    void *second = first ? PyObject_CallObject(fn, args) : 0;
+    Py_IncRef(b);
+    Py_DecRef(args);
+    if (first) Py_DecRef(first);
+    if (second) Py_DecRef(second);
+    return second ? 0 : -1;
+}

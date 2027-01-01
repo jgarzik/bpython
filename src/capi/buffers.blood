@@ -111,6 +111,11 @@ priv fn memoryview_twin(w: World, mut t: Thread, a: u64, at: u64)
     let out = at + C_MV_VIEW
     CapiHost.clear(at + CO_SIZE, C_MV_DIMS - CO_SIZE)
     if mv_is_released(w, a) { return }
+    if (ld(w, a + MV_FLAGS) & MVF_INDIRECT) != 0 {
+        let desc = ld(w, ld(w, a + MV_MBUF) + MBUF_DESCRIPTOR)
+        CtypesHost.copy(out, ld(w, desc + CAPSULE_ADDRESS), C_VIEW_SIZE)
+        return
+    }
     let address = capi_buffer_address(w, mut t, ptr(a))?
     let (format, _) = twin_str_utf8(w, mut t, ld(w, a + MV_FORMAT))?
     let ndim = ld(w, a + MV_NDIM)
@@ -132,4 +137,131 @@ priv fn memoryview_twin(w: World, mut t: Thread, a: u64, at: u64)
     CtypesHost.store(out + VIEW_NDIM, 4, ndim)
     ct_store_ptr(out + VIEW_FORMAT, format)
     ct_store_ptr(out, if address == 0 { data + 24 * ndim } else { address })
+}
+
+priv const C_BUF_WRITE: i64 = 0x200
+
+/// Read a borrowed descriptor. Its owner and release hook stay with C.
+priv fn borrowed_layout(w: World, mut t: Thread, at: u64)
+    -> PyBuf needs { Sys } fails { PyErr } {
+    let buf = pybuf_empty()
+    buf.len = ct_load_ptr(at + VIEW_LEN)
+    buf.itemsize = ct_load_ptr(at + VIEW_ITEMSIZE)
+    buf.readonly = CtypesHost.load(at + VIEW_READONLY, 4) != 0
+    buf.ndim = CtypesHost.load(at + VIEW_NDIM, 4)
+    c_buffer_layout(w, mut t, mut buf, at)?
+    buf
+}
+
+// @capi object PyMemoryView_FromBuffer(pointer)
+pub fn capi_view_from_buffer(w: World, mut t: Thread, at: u64)
+    -> Val needs { Sys } fails { PyErr } {
+    if at == 0 || ct_load_ptr(at) == 0 {
+        fail value_error(w, mut t,
+            "PyMemoryView_FromBuffer(): info->buf is NULL")
+    }
+    let buf = borrowed_layout(w, mut t, at)?
+    let fmt = ct_load_ptr(at + VIEW_FORMAT)
+    if fmt != 0 { buf.format = c_str(w, mut t, fmt)? }
+    memoryview_from_buffer(w, mut t, buf)
+}
+
+// @capi object PyMemoryView_FromMemory(pointer, ssize, int)
+pub fn capi_view_from_memory(w: World, mut t: Thread, at: u64, size: i64,
+    flags: i64) -> Val needs { Sys } fails { PyErr } {
+    if size < 0 || (at == 0 && size != 0) { fail invalid_buffer(w, mut t) }
+    let buf = pybuf_empty()
+    buf.base = at | RAW_MEM_TAG
+    buf.len = size.to_u64()
+    buf.readonly = flags != C_BUF_WRITE
+    buf.shape.push(size)
+    buf.strides.push(1)
+    memoryview_from_buffer(w, mut t, buf)
+}
+
+priv fn c_order_matches(c: bool, f: bool, order: u8) -> bool {
+    if order == 'C' { c } else if order == 'F' { f }
+    else { order == 'A' && (c || f) }
+}
+
+// @capi object PyMemoryView_GetContiguous(object, int, int)
+pub fn capi_contiguous_view(w: World, mut t: Thread, obj: Val, flags: i64,
+    order: i64) -> Val needs { Sys } fails { PyErr } {
+    let view = mv_from_object(w, mut t, obj, PYBUF_FULL_RO)?
+    defer decref(w, mut t, view)
+    let fl = ld(w, view.bits + MV_FLAGS)
+    if flags == C_BUF_WRITE && (fl & MVF_READONLY) != 0 {
+        fail raise_msg(w, mut t, T_BUFFER_ERROR,
+            "underlying buffer is not writable")
+    }
+    let byte = order.to_u8()
+    if c_order_matches((fl & MVF_C) != 0, (fl & MVF_F) != 0, byte) {
+        return newref(w, t, view)
+    }
+    if flags == C_BUF_WRITE {
+        fail raise_msg(w, mut t, T_BUFFER_ERROR,
+            "writable contiguous buffer requested for a non-contiguous object")
+    }
+    let out = std.bytes.Bytes.new()
+    mv_copy_bytes(w, view.bits, byte, mut out)
+    // The copy owns bytes but still describes the original element type.
+    let buf = pybuf_empty()
+    buf.obj = bytes_new(w, mut t, out.view_of())
+    buf.base = buf.obj.bits + BYTES_DATA
+    buf.len = ld(w, view.bits + MV_LEN)
+    buf.ndim = ld(w, view.bits + MV_NDIM)
+    buf.itemsize = ld(w, view.bits + MV_ITEMSIZE)
+    buf.format = newref(w, t, ldv(w, view.bits + MV_FORMAT))
+    buf.shape = mv_shape_vec(w, view.bits)
+    buf.strides = mv_strides_vec(w, view.bits)
+    let stride = buf.itemsize.to_i64()
+    for i in 0..buf.ndim {
+        let axis = if byte == 'F' { i } else { buf.ndim - i - 1 }
+        buf.strides[axis] = stride
+        stride *= buf.shape[axis]
+    }
+    memoryview_from_buffer(w, mut t, buf)
+}
+
+// @capi bool PyBuffer_IsContiguous(pointer, int)
+pub fn capi_is_contiguous(w: World, mut t: Thread, at: u64, order: i64)
+    -> bool needs { Sys } {
+    if ct_load_ptr(at + VIEW_SUBOFFSETS) != 0 { return false }
+    let buf = try { borrowed_layout(w, mut t, at)? } catch {
+        PyErr { .. } => { err_clear(w, mut t); return false }
+    }
+    let (c, f) = buffer_contiguity(buf.ndim, buf.len, buf.itemsize,
+        buf.shape, buf.strides)
+    c_order_matches(c, f, order.to_u8())
+}
+
+// @capi pointer PyBuffer_GetPointer(pointer, pointer)
+pub fn capi_buffer_pointer(w: World, mut t: Thread, at: u64, indices: u64)
+    -> u64 needs { Sys } {
+    let strides = ct_load_ptr(at + VIEW_STRIDES)
+    let indirect = ct_load_ptr(at + VIEW_SUBOFFSETS)
+    let address = ct_load_ptr(at)
+    for i in 0..CtypesHost.load(at + VIEW_NDIM, 4) {
+        let stride = ct_load_ptr(strides + i * 8)
+        let index = ct_load_ptr(indices + i * 8)
+        address = address.wrapping_add(stride.wrapping_mul(index))
+        if indirect != 0 {
+            let offset = ct_load_ptr(indirect + i * 8)
+            if offset.to_i64() >= 0 { address = ct_load_ptr(address) + offset }
+        }
+    }
+    address
+}
+
+// @capi int PyBuffer_ToContiguous(pointer, pointer, ssize, int)
+pub fn capi_to_contiguous(w: World, mut t: Thread, dest: u64, at: u64,
+    length: i64, order: i64) -> i64 needs { Sys } fails { PyErr } {
+    let buf = borrowed_layout(w, mut t, at)?
+    if length.to_u64() != buf.len {
+        fail value_error(w, mut t, "PyBuffer_ToContiguous: len != view->len")
+    }
+    let out = std.bytes.Bytes.new()
+    buffer_copy_bytes(w, buf, order.to_u8(), mut out)
+    ct_write(dest, out.view_of())
+    0
 }

@@ -1,5 +1,6 @@
 """Py_buffer layout, sharing and release across the native boundary."""
 import array
+import struct
 from ctypes import (POINTER, Structure, byref, c_char_p, c_int, c_ssize_t,
                     c_ubyte, c_void_p, py_object, pythonapi, string_at)
 
@@ -86,3 +87,50 @@ with make(memoryview(source)[::-2]) as m:
         print(native.suboffsets, native.readonly)
         c_ubyte.from_address(native.buf).value = 88
     print(source)
+
+# C-only descriptors borrow the exporter for the lifetime of this block.
+acquire(memoryview(source)[::-2], byref(b), 0x11c)
+try:
+    contiguous = pythonapi.PyBuffer_IsContiguous
+    contiguous.argtypes = POINTER(Buffer), c_int
+    print(contiguous(byref(b), ord("C")))
+    ptr = pythonapi.PyBuffer_GetPointer
+    ptr.argtypes = POINTER(Buffer), POINTER(c_ssize_t)
+    ptr.restype = c_void_p
+    print(string_at(ptr(byref(b), byref(c_ssize_t(1))), 1))
+    dest = (c_ubyte * 3)()
+    copy = pythonapi.PyBuffer_ToContiguous
+    copy.argtypes = c_void_p, POINTER(Buffer), c_ssize_t, c_int
+    print(copy(dest, byref(b), 3, ord("C")), bytes(dest))
+    wrap = pythonapi.PyMemoryView_FromBuffer
+    wrap.argtypes = POINTER(Buffer),
+    wrap.restype = py_object
+    with wrap(byref(b)) as view:
+        print(view.obj, view.tolist())
+    raw = pythonapi.PyMemoryView_FromMemory
+    raw.argtypes = c_void_p, c_ssize_t, c_int
+    raw.restype = py_object
+    with raw(dest, 3, 0x200) as view:
+        view[1] = 89
+        print(view.obj, bytes(dest))
+    as_c = pythonapi.PyMemoryView_GetContiguous
+    as_c.argtypes = py_object, c_int, c_int
+    as_c.restype = py_object
+    with as_c(memoryview(source)[::-2], 0x100, ord("C")) as view:
+        print(view.tobytes(), view.readonly)
+finally:
+    release(byref(b))
+
+# Native packers inspect the size and number of values together.
+
+packer = struct.Struct("2i4x")
+hold = pythonapi.Py_IncRef
+hold.argtypes = py_object,
+hold.restype = None
+hold(packer)
+print((c_ssize_t * 2).from_address(id(packer) + 16)[:])
+pythonapi.Py_DecRef(py_object(packer))
+
+words = memoryview(array.array("i", range(8)))[::-2]
+with as_c(words, 0x100, ord("C")) as view:
+    print(view.format, view.shape, view.strides, view.tolist())

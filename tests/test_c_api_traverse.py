@@ -15,6 +15,10 @@ with tempfile.TemporaryDirectory() as tmp:
     probe = ct.PyDLL(lib)
     probe.scalar_type.restype = ct.py_object
     Scalar = probe.scalar_type()
+    print(probe.local_helper())
+    probe.repeated_call.argtypes = (ct.py_object,) * 3
+    seen = []
+    print(probe.repeated_call(seen.append, "one", "two"), seen)
 
 print(Scalar.__base__.__name__, issubclass(Scalar, float))
 value = Scalar(2.5)

@@ -30,1664 +30,1699 @@ PyObject *capi_PyBool_FromLong(int64_t a0) {
     return OBJECT(capi_call(1, args));
 }
 
+void *capi_PyBuffer_GetPointer(const void *a0, const void *a1) {
+    const uint64_t args[] = { WORD(a0), WORD(a1) };
+    return OBJECT(capi_call(2, args));
+}
+
+int capi_PyBuffer_IsContiguous(const void *a0, int a1) {
+    const uint64_t args[] = { WORD(a0), (uint64_t)(int64_t)a1 };
+    return (int)capi_call(3, args);
+}
+
 void capi_PyBuffer_Release(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(2, args);
+    (void)capi_call(4, args);
+}
+
+int capi_PyBuffer_ToContiguous(const void *a0, const void *a1, Py_ssize_t a2, int a3) {
+    const uint64_t args[] = { WORD(a0), WORD(a1), (uint64_t)a2, (uint64_t)(int64_t)a3 };
+    return (int)capi_call(5, args);
 }
 
 PyObject *capi_PyBytes_FromString(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(3, args));
+    return OBJECT(capi_call(6, args));
 }
 
 PyObject *capi_PyBytes_FromStringAndSize(const void *a0, Py_ssize_t a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1 };
-    return OBJECT(capi_call(4, args));
+    return OBJECT(capi_call(7, args));
 }
 
 PyObject *capi_PyCMethod_New(const void *a0, PyObject *a1, PyObject *a2, PyObject *a3) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2), WORD(a3) };
-    return OBJECT(capi_call(5, args));
+    return OBJECT(capi_call(8, args));
 }
 
 int capi_PyCallable_Check(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(6, args);
+    return (int)capi_call(9, args);
 }
 
 void *capi_PyCapsule_GetContext(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(7, args));
+    return OBJECT(capi_call(10, args));
 }
 
 void *capi_PyCapsule_GetName(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(8, args));
+    return OBJECT(capi_call(11, args));
 }
 
 void *capi_PyCapsule_GetPointer(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(9, args));
+    return OBJECT(capi_call(12, args));
 }
 
 void *capi_PyCapsule_Import(const void *a0, int a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)(int64_t)a1 };
-    return OBJECT(capi_call(10, args));
+    return OBJECT(capi_call(13, args));
 }
 
 int capi_PyCapsule_IsValid(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(11, args);
+    return (int)capi_call(14, args);
 }
 
 PyObject *capi_PyCapsule_New(const void *a0, const void *a1, const void *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return OBJECT(capi_call(12, args));
+    return OBJECT(capi_call(15, args));
 }
 
 int capi_PyCapsule_SetContext(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(13, args);
+    return (int)capi_call(16, args);
 }
 
 int capi_PyCapsule_SetName(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(14, args);
+    return (int)capi_call(17, args);
 }
 
 PyObject *capi_PyCode_NewEmpty(const void *a0, const void *a1, int a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), (uint64_t)(int64_t)a2 };
-    return OBJECT(capi_call(15, args));
+    return OBJECT(capi_call(18, args));
 }
 
 PyObject *capi_PyComplex_FromDoubles(double a0, double a1) {
     const uint64_t args[] = { capi_bits(a0), capi_bits(a1) };
-    return OBJECT(capi_call(16, args));
+    return OBJECT(capi_call(19, args));
 }
 
 double capi_PyComplex_ImagAsDouble(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return capi_double(capi_call(17, args));
+    return capi_double(capi_call(20, args));
 }
 
 double capi_PyComplex_RealAsDouble(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return capi_double(capi_call(18, args));
+    return capi_double(capi_call(21, args));
 }
 
 int capi_PyContextVar_Get(PyObject *a0, PyObject *a1, const void *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return (int)capi_call(19, args);
+    return (int)capi_call(22, args);
 }
 
 PyObject *capi_PyContextVar_New(const void *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(20, args));
+    return OBJECT(capi_call(23, args));
 }
 
 int capi_PyContextVar_Reset(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(21, args);
+    return (int)capi_call(24, args);
 }
 
 PyObject *capi_PyContextVar_Set(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(22, args));
+    return OBJECT(capi_call(25, args));
 }
 
 PyObject *capi_PyDictProxy_New(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(23, args));
+    return OBJECT(capi_call(26, args));
 }
 
 void capi_PyDict_Clear(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(24, args);
+    (void)capi_call(27, args);
 }
 
 int capi_PyDict_Contains(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(25, args);
+    return (int)capi_call(28, args);
 }
 
 PyObject *capi_PyDict_Copy(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(26, args));
+    return OBJECT(capi_call(29, args));
 }
 
 int capi_PyDict_DelItem(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(27, args);
+    return (int)capi_call(30, args);
 }
 
 int capi_PyDict_DelItemString(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(28, args);
+    return (int)capi_call(31, args);
 }
 
 PyObject *capi_PyDict_GetItem(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(29, args));
+    return OBJECT(capi_call(32, args));
 }
 
 PyObject *capi_PyDict_GetItemString(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(30, args));
+    return OBJECT(capi_call(33, args));
 }
 
 PyObject *capi_PyDict_GetItemWithError(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(31, args));
+    return OBJECT(capi_call(34, args));
 }
 
 int capi_PyDict_Merge(PyObject *a0, PyObject *a1, int a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), (uint64_t)(int64_t)a2 };
-    return (int)capi_call(32, args);
+    return (int)capi_call(35, args);
 }
 
 PyObject *capi_PyDict_New(void) {
     const uint64_t args[] = { 0 };
-    return OBJECT(capi_call(33, args));
+    return OBJECT(capi_call(36, args));
 }
 
 int capi_PyDict_Next(PyObject *a0, const void *a1, const void *a2, const void *a3) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2), WORD(a3) };
-    return (int)capi_call(34, args);
+    return (int)capi_call(37, args);
 }
 
 PyObject *capi_PyDict_SetDefault(PyObject *a0, PyObject *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return OBJECT(capi_call(35, args));
+    return OBJECT(capi_call(38, args));
 }
 
 int capi_PyDict_SetItem(PyObject *a0, PyObject *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return (int)capi_call(36, args);
+    return (int)capi_call(39, args);
 }
 
 int capi_PyDict_SetItemString(PyObject *a0, const void *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return (int)capi_call(37, args);
+    return (int)capi_call(40, args);
 }
 
 Py_ssize_t capi_PyDict_Size(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (Py_ssize_t)capi_call(38, args);
+    return (Py_ssize_t)capi_call(41, args);
 }
 
 int capi_PyDict_Update(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(39, args);
+    return (int)capi_call(42, args);
 }
 
 PyObject *capi_PyDict_Values(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(40, args));
+    return OBJECT(capi_call(43, args));
 }
 
 int capi_PyErr_CheckSignals(void) {
     const uint64_t args[] = { 0 };
-    return (int)capi_call(41, args);
+    return (int)capi_call(44, args);
 }
 
 void capi_PyErr_Clear(void) {
     const uint64_t args[] = { 0 };
-    (void)capi_call(42, args);
+    (void)capi_call(45, args);
 }
 
 int capi_PyErr_ExceptionMatches(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(43, args);
+    return (int)capi_call(46, args);
 }
 
 void capi_PyErr_Fetch(const void *a0, const void *a1, const void *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    (void)capi_call(44, args);
+    (void)capi_call(47, args);
 }
 
 PyObject *capi_PyErr_GetHandledException(void) {
     const uint64_t args[] = { 0 };
-    return OBJECT(capi_call(45, args));
+    return OBJECT(capi_call(48, args));
 }
 
 PyObject *capi_PyErr_GetRaisedException(void) {
     const uint64_t args[] = { 0 };
-    return OBJECT(capi_call(46, args));
+    return OBJECT(capi_call(49, args));
 }
 
 int capi_PyErr_GivenExceptionMatches(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(47, args);
+    return (int)capi_call(50, args);
 }
 
 PyObject *capi_PyErr_NewException(const char *a0, PyObject *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return OBJECT(capi_call(48, args));
+    return OBJECT(capi_call(51, args));
 }
 
 PyObject *capi_PyErr_NewExceptionWithDoc(const char *a0, const void *a1, PyObject *a2, PyObject *a3) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2), WORD(a3) };
-    return OBJECT(capi_call(49, args));
+    return OBJECT(capi_call(52, args));
 }
 
 PyObject *capi_PyErr_NoMemory(void) {
     const uint64_t args[] = { 0 };
-    return OBJECT(capi_call(50, args));
+    return OBJECT(capi_call(53, args));
 }
 
 void capi_PyErr_NormalizeException(const void *a0, const void *a1, const void *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    (void)capi_call(51, args);
+    (void)capi_call(54, args);
 }
 
 PyObject *capi_PyErr_Occurred(void) {
     const uint64_t args[] = { 0 };
-    return OBJECT(capi_call(52, args));
+    return OBJECT(capi_call(55, args));
 }
 
 void capi_PyErr_Print(void) {
     const uint64_t args[] = { 0 };
-    (void)capi_call(53, args);
+    (void)capi_call(56, args);
 }
 
 void capi_PyErr_PrintEx(int a0) {
     const uint64_t args[] = { (uint64_t)(int64_t)a0 };
-    (void)capi_call(54, args);
+    (void)capi_call(57, args);
 }
 
 void capi_PyErr_Restore(PyObject *a0, PyObject *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    (void)capi_call(55, args);
+    (void)capi_call(58, args);
 }
 
 void capi_PyErr_SetHandledException(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(56, args);
+    (void)capi_call(59, args);
 }
 
 void capi_PyErr_SetNone(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(57, args);
+    (void)capi_call(60, args);
 }
 
 void capi_PyErr_SetObject(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    (void)capi_call(58, args);
+    (void)capi_call(61, args);
 }
 
 void capi_PyErr_SetRaisedException(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(59, args);
+    (void)capi_call(62, args);
 }
 
 void capi_PyErr_SetString(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    (void)capi_call(60, args);
+    (void)capi_call(63, args);
 }
 
 int capi_PyErr_WarnEx(PyObject *a0, const void *a1, Py_ssize_t a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), (uint64_t)a2 };
-    return (int)capi_call(61, args);
+    return (int)capi_call(64, args);
 }
 
 void capi_PyErr_WriteUnraisable(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(62, args);
+    (void)capi_call(65, args);
 }
 
 PyObject *capi_PyEval_GetBuiltins(void) {
     const uint64_t args[] = { 0 };
-    return OBJECT(capi_call(63, args));
+    return OBJECT(capi_call(66, args));
 }
 
 PyObject *capi_PyException_GetTraceback(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(64, args));
+    return OBJECT(capi_call(67, args));
 }
 
 void capi_PyException_SetCause(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    (void)capi_call(65, args);
+    (void)capi_call(68, args);
 }
 
 void capi_PyException_SetContext(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    (void)capi_call(66, args);
+    (void)capi_call(69, args);
 }
 
 int capi_PyException_SetTraceback(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(67, args);
+    return (int)capi_call(70, args);
 }
 
 double capi_PyFloat_AsDouble(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return capi_double(capi_call(68, args));
+    return capi_double(capi_call(71, args));
 }
 
 PyObject *capi_PyFloat_FromDouble(double a0) {
     const uint64_t args[] = { capi_bits(a0) };
-    return OBJECT(capi_call(69, args));
+    return OBJECT(capi_call(72, args));
 }
 
 PyObject *capi_PyFloat_FromString(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(70, args));
+    return OBJECT(capi_call(73, args));
 }
 
 PyObject *capi_PyFrame_New(const void *a0, PyObject *a1, PyObject *a2, PyObject *a3) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2), WORD(a3) };
-    return OBJECT(capi_call(71, args));
+    return OBJECT(capi_call(74, args));
 }
 
 int capi_PyGC_Disable(void) {
     const uint64_t args[] = { 0 };
-    return (int)capi_call(72, args);
+    return (int)capi_call(75, args);
 }
 
 int capi_PyGC_Enable(void) {
     const uint64_t args[] = { 0 };
-    return (int)capi_call(73, args);
+    return (int)capi_call(76, args);
 }
 
 PyObject *capi_PyImport_AddModule(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(74, args));
+    return OBJECT(capi_call(77, args));
 }
 
 PyObject *capi_PyImport_GetModule(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(75, args));
+    return OBJECT(capi_call(78, args));
 }
 
 PyObject *capi_PyImport_GetModuleDict(void) {
     const uint64_t args[] = { 0 };
-    return OBJECT(capi_call(76, args));
+    return OBJECT(capi_call(79, args));
 }
 
 PyObject *capi_PyImport_Import(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(77, args));
+    return OBJECT(capi_call(80, args));
 }
 
 PyObject *capi_PyImport_ImportModule(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(78, args));
+    return OBJECT(capi_call(81, args));
 }
 
 PyObject *capi_PyImport_ImportModuleLevelObject(PyObject *a0, PyObject *a1, PyObject *a2, PyObject *a3, int a4) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2), WORD(a3), (uint64_t)(int64_t)a4 };
-    return OBJECT(capi_call(79, args));
+    return OBJECT(capi_call(82, args));
 }
 
 int capi_PyIndex_Check(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(80, args);
+    return (int)capi_call(83, args);
 }
 
 int capi_PyIter_Check(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(81, args);
+    return (int)capi_call(84, args);
 }
 
 PyObject *capi_PyIter_Next(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(82, args));
+    return OBJECT(capi_call(85, args));
 }
 
 int capi_PyList_Append(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(83, args);
+    return (int)capi_call(86, args);
 }
 
 PyObject *capi_PyList_AsTuple(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(84, args));
+    return OBJECT(capi_call(87, args));
 }
 
 void *capi_PyList_GetItem(PyObject *a0, Py_ssize_t a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1 };
-    return OBJECT(capi_call(85, args));
+    return OBJECT(capi_call(88, args));
 }
 
 PyObject *capi_PyList_New(Py_ssize_t a0) {
     const uint64_t args[] = { (uint64_t)a0 };
-    return OBJECT(capi_call(86, args));
+    return OBJECT(capi_call(89, args));
 }
 
 int capi_PyList_SetItem(PyObject *a0, Py_ssize_t a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1, WORD(a2) };
-    return (int)capi_call(87, args);
+    return (int)capi_call(90, args);
 }
 
 int capi_PyList_SetSlice(PyObject *a0, Py_ssize_t a1, Py_ssize_t a2, PyObject *a3) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1, (uint64_t)a2, WORD(a3) };
-    return (int)capi_call(88, args);
+    return (int)capi_call(91, args);
 }
 
 Py_ssize_t capi_PyList_Size(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (Py_ssize_t)capi_call(89, args);
+    return (Py_ssize_t)capi_call(92, args);
 }
 
 double capi_PyLong_AsDouble(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return capi_double(capi_call(90, args));
+    return capi_double(capi_call(93, args));
 }
 
 int64_t capi_PyLong_AsLong(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int64_t)capi_call(91, args);
+    return (int64_t)capi_call(94, args);
 }
 
 int64_t capi_PyLong_AsLongAndOverflow(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int64_t)capi_call(92, args);
+    return (int64_t)capi_call(95, args);
 }
 
 int64_t capi_PyLong_AsLongLong(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int64_t)capi_call(93, args);
+    return (int64_t)capi_call(96, args);
 }
 
 int64_t capi_PyLong_AsLongLongAndOverflow(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int64_t)capi_call(94, args);
+    return (int64_t)capi_call(97, args);
 }
 
 Py_ssize_t capi_PyLong_AsSsize_t(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (Py_ssize_t)capi_call(95, args);
+    return (Py_ssize_t)capi_call(98, args);
 }
 
 uint64_t capi_PyLong_AsUnsignedLong(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return capi_call(96, args);
+    return capi_call(99, args);
 }
 
 uint64_t capi_PyLong_AsUnsignedLongLong(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return capi_call(97, args);
+    return capi_call(100, args);
 }
 
 uint64_t capi_PyLong_AsUnsignedLongLongMask(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return capi_call(98, args);
+    return capi_call(101, args);
 }
 
 void *capi_PyLong_AsVoidPtr(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(99, args));
+    return OBJECT(capi_call(102, args));
 }
 
 PyObject *capi_PyLong_FromDouble(double a0) {
     const uint64_t args[] = { capi_bits(a0) };
-    return OBJECT(capi_call(100, args));
+    return OBJECT(capi_call(103, args));
 }
 
 PyObject *capi_PyLong_FromLong(int64_t a0) {
     const uint64_t args[] = { (uint64_t)a0 };
-    return OBJECT(capi_call(101, args));
+    return OBJECT(capi_call(104, args));
 }
 
 PyObject *capi_PyLong_FromLongLong(int64_t a0) {
     const uint64_t args[] = { (uint64_t)a0 };
-    return OBJECT(capi_call(102, args));
+    return OBJECT(capi_call(105, args));
 }
 
 PyObject *capi_PyLong_FromSize_t(uint64_t a0) {
     const uint64_t args[] = { a0 };
-    return OBJECT(capi_call(103, args));
+    return OBJECT(capi_call(106, args));
 }
 
 PyObject *capi_PyLong_FromSsize_t(Py_ssize_t a0) {
     const uint64_t args[] = { (uint64_t)a0 };
-    return OBJECT(capi_call(104, args));
+    return OBJECT(capi_call(107, args));
 }
 
 PyObject *capi_PyLong_FromString(const void *a0, const void *a1, int a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), (uint64_t)(int64_t)a2 };
-    return OBJECT(capi_call(105, args));
+    return OBJECT(capi_call(108, args));
 }
 
 PyObject *capi_PyLong_FromUnicodeObject(PyObject *a0, int a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)(int64_t)a1 };
-    return OBJECT(capi_call(106, args));
+    return OBJECT(capi_call(109, args));
 }
 
 PyObject *capi_PyLong_FromUnsignedLong(uint64_t a0) {
     const uint64_t args[] = { a0 };
-    return OBJECT(capi_call(107, args));
+    return OBJECT(capi_call(110, args));
 }
 
 PyObject *capi_PyLong_FromUnsignedLongLong(uint64_t a0) {
     const uint64_t args[] = { a0 };
-    return OBJECT(capi_call(108, args));
+    return OBJECT(capi_call(111, args));
 }
 
 PyObject *capi_PyLong_FromVoidPtr(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(109, args));
+    return OBJECT(capi_call(112, args));
 }
 
 PyObject *capi_PyMapping_GetItemString(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(110, args));
+    return OBJECT(capi_call(113, args));
+}
+
+PyObject *capi_PyMemoryView_FromBuffer(const void *a0) {
+    const uint64_t args[] = { WORD(a0) };
+    return OBJECT(capi_call(114, args));
+}
+
+PyObject *capi_PyMemoryView_FromMemory(const void *a0, Py_ssize_t a1, int a2) {
+    const uint64_t args[] = { WORD(a0), (uint64_t)a1, (uint64_t)(int64_t)a2 };
+    return OBJECT(capi_call(115, args));
 }
 
 PyObject *capi_PyMemoryView_FromObject(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(111, args));
+    return OBJECT(capi_call(116, args));
+}
+
+PyObject *capi_PyMemoryView_GetContiguous(PyObject *a0, int a1, int a2) {
+    const uint64_t args[] = { WORD(a0), (uint64_t)(int64_t)a1, (uint64_t)(int64_t)a2 };
+    return OBJECT(capi_call(117, args));
 }
 
 PyObject *capi_PyMethod_New(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(112, args));
+    return OBJECT(capi_call(118, args));
 }
 
 void *capi_PyModuleDef_Init(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(113, args));
+    return OBJECT(capi_call(119, args));
 }
 
 int capi_PyModule_AddFunctions(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(114, args);
+    return (int)capi_call(120, args);
 }
 
 int capi_PyModule_AddIntConstant(PyObject *a0, const void *a1, int64_t a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), (uint64_t)a2 };
-    return (int)capi_call(115, args);
+    return (int)capi_call(121, args);
 }
 
 int capi_PyModule_AddObject(PyObject *a0, const void *a1, const void *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return (int)capi_call(116, args);
+    return (int)capi_call(122, args);
 }
 
 int capi_PyModule_AddObjectRef(PyObject *a0, const void *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return (int)capi_call(117, args);
+    return (int)capi_call(123, args);
 }
 
 int capi_PyModule_AddStringConstant(PyObject *a0, const void *a1, const void *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return (int)capi_call(118, args);
+    return (int)capi_call(124, args);
+}
+
+int capi_PyModule_AddType(PyObject *a0, const void *a1) {
+    const uint64_t args[] = { WORD(a0), WORD(a1) };
+    return (int)capi_call(125, args);
 }
 
 PyObject *capi_PyModule_Create2(const void *a0, int a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)(int64_t)a1 };
-    return OBJECT(capi_call(119, args));
+    return OBJECT(capi_call(126, args));
 }
 
 int capi_PyModule_ExecDef(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(120, args);
+    return (int)capi_call(127, args);
 }
 
 PyObject *capi_PyModule_FromDefAndSpec2(const void *a0, PyObject *a1, int a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), (uint64_t)(int64_t)a2 };
-    return OBJECT(capi_call(121, args));
+    return OBJECT(capi_call(128, args));
 }
 
 void *capi_PyModule_GetDef(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(122, args));
+    return OBJECT(capi_call(129, args));
 }
 
 PyObject *capi_PyModule_GetDict(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(123, args));
+    return OBJECT(capi_call(130, args));
 }
 
 void *capi_PyModule_GetFilename(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(124, args));
+    return OBJECT(capi_call(131, args));
 }
 
 PyObject *capi_PyModule_GetFilenameObject(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(125, args));
+    return OBJECT(capi_call(132, args));
 }
 
 void *capi_PyModule_GetName(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(126, args));
+    return OBJECT(capi_call(133, args));
 }
 
 PyObject *capi_PyModule_GetNameObject(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(127, args));
+    return OBJECT(capi_call(134, args));
 }
 
 void *capi_PyModule_GetState(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(128, args));
+    return OBJECT(capi_call(135, args));
 }
 
 PyObject *capi_PyModule_New(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(129, args));
+    return OBJECT(capi_call(136, args));
 }
 
 PyObject *capi_PyModule_NewObject(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(130, args));
+    return OBJECT(capi_call(137, args));
 }
 
 int capi_PyModule_SetDocString(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(131, args);
+    return (int)capi_call(138, args);
 }
 
 PyObject *capi_PyNumber_Absolute(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(132, args));
+    return OBJECT(capi_call(139, args));
 }
 
 PyObject *capi_PyNumber_Add(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(133, args));
+    return OBJECT(capi_call(140, args));
 }
 
 PyObject *capi_PyNumber_And(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(134, args));
+    return OBJECT(capi_call(141, args));
 }
 
 Py_ssize_t capi_PyNumber_AsSsize_t(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (Py_ssize_t)capi_call(135, args);
+    return (Py_ssize_t)capi_call(142, args);
 }
 
 int capi_PyNumber_Check(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(136, args);
+    return (int)capi_call(143, args);
 }
 
 PyObject *capi_PyNumber_Divmod(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(137, args));
+    return OBJECT(capi_call(144, args));
 }
 
 PyObject *capi_PyNumber_Float(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(138, args));
+    return OBJECT(capi_call(145, args));
 }
 
 PyObject *capi_PyNumber_FloorDivide(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(139, args));
+    return OBJECT(capi_call(146, args));
 }
 
 PyObject *capi_PyNumber_InPlaceAdd(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(140, args));
+    return OBJECT(capi_call(147, args));
 }
 
 PyObject *capi_PyNumber_InPlaceFloorDivide(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(141, args));
+    return OBJECT(capi_call(148, args));
 }
 
 PyObject *capi_PyNumber_InPlaceMultiply(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(142, args));
+    return OBJECT(capi_call(149, args));
 }
 
 PyObject *capi_PyNumber_InPlaceRshift(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(143, args));
+    return OBJECT(capi_call(150, args));
 }
 
 PyObject *capi_PyNumber_InPlaceSubtract(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(144, args));
+    return OBJECT(capi_call(151, args));
 }
 
 PyObject *capi_PyNumber_InPlaceTrueDivide(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(145, args));
+    return OBJECT(capi_call(152, args));
 }
 
 PyObject *capi_PyNumber_Index(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(146, args));
+    return OBJECT(capi_call(153, args));
 }
 
 PyObject *capi_PyNumber_Invert(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(147, args));
+    return OBJECT(capi_call(154, args));
 }
 
 PyObject *capi_PyNumber_Long(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(148, args));
+    return OBJECT(capi_call(155, args));
 }
 
 PyObject *capi_PyNumber_Lshift(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(149, args));
+    return OBJECT(capi_call(156, args));
 }
 
 PyObject *capi_PyNumber_MatrixMultiply(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(150, args));
+    return OBJECT(capi_call(157, args));
 }
 
 PyObject *capi_PyNumber_Multiply(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(151, args));
+    return OBJECT(capi_call(158, args));
 }
 
 PyObject *capi_PyNumber_Negative(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(152, args));
+    return OBJECT(capi_call(159, args));
 }
 
 PyObject *capi_PyNumber_Or(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(153, args));
+    return OBJECT(capi_call(160, args));
 }
 
 PyObject *capi_PyNumber_Positive(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(154, args));
+    return OBJECT(capi_call(161, args));
 }
 
 PyObject *capi_PyNumber_Power(PyObject *a0, PyObject *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return OBJECT(capi_call(155, args));
+    return OBJECT(capi_call(162, args));
 }
 
 PyObject *capi_PyNumber_Remainder(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(156, args));
+    return OBJECT(capi_call(163, args));
 }
 
 PyObject *capi_PyNumber_Rshift(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(157, args));
+    return OBJECT(capi_call(164, args));
 }
 
 PyObject *capi_PyNumber_Subtract(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(158, args));
+    return OBJECT(capi_call(165, args));
 }
 
 PyObject *capi_PyNumber_TrueDivide(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(159, args));
+    return OBJECT(capi_call(166, args));
 }
 
 PyObject *capi_PyNumber_Xor(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(160, args));
+    return OBJECT(capi_call(167, args));
 }
 
 int capi_PyObject_AsFileDescriptor(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(161, args);
+    return (int)capi_call(168, args);
 }
 
 PyObject *capi_PyObject_Bytes(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(162, args));
+    return OBJECT(capi_call(169, args));
 }
 
 PyObject *capi_PyObject_Call(PyObject *a0, PyObject *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return OBJECT(capi_call(163, args));
+    return OBJECT(capi_call(170, args));
 }
 
 void capi_PyObject_CallFinalizer(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(164, args);
+    (void)capi_call(171, args);
 }
 
 int capi_PyObject_CallFinalizerFromDealloc(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(165, args);
+    return (int)capi_call(172, args);
 }
 
 PyObject *capi_PyObject_CallNoArgs(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(166, args));
+    return OBJECT(capi_call(173, args));
 }
 
-PyObject *capi_PyObject_CallObject(PyObject *a0, PyObject *a1) {
+PyObject *capi_PyObject_CallObject(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(167, args));
+    return OBJECT(capi_call(174, args));
 }
 
 int capi_PyObject_CheckBuffer(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(168, args);
+    return (int)capi_call(175, args);
 }
 
 void capi_PyObject_ClearWeakRefs(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(169, args);
+    (void)capi_call(176, args);
 }
 
 PyObject *capi_PyObject_Format(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(170, args));
+    return OBJECT(capi_call(177, args));
 }
 
 int capi_PyObject_GC_IsFinalized(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(171, args);
+    return (int)capi_call(178, args);
 }
 
 int capi_PyObject_GC_IsTracked(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(172, args);
+    return (int)capi_call(179, args);
 }
 
 void capi_PyObject_GC_Track(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(173, args);
+    (void)capi_call(180, args);
 }
 
 void capi_PyObject_GC_UnTrack(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(174, args);
+    (void)capi_call(181, args);
 }
 
 PyObject *capi_PyObject_GenericGetAttr(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(175, args));
+    return OBJECT(capi_call(182, args));
 }
 
 PyObject *capi_PyObject_GenericGetDict(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(176, args));
+    return OBJECT(capi_call(183, args));
 }
 
 int capi_PyObject_GenericSetAttr(PyObject *a0, PyObject *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return (int)capi_call(177, args);
+    return (int)capi_call(184, args);
 }
 
 int capi_PyObject_GenericSetDict(PyObject *a0, PyObject *a1, const void *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return (int)capi_call(178, args);
+    return (int)capi_call(185, args);
 }
 
 PyObject *capi_PyObject_GetAttr(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(179, args));
+    return OBJECT(capi_call(186, args));
 }
 
 PyObject *capi_PyObject_GetAttrString(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(180, args));
+    return OBJECT(capi_call(187, args));
 }
 
 int capi_PyObject_GetBuffer(PyObject *a0, const void *a1, unsigned int a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), (uint64_t)a2 };
-    return (int)capi_call(181, args);
+    return (int)capi_call(188, args);
 }
 
 PyObject *capi_PyObject_GetItem(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(182, args));
+    return OBJECT(capi_call(189, args));
 }
 
 PyObject *capi_PyObject_GetIter(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(183, args));
+    return OBJECT(capi_call(190, args));
 }
 
 int capi_PyObject_HasAttr(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(184, args);
+    return (int)capi_call(191, args);
 }
 
 int capi_PyObject_HasAttrString(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(185, args);
+    return (int)capi_call(192, args);
 }
 
 Py_ssize_t capi_PyObject_Hash(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (Py_ssize_t)capi_call(186, args);
+    return (Py_ssize_t)capi_call(193, args);
 }
 
 Py_ssize_t capi_PyObject_HashNotImplemented(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (Py_ssize_t)capi_call(187, args);
+    return (Py_ssize_t)capi_call(194, args);
 }
 
 int capi_PyObject_IsInstance(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(188, args);
+    return (int)capi_call(195, args);
 }
 
 int capi_PyObject_IsSubclass(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(189, args);
+    return (int)capi_call(196, args);
 }
 
 int capi_PyObject_IsTrue(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(190, args);
+    return (int)capi_call(197, args);
 }
 
 Py_ssize_t capi_PyObject_LengthHint(PyObject *a0, Py_ssize_t a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1 };
-    return (Py_ssize_t)capi_call(191, args);
+    return (Py_ssize_t)capi_call(198, args);
 }
 
 int capi_PyObject_Not(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(192, args);
+    return (int)capi_call(199, args);
 }
 
 PyObject *capi_PyObject_Repr(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(193, args));
+    return OBJECT(capi_call(200, args));
 }
 
 PyObject *capi_PyObject_RichCompare(PyObject *a0, PyObject *a1, int a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), (uint64_t)(int64_t)a2 };
-    return OBJECT(capi_call(194, args));
+    return OBJECT(capi_call(201, args));
 }
 
 int capi_PyObject_RichCompareBool(PyObject *a0, PyObject *a1, int a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), (uint64_t)(int64_t)a2 };
-    return (int)capi_call(195, args);
+    return (int)capi_call(202, args);
 }
 
 int capi_PyObject_SetAttr(PyObject *a0, PyObject *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return (int)capi_call(196, args);
+    return (int)capi_call(203, args);
 }
 
 int capi_PyObject_SetAttrString(PyObject *a0, const void *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return (int)capi_call(197, args);
+    return (int)capi_call(204, args);
 }
 
 int capi_PyObject_SetItem(PyObject *a0, PyObject *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return (int)capi_call(198, args);
+    return (int)capi_call(205, args);
 }
 
 Py_ssize_t capi_PyObject_Size(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (Py_ssize_t)capi_call(199, args);
+    return (Py_ssize_t)capi_call(206, args);
 }
 
 PyObject *capi_PyObject_Str(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(200, args));
+    return OBJECT(capi_call(207, args));
 }
 
 PyObject *capi_PyObject_Type(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(201, args));
+    return OBJECT(capi_call(208, args));
 }
 
 PyObject *capi_PyObject_Vectorcall(PyObject *a0, const void *a1, uint64_t a2, PyObject *a3) {
     const uint64_t args[] = { WORD(a0), WORD(a1), a2, WORD(a3) };
-    return OBJECT(capi_call(202, args));
+    return OBJECT(capi_call(209, args));
 }
 
 PyObject *capi_PyObject_VectorcallDict(PyObject *a0, const void *a1, uint64_t a2, PyObject *a3) {
     const uint64_t args[] = { WORD(a0), WORD(a1), a2, WORD(a3) };
-    return OBJECT(capi_call(203, args));
+    return OBJECT(capi_call(210, args));
 }
 
 PyObject *capi_PyObject_VectorcallMethod(PyObject *a0, const void *a1, uint64_t a2, PyObject *a3) {
     const uint64_t args[] = { WORD(a0), WORD(a1), a2, WORD(a3) };
-    return OBJECT(capi_call(204, args));
+    return OBJECT(capi_call(211, args));
 }
 
 PyObject *capi_PySeqIter_New(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(205, args));
+    return OBJECT(capi_call(212, args));
 }
 
 int capi_PySequence_Check(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(206, args);
+    return (int)capi_call(213, args);
 }
 
 PyObject *capi_PySequence_Concat(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(207, args));
+    return OBJECT(capi_call(214, args));
 }
 
 int capi_PySequence_Contains(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(208, args);
+    return (int)capi_call(215, args);
 }
 
 PyObject *capi_PySequence_Fast(PyObject *a0, const char *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(209, args));
+    return OBJECT(capi_call(216, args));
 }
 
 PyObject *capi_PySequence_GetItem(PyObject *a0, Py_ssize_t a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1 };
-    return OBJECT(capi_call(210, args));
+    return OBJECT(capi_call(217, args));
 }
 
 PyObject *capi_PySequence_InPlaceConcat(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(211, args));
+    return OBJECT(capi_call(218, args));
 }
 
 PyObject *capi_PySequence_InPlaceRepeat(PyObject *a0, Py_ssize_t a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1 };
-    return OBJECT(capi_call(212, args));
+    return OBJECT(capi_call(219, args));
 }
 
 PyObject *capi_PySequence_List(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(213, args));
+    return OBJECT(capi_call(220, args));
 }
 
 PyObject *capi_PySequence_Repeat(PyObject *a0, Py_ssize_t a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1 };
-    return OBJECT(capi_call(214, args));
+    return OBJECT(capi_call(221, args));
 }
 
 int capi_PySequence_SetItem(PyObject *a0, Py_ssize_t a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1, WORD(a2) };
-    return (int)capi_call(215, args);
+    return (int)capi_call(222, args);
 }
 
 Py_ssize_t capi_PySequence_Size(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (Py_ssize_t)capi_call(216, args);
+    return (Py_ssize_t)capi_call(223, args);
 }
 
 PyObject *capi_PySequence_Tuple(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(217, args));
+    return OBJECT(capi_call(224, args));
 }
 
 Py_ssize_t capi_PySlice_AdjustIndices(Py_ssize_t a0, const void *a1, const void *a2, Py_ssize_t a3) {
     const uint64_t args[] = { (uint64_t)a0, WORD(a1), WORD(a2), (uint64_t)a3 };
-    return (Py_ssize_t)capi_call(218, args);
+    return (Py_ssize_t)capi_call(225, args);
 }
 
 PyObject *capi_PySlice_New(PyObject *a0, PyObject *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return OBJECT(capi_call(219, args));
+    return OBJECT(capi_call(226, args));
 }
 
 int capi_PySlice_Unpack(PyObject *a0, const void *a1, const void *a2, const void *a3) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2), WORD(a3) };
-    return (int)capi_call(220, args);
+    return (int)capi_call(227, args);
 }
 
 int capi_PyState_AddModule(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(221, args);
+    return (int)capi_call(228, args);
 }
 
 PyObject *capi_PyState_FindModule(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(222, args));
+    return OBJECT(capi_call(229, args));
 }
 
 int capi_PyState_RemoveModule(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(223, args);
+    return (int)capi_call(230, args);
 }
 
 PyObject *capi_PySys_GetObject(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(224, args));
+    return OBJECT(capi_call(231, args));
 }
 
 int capi_PyThreadState_SetAsyncExc(uint64_t a0, PyObject *a1) {
     const uint64_t args[] = { a0, WORD(a1) };
-    return (int)capi_call(225, args);
+    return (int)capi_call(232, args);
 }
 
 int capi_PyTraceBack_Here(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(226, args);
+    return (int)capi_call(233, args);
 }
 
 int capi_PyTraceBack_Print(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(227, args);
+    return (int)capi_call(234, args);
 }
 
 int capi_PyTraceMalloc_Track(unsigned int a0, uint64_t a1, uint64_t a2) {
     const uint64_t args[] = { (uint64_t)a0, a1, a2 };
-    return (int)capi_call(228, args);
+    return (int)capi_call(235, args);
 }
 
 int capi_PyTraceMalloc_Untrack(unsigned int a0, uint64_t a1) {
     const uint64_t args[] = { (uint64_t)a0, a1 };
-    return (int)capi_call(229, args);
+    return (int)capi_call(236, args);
 }
 
 void *capi_PyTuple_GetItem(const void *a0, Py_ssize_t a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1 };
-    return OBJECT(capi_call(230, args));
+    return OBJECT(capi_call(237, args));
 }
 
 PyObject *capi_PyTuple_GetSlice(PyObject *a0, Py_ssize_t a1, Py_ssize_t a2) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1, (uint64_t)a2 };
-    return OBJECT(capi_call(231, args));
+    return OBJECT(capi_call(238, args));
 }
 
 PyObject *capi_PyTuple_New(Py_ssize_t a0) {
     const uint64_t args[] = { (uint64_t)a0 };
-    return OBJECT(capi_call(232, args));
+    return OBJECT(capi_call(239, args));
 }
 
 int capi_PyTuple_SetItem(const void *a0, Py_ssize_t a1, const void *a2) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1, WORD(a2) };
-    return (int)capi_call(233, args);
+    return (int)capi_call(240, args);
 }
 
 Py_ssize_t capi_PyTuple_Size(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (Py_ssize_t)capi_call(234, args);
+    return (Py_ssize_t)capi_call(241, args);
 }
 
 PyObject *capi_PyType_FromMetaclass(PyObject *a0, PyObject *a1, const void *a2, PyObject *a3) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2), WORD(a3) };
-    return OBJECT(capi_call(235, args));
+    return OBJECT(capi_call(242, args));
 }
 
 PyObject *capi_PyType_FromModuleAndSpec(PyObject *a0, const void *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return OBJECT(capi_call(236, args));
+    return OBJECT(capi_call(243, args));
 }
 
 PyObject *capi_PyType_FromSpec(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(237, args));
+    return OBJECT(capi_call(244, args));
 }
 
 PyObject *capi_PyType_FromSpecWithBases(const void *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(238, args));
+    return OBJECT(capi_call(245, args));
 }
 
 PyObject *capi_PyType_GenericAlloc(PyObject *a0, Py_ssize_t a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1 };
-    return OBJECT(capi_call(239, args));
+    return OBJECT(capi_call(246, args));
 }
 
 PyObject *capi_PyType_GetModule(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(240, args));
+    return OBJECT(capi_call(247, args));
 }
 
 PyObject *capi_PyType_GetModuleByDef(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(241, args));
+    return OBJECT(capi_call(248, args));
 }
 
 void *capi_PyType_GetModuleState(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(242, args));
+    return OBJECT(capi_call(249, args));
 }
 
 PyObject *capi_PyType_GetName(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(243, args));
+    return OBJECT(capi_call(250, args));
 }
 
 PyObject *capi_PyType_GetQualName(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(244, args));
+    return OBJECT(capi_call(251, args));
 }
 
 void *capi_PyType_GetSlot(PyObject *a0, int a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)(int64_t)a1 };
-    return OBJECT(capi_call(245, args));
+    return OBJECT(capi_call(252, args));
 }
 
 int capi_PyType_IsSubtype(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(246, args);
+    return (int)capi_call(253, args);
 }
 
 void capi_PyType_Modified(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(247, args);
+    (void)capi_call(254, args);
 }
 
 int capi_PyType_Ready(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(248, args);
+    return (int)capi_call(255, args);
 }
 
 PyObject *capi_PyUnicodeDecodeError_Create(const char *a0, const void *a1, Py_ssize_t a2, Py_ssize_t a3, Py_ssize_t a4, const char *a5) {
     const uint64_t args[] = { WORD(a0), WORD(a1), (uint64_t)a2, (uint64_t)a3, (uint64_t)a4, WORD(a5) };
-    return OBJECT(capi_call(249, args));
+    return OBJECT(capi_call(256, args));
 }
 
 PyObject *capi_PyUnicode_AsASCIIString(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(250, args));
+    return OBJECT(capi_call(257, args));
 }
 
 PyObject *capi_PyUnicode_AsEncodedString(PyObject *a0, const void *a1, const void *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return OBJECT(capi_call(251, args));
+    return OBJECT(capi_call(258, args));
 }
 
 PyObject *capi_PyUnicode_AsLatin1String(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(252, args));
+    return OBJECT(capi_call(259, args));
 }
 
 void *capi_PyUnicode_AsUCS4(PyObject *a0, const void *a1, Py_ssize_t a2, int a3) {
     const uint64_t args[] = { WORD(a0), WORD(a1), (uint64_t)a2, (uint64_t)(int64_t)a3 };
-    return OBJECT(capi_call(253, args));
+    return OBJECT(capi_call(260, args));
 }
 
 void *capi_PyUnicode_AsUCS4Copy(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(254, args));
+    return OBJECT(capi_call(261, args));
 }
 
 void *capi_PyUnicode_AsUTF8AndSize(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(255, args));
+    return OBJECT(capi_call(262, args));
 }
 
 PyObject *capi_PyUnicode_AsUTF8String(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(256, args));
+    return OBJECT(capi_call(263, args));
 }
 
 int capi_PyUnicode_Compare(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(257, args);
+    return (int)capi_call(264, args);
 }
 
 PyObject *capi_PyUnicode_Concat(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(258, args));
+    return OBJECT(capi_call(265, args));
 }
 
 int capi_PyUnicode_Contains(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return (int)capi_call(259, args);
+    return (int)capi_call(266, args);
 }
 
 PyObject *capi_PyUnicode_Decode(const void *a0, Py_ssize_t a1, const void *a2, const void *a3) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1, WORD(a2), WORD(a3) };
-    return OBJECT(capi_call(260, args));
+    return OBJECT(capi_call(267, args));
 }
 
 PyObject *capi_PyUnicode_DecodeUTF8(const void *a0, Py_ssize_t a1, const void *a2) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1, WORD(a2) };
-    return OBJECT(capi_call(261, args));
+    return OBJECT(capi_call(268, args));
 }
 
 Py_ssize_t capi_PyUnicode_FindChar(PyObject *a0, uint32_t a1, Py_ssize_t a2, Py_ssize_t a3, int a4) {
     const uint64_t args[] = { WORD(a0), a1, (uint64_t)a2, (uint64_t)a3, (uint64_t)(int64_t)a4 };
-    return (Py_ssize_t)capi_call(262, args);
+    return (Py_ssize_t)capi_call(269, args);
 }
 
 PyObject *capi_PyUnicode_Format(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(263, args));
+    return OBJECT(capi_call(270, args));
 }
 
 PyObject *capi_PyUnicode_FromEncodedObject(PyObject *a0, const void *a1, const void *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return OBJECT(capi_call(264, args));
+    return OBJECT(capi_call(271, args));
 }
 
 PyObject *capi_PyUnicode_FromKindAndData(int a0, const void *a1, Py_ssize_t a2) {
     const uint64_t args[] = { (uint64_t)(int64_t)a0, WORD(a1), (uint64_t)a2 };
-    return OBJECT(capi_call(265, args));
+    return OBJECT(capi_call(272, args));
 }
 
 PyObject *capi_PyUnicode_FromObject(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(266, args));
+    return OBJECT(capi_call(273, args));
 }
 
 PyObject *capi_PyUnicode_FromOrdinal(int a0) {
     const uint64_t args[] = { (uint64_t)(int64_t)a0 };
-    return OBJECT(capi_call(267, args));
+    return OBJECT(capi_call(274, args));
 }
 
 PyObject *capi_PyUnicode_FromString(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(268, args));
+    return OBJECT(capi_call(275, args));
 }
 
 PyObject *capi_PyUnicode_FromStringAndSize(const void *a0, Py_ssize_t a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1 };
-    return OBJECT(capi_call(269, args));
+    return OBJECT(capi_call(276, args));
 }
 
 Py_ssize_t capi_PyUnicode_GetLength(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (Py_ssize_t)capi_call(270, args);
+    return (Py_ssize_t)capi_call(277, args);
 }
 
 PyObject *capi_PyUnicode_InternFromString(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(271, args));
+    return OBJECT(capi_call(278, args));
 }
 
 void capi_PyUnicode_InternInPlace(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(272, args);
+    (void)capi_call(279, args);
 }
 
 PyObject *capi_PyUnicode_Join(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(273, args));
+    return OBJECT(capi_call(280, args));
 }
 
 PyObject *capi_PyUnicode_New(Py_ssize_t a0, uint32_t a1) {
     const uint64_t args[] = { (uint64_t)a0, a1 };
-    return OBJECT(capi_call(274, args));
+    return OBJECT(capi_call(281, args));
 }
 
 PyObject *capi_PyUnicode_Replace(PyObject *a0, PyObject *a1, PyObject *a2, Py_ssize_t a3) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2), (uint64_t)a3 };
-    return OBJECT(capi_call(275, args));
+    return OBJECT(capi_call(282, args));
 }
 
 int capi_PyUnicode_Resize(const void *a0, Py_ssize_t a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1 };
-    return (int)capi_call(276, args);
+    return (int)capi_call(283, args);
 }
 
 PyObject *capi_PyUnicode_Substring(PyObject *a0, Py_ssize_t a1, Py_ssize_t a2) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1, (uint64_t)a2 };
-    return OBJECT(capi_call(277, args));
+    return OBJECT(capi_call(284, args));
 }
 
 Py_ssize_t capi_PyUnicode_Tailmatch(PyObject *a0, PyObject *a1, Py_ssize_t a2, Py_ssize_t a3, int a4) {
     const uint64_t args[] = { WORD(a0), WORD(a1), (uint64_t)a2, (uint64_t)a3, (uint64_t)(int64_t)a4 };
-    return (Py_ssize_t)capi_call(278, args);
+    return (Py_ssize_t)capi_call(285, args);
 }
 
 PyObject *capi_PyVectorcall_Call(PyObject *a0, PyObject *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return OBJECT(capi_call(279, args));
+    return OBJECT(capi_call(286, args));
 }
 
 int capi_Py_EnterRecursiveCall(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(280, args);
+    return (int)capi_call(287, args);
 }
 
 PyObject *capi_Py_GenericAlias(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(281, args));
+    return OBJECT(capi_call(288, args));
 }
 
 void capi_Py_LeaveRecursiveCall(void) {
     const uint64_t args[] = { 0 };
-    (void)capi_call(282, args);
+    (void)capi_call(289, args);
 }
 
 void capi__PyBp_ComplexParts(PyObject *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    (void)capi_call(283, args);
+    (void)capi_call(290, args);
 }
 
 PyObject *capi__PyBp_CurrentFrame(void) {
     const uint64_t args[] = { 0 };
-    return OBJECT(capi_call(284, args));
+    return OBJECT(capi_call(291, args));
 }
 
 int64_t capi__PyBp_CurrentInterpreterID(void) {
     const uint64_t args[] = { 0 };
-    return (int64_t)capi_call(285, args);
+    return (int64_t)capi_call(292, args);
 }
 
 PyObject *capi__PyBp_DT(int a0, int a1, int a2, int a3, int a4, int a5, int a6, PyObject *a7, int a8, PyObject *a9) {
     const uint64_t args[] = { (uint64_t)(int64_t)a0, (uint64_t)(int64_t)a1, (uint64_t)(int64_t)a2, (uint64_t)(int64_t)a3, (uint64_t)(int64_t)a4, (uint64_t)(int64_t)a5, (uint64_t)(int64_t)a6, WORD(a7), (uint64_t)(int64_t)a8, WORD(a9) };
-    return OBJECT(capi_call(286, args));
+    return OBJECT(capi_call(293, args));
 }
 
 PyObject *capi__PyBp_Date(int a0, int a1, int a2, PyObject *a3) {
     const uint64_t args[] = { (uint64_t)(int64_t)a0, (uint64_t)(int64_t)a1, (uint64_t)(int64_t)a2, WORD(a3) };
-    return OBJECT(capi_call(287, args));
+    return OBJECT(capi_call(294, args));
 }
 
 void capi__PyBp_Dealloc(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(288, args);
+    (void)capi_call(295, args);
 }
 
 PyObject *capi__PyBp_Delta(int a0, int a1, int a2, int a3, PyObject *a4) {
     const uint64_t args[] = { (uint64_t)(int64_t)a0, (uint64_t)(int64_t)a1, (uint64_t)(int64_t)a2, (uint64_t)(int64_t)a3, WORD(a4) };
-    return OBJECT(capi_call(289, args));
+    return OBJECT(capi_call(296, args));
 }
 
 int capi__PyBp_DropExternal(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(290, args);
+    return (int)capi_call(297, args);
 }
 
 void capi__PyBp_FormatInvalid(const char *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(291, args);
+    (void)capi_call(298, args);
 }
 
 PyObject *capi__PyBp_FormatJoin(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(292, args));
+    return OBJECT(capi_call(299, args));
 }
 
 PyObject *capi__PyBp_FormatNumber(uint32_t a0, uint64_t a1, Py_ssize_t a2, Py_ssize_t a3, unsigned int a4) {
     const uint64_t args[] = { a0, a1, (uint64_t)a2, (uint64_t)a3, (uint64_t)a4 };
-    return OBJECT(capi_call(293, args));
+    return OBJECT(capi_call(300, args));
 }
 
 PyObject *capi__PyBp_FormatText(uint32_t a0, uint64_t a1, Py_ssize_t a2, Py_ssize_t a3, unsigned int a4) {
     const uint64_t args[] = { a0, a1, (uint64_t)a2, (uint64_t)a3, (uint64_t)a4 };
-    return OBJECT(capi_call(294, args));
+    return OBJECT(capi_call(301, args));
 }
 
 void capi__PyBp_Free(const void *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(295, args);
+    (void)capi_call(302, args);
 }
 
 PyObject *capi__PyBp_FromErrno(PyObject *a0, int a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)(int64_t)a1 };
-    return OBJECT(capi_call(296, args));
+    return OBJECT(capi_call(303, args));
 }
 
 PyObject *capi__PyBp_FromTimestamp(PyObject *a0, PyObject *a1, PyObject *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return OBJECT(capi_call(297, args));
+    return OBJECT(capi_call(304, args));
 }
 
 uint64_t capi__PyBp_InterpreterIndex(void) {
     const uint64_t args[] = { 0 };
-    return capi_call(298, args);
+    return capi_call(305, args);
 }
 
 PyObject *capi__PyBp_NewCode(const void *a0, const void *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(299, args));
+    return OBJECT(capi_call(306, args));
 }
 
 void capi__PyBp_OverflowError(const char *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(300, args);
+    (void)capi_call(307, args);
 }
 
 void capi__PyBp_SystemError(const char *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(301, args);
+    (void)capi_call(308, args);
 }
 
 PyObject *capi__PyBp_Time(int a0, int a1, int a2, int a3, PyObject *a4, int a5, PyObject *a6) {
     const uint64_t args[] = { (uint64_t)(int64_t)a0, (uint64_t)(int64_t)a1, (uint64_t)(int64_t)a2, (uint64_t)(int64_t)a3, WORD(a4), (uint64_t)(int64_t)a5, WORD(a6) };
-    return OBJECT(capi_call(302, args));
+    return OBJECT(capi_call(309, args));
 }
 
 void capi__PyBp_TypeError(const char *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(303, args);
+    (void)capi_call(310, args);
 }
 
 void capi__PyBp_ValueError(const char *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(304, args);
+    (void)capi_call(311, args);
 }
 
 int capi__PyBp_Warn(PyObject *a0, PyObject *a1, Py_ssize_t a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), (uint64_t)a2 };
-    return (int)capi_call(305, args);
+    return (int)capi_call(312, args);
 }
 
 void capi__PyBp_WrongKeyword(PyObject *a0, const void *a1, const char *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    (void)capi_call(306, args);
+    (void)capi_call(313, args);
 }
 
 PyObject *capi__PyBp_Zone(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(307, args));
+    return OBJECT(capi_call(314, args));
 }
 
 PyObject *capi__PyDict_GetItem_KnownHash(PyObject *a0, PyObject *a1, Py_ssize_t a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), (uint64_t)a2 };
-    return OBJECT(capi_call(308, args));
+    return OBJECT(capi_call(315, args));
 }
 
 PyObject *capi__PyDict_NewPresized(Py_ssize_t a0) {
     const uint64_t args[] = { (uint64_t)a0 };
-    return OBJECT(capi_call(309, args));
+    return OBJECT(capi_call(316, args));
 }
 
 int capi__PyDict_SetItem_KnownHash(PyObject *a0, PyObject *a1, PyObject *a2, Py_ssize_t a3) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2), (uint64_t)a3 };
-    return (int)capi_call(310, args);
+    return (int)capi_call(317, args);
 }
 
 void capi__PyErr_BadInternalCall(const char *a0, int a1) {
     const uint64_t args[] = { WORD(a0), (uint64_t)(int64_t)a1 };
-    (void)capi_call(311, args);
+    (void)capi_call(318, args);
 }
 
 int capi__PyLong_AsInt(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(312, args);
+    return (int)capi_call(319, args);
 }
 
 PyObject *capi__PyLong_Copy(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(313, args));
+    return OBJECT(capi_call(320, args));
 }
 
 int capi__PyLong_Sign(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return (int)capi_call(314, args);
+    return (int)capi_call(321, args);
 }
 
 PyObject *capi__PyNamespace_New(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(315, args));
+    return OBJECT(capi_call(322, args));
 }
 
 void capi__PyObject_ClearManagedDict(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    (void)capi_call(316, args);
+    (void)capi_call(323, args);
 }
 
 PyObject *capi__PyObject_GC_New(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(317, args));
+    return OBJECT(capi_call(324, args));
 }
 
 PyObject *capi__PyObject_GenericGetAttrWithDict(PyObject *a0, PyObject *a1, PyObject *a2, int a3) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2), (uint64_t)(int64_t)a3 };
-    return OBJECT(capi_call(318, args));
+    return OBJECT(capi_call(325, args));
 }
 
 void *capi__PyObject_GetDictPtr(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(319, args));
+    return OBJECT(capi_call(326, args));
 }
 
 int capi__PyObject_LookupAttr(PyObject *a0, PyObject *a1, const void *a2) {
     const uint64_t args[] = { WORD(a0), WORD(a1), WORD(a2) };
-    return (int)capi_call(320, args);
+    return (int)capi_call(327, args);
 }
 
 PyObject *capi__PyObject_New(PyObject *a0) {
     const uint64_t args[] = { WORD(a0) };
-    return OBJECT(capi_call(321, args));
+    return OBJECT(capi_call(328, args));
 }
 
 PyObject *capi__PyTraceMalloc_GetTraceback(unsigned int a0, uint64_t a1) {
     const uint64_t args[] = { (uint64_t)a0, a1 };
-    return OBJECT(capi_call(322, args));
+    return OBJECT(capi_call(329, args));
 }
 
 PyObject *capi__PyType_Lookup(PyObject *a0, PyObject *a1) {
     const uint64_t args[] = { WORD(a0), WORD(a1) };
-    return OBJECT(capi_call(323, args));
+    return OBJECT(capi_call(330, args));
 }
 
 void capi__PyUnicode_FastCopyCharacters(const void *a0, Py_ssize_t a1, const void *a2, Py_ssize_t a3, Py_ssize_t a4) {
     const uint64_t args[] = { WORD(a0), (uint64_t)a1, WORD(a2), (uint64_t)a3, (uint64_t)a4 };
-    (void)capi_call(324, args);
+    (void)capi_call(331, args);
 }
 
 int capi__PyUnicode_IsAlpha(uint32_t a0) {
     const uint64_t args[] = { a0 };
-    return (int)capi_call(325, args);
+    return (int)capi_call(332, args);
 }
 
 int capi__PyUnicode_IsDecimalDigit(uint32_t a0) {
     const uint64_t args[] = { a0 };
-    return (int)capi_call(326, args);
+    return (int)capi_call(333, args);
 }
 
 int capi__PyUnicode_IsDigit(uint32_t a0) {
     const uint64_t args[] = { a0 };
-    return (int)capi_call(327, args);
+    return (int)capi_call(334, args);
 }
 
 int capi__PyUnicode_IsLowercase(uint32_t a0) {
     const uint64_t args[] = { a0 };
-    return (int)capi_call(328, args);
+    return (int)capi_call(335, args);
 }
 
 int capi__PyUnicode_IsNumeric(uint32_t a0) {
     const uint64_t args[] = { a0 };
-    return (int)capi_call(329, args);
+    return (int)capi_call(336, args);
 }
 
 int capi__PyUnicode_IsTitlecase(uint32_t a0) {
     const uint64_t args[] = { a0 };
-    return (int)capi_call(330, args);
+    return (int)capi_call(337, args);
 }
 
 int capi__PyUnicode_IsUppercase(uint32_t a0) {
     const uint64_t args[] = { a0 };
-    return (int)capi_call(331, args);
+    return (int)capi_call(338, args);
 }
 
 int capi__PyUnicode_IsWhitespace(uint32_t a0) {
     const uint64_t args[] = { a0 };
-    return (int)capi_call(332, args);
+    return (int)capi_call(339, args);
 }
 
 Py_ssize_t capi__Py_HashDouble(PyObject *a0, double a1) {
     const uint64_t args[] = { WORD(a0), capi_bits(a1) };
-    return (Py_ssize_t)capi_call(333, args);
+    return (Py_ssize_t)capi_call(340, args);
 }
 
 const struct capi_symbol capi_function_symbols[] = {
@@ -1697,7 +1732,10 @@ const struct capi_symbol capi_function_symbols[] = {
     { "PyArg_VaParse", WORD(capi_PyArg_VaParse), 0 },
     { "PyArg_ValidateKeywordArguments", WORD(capi_PyArg_ValidateKeywordArguments), 0 },
     { "PyBool_FromLong", WORD(capi_PyBool_FromLong), 0 },
+    { "PyBuffer_GetPointer", WORD(capi_PyBuffer_GetPointer), 0 },
+    { "PyBuffer_IsContiguous", WORD(capi_PyBuffer_IsContiguous), 0 },
     { "PyBuffer_Release", WORD(capi_PyBuffer_Release), 0 },
+    { "PyBuffer_ToContiguous", WORD(capi_PyBuffer_ToContiguous), 0 },
     { "PyBytes_AsString", WORD(capi_PyBytes_AsString), 0 },
     { "PyBytes_AsStringAndSize", WORD(capi_PyBytes_AsStringAndSize), 0 },
     { "PyBytes_FromString", WORD(capi_PyBytes_FromString), 0 },
@@ -1829,7 +1867,10 @@ const struct capi_symbol capi_function_symbols[] = {
     { "PyMem_RawMalloc", WORD(capi_PyMem_RawMalloc), 0 },
     { "PyMem_RawRealloc", WORD(capi_PyMem_RawRealloc), 0 },
     { "PyMem_Realloc", WORD(capi_PyMem_Realloc), 0 },
+    { "PyMemoryView_FromBuffer", WORD(capi_PyMemoryView_FromBuffer), 0 },
+    { "PyMemoryView_FromMemory", WORD(capi_PyMemoryView_FromMemory), 0 },
     { "PyMemoryView_FromObject", WORD(capi_PyMemoryView_FromObject), 0 },
+    { "PyMemoryView_GetContiguous", WORD(capi_PyMemoryView_GetContiguous), 0 },
     { "PyMethod_New", WORD(capi_PyMethod_New), 0 },
     { "PyModuleDef_Init", WORD(capi_PyModuleDef_Init), 0 },
     { "PyModule_AddFunctions", WORD(capi_PyModule_AddFunctions), 0 },
@@ -1837,6 +1878,7 @@ const struct capi_symbol capi_function_symbols[] = {
     { "PyModule_AddObject", WORD(capi_PyModule_AddObject), 0 },
     { "PyModule_AddObjectRef", WORD(capi_PyModule_AddObjectRef), 0 },
     { "PyModule_AddStringConstant", WORD(capi_PyModule_AddStringConstant), 0 },
+    { "PyModule_AddType", WORD(capi_PyModule_AddType), 0 },
     { "PyModule_Create2", WORD(capi_PyModule_Create2), 0 },
     { "PyModule_ExecDef", WORD(capi_PyModule_ExecDef), 0 },
     { "PyModule_FromDefAndSpec2", WORD(capi_PyModule_FromDefAndSpec2), 0 },

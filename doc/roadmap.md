@@ -71,15 +71,15 @@ Every one of these is part of Python 3.12 and wanted. In order:
      including Cython modules and native dtype subclasses
    - direct access to private thread state and frame fields
    - a single-phase module with state size -1 in two interpreters at a time;
-   - `tp_alloc`, `am_send` and `bf_getbuffer` of a type
-     from C, which the interpreter does not call;
+   - `tp_alloc` and `am_send` of a type from C
+   - Python indexing of indirect native buffers with suboffsets
    - remaining argument formats such as `s*` and `es`;
    - direct access to buffer slots of built-in types from C;
    - macro writes to populated lists and direct dictionary replacement;
    - references from C in the shortcuts for frames and `tee` objects that
      have only one reference;
    - many functions and variables that `_testcapi`,
-     `_testinternalcapi`, `_testbuffer`, `_testclinic`, `_testmultiphase`,
+     `_testinternalcapi`, `_testclinic`, `_testmultiphase`,
      `_testsinglephase`, `xxlimited` and `xxsubtype` import
    - persistent `PyGILState_Ensure` attachment across calls from a
      foreign pthread.
@@ -118,7 +118,7 @@ and write the words of a `bytes` object directly.
 
 ## 4. Blood idiom audit
 
-- Make heap exhaustion recoverable. The 1 GiB heap still ends the
+- Make heap exhaustion recoverable. The fixed heap still ends the
   process when full. Raising `MemoryError` requires a fallible path
   from `heap_grow` through callers and room to report the error.
   Container growth must leave the original object usable on failure.
