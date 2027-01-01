@@ -1195,6 +1195,38 @@ priv fn pyast_expr_to_py(w: World, mut t: Thread, mut o: PyAstOut, a: AstArena,
     id: ExprId) -> Val needs { Sys } fails { PyErr } {
     pyast_enter(w, mut t, " while converting AST expr")?
     defer leave(mut t)
+    // Follow the same linear chains as the symbol table. Other children
+    // still use the native stack guard in pyast_enter.
+    let spine: Vec<ExprId> = []
+    let cur = id
+    loop {
+        let next = match a.exprs.at_view(cur).kind {
+            .BinOp { left, .. } => left,
+            .UnaryOp { operand, .. } => operand,
+            .Call { func, .. } => func,
+            .Attribute { value, .. } | .Subscript { value, .. } => value,
+            _ => break,
+        }
+        if spine.len() >= 10000 {
+            fail recursion_error(w, mut t, " during ast construction")
+        }
+        spine.push(cur)
+        cur = next
+    }
+    let child = pyast_expr_node(w, mut t, mut o, a, cur, NULL)?
+    errdefer decref(w, mut t, child)
+    let i = spine.len()
+    while i > 0 {
+        i -= 1
+        let parent = pyast_expr_node(w, mut t, mut o, a, spine[i], child)?
+        decref(w, mut t, child)
+        child = parent
+    }
+    child
+}
+
+priv fn pyast_expr_node(w: World, mut t: Thread, mut o: PyAstOut,
+    a: AstArena, id: ExprId, child: Val) -> Val needs { Sys } fails { PyErr } {
     let e = a.exprs.at_view(id)
     let n = match e.kind {
         .InvalidListItem => return NONE,
@@ -1216,10 +1248,10 @@ priv fn pyast_expr_to_py(w: World, mut t: Thread, mut o: PyAstOut, a: AstArena,
             pyast_set(w, mut t, node, S_VALUE, vv)?
             node
         },
-        .BinOp { left, op, right } => {
+        .BinOp { op, right, .. } => {
             let node = pyast_new_node(w, mut t, o.md, "BinOp")?
             errdefer decref(w, mut t, node)
-            let lv = pyast_expr_to_py(w, mut t, mut o, a, left)?
+            let lv = newref(w, t, child)
             pyast_set(w, mut t, node, S_LEFT, lv)?
             let opv = pyast_binop_to_py(w, mut t, mut o, op)?
             pyast_set(w, mut t, node, S_OP, opv)?
@@ -1227,12 +1259,12 @@ priv fn pyast_expr_to_py(w: World, mut t: Thread, mut o: PyAstOut, a: AstArena,
             pyast_set(w, mut t, node, S_RIGHT, rv)?
             node
         },
-        .UnaryOp { op, operand } => {
+        .UnaryOp { op, .. } => {
             let node = pyast_new_node(w, mut t, o.md, "UnaryOp")?
             errdefer decref(w, mut t, node)
             let opv = pyast_unop_to_py(w, mut t, mut o, op)?
             pyast_set(w, mut t, node, S_OP, opv)?
-            let ov = pyast_expr_to_py(w, mut t, mut o, a, operand)?
+            let ov = newref(w, t, child)
             pyast_set(w, mut t, node, S_OPERAND, ov)?
             node
         },
@@ -1347,10 +1379,10 @@ priv fn pyast_expr_to_py(w: World, mut t: Thread, mut o: PyAstOut, a: AstArena,
             pyast_set(w, mut t, node, S_COMPARATORS, cs)?
             node
         },
-        .Call { func, args, keywords } => {
+        .Call { args, keywords, .. } => {
             let node = pyast_new_node(w, mut t, o.md, "Call")?
             errdefer decref(w, mut t, node)
-            let fv = pyast_expr_to_py(w, mut t, mut o, a, func)?
+            let fv = newref(w, t, child)
             pyast_set(w, mut t, node, S_FUNC, fv)?
             let av = pyast_expr_list_to_py(w, mut t, mut o, a, args)?
             pyast_set(w, mut t, node, S_ARGS, av)?
@@ -1384,20 +1416,20 @@ priv fn pyast_expr_to_py(w: World, mut t: Thread, mut o: PyAstOut, a: AstArena,
             pyast_set_opt_str(w, mut t, node, S_KIND, kind)?
             node
         },
-        .Attribute { value, attr, ctx } => {
+        .Attribute { attr, ctx, .. } => {
             let node = pyast_new_node(w, mut t, o.md, "Attribute")?
             errdefer decref(w, mut t, node)
-            let vv = pyast_expr_to_py(w, mut t, mut o, a, value)?
+            let vv = newref(w, t, child)
             pyast_set(w, mut t, node, S_VALUE, vv)?
             pyast_set_str(w, mut t, node, S_ATTR, attr)?
             let cv = pyast_ctx_to_py(w, mut t, mut o, ctx)?
             pyast_set(w, mut t, node, S_CTX, cv)?
             node
         },
-        .Subscript { value, slice, ctx } => {
+        .Subscript { slice, ctx, .. } => {
             let node = pyast_new_node(w, mut t, o.md, "Subscript")?
             errdefer decref(w, mut t, node)
-            let vv = pyast_expr_to_py(w, mut t, mut o, a, value)?
+            let vv = newref(w, t, child)
             pyast_set(w, mut t, node, S_VALUE, vv)?
             let sv = pyast_expr_to_py(w, mut t, mut o, a, slice)?
             pyast_set(w, mut t, node, S_SLICE, sv)?
@@ -2615,21 +2647,114 @@ priv fn pyast_obj_to_pat(w: World, mut t: Thread, md: u64, obj: Val,
     arena.add_pat(move pat)
 }
 
-priv fn pyast_obj_to_expr(w: World, mut t: Thread, md: u64, obj: Val,
+priv struct PyAstParent {
+    priv obj: Val
+    priv span: Span
+    priv name: str
+    priv op: UnaryOpKind
+}
+
+priv fn pyast_read_parent(w: World, mut t: Thread, md: u64,
+    parent: PyAstParent, child: ExprId, mut arena: AstArena)
+    -> ExprId needs { Sys } fails { PyErr } {
+    let obj = parent.obj
+    let kind: ExprKind = match parent.name {
+        "BinOp" => {
+            let l = child
+            let op = pyast_obj_to_binop(w, mut t, md, obj, "BinOp")?
+            let r = pyast_req_expr(w, mut t, md, obj, S_RIGHT, "right", "BinOp",
+                mut arena)?
+            .BinOp { left: l, op, right: r }
+        },
+        "UnaryOp" => .UnaryOp { op: parent.op, operand: child },
+        "Call" => {
+            let f = child
+            let av = pyast_expr_list(w, mut t, md, obj, S_ARGS, "args", "Call",
+                mut arena)?
+            let kw = pyast_kw_list(w, mut t, md, obj, "Call", mut arena)?
+            .Call { func: f, args: move av, keywords: move kw }
+        },
+        "Attribute" => {
+            let val = child
+            arena.check_context(w, mut t, val, .Load)?
+            let attr = pyast_req_ident(w, mut t, obj, S_ATTR, "attr",
+                "Attribute")?
+            let ctx = pyast_obj_to_ctx(w, mut t, md, obj, "Attribute")?
+            .Attribute { value: val, attr, ctx }
+        },
+        "Subscript" => {
+            let val = child
+            arena.check_context(w, mut t, val, .Load)?
+            let sl = pyast_req_expr(w, mut t, md, obj, S_SLICE, "slice",
+                "Subscript", mut arena)?
+            arena.check_context(w, mut t, sl, .Load)?
+            let ctx = pyast_obj_to_ctx(w, mut t, md, obj, "Subscript")?
+            .Subscript { value: val, slice: sl, ctx }
+        },
+        _ => fail pyast_bad_sort(w, mut t, "expr", obj),
+    }
+    arena.add_expr(AstExpr { kind: move kind, span: parent.span })
+}
+
+priv fn pyast_obj_to_expr(w: World, mut t: Thread, md: u64, root: Val,
     mut arena: AstArena) -> ExprId needs { Sys } fails { PyErr } {
     pyast_enter(w, mut t, " while traversing 'expr' node")?
     defer leave(mut t)
-    if obj.bits == NONE.bits {
-        fail pyast_bad_sort(w, mut t, "expr", obj)
+    // Retain each parent across arbitrary field lookups. Bound the
+    // explicit stack as user-supplied nodes can also form cycles.
+    let parents: Vec<PyAstParent> = []
+    let obj = newref(w, t, root)
+    defer {
+        decref(w, mut t, obj)
+        for i in 0..parents.len() { decref(w, mut t, parents[i].obj) }
     }
-    let span = pyast_read_span(w, mut t, obj, "expr", false)?
-    let k = pyast_match_kind(w, mut t, md, obj, [
-        "BoolOp", "NamedExpr", "BinOp", "UnaryOp", "Lambda", "IfExp",
-        "Dict", "Set", "ListComp", "SetComp", "DictComp", "GeneratorExp",
-        "Await", "Yield", "YieldFrom", "Compare", "Call", "FormattedValue",
-        "JoinedStr", "Constant", "Attribute", "Subscript", "Starred",
-        "Name", "List", "Tuple", "Slice",
-    ])?
+    loop {
+        if obj.bits == NONE.bits {
+            fail pyast_bad_sort(w, mut t, "expr", obj)
+        }
+        let span = pyast_read_span(w, mut t, obj, "expr", false)?
+        let k = pyast_match_kind(w, mut t, md, obj, [
+            "BoolOp", "NamedExpr", "BinOp", "UnaryOp", "Lambda", "IfExp",
+            "Dict", "Set", "ListComp", "SetComp", "DictComp", "GeneratorExp",
+            "Await", "Yield", "YieldFrom", "Compare", "Call", "FormattedValue",
+            "JoinedStr", "Constant", "Attribute", "Subscript", "Starred",
+            "Name", "List", "Tuple", "Slice",
+        ])?
+        let op = if k == "UnaryOp" {
+            pyast_obj_to_unop(w, mut t, md, obj, k)?
+        } else { UnaryOpKind.Not }
+        let (field, name) = match k {
+            "UnaryOp" => (S_OPERAND, "operand"),
+            "BinOp" => (S_LEFT, "left"),
+            "Call" => (S_FUNC, "func"),
+            "Attribute" | "Subscript" => (S_VALUE, "value"),
+            _ => {
+                let id = pyast_read_leaf(w, mut t, md, obj, k, span, mut arena)?
+                let i = parents.len()
+                while i > 0 {
+                    i -= 1
+                    id = pyast_read_parent(w, mut t, md, parents[i],
+                        id, mut arena)?
+                }
+                return id
+            },
+        }
+        if parents.len() >= 10000 {
+            fail recursion_error(w, mut t, " while traversing 'expr' node")
+        }
+        let v = lookup_attr_id(w, mut t, obj, field)?
+        if v.is_null() { fail pyast_missing(w, mut t, name, k) }
+        if v.bits == NONE.bits {
+            decref(w, mut t, v)
+            fail pyast_required_val(w, mut t, name, k)
+        }
+        parents.push(PyAstParent { obj, span, name: move k, op })
+        obj = v
+    }
+}
+
+priv fn pyast_read_leaf(w: World, mut t: Thread, md: u64, obj: Val, k: str,
+    span: Span, mut arena: AstArena) -> ExprId needs { Sys } fails { PyErr } {
     let kind: ExprKind = match k {
         "BoolOp" => {
             let op = pyast_obj_to_boolop(w, mut t, md, obj, "BoolOp")?
@@ -2643,20 +2768,6 @@ priv fn pyast_obj_to_expr(w: World, mut t: Thread, md: u64, obj: Val,
             let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
                 "NamedExpr", mut arena)?
             .NamedExpr { target: tgt, value: val }
-        },
-        "BinOp" => {
-            let l = pyast_req_expr(w, mut t, md, obj, S_LEFT, "left", "BinOp",
-                mut arena)?
-            let op = pyast_obj_to_binop(w, mut t, md, obj, "BinOp")?
-            let r = pyast_req_expr(w, mut t, md, obj, S_RIGHT, "right", "BinOp",
-                mut arena)?
-            .BinOp { left: l, op, right: r }
-        },
-        "UnaryOp" => {
-            let op = pyast_obj_to_unop(w, mut t, md, obj, "UnaryOp")?
-            let opr = pyast_req_expr(w, mut t, md, obj, S_OPERAND, "operand",
-                "UnaryOp", mut arena)?
-            .UnaryOp { op, operand: opr }
         },
         "Lambda" => {
             let ag = pyast_obj_to_arguments(w, mut t, md, obj, "Lambda",
@@ -2747,14 +2858,6 @@ priv fn pyast_obj_to_expr(w: World, mut t: Thread, md: u64, obj: Val,
                 "comparators", "Compare", mut arena)?
             .Compare { left: l, ops: move ops, comparators: move cs }
         },
-        "Call" => {
-            let f = pyast_req_expr(w, mut t, md, obj, S_FUNC, "func", "Call",
-                mut arena)?
-            let av = pyast_expr_list(w, mut t, md, obj, S_ARGS, "args", "Call",
-                mut arena)?
-            let kw = pyast_kw_list(w, mut t, md, obj, "Call", mut arena)?
-            .Call { func: f, args: move av, keywords: move kw }
-        },
         "FormattedValue" => {
             let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
                 "FormattedValue", mut arena)?
@@ -2780,25 +2883,6 @@ priv fn pyast_obj_to_expr(w: World, mut t: Thread, md: u64, obj: Val,
             let ks = pyast_opt_str(w, mut t, obj, S_KIND)?
             let c = pyast_py_to_const(w, mut t, v)?
             .Constant { val: move c, kind: ks }
-        },
-        "Attribute" => {
-            let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
-                "Attribute", mut arena)?
-            arena.check_context(w, mut t, val, .Load)?
-            let attr = pyast_req_ident(w, mut t, obj, S_ATTR, "attr",
-                "Attribute")?
-            let ctx = pyast_obj_to_ctx(w, mut t, md, obj, "Attribute")?
-            .Attribute { value: val, attr, ctx }
-        },
-        "Subscript" => {
-            let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",
-                "Subscript", mut arena)?
-            arena.check_context(w, mut t, val, .Load)?
-            let sl = pyast_req_expr(w, mut t, md, obj, S_SLICE, "slice",
-                "Subscript", mut arena)?
-            arena.check_context(w, mut t, sl, .Load)?
-            let ctx = pyast_obj_to_ctx(w, mut t, md, obj, "Subscript")?
-            .Subscript { value: val, slice: sl, ctx }
         },
         "Starred" => {
             let val = pyast_req_expr(w, mut t, md, obj, S_VALUE, "value",

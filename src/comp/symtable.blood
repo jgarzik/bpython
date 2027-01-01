@@ -253,6 +253,8 @@ priv struct StBuilder {
     priv comp_iter_expr: u32
     priv in_annotation: u32
     priv tparam_ctx: TypeParameterContext
+    priv alias_async_comp: Option<Span>
+    priv module_await: Option<Span>
     priv skip_ann_syms: bool
     priv except_star_loops: Vec<u32>
     priv future_done: bool
@@ -1032,6 +1034,11 @@ priv fn StBuilder.visit_type_alias(mut b: StBuilder, w: World, mut t: Thread,
     b.exit_scope()
     if has_tp { b.exit_scope() }
     if !ta_ok { fail PyErr {} }
+    if b.alias_async_comp is .Some(bad) {
+        fail arena.syntax_error_parts(w, mut t,
+            "asynchronous comprehension outside of an ",
+            "asynchronous function", bad)
+    }
 }
 
 priv fn StBuilder.visit_ann_assign(mut b: StBuilder, w: World, mut t: Thread,
@@ -1233,7 +1240,8 @@ priv fn visit_named_expr(w: World, mut t: Thread, arena: AstArena,
         fail arena.syntax_error(w, mut t,
             "named expression cannot be used within an annotation", sp)
     }
-    if b.tparam_ctx != .None {
+    if b.tparam_ctx != .None
+        && b.st.blocks[b.cur.to_u64()].kind != .Comprehension {
         let desc = st_tparam_ctx_desc(b.tparam_ctx)
         fail arena.syntax_error(w, mut t,
             "named expression cannot be used within $desc", sp)
@@ -1274,10 +1282,23 @@ priv fn visit_named_expr(w: World, mut t: Thread, arena: AstArena,
             anc = b.st.blocks[anc.to_u64()].parent
         }
         if anc != NO_PARENT {
+            if b.tparam_ctx != .None {
+                let desc = st_tparam_ctx_desc(b.tparam_ctx)
+                let prep = if b.tparam_ctx == .GenericDef { "within" }
+                    else { "in" }
+                fail arena.syntax_error_parts(w, mut t,
+                    "assignment expression within a comprehension cannot ",
+                    "be used $prep $desc", te.span)
+            }
             if b.st.blocks[anc.to_u64()].kind == .Class {
                 fail arena.syntax_error_parts(w, mut t,
                     "assignment expression within a comprehension cannot ",
-                    "be used in a class body", sp)
+                    "be used in a class body", te.span)
+            }
+            if b.st.blocks[ci].comp_iter_target {
+                fail arena.syntax_error_parts(w, mut t,
+                    "comprehension inner loop cannot rebind ",
+                    "assignment expression target '$raw'", te.span)
             }
             let m = b.st.blocks[anc.to_u64()].mangle(raw)
             let anc_idx = b.st.blocks[anc.to_u64()].find_symbol(m)
@@ -1376,7 +1397,13 @@ priv fn visit_comp(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
                 let ok = (pk == .Function
                     && b.st.blocks[par.to_u64()].is_async)
                     || (pk == .Module && b.st.allow_top_await)
-                if !ok {
+                // Finish the alias scope checks before code generation
+                // would reject an asynchronous comprehension.
+                if !ok && b.tparam_ctx == .TypeAlias {
+                    if b.alias_async_comp.is_none() {
+                        b.alias_async_comp = .Some(sp)
+                    }
+                } else if !ok {
                     fail arena.syntax_error_parts(w, mut t,
                         "asynchronous comprehension outside of an ",
                         "asynchronous function", sp)
@@ -1541,8 +1568,15 @@ priv fn visit_expr_one(w: World, mut t: Thread, arena: AstArena,
                 fail arena.syntax_error(w, mut t,
                     "await expression cannot be used within $desc", sp)
             }
-            check_async_ctx(w, mut t, arena, mut b,
-                "'await' outside function", sp)?
+            // Module-level await is rejected at code generation, after
+            // the symbol table has checked comprehension bindings.
+            if b.st.blocks[b.cur.to_u64()].kind == .Module
+                && !b.st.allow_top_await {
+                if b.module_await.is_none() { b.module_await = .Some(sp) }
+            } else {
+                check_async_ctx(w, mut t, arena, mut b,
+                    "'await' outside function", sp)?
+            }
             visit_expr(w, mut t, arena, mut b, value)?
         },
         .Yield { value } => {
@@ -1582,6 +1616,7 @@ priv fn visit_expr_one(w: World, mut t: Thread, arena: AstArena,
             }
             let ci = b.cur.to_u64()
             let k = b.st.blocks[ci].kind
+            visit_expr(w, mut t, arena, mut b, value)?
             if k == .Comprehension {
                 let what = b.st.blocks[ci].comp_kind.description()
                 fail arena.syntax_error(w, mut t, "'yield' inside $what", sp)
@@ -1595,7 +1630,6 @@ priv fn visit_expr_one(w: World, mut t: Thread, arena: AstArena,
                     "'yield from' inside async function", sp)
             }
             b.st.blocks[ci].is_generator = true
-            visit_expr(w, mut t, arena, mut b, value)?
         },
         .Compare { left, comparators, .. } => {
             visit_expr(w, mut t, arena, mut b, left)?
@@ -1645,19 +1679,18 @@ priv fn visit_expr_one(w: World, mut t: Thread, arena: AstArena,
                 .Store => SYM_LOCAL,
                 .Del => SYM_LOCAL | SYM_DEL,
             }
-            if ctx == .Store {
+            // Loads in attribute and subscript targets count too.
+            if b.st.blocks[b.cur.to_u64()].comp_iter_target {
                 let ci = b.cur.to_u64()
-                if b.st.blocks[ci].comp_iter_target {
-                    let identifier = id.clone()
-                    let m = b.st.blocks[ci].mangle(identifier)
-                    let idx = b.st.blocks[ci].find_symbol(m)
-                    if idx >= 0
-                        && (b.st.blocks[ci].syms[idx.to_u64()].flags
-                            & SYM_COMP_NAMED) != 0 {
-                        fail arena.syntax_error_parts(w, mut t,
-                            "comprehension inner loop cannot rebind ",
-                            "assignment expression target '$id'", sp)
-                    }
+                let identifier = id.clone()
+                let m = b.st.blocks[ci].mangle(identifier)
+                let idx = b.st.blocks[ci].find_symbol(m)
+                if idx >= 0
+                    && (b.st.blocks[ci].syms[idx.to_u64()].flags
+                        & SYM_COMP_NAMED) != 0 {
+                    fail arena.syntax_error_parts(w, mut t,
+                        "comprehension inner loop cannot rebind ",
+                        "assignment expression target '$id'", sp)
                 }
             }
             b.add_def(id, fl, sp)
@@ -1668,10 +1701,25 @@ priv fn visit_expr_one(w: World, mut t: Thread, arena: AstArena,
                 }
             }
         },
-        .List { elts, .. } => {
-            visit_exprs(w, mut t, arena, mut b, elts)?
-        },
-        .Tuple { elts, .. } => {
+        .List { elts, ctx } | .Tuple { elts, ctx } => {
+            // AST-only parsing permits multiple stars in an assignment.
+            if ctx == .Store {
+                let seen_star = false
+                for item in elts {
+                    let starred = match arena.exprs.at_view(item).kind {
+                        .Starred { .. } => true,
+                        _ => false,
+                    }
+                    if starred {
+                        if seen_star {
+                            fail arena.syntax_error(w, mut t,
+                                "multiple starred expressions in assignment",
+                                sp)
+                        }
+                        seen_star = true
+                    }
+                }
+            }
             visit_exprs(w, mut t, arena, mut b, elts)?
         },
         .Slice { lower, upper, step } => {
@@ -2197,6 +2245,8 @@ pub fn AstArena.symbol_table(arena: AstArena, w: World, mut t: Thread,
         comp_iter_expr: 0,
         in_annotation: 0,
         tparam_ctx: .None,
+        alias_async_comp: .None,
+        module_await: .None,
         skip_ann_syms: false,
         except_star_loops: [],
         future_done: false,
@@ -2234,6 +2284,9 @@ pub fn AstArena.symbol_table(arena: AstArena, w: World, mut t: Thread,
         },
     }
 
+    if b.module_await is .Some(bad) {
+        fail arena.syntax_error(w, mut t, "'await' outside function", bad)
+    }
     let empty_bound: Vec<str> = []
     let empty_glob: Vec<str> = []
     let root_free: Vec<str> = []
