@@ -15,6 +15,8 @@ priv struct ExcPrinter {
     /// A set of the addresses of the exceptions whose chain has been
     /// followed, so that a chain that loops is shown once.
     priv seen: Val
+    /// Borrowed traceback module when the hook can run Python code.
+    priv traceback: Val
     /// Nesting level of the exception group being shown; 0 outside one.
     priv depth: u64
     /// True while the last member of a group still owes the closing rule.
@@ -104,6 +106,88 @@ priv fn excprint_load_source(mut p: ExcPrinter, path: str) needs { Sys } {
     p.src_text = if pseudo { "" } else { std.sys.Fs.read_text(path) ?? "" }
 }
 
+/// The AST reports UTF-8 byte columns. For a binary operation the
+/// Python formatter may index the source by that byte offset as if
+/// it were a character index. Resolve an unambiguous operator within
+/// the highlighted span in display columns instead.
+priv fn excprint_binary_marker(w: World, code: u64, pc: u64, source: str,
+    marker: str) -> str {
+    if pc >= ld(w, code + CODE_NINSTR) || !marker.contains("~") {
+        return marker.clone()
+    }
+    let ins = ld(w, ld(w, code + CODE_INSTR) + pc)
+    let ops: [str; 13] = [
+        "+", "&", "//", "<<", "@", "*", "%", "|", "**", ">>", "-", "/", "^",
+    ]
+    if (ins & 255) != OP_BINARY_OP || (ins >> 8) >= 13 {
+        return marker.clone()
+    }
+    let op = ops[ins >> 8]
+    let first = marker.find("~") ?? marker.len()
+    let col: u64 = 0
+    let pos: u64 = 0
+    let at = marker.len()
+    for ch in source.chars() {
+        let cp: u32 = ch
+        if col >= marker.len() { break }
+        if col >= first && source[pos..].starts_with(op) {
+            if at != marker.len() && col >= at + op.len() {
+                return marker.clone()
+            }
+            if at == marker.len() { at = col }
+        }
+        let width = UCD_EAWS[(ucd_prop(cp, false) >> 18) & 7]
+        col += if width == "W" || width == "F" { 2 } else { 1 }
+        pos += 1
+        while pos < source.len() && !source.is_char_boundary(pos) { pos += 1 }
+    }
+    if at + op.len() > marker.len() { return marker.clone() }
+    let result = marker[..first].clone()
+    for i in first..marker.len() {
+        result.push(if i >= at && i < at + op.len() { "^" } else { "~" })
+    }
+    result
+}
+
+/// Let traceback handle source encoding, linecache and display widths.
+/// Keep chain traversal, group margins and repetition limits in the VM.
+priv fn excprint_format_frame(w: World, mut t: Thread, mut p: ExcPrinter,
+    tb: u64) -> bool needs { Sys } fails { PyErr } {
+    let fmt = getattr_text(w, mut t, p.traceback, "format_tb")?
+    defer decref(w, mut t, fmt)
+    let frames = call2(w, mut t, fmt, ptr(tb), imm(1))?
+    defer decref(w, mut t, frames)
+    if !is_exact(w, frames, T_LIST) || list_len(w, frames.bits) == 0 {
+        return false
+    }
+    let entry = list_get(w, frames.bits, 0)
+    if !is_str(w, entry) { return false }
+    let text = str_text(w, entry.bits)
+    let lines = text.lines()
+    let code = ld(w, ld(w, tb + TB_FRAME) + F_CODE)
+    let loc = code_loc(w, code, ld(w, tb + TB_LASTI))
+    for i in 0..lines.len() {
+        excprint_margin(mut p)
+        let row = lines[i]
+        if i == 2 && loc.col == 0 && loc.end_col == 0 {
+            let file = ld(w, code + CODE_FILENAME)
+            excprint_load_source(mut p, str_text(w, file))
+            let (_, src) = excprint_nth_line(p.src_text, traceback_line(w, tb))
+            let n: u64 = 0
+            while n < 4 && n < src.len() && src.byte(n) == ' ' { n += 1 }
+            for _ in n..4 { p.out.push_byte(' ') }
+        } else if i == 2 && !str_is_ascii(w, entry.bits) {
+            let pc = ld(w, tb + TB_LASTI)
+            let marker = excprint_binary_marker(w, code, pc, lines[1], row)
+            push_text(mut p.out, marker)
+        } else {
+            push_text(mut p.out, row)
+        }
+        p.out.push_byte('\n')
+    }
+    true
+}
+
 /// One traceback entry: the location, then the source line with its
 /// indentation removed when the file can be read.
 priv fn excprint_tb_entry(w: World, mut p: ExcPrinter, tb: u64, file: u64,
@@ -178,7 +262,8 @@ priv fn excprint_tb_limit(w: World, mut t: Thread) -> (bool,
 /// The entries of a traceback, oldest first. Only the newest `limit`
 /// are shown, and a run of entries for one line of one function is cut
 /// short after `EXCPRINT_REPEATS`.
-priv fn excprint_tb_entries(w: World, mut p: ExcPrinter, first: u64, limit: u64)
+priv fn excprint_tb_entries(w: World, mut t: Thread, mut p: ExcPrinter,
+    first: u64, limit: u64)
     needs { Sys } {
     let count: u64 = 0
     let tb = first
@@ -191,11 +276,20 @@ priv fn excprint_tb_entries(w: World, mut p: ExcPrinter, first: u64, limit: u64)
         count -= 1
         tb = ld(w, tb + TB_NEXT)
     }
+    // The formatter may run arbitrary Python and detach traceback
+    // entries. Pin the selected frames before calling it.
+    let entries: Vec<Val> = []
+    while tb != 0 {
+        entries.push(newref(w, t, ptr(tb)))
+        tb = ld(w, tb + TB_NEXT)
+    }
+    defer excprint_drop(w, mut t, entries)
     let last_file: u64 = 0
     let last_name: u64 = 0
     let last_line: i64 = -1
     let run: u64 = 0
-    while tb != 0 {
+    for entry in entries {
+        tb = entry.bits
         let code = ld(w, ld(w, tb + TB_FRAME) + F_CODE)
         let file = ld(w, code + CODE_FILENAME)
         let name = ld(w, code + CODE_NAME)
@@ -210,9 +304,13 @@ priv fn excprint_tb_entries(w: World, mut p: ExcPrinter, first: u64, limit: u64)
         }
         run += 1
         if run <= EXCPRINT_REPEATS {
-            excprint_tb_entry(w, mut p, tb, file, line, name)
+            let ok = !p.traceback.is_null()
+                && (excprint_format_frame(w, mut t, mut p, tb) ?? false)
+            if !ok {
+                excprint_forget(w, mut t)
+                excprint_tb_entry(w, mut p, tb, file, line, name)
+            }
         }
-        tb = ld(w, tb + TB_NEXT)
     }
     excprint_repeated(mut p, run)
 }
@@ -233,7 +331,7 @@ priv fn excprint_traceback(w: World, mut t: Thread, mut p: ExcPrinter, exc: Val)
         push_text(mut p.out, "Exception Group ")
     }
     push_text(mut p.out, "Traceback (most recent call last):\n")
-    excprint_tb_entries(w, mut p, tb, limit)
+    excprint_tb_entries(w, mut t, mut p, tb, limit)
 }
 
 // ---- SyntaxError -----------------------------------------------------------
@@ -366,6 +464,73 @@ priv fn excprint_type_name(w: World, mut t: Thread, mut p: ExcPrinter, tp: u64)
     }
 }
 
+/// The Python suggestion helper limits the entire query to 40
+/// characters. The native display limits the differing part only,
+/// after removing a common prefix and suffix.
+priv fn excprint_attribute_hint(w: World, mut t: Thread, module: Val,
+    exc: Val, name: Val) -> Val needs { Sys } fails { PyErr } {
+    let obj = getattr_id(w, mut t, exc, S_OBJ)?
+    defer decref(w, mut t, obj)
+    let names = dir_object(w, mut t, obj)?
+    defer decref(w, mut t, names)
+    let count = list_len(w, names.bits)
+    if count >= 750 { return NONE }
+    let dist = getattr_text(w, mut t, module, "_levenshtein_distance")?
+    defer decref(w, mut t, dist)
+    let best = NONE
+    let cost = str_len(w, name.bits) * 2 + 1
+    for i in 0..count {
+        let item = list_get(w, names.bits, i)
+        if !is_str(w, item) || str_eq(w, item.bits, name.bits) { continue }
+        let size = str_len(w, item.bits) + str_len(w, name.bits)
+        let limit = std.num.min(cost - 1, (size + 3) / 3)
+        let v = call3(w, mut t, dist, name, item, imm(limit.to_i64()))?
+        defer decref(w, mut t, v)
+        if v.is_int() && v.int() > 0 && v.int().to_u64() <= limit {
+            cost = v.int().to_u64()
+            best = item
+        }
+    }
+    newref(w, t, best)
+}
+
+priv fn excprint_hint(w: World, mut t: Thread, mut p: ExcPrinter, exc: Val,
+    tp: u64) needs { Sys } fails { PyErr } {
+    let key = if tp == T_IMPORT_ERROR { S_NAME_FROM } else { S_NAME }
+    let name = getattr_id(w, mut t, exc, key)?
+    defer decref(w, mut t, name)
+    if !is_str(w, name) { return }
+    let hint = if tp == T_ATTRIBUTE_ERROR {
+        excprint_attribute_hint(w, mut t, p.traceback, exc, name)?
+    } else {
+        let suggest = getattr_text(w, mut t, p.traceback,
+            "_compute_suggestion_error")?
+        defer decref(w, mut t, suggest)
+        let tb = newref(w, t, ldv(w, exc.bits + EXC_TB))
+        defer decref(w, mut t, tb)
+        call3(w, mut t, suggest, exc, if tb.is_null() { NONE } else { tb },
+            name)?
+    }
+    defer decref(w, mut t, hint)
+    let found = is_str(w, hint)
+    if found {
+        push_text(mut p.out, ". Did you mean: '")
+        excprint_push_str(w, mut p.out, hint.bits)
+        push_text(mut p.out, "'?")
+    }
+    if tp != T_NAME_ERROR { return }
+    let k = str_new(w, mut t, "stdlib_module_names")
+    defer decref(w, mut t, k)
+    let modules = dict_get_str(w, t, ld(w, G_SYS_DICT), k)
+    defer decref(w, mut t, modules)
+    if !modules.is_null() && obj_contains(w, mut t, modules, name)? {
+        push_text(mut p.out, if found { " Or did" } else { ". Did" })
+        push_text(mut p.out, " you forget to import '")
+        excprint_push_str(w, mut p.out, name.bits)
+        push_text(mut p.out, "'?")
+    }
+}
+
 /// The message line: the class of the exception, then `: ` and the str
 /// of `shown` unless that is empty. `shown` is the exception, or the
 /// `msg` of a SyntaxError, where None shows nothing.
@@ -383,6 +548,11 @@ priv fn excprint_message(w: World, mut t: Thread, mut p: ExcPrinter, tp: u64,
             excprint_push_str(w, mut p.out, s.bits)
         }
         decref(w, mut t, s)
+    }
+    if !p.traceback.is_null() && (tp == T_ATTRIBUTE_ERROR
+        || tp == T_NAME_ERROR || tp == T_IMPORT_ERROR) {
+        excprint_hint(w, mut t, mut p, shown, tp) ?? ()
+        excprint_forget(w, mut t)
     }
     p.out.push_byte('\n')
 }
@@ -635,7 +805,13 @@ priv fn excprint_chain(w: World, mut t: Thread, mut p: ExcPrinter, exc: Val)
 /// What `print_exception` writes for `exc`, as UTF-8.
 pub fn exception_display(w: World, mut t: Thread, exc: Val)
     -> std.bytes.Bytes needs { Sys } {
+    excprint_display(w, mut t, exc, NULL)
+}
+
+priv fn excprint_display(w: World, mut t: Thread, exc: Val, traceback: Val)
+    -> std.bytes.Bytes needs { Sys } {
     let p = ExcPrinter { out: std.bytes.Bytes.new(), seen: set_new(w, mut t),
+        traceback,
         depth: 0, need_close: false, src_path: "", src_text: "" }
     excprint_chain(w, mut t, mut p, exc)
     decref(w, mut t, p.seen)
