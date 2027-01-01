@@ -43,6 +43,8 @@ pub struct Emitter {
     pub exc_stack: Vec<i32>
     pub consts: Vec<Val>
     pub names: Vec<Val>
+    priv name_index: Map<str, u64>
+    priv const_index: Map<u64, Vec<u64>>
     pub firstlineno: u64
     pub argcount: u64
     pub posonly: u64
@@ -71,6 +73,8 @@ pub fn emitter_new(filename: str, name: str, qualname: str,
         exc_stack: [],
         consts: [],
         names: [],
+        name_index: Map.new(),
+        const_index: Map.new(),
         firstlineno: if firstlineno == 0 { 1 } else { firstlineno },
         argcount,
         posonly,
@@ -91,6 +95,8 @@ pub fn emitter_free(w: World, mut t: Thread, mut em: Emitter)
     for v in em.names { decref(w, mut t, v) }
     em.consts.truncate(0)
     em.names.truncate(0)
+    em.name_index.clear()
+    em.const_index.clear()
 }
 
 // ---- labels & exception regions ----------------------------------------
@@ -251,16 +257,16 @@ pub fn const_key_eq(w: World, a: Val, b: Val) -> bool {
     a.bits == b.bits
 }
 
-/// Canonicalizes `val` (consuming an owned reference) through `pool` so equal
-/// constants share object identity across a compilation, recursively merging
-/// tuple and frozenset elements up to depth 32.
+// Hash the same payloads as const_key_eq, including boxed numbers.
+// Equality always settles collisions, including unordered frozen sets.
 priv fn const_hash(w: World, v: Val) -> u64 {
-    if !v.is_ptr() { return v.bits }
-    let tp = obj_type(w, v.bits)
-    if tp == T_INT {
-        if v.is_int() { return v.bits ^ 0x9e3779b97f4a7c15 }
-        return int_hash(w, v).to_u64()
+    let tp = type_of(w, v)
+    if tp == T_INT { return int_hash(w, v).to_u64() }
+    if tp == T_COMPLEX {
+        let (re, im) = complex_parts(w, v)
+        return re.to_bits().rotate_left(17) ^ im.to_bits()
     }
+    if tp == T_FROZENSET { return set_len(w, v.bits) }
     if tp == T_STR { return str_hash(w, v.bits).to_u64() }
     if tp == T_FLOAT { return float_val(w, v).to_bits() }
     if tp == T_BYTES { return bytes_hash(w, v.bits).to_u64() }
@@ -274,19 +280,28 @@ priv fn const_hash(w: World, v: Val) -> u64 {
     v.bits
 }
 
-priv fn const_index_grow(w: World, mut pool: Vec<Val>, mut index: Vec<u64>) {
-    let new_len = if index.len() == 0 { 16 } else { index.len() * 2 }
-    let ni: Vec<u64> = Vec.with_capacity(new_len)
-    for _ in 0..new_len { ni.push(0) }
-    for i in 0..pool.len() {
-        let slot = const_hash(w, pool[i]) & (new_len - 1)
-        while ni[slot] != 0 { slot = (slot + 1) & (new_len - 1) }
-        ni[slot] = i + 1
-    }
-    index = move ni
+// Vectors retain insertion order and own the references. Index entries
+// only borrow positions, so deduplication never runs a Python callback.
+priv fn index_position(mut index: Map<u64, Vec<u64>>, key: u64, pos: u64) {
+    let _ = index.update_or_insert(key, { => [pos] },
+        { mut positions => positions.push(pos) })
 }
 
-pub fn merge_const(w: World, mut t: Thread, mut pool: Vec<Val>, mut index: Vec<u64>, val: Val,
+priv fn const_position(w: World, pool: [Val], index: Map<u64, Vec<u64>>,
+    key: u64, value: Val) -> Option<u64> {
+    if index.get_view(key) is .Some(positions) {
+        for i in positions {
+            if const_key_eq(w, pool[i], value) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Canonicalizes `val` (consuming an owned reference) through `pool` so equal
+/// constants share object identity across a compilation, recursively merging
+/// tuple and frozenset elements up to depth 32.
+pub fn merge_const(w: World, mut t: Thread, mut pool: Vec<Val>,
+    mut index: Map<u64, Vec<u64>>, val: Val,
     depth: u64) -> Val needs { Sys } {
     if !val.is_ptr() { return val }
     let tp = obj_type(w, val.bits)
@@ -348,12 +363,12 @@ pub fn merge_const(w: World, mut t: Thread, mut pool: Vec<Val>, mut index: Vec<u
             }
         }
     }
-    for i in 0..pool.len() {
-        if const_key_eq(w, pool[i], v) {
-            decref(w, mut t, v)
-            return newref(w, t, pool[i])
-        }
+    let key = const_hash(w, v)
+    if const_position(w, pool, index, key, v) is .Some(i) {
+        decref(w, mut t, v)
+        return newref(w, t, pool[i])
     }
+    index_position(mut index, key, pool.len())
     pool.push(newref(w, t, v))
     v
 }
@@ -378,15 +393,15 @@ pub fn emit_add_const(w: World, mut t: Thread, mut em: Emitter, val: Val,
     let v = if is_exact(w, val, T_STR) && is_name_str(w, val.bits) {
         intern(w, mut t, val)
     } else { val }
+    let key = const_hash(w, v)
     if dedup {
-        for i in 0..em.consts.len() {
-            if const_key_eq(w, em.consts[i], v) {
-                decref(w, mut t, v)
-                return i
-            }
+        if const_position(w, em.consts, em.const_index, key, v) is .Some(i) {
+            decref(w, mut t, v)
+            return i
         }
     }
     let idx = em.consts.len()
+    index_position(mut em.const_index, key, idx)
     em.consts.push(v)
     idx
 }
@@ -395,15 +410,10 @@ pub fn emit_add_const(w: World, mut t: Thread, mut em: Emitter, val: Val,
 /// its index.
 pub fn emit_add_name(w: World, mut t: Thread, mut em: Emitter,
     name: str) -> u64 needs { Sys } {
-    let s = intern_new(w, mut t, name)
-    for i in 0..em.names.len() {
-        if em.names[i].bits == s.bits || str_eq(w, em.names[i].bits, s.bits) {
-            decref(w, mut t, s)
-            return i
-        }
-    }
+    if em.name_index.get_cloned(name) is .Some(i) { return i }
     let idx = em.names.len()
-    em.names.push(s)
+    em.name_index.insert(name.clone(), idx)
+    em.names.push(intern_new(w, mut t, name))
     idx
 }
 
@@ -553,6 +563,13 @@ priv fn compute_stack_and_exc(em: Emitter) -> (u64, Vec<i64>) {
     let depth_in: Vec<i64> = Vec.with_capacity(n)
     for _ in 0..n { depth_in.push(-1) }
 
+    // Compaction can give several nested regions the same start.
+    let starts: Map<u64, Vec<u64>> = Map.new()
+    for r in 0..nr {
+        let start = em.exc_regions[r].start_ins
+        index_position(mut starts, start, r)
+    }
+
     let wl: Vec<u64> = [0]
     depth_in[0] = 0
     let max_depth: i64 = 1
@@ -566,8 +583,9 @@ priv fn compute_stack_and_exc(em: Emitter) -> (u64, Vec<i64>) {
         let ins = em.insns[idx]
 
         // Record restore depth for any exception region starting at `idx`.
-        for r in 0..nr {
-            if em.exc_regions[r].start_ins == idx && exc_depths[r] < 0 {
+        if starts.get_view(idx) is .Some(regions) {
+            for r in regions {
+                if exc_depths[r] >= 0 { continue }
                 let rd = d + em.exc_regions[r].depth_delta
                 exc_depths[r] = if rd < 0 { 0 } else { rd }
             }
@@ -1351,7 +1369,8 @@ priv fn reorder_fast_locals(mut em: Emitter) {
 }
 
 pub fn emitter_assemble_pooled(w: World, mut t: Thread, mut em: Emitter,
-    mut pool: Vec<Val>, mut index: Vec<u64>, use_pool: bool) -> Val needs { Sys } {
+    mut pool: Vec<Val>, mut index: Map<u64, Vec<u64>>, use_pool: bool)
+    -> Val needs { Sys } {
     reorder_fast_locals(mut em)
     let starts = block_starts(em)
     fold_const_returns(mut em, starts)
@@ -1432,6 +1451,6 @@ pub fn emitter_assemble_pooled(w: World, mut t: Thread, mut em: Emitter,
 pub fn emitter_assemble(w: World, mut t: Thread, mut em: Emitter) -> Val
     needs { Sys } {
     let empty: Vec<Val> = []
-    let empty_idx: Vec<u64> = []
+    let empty_idx: Map<u64, Vec<u64>> = Map.new()
     emitter_assemble_pooled(w, mut t, mut em, mut empty, mut empty_idx, false)
 }
