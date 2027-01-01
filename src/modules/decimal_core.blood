@@ -1018,16 +1018,21 @@ pub fn DecVal.rem_near(a: DecVal, b: DecVal, ctx: DecCtx, mut sigs: u32)
     DecVal.finite(rsign, r, exp).finalize(ctx, mut sigs)
 }
 
+// Choose among three operands before quieting a signaling NaN.
+priv fn DecVal.product_nan(a: DecVal, b: DecVal, c: DecVal, ctx: DecCtx,
+    mut sigs: u32) -> Option<DecVal> {
+    if c.kind == DK_SNAN && a.kind != DK_SNAN && b.kind != DK_SNAN {
+        return c.check_nan(ctx, mut sigs)
+    }
+    a.check_nans(b, ctx, mut sigs)
+}
+
 pub fn DecVal.fma(a: DecVal, b: DecVal, c: DecVal, ctx: DecCtx,
     mut sigs: u32) -> DecVal {
     // A signaling addend outranks quiet operands. An invalid product
     // (zero times infinity) takes precedence over any addend.
     if a.is_nan() || b.is_nan() {
-        if c.kind == DK_SNAN && a.kind != DK_SNAN && b.kind != DK_SNAN {
-            sigs |= SIG_INVALID_OP
-            return c.quiet_nan(ctx)
-        }
-        if a.check_nans(b, ctx, mut sigs) is .Some(r) { return r }
+        if a.product_nan(b, c, ctx, mut sigs) is .Some(r) { return r }
     }
     let psign: u8 = a.sign ^ b.sign
     if a.kind == DK_INF || b.kind == DK_INF {
@@ -1527,6 +1532,15 @@ pub fn DecVal.as_exact_int(v: DecVal) -> (bool, Big) {
     (is_i && mat, b)
 }
 
+// Beyond working range only the sign and direction matter. Round a
+// value past the boundary so the caller's rounding mode selects the
+// appropriate finite limit, infinity, smallest subnormal or zero.
+priv fn DecCtx.power_limit(ctx: DecCtx, sign: u8, large: bool,
+    mut sigs: u32) -> DecVal {
+    let exp = if large { ctx.emax + 1 } else { ctx.etiny() - 2 }
+    DecVal.finite(sign, big_from_u64(1), exp).finalize(ctx, mut sigs)
+}
+
 pub fn DecVal.power(a: DecVal, b: DecVal, ctx: DecCtx, mut sigs: u32)
     -> DecVal {
     if a.check_nans(b, ctx, mut sigs) is .Some(r) { return r }
@@ -1578,17 +1592,21 @@ pub fn DecVal.power(a: DecVal, b: DecVal, ctx: DecCtx, mut sigs: u32)
         match big_to_i64(b_int) {
             .Some(ei) => {
                 let neg_e = ei < 0
-                let abse: u64 = if neg_e { (-ei).to_u64() } else { ei.to_u64() }
-                if abse <= 1_000_000u64 {
+                if ei >= -999_999_999 && ei <= 999_999_999 {
+                    let abse = (if neg_e { -ei } else { ei }).to_u64()
                     let wprec = ctx.prec + 12
                     let wc = dec_work_ctx(wprec)
+                    wc.emax = DEC_MAX_EMAX
+                    wc.emin = DEC_MIN_EMIN
                     let dummy: u32 = 0
                     let base = a.clone()
                     let acc = DecVal.finite(0, big_from_u64(1), 0)
                     let n = abse
                     let nd_a = dec_ndigits(a.coeff)
-                    if !neg_e && (nd_a.to_u64() * abse) <= (ctx.prec.to_u64() + 4) {
-                        let rsign: u8 = if a.sign != 0 && ((abse & 1) != 0) { 1 } else { 0 }
+                    let limit = DEC_MAX_EMAX / abse.to_i64()
+                    if !neg_e && a.exp >= -limit && a.exp <= limit
+                        && nd_a.to_u64() <= (ctx.prec.to_u64() + 4) / abse {
+                        let rsign: u8 = if b_odd { a.sign } else { 0 }
                         let rc = big_pow(a.coeff, abse)
                         let rexp = a.exp * abse.to_i64()
                         return DecVal.finite(rsign,
@@ -1599,7 +1617,14 @@ pub fn DecVal.power(a: DecVal, b: DecVal, ctx: DecCtx, mut sigs: u32)
                         n >>= 1
                         if n > 0 { base = base.mul(base, wc, mut dummy) }
                     }
+                    if acc.kind == DK_INF || acc.is_zero() {
+                        let large = (acc.kind == DK_INF) != neg_e
+                        return ctx.power_limit(acc.sign, large, mut sigs)
+                    }
                     if neg_e {
+                        // Exact zero trimming in the denominator says
+                        // nothing about the reciprocal's precision.
+                        if (dummy & SIG_INEXACT) == 0 { dummy = 0 }
                         acc = DecVal.finite(0,
                             big_from_u64(1), 0).div(acc, wc, mut dummy)
                     }
@@ -1623,15 +1648,11 @@ pub fn DecVal.power(a: DecVal, b: DecVal, ctx: DecCtx, mut sigs: u32)
         return DecVal.finite(rsign, big_from_u64(1), 0).finalize(ctx, mut sigs)
     }
     let prod = b.mul(lna, wc, mut dummy)
-    let rctx = ctx
-    rctx.rounding = RND_HALF_EVEN
     if prod.kind == DK_INF {
         if prod.sign == 0 {
-            sigs |= SIG_OVERFLOW | SIG_INEXACT | SIG_ROUNDED
-            return DecVal.inf(rsign)
+            return ctx.power_limit(rsign, true, mut sigs)
         }
-        sigs |= SIG_UNDERFLOW | SIG_SUBNORMAL | SIG_INEXACT | SIG_ROUNDED | SIG_CLAMPED
-        return DecVal.zero(rsign, ctx.etiny())
+        return ctx.power_limit(rsign, false, mut sigs)
     }
     let padj = prod.adjusted()
     if prod.sign == 0 {
@@ -1642,8 +1663,7 @@ pub fn DecVal.power(a: DecVal, b: DecVal, ctx: DecCtx, mut sigs: u32)
         }
         if padj > 18
             || prod.cmp_non_nan(DecVal.from_i64(ovf_lim)) > 0 {
-            sigs |= SIG_OVERFLOW | SIG_INEXACT | SIG_ROUNDED
-            return DecVal.inf(rsign)
+            return ctx.power_limit(rsign, true, mut sigs)
         }
     } else {
         let etiny = ctx.etiny()
@@ -1656,25 +1676,31 @@ pub fn DecVal.power(a: DecVal, b: DecVal, ctx: DecCtx, mut sigs: u32)
         abs_p.sign = 0
         if padj > 18
             || abs_p.cmp_non_nan(DecVal.from_i64(unf_lim)) > 0 {
-            sigs |= SIG_UNDERFLOW | SIG_SUBNORMAL | SIG_INEXACT | SIG_ROUNDED | SIG_CLAMPED
-            return DecVal.zero(rsign, etiny)
+            return ctx.power_limit(rsign, false, mut sigs)
         }
     }
     let res = prod.exp_work(wprec)
     res.sign = rsign
     if res.kind == DK_INF {
-        sigs |= SIG_OVERFLOW | SIG_INEXACT | SIG_ROUNDED
-        return DecVal.inf(rsign)
+        return ctx.power_limit(rsign, true, mut sigs)
     }
     sigs |= SIG_INEXACT | SIG_ROUNDED
-    res.finalize(rctx, mut sigs)
+    res.finalize(ctx, mut sigs)
 }
 
 pub fn DecVal.power_mod(a: DecVal, b: DecVal, m: DecVal, ctx: DecCtx,
     mut sigs: u32) -> DecVal {
-    if a.check_nans(b, ctx, mut sigs) is .Some(r) { return r }
+    if a.product_nan(b, m, ctx, mut sigs) is .Some(r) { return r }
     if m.check_nan(ctx, mut sigs) is .Some(r) { return r }
-    let (ai, av) = a.as_exact_int()
+    if m.adjusted() >= ctx.prec {
+        sigs |= SIG_INVALID_OP
+        return DecVal.qnan(0, big_zero(), false)
+    }
+    let (ai, av) = if a.exp > 0 && a.kind == DK_FINITE {
+        (true, a.coeff.clone())
+    } else {
+        a.as_exact_int()
+    }
     let (bi, bv) = b.as_exact_int()
     let (mi, mv) = m.as_exact_int()
     if !ai || !bi || !mi || (b.sign != 0 && !b.is_zero())
@@ -1686,6 +1712,12 @@ pub fn DecVal.power_mod(a: DecVal, b: DecVal, m: DecVal, ctx: DecCtx,
     let abs_m = big_abs(mv)
     let base = big_abs(av)
     let (_, base_r) = big_divmod_trunc(base, abs_m)
+    // Reduce the scale separately so even a huge positive exponent
+    // never needs a coefficient with that many trailing zeros.
+    if a.exp > 0 {
+        let scale = big_powmod(big_from_u64(10), big_from_i64(a.exp), abs_m)
+        base_r = big_divmod_trunc(big_mul(base_r, scale), abs_m).1
+    }
     let r = big_powmod(base_r, big_abs(bv), abs_m)
     let b_odd = !big_is_zero(bv) && (mag_rem_small(bv.mag, 2) != 0)
     let rsign: u8 = if a.sign != 0 && b_odd { 1 } else { 0 }
