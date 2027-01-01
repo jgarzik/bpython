@@ -15,7 +15,10 @@ the regression floor.
 
 The TLS 1.3 test `test_ssl.ThreadedTests.test_wrong_cert_tls13` can
 receive a connection reset before the client reads the certificate
-alert. Reproduce both outcomes when testing the socket error path.
+alert. When the peer closes before the first write, bpython and
+CPython 3.12.16 both raise `ConnectionResetError`. The upstream test
+expects an alert or EOF. Keep checking both orders with that test and
+`tests/test_ssl_reset.py`.
 See `tests/cpython_known_failures.txt` for other outstanding cases.
 
 - Bytecode: about 40% of stdlib functions compile to exactly CPython's
@@ -32,9 +35,7 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
 - 13 audited `_testcapi` methods skipped by the runner.
   `test__xxsubinterpreters` and `test__xxinterpchannels` import
   `_testcapi`, for `get_crossinterp_data` and `restore_crossinterp_data`.
-- `test_ctypes`: one case of `test_values` needs the C tables of frozen
-  modules (`_PyImport_FrozenBootstrap`) and `_imp._frozen_module_names`.
-  `test_threading` needs `PyThreadState_SetAsyncExc` and
+- `test_threading` needs `PyThreadState_SetAsyncExc` and
   `PyGILState_Ensure` for two cases.
 - `test_io`, which the runner does not include: about 40 failures in the
   tests of the C classes, most of them in the `Buffered*` classes and

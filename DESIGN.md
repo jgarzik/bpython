@@ -349,6 +349,14 @@ compilation, and runtime events. Both `.py` source files (compiled by
 `src/comp/`) and up-to-date `__pycache__/*.cpython-312.pyc` files are
 supported.
 
+`tools/gen.py` compiles frozen modules from the vendored sources.
+The generated registry supplies the names, package flags and marshalled
+code for `_imp` and the three `_PyImport_Frozen*` tables. The C API
+copies the entries into process-owned storage when an extension first
+needs them. The per-interpreter `-X frozen_modules=off` setting hides
+the standard library and test entries from imports. The bootstrap
+modules remain available.
+
 Strings (`src/pyo/str*.blood`) use canonical 1-, 2-, or 4-byte code-point
 arrays so indexing is `O(1)` and lone surrogates require no special
 encoding. Interned strings are immortal and compare by address.

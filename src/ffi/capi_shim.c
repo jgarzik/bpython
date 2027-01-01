@@ -8,6 +8,7 @@
 #include "c_stack.h"
 #include "capi_symbols.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -131,12 +132,62 @@ int32_t bp_capi_add_data(const uint8_t *name, size_t len, uint64_t address,
     return 1;
 }
 
+/* The registry is built once under the process C API lock. Extensions
+ * retain pointers to these entries, so copy both borrowed Blood slices
+ * and keep the storage for the lifetime of the published symbols. */
+struct frozen_entry {
+    const char *name;
+    const unsigned char *code;
+    int size;
+    int is_package;
+    PyObject *(*get_code)(void);
+};
+
+static struct frozen_group {
+    const char *symbol;
+    struct frozen_entry *entries;
+    size_t count;
+} frozen_groups[] = {
+    { "_PyImport_FrozenBootstrap", NULL, 0 },
+    { "_PyImport_FrozenStdlib", NULL, 0 },
+    { "_PyImport_FrozenTest", NULL, 0 },
+};
+
+int32_t bp_capi_add_frozen(uint32_t group, const uint8_t *name, size_t len,
+    const uint8_t *code, size_t size, int32_t is_package) {
+    if (group >= sizeof(frozen_groups) / sizeof(*frozen_groups) ||
+        len == 0 || name[len - 1] != 0 || size == 0 || size > INT_MAX ||
+        len > SIZE_MAX - size) { return 0; }
+    struct frozen_group *g = &frozen_groups[group];
+    uint8_t *data = malloc(len + size);
+    if (data == NULL) { return 0; }
+    struct frozen_entry *entries = reallocarray(g->entries, g->count + 2,
+        sizeof(*entries));
+    if (entries == NULL) {
+        free(data);
+        return 0;
+    }
+    memcpy(data, name, len);
+    memcpy(data + len, code, size);
+    g->entries = entries;
+    entries[g->count++] = (struct frozen_entry){
+        (char *)data, data + len, (int)size, is_package, NULL
+    };
+    entries[g->count] = (struct frozen_entry){0};
+    return 1;
+}
+
 static void make_small_numbers(uint64_t type);
 
 /* Offers all functions and the data symbols added before to the extensions
  * that are loaded from now on. */
 int32_t bp_capi_publish(uint64_t int_type) {
     make_small_numbers(int_type);
+    size_t count = sizeof(frozen_groups) / sizeof(*frozen_groups);
+    for (size_t i = 0; i < count; ++i) {
+        struct frozen_group *g = &frozen_groups[i];
+        if (!add_symbol(g->symbol, address_of(&g->entries), 1)) { return 0; }
+    }
     for (const struct capi_symbol *s = capi_function_symbols; s->name; s++) {
         if (!add_symbol(s->name, s->address, 0)) { return 0; }
     }
