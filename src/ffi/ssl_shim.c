@@ -808,6 +808,14 @@ static void bp_ssl_format_err(unsigned long e,
     if (lib_out && lib_cap) {
         snprintf(lib_out, lib_cap, "%s", lib);
     }
+    /* Common library errors have no entry in Python's reason table. */
+    if (ERR_GET_REASON(e) == ERR_R_PEM_LIB) {
+        if (reason_out && reason_cap) reason_out[0] = 0;
+        if (msg_out && msg_cap) {
+            snprintf(msg_out, msg_cap, "[%s] %s", lib, rsn ? rsn : "PEM lib");
+        }
+        return;
+    }
     char up_rsn[128];
     size_t ui = 0;
     if (rsn) {
@@ -1688,7 +1696,7 @@ int32_t bp_ssl_ctx_load_verify(uint64_t ch,
                         /* After the last certificate, no further start line
                          * is the normal end of the data. */
                         unsigned long pe = ERR_peek_last_error();
-                        if (loaded > 0 && ERR_GET_LIB(pe) == ERR_LIB_PEM &&
+                        if (ERR_GET_LIB(pe) == ERR_LIB_PEM &&
                             ERR_GET_REASON(pe) == PEM_R_NO_START_LINE) {
                             ERR_clear_error();
                         } else if (loaded == 0 || pe != 0) {
@@ -2547,7 +2555,7 @@ int32_t bp_ssl_getpeercert(uint64_t soh, int32_t binary_form,
 
 int32_t bp_ssl_channel_binding(uint64_t soh, uint8_t *buf, size_t cap) {
     bp_ssl_obj_t *so = (bp_ssl_obj_t *)(uintptr_t)soh;
-    if (SSL_version(so->ssl) == TLS1_3_VERSION) return -1;
+    /* CPython exposes the first Finished message here even on TLS 1.3. */
     int reused = SSL_session_reused(so->ssl);
     size_t n = 0;
     if ((so->server_side && !reused) || (!so->server_side && reused)) {
