@@ -5,6 +5,33 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
 24 cores, release builds unless noted (Blood pinned at
 0.0.25 for older entries, 0.0.20 for the earliest ones).
 
+## Decimal arithmetic and exponent limits
+
+Can we preserve rounding signals without slowing common arithmetic by
+more than 2%? At `716f856`, the full upstream Decimal suite ran 718 tests
+with 15 skips and no failures. Run
+`python3.12 tools/run_cpython_tests.py test_decimal` to enable all IBM
+arithmetic vectors. Without the decimal resource, the suite samples them.
+
+We compared plain release builds of `1879b45` and `716f856` on Ubuntu
+26.04 x86-64 with Blood 0.0.29. Both ran on core 8 with bytecode caching
+off. Each process timed 150,000 iterations after constructing the
+operands. The table shows the median change in elapsed time across
+14 pairs with alternating order. Negative values indicate less time.
+
+| Decimal expression | Change |
+|---|---:|
+| `1234.56 + 7` | -10.30% |
+| `1234.56 // 7` | +1.14% |
+| `1234.56 / 7` | -19.78% |
+| `1234.56 / 8` | -54.15% |
+| `((123.4 + 9.87) * 123.4 / 9.87).quantize(0.01)` | -14.77% |
+
+Division keeps guard digits until the rounding position is known. Blood's
+wide multiplication forms powers through 10^38 in at most two limbs.
+Same-sign addition aligns small scale differences directly. These
+measurements cover only the five expressions above.
+
 ## Compiler and native module costs
 
 Do the optional AST fields, callback guards and native conversions stay

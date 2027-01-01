@@ -135,6 +135,7 @@ DEFAULT_SUITES = [
     "test.test_dbm_dumb",
     "test.test_dbm_gnu",
     "test.test_dbm_ndbm",
+    "test.test_decimal",
     "test.test_decorators",
     "test.test_defaultdict",
     "test.test_deque",
@@ -531,6 +532,7 @@ EXTENSION_DIR = Path("/usr/lib/python3.12/lib-dynload")
 # Extra test.support resources required by individual suites, on top of
 # the global resources selected by --network / --bigmem.
 SUITE_RESOURCES = {
+    "test.test_decimal": ["decimal"],
     "test.test_eintr": ["walltime"],
     "test.test_socketserver": ["network"],
     "test.test_curses": ["curses"],
