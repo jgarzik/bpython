@@ -122,6 +122,16 @@ lists the tests that may fail, and any other failure fails the run.
 `run_cpython_tests.py --update` rewrites it. Use that to drop tests that
 pass now, or for a failure that the commit explains.
 
+To refresh the README, run
+`python3.12 tools/run_cpython_tests.py --coverage --jobs 6`. This groups
+the offline selection by the vendored CPython suite's `--list-tests`
+output. For example, CPython lists the children of `test_future_stmt`
+separately and groups `test_lib2to3` as one module. Keep every listed
+module in the denominator, including platform-specific and unselected
+ones. Report successful modules with skips separately. A failure, error,
+crash or timeout takes precedence over skips and known-failure filters.
+Keep case counts separate because unselected modules have no case totals.
+
 Run `python3.12 tools/run_cpython_tests.py --network` for live network
 tests or use `--bigmem` for multi-gigabyte memory and file tests. Both
 tiers are opt-in and run outside CI.

@@ -3,6 +3,7 @@
 
 Usage:
     python3.12 tools/run_cpython_tests.py               # default curated suite
+    python3.12 tools/run_cpython_tests.py --coverage   # full module inventory
     python3.12 tools/run_cpython_tests.py test_bz2 test_lzma
     python3.12 tools/run_cpython_tests.py --timeout 60 --markdown
     python3.12 tools/run_cpython_tests.py --update      # rewrite the known list
@@ -19,6 +20,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -741,6 +743,44 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
         }
 
 
+def coverage_suites() -> tuple[list[str], int]:
+    """Use the vendored regrtest inventory, including platform-only tests."""
+    output = subprocess.check_output(
+        [sys.executable, "-B", "-S", "-m", "test", "--list-tests"],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "stdlib")},
+        text=True,
+    )
+    inventory = {normalize_name(name) for name in output.splitlines()}
+    # regrtest splits packages such as test_future_stmt, but runs the
+    # seven test_lib2to3 children in a single package invocation.
+    selected = set(DEFAULT_SUITES)
+    if any(name.startswith("test.test_lib2to3.") for name in selected):
+        selected.add("test.test_lib2to3")
+    suites = sorted(
+        name for name in inventory
+        if name in selected or name.rpartition(".")[0] in selected
+    )
+    if not suites:
+        raise RuntimeError("no offline tests in the regrtest inventory")
+    return suites, len(inventory)
+
+
+def coverage_counts(rows, total):
+    """Count modules before applying the known-failure and race filters."""
+    clean = partial = empty = failed = 0
+    for row in rows:
+        if row["status"] != "OK":
+            failed += 1
+        elif not row["passed"]:
+            empty += 1
+        elif row["skipped"]:
+            partial += 1
+        else:
+            clean += 1
+    return clean, partial, empty, failed, total - len(rows)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("modules", nargs="*", help="CPython test modules (default: curated offline suite)")
@@ -748,11 +788,19 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=90)
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--markdown", action="store_true", help="Print a Markdown summary table")
+    ap.add_argument(
+        "--coverage", action="store_true",
+        help="Measure offline coverage against regrtest --list-tests",
+    )
     ap.add_argument("--network", action="store_true", help="Run opt-in local live-network suites")
     ap.add_argument("--bigmem", action="store_true", help="Run opt-in local largefile/bigmem suites")
     ap.add_argument("--update", action="store_true",
                     help="Rewrite the list of known failures from this run")
     args = ap.parse_args()
+    if args.coverage and (
+        args.modules or args.network or args.bigmem or args.update
+    ):
+        ap.error("--coverage requires the default offline selection")
     if args.update and (args.modules or args.network or args.bigmem):
         ap.error("--update needs a run of the default suites")
     bp_str = str(args.bpython)
@@ -769,7 +817,9 @@ def main() -> int:
     if args.bigmem:
         resources.extend(["largefile", "extralargefile"])
 
-    if args.modules:
+    if args.coverage:
+        suites, total = coverage_suites()
+    elif args.modules:
         suites = [normalize_name(m) for m in args.modules]
     elif args.network or args.bigmem:
         suites = []
@@ -821,6 +871,15 @@ def main() -> int:
         print(
             f"{'TOTAL':<24} {'':<10} {tot_pass:>6} {tot_skip:>6} "
             f"{tot_fail:>6} {tot_err:>6} ({tot_ran} ran)"
+        )
+    if args.coverage:
+        clean, partial, empty, failed_count, missing = coverage_counts(
+            ordered, total
+        )
+        print(
+            f"\nCPython modules: {clean}/{total} passed without skips, "
+            f"{partial} passed with skips, {empty} empty or all skipped, "
+            f"{failed_count} failed, {missing} unselected"
         )
     if args.update:
         failed = {i for r in ordered for i in r["failed"]} - RACY_TESTS
