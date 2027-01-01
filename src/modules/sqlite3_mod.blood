@@ -1549,6 +1549,16 @@ priv fn sql_cur_finalize_stmt(w: World, a: u64) needs { Sys } {
     }
 }
 
+// Converters and adapters can invoke Python while a statement is live.
+// Reject reentry instead of waiting for a callback to return to itself.
+priv fn sql_cur_enter(w: World, mut t: Thread, a: u64)
+    needs { Sys } fails { PyErr } {
+    if !mem_cas(w, a + SQLCUR_BUSY, 0, 1) {
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+            "Recursive use of cursors not allowed.")
+    }
+}
+
 priv fn sql_cur_check(w: World, mut t: Thread, a: u64) -> (u64, u64)
     needs { Sys } fails { PyErr } {
     if ld(w, a + SQLCUR_CLOSED) != 0 {
@@ -1570,6 +1580,7 @@ pub fn sql_cur_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
     let a = type_alloc(w, mut t, tp.bits, 0)
     stv(w, a + SQLCUR_CONN, NULL)
     st(w, a + SQLCUR_STMT, 0)
+    st(w, a + SQLCUR_BUSY, 0)
     st(w, a + SQLCUR_CLOSED, 0)
     st(w, a + SQLCUR_HAS_ROW, 0)
     stv(w, a + SQLCUR_DESC, NONE)
@@ -1591,6 +1602,8 @@ pub fn sql_cur_init(w: World, mut t: Thread, slf: Val, args: Args)
     }
     let _ = sql_conn_check(w, mut t, conn.bits)?
     let a = slf.bits
+    sql_cur_enter(w, mut t, a)?
+    defer st_rel(w, a + SQLCUR_BUSY, 0)
     sql_cur_finalize_stmt(w, a)
     set_slot(w, mut t, a + SQLCUR_CONN, newref(w, t, conn))
     st(w, a + SQLCUR_CLOSED, 0)
@@ -1633,6 +1646,8 @@ pub fn sql_cur_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
 pub fn sql_cur_close(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
+    sql_cur_enter(w, mut t, a)?
+    defer st_rel(w, a + SQLCUR_BUSY, 0)
     let conn_v = ldv(w, a + SQLCUR_CONN)
     if !conn_v.is_null() {
         let _ = sql_conn_check(w, mut t, conn_v.bits)?
@@ -1658,6 +1673,8 @@ pub fn sql_cur_execute(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     no_kwargs(w, mut t, args, "execute")?
     check_args(w, mut t, args, "execute", 1, 2)?
     let a = slf.bits
+    sql_cur_enter(w, mut t, a)?
+    defer st_rel(w, a + SQLCUR_BUSY, 0)
     let (ca, h) = sql_cur_check(w, mut t, a)?
     let sql_v = arg(w, args, 0)
     if !is_str(w, sql_v) {
@@ -1730,6 +1747,8 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     no_kwargs(w, mut t, args, "executemany")?
     check_args(w, mut t, args, "executemany", 2, 2)?
     let a = slf.bits
+    sql_cur_enter(w, mut t, a)?
+    defer st_rel(w, a + SQLCUR_BUSY, 0)
     let (ca, h) = sql_cur_check(w, mut t, a)?
     let sql_v = arg(w, args, 0)
     if !is_str(w, sql_v) {
@@ -1789,6 +1808,8 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn sql_cur_executescript(w: World, mut t: Thread, slf: Val, sql_v: Val)
     -> Val needs { Sys } fails { PyErr } {
     let a = slf.bits
+    sql_cur_enter(w, mut t, a)?
+    defer st_rel(w, a + SQLCUR_BUSY, 0)
     let (ca, h) = sql_cur_check(w, mut t, a)?
     if !is_str(w, sql_v) {
         fail type_error(w, mut t, "executescript() argument must be str")
@@ -1828,9 +1849,11 @@ pub fn sql_cur_executescript(w: World, mut t: Thread, slf: Val, sql_v: Val)
 
 /// Internal row fetch (does NOT go through overridden `__next__`).
 /// Returns `NULL` when no more rows are available.
-priv fn sql_cur_fetch_one_raw(w: World, mut t: Thread, slf: Val) -> Val
+priv fn sql_cur_read_row(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
+    sql_cur_enter(w, mut t, a)?
+    defer st_rel(w, a + SQLCUR_BUSY, 0)
     let (ca, h) = sql_cur_check(w, mut t, a)?
     let st_h = ld(w, a + SQLCUR_STMT)
     if st_h == 0 || ld(w, a + SQLCUR_HAS_ROW) == 0 {
@@ -1850,7 +1873,15 @@ priv fn sql_cur_fetch_one_raw(w: World, mut t: Thread, slf: Val) -> Val
         decref(w, mut t, row_tup)
         fail sql_raise_conn_err(w, mut t, h, rc)
     }
-    // Apply row_factory if set and callable.
+    row_tup
+}
+
+priv fn sql_cur_fetch_one_raw(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = slf.bits
+    let row_tup = sql_cur_read_row(w, mut t, slf)?
+    if row_tup.is_null() { return NULL }
+    // The factory may reuse the cursor once the statement has advanced.
     let rf_raw = ldv(w, a + SQLCUR_ROW_FACTORY)
     if !rf_raw.is_null() && rf_raw.bits != NONE.bits {
         let rf = newref(w, t, rf_raw)
