@@ -180,11 +180,12 @@ priv struct PkOut {
     priv frame: Vec<u8>,
     priv framing: bool,
     priv write_fn: Val,
+    priv fast_path: Vec<u64>,
 }
 
 priv fn PkOut.new(write_fn: Val, proto: i64) -> PkOut {
     PkOut { buf: Vec.with_capacity(32), frame: [], framing: proto >= 4,
-        write_fn: write_fn }
+        write_fn: write_fn, fast_path: [] }
 }
 
 priv fn PkOut.push_u8(mut out: PkOut, b: u8) {
@@ -597,8 +598,7 @@ pub fn pk_pid_g(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let p = ldv(w, slf.bits + PK_PERSISTENT_ID)
     if p.is_null() {
-        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
-            "'Pickler' object has no attribute 'persistent_id'")
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR, "persistent_id")
     }
     newref(w, t, p)
 }
@@ -1628,24 +1628,30 @@ priv fn pk_save_reduce(w: World, mut t: Thread, pk: u64, mut out: PkOut,
     let func = tuple_get(w, rv.bits, 0)
     let args = tuple_get(w, rv.bits, 1)
     if !is_callable(w, func) {
-        fail pk_err(w, mut t, "func from __reduce__ must be callable")
+        fail pk_err(w, mut t,
+            "first item of the tuple returned by __reduce__ must be callable")
     }
     if !has_flag(w, args, TPF_TUPLE) {
-        fail pk_err(w, mut t, "args from __reduce__ must be a tuple")
+        fail pk_err(w, mut t,
+            "second item of the tuple returned by __reduce__ must be a tuple")
     }
     let state = if rlen >= 3 { tuple_get(w, rv.bits, 2) } else { NONE }
     let listitems = if rlen >= 4 { tuple_get(w, rv.bits, 3) } else { NONE }
     let dictitems = if rlen >= 5 { tuple_get(w, rv.bits, 4) } else { NONE }
     let state_setter = if rlen >= 6 { tuple_get(w, rv.bits, 5) } else { NONE }
     let proto = ld(w, pk + PK_PROTO).to_i64()
-    if state_setter.bits != NONE.bits && !is_callable(w, state_setter) {
-        fail pk_err(w, mut t, "state_setter must be callable")
-    }
+    let element = "element of the tuple returned by __reduce__"
     if listitems.bits != NONE.bits && !is_iterator(w, listitems) {
-        fail pk_err(w, mut t, "listitems must be an iterator")
+        let name = tname(w, listitems)
+        fail pk_err(w, mut t, "fourth $element must be an iterator, not $name")
     }
     if dictitems.bits != NONE.bits && !is_iterator(w, dictitems) {
-        fail pk_err(w, mut t, "dictitems must be an iterator")
+        let name = tname(w, dictitems)
+        fail pk_err(w, mut t, "fifth $element must be an iterator, not $name")
+    }
+    if state_setter.bits != NONE.bits && !is_callable(w, state_setter) {
+        let name = tname(w, state_setter)
+        fail pk_err(w, mut t, "sixth $element must be a function, not $name")
     }
 
     // Check __newobj__ / __newobj_ex__
@@ -1658,38 +1664,45 @@ priv fn pk_save_reduce(w: World, mut t: Thread, pk: u64, mut out: PkOut,
     decref(w, mut t, fn_name)
 
     if proto >= 2 && fn_s == "__newobj_ex__" {
-        if tuple_len(w, args.bits) != 3 {
-            fail pk_err(w, mut t, "__newobj_ex__ args must be (cls, args, kwargs)")
+        let n = tuple_len(w, args.bits)
+        if n != 3 {
+            let msg = "length of the NEWOBJ_EX argument tuple"
+            fail pk_err(w, mut t, "$msg must be exactly 3, not $n")
         }
         let cls = tuple_get(w, args.bits, 0)
-        let cls_of = try { getattr_id(w, mut t, obj, SD_CLASS)? } catch {
-            PyErr { .. } => { err_clear(w, mut t); NULL }
+        let pos = tuple_get(w, args.bits, 1)
+        let kw = tuple_get(w, args.bits, 2)
+        let source = "item from NEWOBJ_EX argument tuple"
+        if !is_type(w, cls) {
+            fail pk_err(w, mut t,
+                "first $source must be a class, not ${tname(w, cls)}")
         }
-        defer decref(w, mut t, cls_of)
-        if !is_type(w, cls)
-            || (cls.bits != type_of(w, obj)
-                && (cls_of.is_null() || cls.bits != cls_of.bits)) {
-            fail pk_err(w, mut t, "__newobj_ex__ class must be type(obj)")
+        if !has_flag(w, pos, TPF_TUPLE) {
+            fail pk_err(w, mut t,
+                "second $source must be a tuple, not ${tname(w, pos)}")
         }
-        if !has_flag(w, tuple_get(w, args.bits, 1), TPF_TUPLE)
-            || !has_flag(w, tuple_get(w, args.bits, 2), TPF_DICT) {
-            fail pk_err(w, mut t, "__newobj_ex__ args/kwargs must be tuple/dict")
+        if !has_flag(w, kw, TPF_DICT) {
+            fail pk_err(w, mut t,
+                "third $source must be a dict, not ${tname(w, kw)}")
         }
     }
     if proto >= 2 && fn_s == "__newobj__" {
         if tuple_len(w, args.bits) < 1 {
-            fail pk_err(w, mut t, "__newobj__ args must contain a class")
+            fail pk_err(w, mut t, "__newobj__ arglist is empty")
         }
         let cls = tuple_get(w, args.bits, 0)
-        // NEWOBJ uses obj.__class__, not type(obj) (weak proxies).
+        if !is_type(w, cls) {
+            fail pk_err(w, mut t, "args[0] from __newobj__ args is not a type")
+        }
+        // Weak proxies expose the target through obj.__class__.
         let cls_of = try { getattr_id(w, mut t, obj, SD_CLASS)? } catch {
             PyErr { .. } => { err_clear(w, mut t); NULL }
         }
         defer decref(w, mut t, cls_of)
-        if !is_type(w, cls)
-            || (cls.bits != type_of(w, obj)
-                && (cls_of.is_null() || cls.bits != cls_of.bits)) {
-            fail pk_err(w, mut t, "__newobj__ class must be type(obj)")
+        if cls.bits != type_of(w, obj)
+            && (cls_of.is_null() || cls.bits != cls_of.bits) {
+            fail pk_err(w, mut t,
+                "args[0] from __newobj__ args has the wrong class")
         }
         let rest_n = tuple_len(w, args.bits) - 1
         let rest = tuple_alloc(w, mut t, rest_n)
@@ -1904,12 +1917,27 @@ priv fn pk_save_inner(w: World, mut t: Thread, pk: u64, mut out: PkOut,
         pk_save_tuple(w, mut t, pk, mut out, obj, depth)?
         return
     }
-    if tp == T_LIST {
-        pk_save_list(w, mut t, pk, mut out, obj, depth)?
-        return
-    }
-    if tp == T_DICT {
-        pk_save_dict(w, mut t, pk, mut out, obj, depth)?
+    if tp == T_LIST || tp == T_DICT {
+        // Without memoization only ancestors are cycles. Repeated
+        // siblings must still be written as independent objects.
+        let fast = ld(w, pk + PK_FAST) != 0
+        if fast {
+            if out.fast_path.contains(obj.bits) {
+                let msg = "fast mode: can't pickle cyclic objects including"
+                let addr = addr_text(w, obj.bits)
+                fail value_error(w, mut t,
+                    "$msg object type ${tname(w, obj)} at $addr")
+            }
+            out.fast_path.push(obj.bits)
+        }
+        defer {
+            if fast { let _ = out.fast_path.pop() ?? 0 }
+        }
+        if tp == T_LIST {
+            pk_save_list(w, mut t, pk, mut out, obj, depth)?
+        } else {
+            pk_save_dict(w, mut t, pk, mut out, obj, depth)?
+        }
         return
     }
     if tp == T_SET {
