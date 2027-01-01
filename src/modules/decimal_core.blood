@@ -148,11 +148,14 @@ pub fn DecVal.is_nan(v: DecVal) -> bool {
 // ---- BigInt decimal helpers --------------------------------------------
 
 pub fn dec_pow10(n: u64) -> Big {
-    if n == 0 { return big_from_u64(1) }
-    if n <= 19 {
+    // The default precision and decimal128 both fit in two limbs.
+    if n <= 38 {
+        let digits = if n <= 19 { n } else { n - 19 }
         let p: u64 = 1
-        for _ in 0u64..n { p *= 10 }
-        return big_from_u64(p)
+        for _ in 0u64..digits { p *= 10 }
+        if n <= 19 { return big_from_u64(p) }
+        let wide = p.mul_wide(10_000_000_000_000_000_000u64)
+        return Big { neg: false, mag: [wide.lo, wide.hi] }
     }
     big_pow(big_from_u64(10), n)
 }
@@ -805,7 +808,8 @@ pub fn DecVal.div(a: DecVal, b: DecVal, ctx: DecCtx, mut sigs: u32) -> DecVal {
     }
     if a.kind == DK_INF { return DecVal.inf(rsign) }
     if b.kind == DK_INF {
-        return DecVal.zero(rsign, ctx.etiny()).finalize(ctx, mut sigs)
+        sigs |= SIG_CLAMPED
+        return DecVal.zero(rsign, ctx.etiny())
     }
     if b.is_zero() {
         if a.is_zero() {
@@ -822,85 +826,55 @@ pub fn DecVal.div(a: DecVal, b: DecVal, ctx: DecCtx, mut sigs: u32) -> DecVal {
     let ideal_exp = a.exp - b.exp
     let nda = dec_ndigits(a.coeff)
     let ndb = dec_ndigits(b.coeff)
-    // Scale numerator so quotient has at least ctx.prec + 1 digits
-    let adj = (nda - ndb)
-    // Shift numerator by `shift` so num / den has ctx.prec digits
-    let shift = ctx.prec - adj
-    if shift < 0 {
-        // Already have more than ctx.prec digits: scale den so q has <= ctx.prec digits
-        let scale_d = dec_pow10((-shift).to_u64())
-        let den = big_mul(b.coeff, scale_d)
-        let q_exp = ideal_exp - shift
-        let (q, r) = big_divmod_trunc(a.coeff, den)
-        while dec_ndigits(q) > ctx.prec {
-            den = big_mul(den, big_from_u64(10))
-            q_exp += 1
-            let (q2, r2) = big_divmod_trunc(a.coeff, den)
-            q = q2; r = r2
-        }
-        if dec_ndigits(q) < ctx.prec {
-            let num2 = big_mul(a.coeff, big_from_u64(10))
-            q_exp -= 1
-            let (q2, r2) = big_divmod_trunc(num2, den)
-            q = q2; r = r2
-        }
-        if !big_is_zero(r) {
-            let two_r = big_shl(r, 1)
-            let cmp = big_cmp(two_r, den)
-            let rem_cmp: i64 = if cmp < 0 { -1 } else if cmp == 0 { 0 } else { 1 }
-            let last = mag_rem_small(q.mag, 10)
-            sigs |= SIG_INEXACT | SIG_ROUNDED
-            if dec_round_inc(last, rem_cmp, rsign, ctx.rounding) {
-                q = big_add(q, big_from_u64(1))
-            }
-        }
-        // Trim trailing zeros while q_exp < ideal_exp
-        while q_exp < ideal_exp && !big_is_zero(q) && mag_rem_small(q.mag, 10) == 0 {
-            let (qt, _) = big_divmod_trunc(q, big_from_u64(10))
-            q = qt
-            q_exp += 1
-        }
-        return DecVal.finite(rsign, q, q_exp).finalize(ctx, mut sigs)
+    // Keep at least one guard digit. The final exponent may be limited
+    // by Etiny, so the context must decide where to round.
+    let shift = ctx.prec + 1 - (nda - ndb)
+    let scale = if shift > 0 { shift.to_u64() } else { 0u64 }
+    let den = if shift < 0 {
+        big_mul(b.coeff, dec_pow10((-shift).to_u64()))
+    } else {
+        b.coeff.clone()
     }
 
     // A terminating quotient needs at most one place per factor of
-    // two or five in the denominator. Probe that bound before scaling
-    // to a large context precision, keeping ordinary divisions single-pass.
-    let scale = shift.to_u64()
-    let bound = big_bit_length(b.coeff)
+    // two or five in the denominator. Probe before large allocations.
+    let bound = big_bit_length(den)
     let probe = if scale > 64 && scale > bound { bound } else { scale }
     let num = big_mul(a.coeff, dec_pow10(probe))
-    let (q, r) = big_divmod_trunc(num, b.coeff)
-    let q_exp = ideal_exp - probe.to_i64()
-    if probe < scale && !big_is_zero(r) {
-        num = big_mul(num, dec_pow10(scale - probe))
-        q_exp = ideal_exp - shift
-        let (full, rem) = big_divmod_trunc(num, b.coeff)
-        q = full
-        r = rem
-    }
-    // Ensure we got at least ctx.prec digits (unless exact)
-    while !big_is_zero(r) && dec_ndigits(q) < ctx.prec {
-        num = big_mul(num, big_from_u64(10))
-        q_exp -= 1
-        let (q2, r2) = big_divmod_trunc(num, b.coeff)
-        q = q2; r = r2
-    }
-    if !big_is_zero(r) {
-        let two_r = big_shl(r, 1)
-        let cmp = big_cmp(two_r, b.coeff)
-        let rem_cmp: i64 = if cmp < 0 { -1 } else if cmp == 0 { 0 } else { 1 }
-        let last = if big_is_zero(q) { 0u64 } else { mag_rem_small(q.mag, 10) }
-        sigs |= SIG_INEXACT | SIG_ROUNDED
-        if dec_round_inc(last, rem_cmp, rsign, ctx.rounding) {
-            q = big_add(q, big_from_u64(1))
+    let (q, r) = big_divmod_trunc(num, den)
+    let q_exp = ideal_exp - shift
+    if probe < scale {
+        if big_is_zero(r) {
+            q_exp = ideal_exp - probe.to_i64()
+        } else {
+            num = big_mul(num, dec_pow10(scale - probe))
+            let (full, rem) = big_divmod_trunc(num, den)
+            q = full
+            r = rem
         }
-    } else {
-        while q_exp < ideal_exp && !big_is_zero(q) && mag_rem_small(q.mag, 10) == 0 {
-            let (qt, _) = big_divmod_trunc(q, big_from_u64(10))
-            q = qt
+    }
+
+    if big_is_zero(r) {
+        while q_exp < ideal_exp && mag_rem_small(q.mag, 10) == 0 {
+            let _ = mag_div_small(mut q.mag, 10)
             q_exp += 1
         }
+    } else if q_exp + 1 >= ctx.etiny() {
+        // Normal inexact quotient. Strip one or two guard digits in
+        // place. The nonzero remainder puts a midpoint above half.
+        let extra = dec_ndigits(q) - ctx.prec
+        let unit = if extra == 1 { 10u64 } else { 100u64 }
+        let tail = mag_div_small(mut q.mag, unit)
+        let cmp: i64 = if tail * 2 < unit { -1 } else { 1 }
+        if dec_round_inc(mag_rem_small(q.mag, 10), cmp, rsign, ctx.rounding) {
+            q = big_add(q, big_from_u64(1))
+        }
+        q_exp += extra
+        sigs |= SIG_INEXACT | SIG_ROUNDED
+    } else if mag_rem_small(q.mag, 5) == 0 {
+        // A nonzero tail makes a discarded 0 or 5 neither exact nor
+        // a tie. No other guard digit can change the rounding decision.
+        q = big_add(q, big_from_u64(1))
     }
     DecVal.finite(rsign, q, q_exp).finalize(ctx, mut sigs)
 }
