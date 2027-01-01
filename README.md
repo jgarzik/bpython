@@ -101,7 +101,7 @@ compilation and threading. See the [measurement protocol][protocol].
 | [doc/user-guide.md](doc/user-guide.md) | Running bpython: flags, REPL, `.pyc`, env vars |
 | [DESIGN.md](DESIGN.md) | Architecture, invariants, trade-offs |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Build, test, code style, PR guide |
-| [doc/roadmap.md](doc/roadmap.md) | Remaining work and platform limits |
+| [doc/roadmap.md](doc/roadmap.md) | Remaining work |
 | [doc/experiments.md](doc/experiments.md) | Measurements behind design choices |
 | [doc/blood-notes.md](doc/blood-notes.md) | Blood idioms and limits |
 | [.github/SECURITY.md](.github/SECURITY.md) | Security reporting policy |

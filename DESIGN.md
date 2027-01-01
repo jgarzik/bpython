@@ -150,7 +150,9 @@ stacks and per-thread bump regions carved from `G_HEAP_TOP`. When
 multi-threaded, oversized per-thread free stacks spill back to
 `G_GLOBAL_FREE`, and exiting workers flush all cached blocks and unused
 bump extents via `alloc_flush_thread`. Block headers carry a live/free
-state tag so double frees abort immediately.
+state tag so double frees abort immediately. Unused bump extents in
+`G_BUMP_FREE` can be reused across threads. The allocator does not
+unmap committed pages when it frees blocks.
 
 `src/core/gc.blood` and `src/vm/gcmod.blood` implement a three-generation
 mark-and-sweep cycle collector modeled on CPython's `gc` module:

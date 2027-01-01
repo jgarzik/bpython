@@ -37,16 +37,10 @@ expects an alert or EOF. Keep checking both orders with that test and
 `tests/test_ssl_reset.py`.
 See `tests/cpython_known_failures.txt` for other outstanding cases.
 
-- Allocation failure still reaches the fatal heap path during container
-  growth. A recoverable failure must leave the original object usable.
-  Test recovery under address-space limits as well as large single requests.
-- Marshal can restore tuple cycles through list items and dictionary
-  values. Check nested immutable containers and streamed cycles beyond
-  the early allocation budget separately.
-- Bytecode: about 40% of stdlib functions compile to exactly CPython's
-  code. The largest gaps are `LOAD_FAST` for locals known to be assigned
-  (bpython emits `LOAD_FAST_CHECK`), jumps on `not x` and `x is None`, and
-  the unreachable handler of `try: pass` with a `finally`.
+- Bytecode differences include `LOAD_FAST_CHECK` for locals known to
+  be assigned and the unreachable handler of `try: pass` with a
+  `finally`. The upstream `test_dis` suite imports compiler hooks from
+  `_testinternalcapi` through `test.support.bytecode_helper`.
 - Static type dicts: many attributes that CPython exposes as member
   descriptors are getset descriptors here. Extend `tools/members.txt`
   to cover them.
@@ -72,13 +66,11 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
 - `threading.active_count()` grows with every C thread that calls Python
   back. CPython reuses thread idents, so a new `_DummyThread` replaces the
   one of a finished thread; bpython idents are never reused.
-- `test_pickle_native_engine` still differs on cyclic objects in fast
-  mode, persistent IDs, invalid reductions and file reads.
 - In `test_marshal`, `InstancingTestCase.testInt` and `testFloat` expect
   version 2 to decode equal numbers as distinct objects. Equal immediate
   values share identity in bpython. See [the value layout](../DESIGN.md).
 - Unrun `regrtest` candidates: `test_capi`, `test_cext`, `test_cppext`,
-  `test_embed`, `test_xxlimited`, `test_io`, `test_import`, `test_dis`,
+  `test_embed`, `test_xxlimited`, `test_io`, `test_import`,
   `test_monitoring`, `test_faulthandler`, `test_gdb`, `test_idle`,
   `test_tkinter`, `test_ttk`, `test_turtle`, `test_dtrace`,
   `test_lltrace`, `test_peepholer`, `test_perfmaps`, `test_asdl_parser`,
@@ -89,9 +81,6 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
   Windows and legacy suites.
 - Extend the generated built-in and socket documentation to other native
   modules. Check why `DocTestFinder` includes `builtins.open` here.
-- Opt-in local tiers: `--network` (live-network suites) and
-  `--bigmem` (multi-GB `test_bigmem`, `test_largefile`,
-  `test_bigaddrspace`, `test_zipfile64`), never enabled in CI.
 
 ### Missing modules and subsystems
 
@@ -140,11 +129,8 @@ and write the words of a `bytes` object directly.
 - `@layout` annotation in `tools/gen.py` to generate field offsets,
   `type_spec`, `tp_traverse`/`tp_clear`/`tp_dealloc`, and member
   getters.
-- `@forward` native and slot-table generation (`weakref.blood`,
-  `typeslots.blood`) and a unified AST node table (`pyast.blood`).
+- Unify the AST node table in `pyast.blood`.
 - Hoist shared module helpers into `src/modules/mod_util.blood`.
-- Separate repeat and assertion handling in `sre_match_inner`.
-  Preserve capture state across failed branches and backtracking.
 - Unify duplicated `str`/`bytes` search and method logic.
 
 ## 4. Blood idiom audit
@@ -152,23 +138,7 @@ and write the words of a `bytes` object directly.
 - Make heap exhaustion recoverable. The 1 GiB heap still ends the
   process when full. Raising `MemoryError` requires a fallible path
   from `heap_grow` through callers and room to report the error.
+  Container growth must leave the original object usable on failure.
+  Keep `test_out_of_memory_growth` passing under address-space limits.
 - Continue separating opaque host handles from integer values at
   native boundaries. Keep raw conversions in service implementations.
-
-## Known platform and stdlib limits
-
-- **Allocator page return:** freed blocks recycle across threads
-  via `G_GLOBAL_FREE` and `G_BUMP_FREE`, but committed pages are
-  not unmapped back to the OS.
-- **Optional libraries:** `_gdbm`, `_dbm`, `readline` and `_crypt` load
-  their library with `dlopen` at import, so none is needed to build or
-  link.
-- **Process / OS / signals:** STW-safe multithreaded
-  `os.fork()`/`forkpty()`, async-signal-safe C11
-  `_posixsubprocess.fork_exec()` (including `preexec_fn`,
-  `pass_fds`, `uid`/`gid`/`extra_groups`, `umask`),
-  `posix_spawn*`, `*xattr`, `copy_file_range`/`splice`, `pipe2`,
-  `closerange`, `sysconf`/`confstr`, OS-backed `mmap(2)`,
-  `_posixshmem`, `_multiprocessing.SemLock`, `_zoneinfo`,
-  `_elementtree`, `_curses`/`_curses_panel`, `_opcode`, and
-  `_statistics` are implemented.
