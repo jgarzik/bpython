@@ -94,3 +94,13 @@ for size in [*range(68), 127, 128, 129, 255, 256, 257, 8193]:
     assert binascii.b2a_base64(payload) == encoded + b"\n"
     assert binascii.a2b_base64(encoded, strict_mode=True) == payload
     assert binascii.hexlify(payload) == payload.hex().encode("ascii")
+
+# The byte API reports malformed hex even for non-ASCII input. A non-ASCII
+# str fails before hex decoding, and odd-length byte strings fail first.
+for invalid in (b"0\xff", b"\xff", b"1g", "é0"):
+    try:
+        binascii.unhexlify(invalid)
+    except ValueError as exc:
+        print(type(exc).__name__, str(exc))
+    else:
+        raise AssertionError(invalid)
