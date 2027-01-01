@@ -198,9 +198,11 @@ bpython includes a complete Python 3.12 compiler in safe Blood:
   cookies, indentation stacks, PEP 701 arbitrary f-strings,
   `PyCF_TYPE_COMMENTS`, and native `_tokenize`.
 - **Parser and AST (`parse.blood`, `ast.blood`, `pyast.blood`):** arena-
-  allocated AST nodes (`u32` ids), bidirectional conversion to Python
-  `_ast` objects, and full Python 3.12 grammar (pattern matching,
-  `except*`, PEP 695 type parameters).
+  allocated nodes use typed IDs. Optional expressions use `Option<ExprId>`.
+  Dictionaries and keyword-only arguments keep one slot per key or
+  default, including omitted entries. Conversion to and from Python
+  `_ast` objects preserves those positions. For malformed input, validation
+  checks the parent before reporting an invalid list element.
 - **Symtable (`symtable.blood`, `symtable_mod.blood`):** lexical scope
   analysis, cell/free closure classification, PEP 709 comprehension
   inlining, PEP 695 annotation/type-param scopes, and native `_symtable`.

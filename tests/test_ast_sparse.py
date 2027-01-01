@@ -27,3 +27,11 @@ for mutate in ('kw_defaults', 'keys', 'values', 'missing'):
         compile(tree, '', 'exec')
     except Exception as exc:
         print(type(exc).__name__, str(exc))
+
+for source in ("x = 1", "del x", "x, y = pair"):
+    tree = ast.parse(source)
+    tree.body[0].targets[0] = None
+    try:
+        compile(tree, '', 'exec')
+    except Exception as exc:
+        print(type(exc).__name__, str(exc))

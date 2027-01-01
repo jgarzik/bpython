@@ -118,9 +118,6 @@ and write the words of a `bytes` object directly.
 - Make heap exhaustion recoverable. The 1 GiB heap still ends the
   process when full. Raising `MemoryError` requires a fallible path
   from `heap_grow` through callers and room to report the error.
-- Replace the reserved `AST_NONE` expression ID in optional fields
-  and sparse lists. Preserve the position of missing dictionary keys
-  and keyword defaults when converting to and from Python.
 - Continue separating opaque host handles from integer values at
   native boundaries. Keep raw conversions in service implementations.
 
