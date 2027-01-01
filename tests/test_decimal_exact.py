@@ -14,3 +14,14 @@ with d.localcontext(ctx) as c:
 for a, b in (("1", "1E+999999999"), ("-1", "1E+999999999"),
              ("1", "100.00"), ("6", "10")):
     print(D(a).remainder_near(D(b)))
+
+# Exercise bit-length estimates on either side of every decimal boundary
+# through the 1024-bit cutoff and into the general conversion path.
+for power in range(312):
+    for delta in (-1, 0, 1):
+        value = 10 ** power + delta
+        assert D(value).adjusted() == len(str(value)) - 1
+for bits in range(1, 1027):
+    value = 1 << bits
+    for n in (value - 1, value):
+        assert D(n).adjusted() == len(str(n)) - 1
