@@ -79,8 +79,7 @@ CLASSES = {
 
 # The classes of slots that may hold the address of a C function. Such an id
 # is no native's, and `c_slot_CLASS` in src/capi/slots.blood makes the call.
-C_SLOT_CLASSES = CLASSES.keys() - {"meth0", "meth1", "meth", "getbuffer",
-                                   "releasebuffer"}
+C_SLOT_CLASSES = CLASSES.keys() - {"meth0", "meth1", "meth"}
 
 METH_KINDS = {"meth": "MK_VAR", "meth0": "MK_NOARGS", "meth1": "MK_ONE"}
 

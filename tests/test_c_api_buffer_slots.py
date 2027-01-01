@@ -46,3 +46,10 @@ for _ in range(100):
     with memoryview(exporter) as m:
         assert m[0, 2] == 42
 print(dll.exports())
+
+slots[0] = Slot(1, c.cast(dll.zero_width, c.c_void_p))
+slots[1] = Slot(0, None)
+spec.name = b"native.ZeroWidth"
+zero = factory(c.byref(spec))()
+with memoryview(zero) as view:
+    print(view.itemsize, view.shape, view.strides, view.nbytes, view.tobytes())

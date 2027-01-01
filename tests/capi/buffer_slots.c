@@ -40,3 +40,13 @@ void release(PyObject *obj, View *view) {
 
 int exports(void) { return count; }
 int first(void) { return values[0]; }
+
+/* NumPy's V0 format has elements but no bytes per element. */
+int zero_width(PyObject *obj, View *view, int flags) {
+    static ptrdiff_t elements = 2, step = 0;
+    (void)flags;
+    *view = (View) {values, obj, 0, 0, 1, 1, "0x",
+                    &elements, &step, NULL, NULL};
+    Py_IncRef(obj);
+    return 0;
+}
