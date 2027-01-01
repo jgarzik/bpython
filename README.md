@@ -30,7 +30,7 @@ the C API, is on the [roadmap](doc/roadmap.md).
 Install the Blood toolchain pinned in `package.blood`, then build:
 
 ```sh
-blood toolchain install 0.0.28
+blood toolchain install 0.0.29
 blood build --release -o bpython
 ./bpython script.py
 ./bpython -c "import re; print(re.findall(r'\w+', 'hello bpython'))"
@@ -45,7 +45,7 @@ See [doc/user-guide.md](doc/user-guide.md) for the command line,
 
 ## Conformance
 
-Measured on Linux x86-64, Blood `0.0.28`, release build, Python 3.12.3.
+Measured on Linux x86-64, Blood `0.0.29`, release build, Python 3.12.3.
 Run `python3.12 tools/run_cpython_tests.py` and
 `python3.12 tools/difftest.py` to reproduce.
 
@@ -55,32 +55,33 @@ Run `python3.12 tools/run_cpython_tests.py` and
 | `blood test` | 456 / 456 |
 | Stdlib compile (`tools/check_stdlib_compile.py`) | 755 / 755 modules |
 | Differential (`tools/difftest.py`, `.pyc` and `--no-pyc`) | 1,413 / 1,461 and 1,412 / 1,460, 0 regressions |
-| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | 36,006 passing cases, 413 suites |
+| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | 36,012 passing cases, 413 suites |
 
-The CPython run has 12 failures and 8 errors in seven suites. `test_ioctl`
+The CPython run has 11 failures and 8 errors in seven suites. `test_ioctl`
 crashes where there is no `/dev/tty`. The runner skips 13 audited `_testcapi`
 methods. See [doc/roadmap.md](doc/roadmap.md) for what is left, and
 `tests/cpython_known_failures.txt` for the tests.
 
 ## Performance
 
-End-to-end timings including `import site` startup, median of 7 runs
-(commit `9bdee13`); `>1.0x` means bpython is faster. Full methodology
-in [doc/experiments.md](doc/experiments.md).
+End-to-end timings including `import site` startup, median of 21 runs
+(Blood `0.0.29` plain release, commit `3b0dacd`); `>1.0x` means bpython
+is faster. PGO builds (`tools/pgo.sh`) reach `1.04x` compute geomean.
+Full methodology in [doc/experiments.md](doc/experiments.md).
 
 | Workload | Speedup |
 |----------|---------|
-| `startup_pyc` | 1.10x |
-| `compile_100fn` | 1.04x |
-| `mt_4threads` | 1.09x |
-| `int_loop` | 1.33x |
-| `dict_list` | 0.94x |
-| `gen_itertools` | 0.97x |
-| `str_fmt` | 0.83x |
-| `float_math` | 0.89x |
-| `oop_dispatch` | 0.72x |
-| `fib_rec` | 0.61x |
-| **Compute geomean** | **0.88x** |
+| `startup_pyc` | 1.16x |
+| `compile_100fn` | 1.13x |
+| `mt_4threads` | 1.60x |
+| `int_loop` | 1.44x |
+| `dict_list` | 1.08x |
+| `gen_itertools` | 1.04x |
+| `str_fmt` | 1.06x |
+| `float_math` | 1.09x |
+| `oop_dispatch` | 0.85x |
+| `fib_rec` | 0.65x |
+| **Compute geomean** | **1.00x** |
 
 ## Documentation
 

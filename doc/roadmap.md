@@ -7,9 +7,9 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,407 / 1,455** (96.7%,
+Current state: `tools/difftest.py` passes **1,413 / 1,461** (96.7%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
-`tools/run_cpython_tests.py` passes **36,006** cases across **413**
+`tools/run_cpython_tests.py` passes **36,012** cases across **413**
 suites, with 11 failures and 8 errors. Remaining:
 
 - 48 differential failures in `tests/passing.txt`'s complement.
@@ -87,10 +87,11 @@ Every one of these is part of Python 3.12 and wanted. In order:
 
 ## 2. Performance
 
-Single-threaded compute geomean is **0.88x** (commit `9bdee13`);
-`fib_rec` (0.61x) and `oop_dispatch` (0.72x) lag. `mt_4threads` is
-1.09x. Profile with `blood profile bpython.main --release --sample
---lines` on `tools/bench.py` workloads and record results in
+Single-threaded compute geomean is **1.00x** plain release (**1.04x**
+PGO, Blood `0.0.29`, commit `3b0dacd`); `fib_rec` (0.65x) and
+`oop_dispatch` (0.85x) lag. `mt_4threads` is 1.60x. Profile with
+`blood profile bpython.main --release --sample --lines` on
+`tools/bench.py` workloads and record results in
 [doc/experiments.md](experiments.md). Evaluate `--lto thin`,
 `--opt 3`, and PGO, and reduce per-object lock contention under
 heavy multi-threaded workloads.
@@ -112,17 +113,7 @@ and write the words of a `bytes` object directly.
   families with enums.
 - Unify duplicated `str`/`bytes` search and method logic.
 
-## 4. Blood toolchain follow-up
-
-Pinned at Blood `0.0.28` (`package.blood`):
-
-- Run `blood rewrite --pass explicit-visibility` (or a scripted
-  sweep) for explicit `pub`/`priv` before bare visibility flips to
-  private.
-- Enable `blood test --release --tsan` in CI and update CI caching
-  for `~/.cache/blood/v1/ws/`.
-
-## 5. Blood idiom audit
+## 4. Blood idiom audit
 
 An audit of the code against Blood's style guide found bugs and places
 where the type system could do work that is now done by care. In order:
@@ -140,8 +131,7 @@ where the type system could do work that is now done by care. In order:
 - `linear` lock guards and a `detached` wrapper, then a benchmarked trial
   of `linear` owned references in one module.
 - Methods in place of name prefixes for `Parser`, `Lexer`, `AstArena` and
-  `Emitter`, together with the visibility sweep of section 4. This needs
-  a change to the prefix rule in `CONTRIBUTING.md`.
+  `Emitter`. This needs a change to the prefix rule in `CONTRIBUTING.md`.
 - Merge copied helpers and narrow `needs { Sys }` where code never touches
   Python objects, as files are changed.
 
