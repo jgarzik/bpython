@@ -1950,8 +1950,18 @@ static int32_t bp_ssl_classify_err(bp_ssl_obj_t *so, int ret) {
     if (err == SSL_ERROR_WANT_READ) return BP_SSL_WANT_READ;
     if (err == SSL_ERROR_WANT_WRITE) return BP_SSL_WANT_WRITE;
     if (err == SSL_ERROR_ZERO_RETURN) return BP_SSL_ZERO_RETURN;
+
+    /* OpenSSL can queue the transport errno under either error class.
+       The last queue entry takes precedence over ambient errno. */
+    unsigned long e = ERR_peek_last_error();
+    if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_SSL) &&
+        ERR_GET_LIB(e) == ERR_LIB_SYS) {
+        so->last_verify_code = ERR_GET_REASON(e);
+        ERR_clear_error();
+        return BP_SSL_ERR_OS;
+    }
     if (err == SSL_ERROR_SYSCALL) {
-        if (ERR_peek_error() == 0) {
+        if (e == 0) {
             if (ret == 0 || saved_errno == 0) {
                 return BP_SSL_EOF;
             }
@@ -1965,7 +1975,6 @@ static int32_t bp_ssl_classify_err(bp_ssl_obj_t *so, int ret) {
     }
     /* SSL_ERROR_SSL */
     long vres = SSL_get_verify_result(so->ssl);
-    unsigned long e = ERR_peek_error();
 #ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
     if (ERR_GET_LIB(e) == ERR_LIB_SSL &&
         ERR_GET_REASON(e) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
