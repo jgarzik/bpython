@@ -8,22 +8,22 @@ run.
 ## 1. Conformance burn-down
 
 The [conformance table](../README.md#conformance) separates Linux CI
-from the local CPython survey. At `f61b663`, 46 runnable
+from the local CPython survey. At `16dbd87`, 34 runnable
 cases differed from CPython in each CI configuration. The runner excludes
 cases that fail under the reference interpreter. See `tests/passing.txt` for
 the regression floor.
 
-The local CPython 3.12.3 comparison has 34 gaps outside the regression
+The local CPython 3.12.3 comparison has 31 gaps outside the regression
 floor. Each file appears once under its primary subject. A file can
 exercise several defects.
 
 | Area | Files | Example |
 | --- | ---: | --- |
-| Compiler and tokenization | 10 | Named expressions in loop targets |
-| Builtins and descriptors | 8 | Keyword names and type attributes |
+| Compiler and tokenization | 9 | Named expressions in loop targets |
+| Builtins and descriptors | 7 | Method types and type attributes |
 | Tracing and diagnostics | 5 | Trace positions and exception reporting |
 | Native modules and serialization | 4 | Pickle reductions and CSV |
-| POSIX and subprocess | 2 | Fork arguments and audit events |
+| POSIX and subprocess | 1 | Fork arguments |
 | Memory limits | 3 | Allocation failure and heap growth |
 | Startup and streams | 1 | Syntax locations at startup |
 | Mixed regression tests | 1 | AST validation and filename decoding |
