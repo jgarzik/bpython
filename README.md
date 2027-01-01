@@ -30,7 +30,7 @@ the C API, is on the [roadmap](doc/roadmap.md).
 Install the Blood toolchain pinned in `package.blood`, then build:
 
 ```sh
-blood toolchain install 0.0.28
+blood toolchain install 0.0.29
 blood build --release -o bpython
 ./bpython script.py
 ./bpython -c "import re; print(re.findall(r'\w+', 'hello bpython'))"

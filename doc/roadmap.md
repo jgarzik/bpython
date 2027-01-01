@@ -114,7 +114,7 @@ and write the words of a `bytes` object directly.
 
 ## 4. Blood toolchain follow-up
 
-Pinned at Blood `0.0.28` (`package.blood`):
+Pinned at Blood `0.0.29` (`package.blood`):
 
 - Run `blood rewrite --pass explicit-visibility` (or a scripted
   sweep) for explicit `pub`/`priv` before bare visibility flips to

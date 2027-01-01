@@ -211,7 +211,8 @@ interactive REPL (`src/vm/repl.blood`) all drive this pipeline.
 System C libraries and POSIX syscalls unavailable in `std.sys` sit behind
 isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 `Link`) and exposed to Blood through `extern service` hosts bundled in
-`bundle Sys`:
+`bundle Sys`. The bundle also holds `std.os.Libc`, which `std.os.from_raw`
+needs to take over a descriptor that Python code names by number:
 
 | Shim | Service host | Purpose |
 |------|--------------|---------|

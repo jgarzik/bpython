@@ -8,8 +8,8 @@ idioms and limits relevant to this code base.
 
 ## Prerequisites
 
-- **Blood toolchain:** pinned in `package.blood` (`toolchain: "0.0.28"`).
-  Install with `blood toolchain install 0.0.28` (or fetch the release
+- **Blood toolchain:** pinned in `package.blood` (`toolchain: "0.0.29"`).
+  Install with `blood toolchain install 0.0.29` (or fetch the release
   archive from `anomalyco/blood`).
 - **Python 3.12:** used by code generators and as the oracle for
   differential tests.
