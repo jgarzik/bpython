@@ -4,6 +4,7 @@
 import _decimal
 import builtins
 import json
+import posix
 import sys
 from types import WrapperDescriptorType
 
@@ -27,6 +28,13 @@ def generate():
         obj = vars(builtins).get(name)
         if obj and obj.__doc__:
             docs[key] = obj.__doc__
+
+    signatures = {}
+    for name, key, _ in natives.funcs["posix"]:
+        if name in {"posix_spawn", "posix_spawnp"}:
+            obj = getattr(posix, name)
+            docs[key] = obj.__doc__
+            signatures[key] = obj.__text_signature__
 
     # Several types share the same native ID. Only share identical prose.
     methods = {}
@@ -69,6 +77,15 @@ def generate():
         yield "        },"
     for key, text in sorted(docs.items()):
         yield f"        {key} => {literal(text)},"
+    yield '        _ => "",'
+    yield "    }"
+    yield "}"
+    yield ""
+
+    yield "pub fn builtin_native_signature(id: u64) -> str {"
+    yield "    match id {"
+    for key, sig in sorted(signatures.items()):
+        yield f"        {key} => {literal(sig)},"
     yield '        _ => "",'
     yield "    }"
     yield "}"
