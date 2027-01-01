@@ -8,6 +8,14 @@ import sys
 LIB = "/usr/lib/python3.12/lib-dynload"
 
 
+def stack_permissions():
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            if line.rstrip().endswith("[stack]"):
+                return line.split()[1]
+    raise AssertionError("main stack mapping not found")
+
+
 def load(name, path):
     loader = importlib.machinery.ExtensionFileLoader(name, path)
     spec = importlib.util.spec_from_file_location(name, path, loader=loader)
@@ -26,7 +34,9 @@ def attempt(f, *args, **kwargs):
 print([s.replace("aarch64", "x86_64") for s in _imp.extension_suffixes()])
 
 [path] = glob.glob(f"{LIB}/_ctypes_test.*.so")
+before = stack_permissions()
 m = load("_ctypes_test", path)
+assert stack_permissions() == before, "loading changed stack permissions"
 print(type(m), m.__name__, m.__doc__, m.__file__ == path)
 print(m.__spec__.origin == path, type(m.__loader__).__name__)
 print(sorted(n for n in vars(m) if not n.startswith("__")))

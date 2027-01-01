@@ -28,7 +28,7 @@
 
 /* The largest page size of the architectures above. */
 #define SEGMENT_ALIGN 65536u
-#define SEGMENTS 2u
+#define SEGMENTS 3u
 #define DYNAMIC_ENTRIES 7u
 
 static const char LIBRARY_NAME[] = "libbpython-capi.so";
@@ -77,6 +77,9 @@ static void write_headers(char *image, const struct layout *at) {
           .p_offset = at->dynamic, .p_vaddr = at->dynamic,
           .p_paddr = at->dynamic, .p_filesz = dynamic_size,
           .p_memsz = dynamic_size, .p_align = 8 },
+        /* Without this header, glibc can treat the symbol table as
+         * requiring an executable stack and reject it at dlopen. */
+        { .p_type = PT_GNU_STACK, .p_flags = PF_R | PF_W, .p_align = 16 },
     };
     memcpy(image + sizeof(header), segments, sizeof(segments));
 
