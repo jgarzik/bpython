@@ -27,6 +27,7 @@ PyObject *capi_PyFloat_FromDouble(double a0);
 int capi_PyList_Append(PyObject *a0, PyObject *a1);
 int64_t capi_PyLong_AsLong(PyObject *a0);
 PyObject *capi_PyLong_FromLong(int64_t a0);
+PyObject *capi_PyLong_FromUnsignedLongLong(uint64_t a0);
 void *capi_PyModuleDef_Init(const void *a0);
 int capi_PyModule_AddFunctions(PyObject *a0, const void *a1);
 int capi_PyModule_AddIntConstant(PyObject *a0, const void *a1, int64_t a2);
