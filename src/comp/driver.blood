@@ -50,7 +50,7 @@ pub fn compile_bytes(w: World, mut t: Thread, raw: [u8], filename: str,
 pub fn compile_bytes_fv(w: World, mut t: Thread, raw: [u8], filename: str,
     mode: u8, flags: u64, optimize: i64, feature_version: i32) -> Val
     needs { Sys } fails { PyErr } {
-    let src = lex_decode_memory(w, mut t, raw, filename)?
+    let src = lex_decode_memory(w, mut t, raw, filename, mode)?
     compile_str_fv(w, mut t, src, filename, mode, flags, optimize,
         feature_version)?
 }
@@ -76,17 +76,13 @@ priv fn eval_code_closure(w: World, mut t: Thread, code: Val, globals: Val,
 }
 
 /// Extracts `filename` for `compile()` from a `str`, `bytes`, or `os.PathLike`.
-priv fn compile_filename(w: World, mut t: Thread, v: Val) -> str
+priv fn compile_filename(w: World, mut t: Thread, v: Val) -> Val
     needs { Sys } fails { PyErr } {
     let p = io_fspath(w, mut t, v, "")?
+    if is_str(w, p) { return p }
     defer decref(w, mut t, p)
-    if has_flag(w, p, TPF_STR) { return str_text(w, p.bits) }
-    if has_flag(w, p, TPF_BYTES) {
-        let out = std.bytes.Bytes.new()
-        bytes_out_all(w, p.bits, mut out)
-        return out.to_str() ?? std.text.from_utf8_lossy(out.view_of())
-    }
-    fail type_error(w, mut t, "compile() filename must be str or bytes")
+    let raw = bytes_like_vec(w, mut t, p)?
+    posix_decode_fs(w, mut t, raw)?
 }
 
 /// Parses `mode` string for `compile()`.
@@ -164,38 +160,20 @@ priv fn check_ast_mode(w: World, mut t: Thread, root: AstMod, mode: u8,
     }
 }
 
-/// Extracts raw bytes from `bytes`, `bytearray`, or `memoryview`, or
-/// returns `(_, false)` when `v` is not bytes-like.
+/// Source must expose a contiguous buffer for compile, eval and exec.
 priv fn source_bytes_like(w: World, mut t: Thread, v: Val) -> (Vec<u8>, bool)
     needs { Sys } fails { PyErr } {
-    if has_flag(w, v, TPF_BYTES) {
-        let out = std.bytes.Bytes.new()
-        bytes_out_all(w, v.bits, mut out)
-        let vec: Vec<u8> = []
-        let view: [u8] = out.view_of()
-        for b in view { vec.push(b) }
-        return (vec, true)
-    }
-    if is_bytearray(w, v) {
-        let bv = bytearray_view(w, v.bits)
-        let out = std.bytes.Bytes.new()
-        bytes_out(w, bv.base, bv.off, bv.len, mut out)
-        let vec: Vec<u8> = []
-        let view: [u8] = out.view_of()
-        for b in view { vec.push(b) }
-        return (vec, true)
-    }
-    if is_exact(w, v, T_MEMORYVIEW) {
-        let b = try { call_method0(w, mut t, v, S_TOBYTES)? } catch {
-            PyErr { .. } => {
-                err_swallow(w, mut t, T_VALUE_ERROR)?
-                return ([], false)
+    if !buffer_check(w, v) { return ([], false) }
+    let raw = try { bytes_like_vec(w, mut t, v)? } catch {
+        PyErr { .. } => {
+            if !err_is(w, t, T_BUFFER_ERROR) && !err_is(w, t, T_VALUE_ERROR) {
+                fail PyErr {}
             }
+            err_clear(w, mut t)
+            return ([], false)
         }
-        defer decref(w, mut t, b)
-        return source_bytes_like(w, mut t, b)?
     }
-    ([], false)
+    (raw, true)
 }
 
 /// Rejects lone UTF-16 surrogates in Python source strings (matching CPython's
@@ -229,8 +207,28 @@ pub fn bi_compile(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let names: Vec<u64> = [S_SOURCE, S_FILENAME, S_MODE, S_FLAGS,
         S_DONT_INHERIT, S_OPTIMIZE, S__FEATURE_VERSION]
     unpack_args(w, mut t, args, "compile", names, 0, 6, 3, mut out)?
+    let fn_v = compile_filename(w, mut t, out[1])?
+    defer decref(w, mut t, fn_v)
+    let has_surrogate = false
+    for i in 0..str_len(w, fn_v.bits) {
+        let cp = str_char(w, fn_v.bits, i)
+        if cp == 0 {
+            fail value_error(w, mut t, "embedded null character")
+        }
+        if codec_is_surrogate(cp) { has_surrogate = true }
+    }
+    let result = compile_args(w, mut t, out, fn_v)?
+    // Blood str cannot preserve lone surrogates through compilation.
+    if has_surrogate && is_exact(w, result, T_CODE) {
+        code_fix_filename_rec(w, mut t, result.bits, fn_v)
+    }
+    result
+}
+
+priv fn compile_args(w: World, mut t: Thread, out: Vec<Val>, fn_v: Val) -> Val
+    needs { Sys } fails { PyErr } {
     let source = out[0]
-    let filename = compile_filename(w, mut t, out[1])?
+    let filename = str_text(w, fn_v.bits)
     let raw_flags: i64 = if out[3].is_null() {
         0
     } else {
@@ -271,8 +269,6 @@ pub fn bi_compile(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 
     if is_ast_instance(w, mut t, source)? {
         if audit_active(w) {
-            let fn_v = str_new(w, mut t, filename)
-            defer decref(w, mut t, fn_v)
             audit2(w, mut t, "compile", source, fn_v)?
         }
         if (flags & PYCF_ONLY_AST.to_u64()) != 0 {
@@ -319,8 +315,6 @@ pub fn bi_compile(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         if audit_active(w) {
             let sb = bytes_new(w, mut t, std.bytes.of_str(src_s).view_of())
             defer decref(w, mut t, sb)
-            let fn_v = str_new(w, mut t, filename)
-            defer decref(w, mut t, fn_v)
             audit2(w, mut t, "compile", sb, fn_v)?
         }
         return compile_str_fv(w, mut t, src_s, filename, mode, flags, eff_opt, fv)?
@@ -330,8 +324,6 @@ pub fn bi_compile(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         if audit_active(w) {
             let sb = bytes_new(w, mut t, raw.view_of())
             defer decref(w, mut t, sb)
-            let fn_v = str_new(w, mut t, filename)
-            defer decref(w, mut t, fn_v)
             audit2(w, mut t, "compile", sb, fn_v)?
         }
         return compile_bytes_fv(w, mut t, raw, filename, mode, flags, eff_opt, fv)?
@@ -454,7 +446,8 @@ pub fn eval_prepare_frame(w: World, mut t: Thread, args: Args) -> u64
             defer decref(w, mut t, fn_v)
             audit2(w, mut t, "compile", sb, fn_v)?
         }
-        let decoded = lex_decode_memory(w, mut t, raw, "<string>")?
+        let decoded = lex_decode_memory(w, mut t, raw, "<string>",
+            PARSE_EVAL)?
         let s = strip_leading_ws(decoded)
         code = compile_str(w, mut t, s, "<string>", PARSE_EVAL, flags, opt)?
     }

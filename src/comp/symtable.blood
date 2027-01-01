@@ -58,6 +58,22 @@ pub enum ComprehensionKind {
     Generator,
 }
 
+// CPython sets location attributes separately for symbol-table
+// diagnostics, leaving only the message in SyntaxError.args.
+priv fn AstArena.binding_error(arena: AstArena, w: World, mut t: Thread,
+    msg: str, sp: Span) -> PyErr needs { Sys } {
+    let err = arena.syntax_error(w, mut t, msg, sp)
+    let text = ldv(w, t.exc.bits + EXC_X0)
+    let args = tuple1(w, mut t, text)
+    set_slot(w, mut t, t.exc.bits + EXC_ARGS, args)
+    err
+}
+
+priv fn AstArena.binding_error_parts(arena: AstArena, w: World,
+    mut t: Thread, a: str, b: str, sp: Span) -> PyErr needs { Sys } {
+    arena.binding_error(w, mut t, "$a$b", sp)
+}
+
 priv fn ComprehensionKind.description(kind: ComprehensionKind) -> str {
     match kind {
         .List => "list comprehension",
@@ -151,6 +167,7 @@ pub struct SymTable {
     priv scope_index: Map<ScopeKey, u32>
     pub blocks: Vec<ScopeBlock>
     pub future_flags: u64
+    pub future_imports: u64
     pub allow_top_await: bool
     pub filename: str
 }
@@ -253,9 +270,9 @@ priv struct StBuilder {
     priv comp_iter_expr: u32
     priv in_annotation: u32
     priv tparam_ctx: TypeParameterContext
+    priv alias_async_comp: Option<Span>
     priv skip_ann_syms: bool
     priv except_star_loops: Vec<u32>
-    priv future_done: bool
     priv depth: u32
     priv vdepth: u32
 }
@@ -404,7 +421,7 @@ priv fn add_param(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
     let name = b.st.blocks[ci].mangle(raw_name)
     let idx = b.st.blocks[ci].find_symbol(name)
     if idx >= 0 && (b.st.blocks[ci].syms[idx.to_u64()].flags & SYM_PARAM) != 0 {
-        fail arena.syntax_error(w, mut t,
+        fail arena.binding_error(w, mut t,
             "duplicate argument '$raw_name' in function definition", span)
     }
     b.st.blocks[ci].record_symbol(name, SYM_PARAM, span)
@@ -448,8 +465,13 @@ priv fn AstArena.parse_future_stmt(arena: AstArena, w: World, mut t: Thread,
         } else if feat == "braces" {
             fail arena.syntax_error(w, mut t, "not a chance", a.span)
         } else {
+            // CPython's future-feature diagnostic uses %.100s on UTF-8.
+            let raw: [u8] = feat
+            let shown = if raw.len() > 100 {
+                std.text.from_utf8_lossy(raw[..100])
+            } else { feat.clone() }
             fail arena.syntax_error(w, mut t,
-                "future feature $feat is not defined", a.span)
+                "future feature $shown is not defined", a.span)
         }
     }
 }
@@ -462,6 +484,7 @@ priv fn AstArena.scan_futures(arena: AstArena, w: World, mut t: Thread,
     if allow_doc && n > 0 && arena.is_docstring_stmt(body[0]) {
         i = 1
     }
+    let start = i
     while i < n {
         let st = arena.stmts.at_view(body[i])
         let is_fut = false
@@ -477,7 +500,7 @@ priv fn AstArena.scan_futures(arena: AstArena, w: World, mut t: Thread,
         if !is_fut { break }
         i += 1
     }
-    i
+    i - start
 }
 
 // ---- AST collection pass -----------------------------------------------
@@ -672,9 +695,17 @@ priv fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
         },
         .Return { value } => {
             if b.in_except_star > 0 {
+                let at = sp
+                if value is .Some(id) {
+                    let e = arena.exprs.at_view(id)
+                    match e.kind {
+                        .Constant { .. } => { at = e.span },
+                        _ => {},
+                    }
+                }
                 fail arena.syntax_error_parts(w, mut t,
                     "'break', 'continue' and 'return' cannot appear in an ",
-                    "except* block", sp)
+                    "except* block", at)
             }
             let ci = b.cur.to_u64()
             if value is .Some(id) {
@@ -702,7 +733,7 @@ priv fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
         },
         .AnnAssign { target, annotation, value, simple } => {
             b.visit_ann_assign(w, mut t, arena, target, annotation, value,
-                simple)?
+                simple, sp)?
         },
         .For { is_async, target, iter, body, orelse, .. } => {
             if is_async { check_async_ctx(w, mut t, arena, mut b,
@@ -770,13 +801,7 @@ priv fn visit_stmt(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
                 b.add_def(bound, SYM_IMPORT, a.span)
             }
         },
-        .ImportFrom { module, names, level } => {
-            if b.future_done && level == 0
-                && module is .Some("__future__") {
-                fail arena.syntax_error_parts(w, mut t,
-                    "from __future__ imports must occur at the beginning ",
-                    "of the file", sp)
-            }
+        .ImportFrom { names, .. } => {
             for a in names {
                 if a.name == "*" {
                     if b.st.blocks[b.cur.to_u64()].kind != .Module {
@@ -837,24 +862,24 @@ priv fn StBuilder.declare_names(mut b: StBuilder, w: World, mut t: Thread,
         if idx >= 0 {
             let sym = b.st.blocks[ci].syms[idx.to_u64()]
             if (sym.flags & SYM_PARAM) != 0 {
-                fail arena.syntax_error(w, mut t,
+                fail arena.binding_error(w, mut t,
                     "name '$name' is parameter and $keyword", sp)
             }
             if (sym.flags & conflict) != 0 {
-                fail arena.syntax_error(w, mut t,
+                fail arena.binding_error(w, mut t,
                     "name '$name' is nonlocal and global", sym.span)
             }
             if (sym.flags & SYM_ANNOT) != 0 {
-                fail arena.syntax_error(w, mut t,
+                fail arena.binding_error(w, mut t,
                     "annotated name '$name' can't be $keyword", sp)
             }
             if (sym.flags & SYM_LOCAL) != 0 {
-                fail arena.syntax_error_parts(w, mut t,
+                fail arena.binding_error_parts(w, mut t,
                     "name '$name' is assigned to before ",
                     "$keyword declaration", sp)
             }
             if (sym.flags & SYM_USE) != 0 {
-                fail arena.syntax_error_parts(w, mut t,
+                fail arena.binding_error_parts(w, mut t,
                     "name '$name' is used prior to ",
                     "$keyword declaration", sp)
             }
@@ -1032,11 +1057,16 @@ priv fn StBuilder.visit_type_alias(mut b: StBuilder, w: World, mut t: Thread,
     b.exit_scope()
     if has_tp { b.exit_scope() }
     if !ta_ok { fail PyErr {} }
+    if b.alias_async_comp is .Some(bad) {
+        fail arena.syntax_error_parts(w, mut t,
+            "asynchronous comprehension outside of an ",
+            "asynchronous function", bad)
+    }
 }
 
 priv fn StBuilder.visit_ann_assign(mut b: StBuilder, w: World, mut t: Thread,
     arena: AstArena, target: ExprId, annotation: ExprId, value: Option<ExprId>,
-    simple: bool)
+    simple: bool, sp: Span)
     needs { Sys } fails { PyErr } {
     let ci = b.cur.to_u64()
     if b.st.blocks[ci].kind == .Module
@@ -1054,14 +1084,12 @@ priv fn StBuilder.visit_ann_assign(mut b: StBuilder, w: World, mut t: Thread,
                 let efl = b.st.blocks[ci].syms[idx.to_u64()].flags
                 if (efl & SYM_NONLOCAL) != 0 {
                     fail arena.syntax_error(w, mut t,
-                        "annotated name '$id' can't be nonlocal",
-                        texpr.span)
+                        "annotated name '$id' can't be nonlocal", sp)
                 }
                 if (efl & SYM_GLOBAL) != 0
                     && b.st.blocks[ci].kind != .Module {
                     fail arena.syntax_error(w, mut t,
-                        "annotated name '$id' can't be global",
-                        texpr.span)
+                        "annotated name '$id' can't be global", sp)
                 }
             }
             if simple || value.is_some() {
@@ -1233,13 +1261,14 @@ priv fn visit_named_expr(w: World, mut t: Thread, arena: AstArena,
         fail arena.syntax_error(w, mut t,
             "named expression cannot be used within an annotation", sp)
     }
-    if b.tparam_ctx != .None {
+    if b.tparam_ctx != .None
+        && b.st.blocks[b.cur.to_u64()].kind != .Comprehension {
         let desc = st_tparam_ctx_desc(b.tparam_ctx)
         fail arena.syntax_error(w, mut t,
             "named expression cannot be used within $desc", sp)
     }
     if b.comp_iter_expr > 0 {
-        fail arena.syntax_error_parts(w, mut t,
+        fail arena.binding_error_parts(w, mut t,
             "assignment expression cannot be used in a ",
             "comprehension iterable expression", sp)
     }
@@ -1263,7 +1292,7 @@ priv fn visit_named_expr(w: World, mut t: Thread, arena: AstArena,
             if idx >= 0
                 && (b.st.blocks[anc.to_u64()].syms[idx.to_u64()].flags
                     & SYM_COMP_ITER) != 0 {
-                fail arena.syntax_error_parts(w, mut t,
+                fail arena.binding_error_parts(w, mut t,
                     "assignment expression cannot rebind comprehension ",
                     "iteration variable '$raw'", te.span)
             }
@@ -1274,10 +1303,23 @@ priv fn visit_named_expr(w: World, mut t: Thread, arena: AstArena,
             anc = b.st.blocks[anc.to_u64()].parent
         }
         if anc != NO_PARENT {
+            if b.tparam_ctx != .None {
+                let desc = st_tparam_ctx_desc(b.tparam_ctx)
+                let prep = if b.tparam_ctx == .GenericDef { "within" }
+                    else { "in" }
+                fail arena.syntax_error_parts(w, mut t,
+                    "assignment expression within a comprehension cannot ",
+                    "be used $prep $desc", te.span)
+            }
             if b.st.blocks[anc.to_u64()].kind == .Class {
                 fail arena.syntax_error_parts(w, mut t,
                     "assignment expression within a comprehension cannot ",
-                    "be used in a class body", sp)
+                    "be used in a class body", te.span)
+            }
+            if b.st.blocks[ci].comp_iter_target {
+                fail arena.syntax_error_parts(w, mut t,
+                    "comprehension inner loop cannot rebind ",
+                    "assignment expression target '$raw'", te.span)
             }
             let m = b.st.blocks[anc.to_u64()].mangle(raw)
             let anc_idx = b.st.blocks[anc.to_u64()].find_symbol(m)
@@ -1376,7 +1418,13 @@ priv fn visit_comp(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
                 let ok = (pk == .Function
                     && b.st.blocks[par.to_u64()].is_async)
                     || (pk == .Module && b.st.allow_top_await)
-                if !ok {
+                // Finish the alias scope checks before code generation
+                // would reject an asynchronous comprehension.
+                if !ok && b.tparam_ctx == .TypeAlias {
+                    if b.alias_async_comp.is_none() {
+                        b.alias_async_comp = .Some(sp)
+                    }
+                } else if !ok {
                     fail arena.syntax_error_parts(w, mut t,
                         "asynchronous comprehension outside of an ",
                         "asynchronous function", sp)
@@ -1405,6 +1453,12 @@ priv fn visit_expr(w: World, mut t: Thread, arena: AstArena, mut b: StBuilder,
         match ce.kind {
             .BinOp { left, .. } => { spine.push(cur); cur = left },
             .UnaryOp { operand, .. } => { spine.push(cur); cur = operand },
+            .IfExp { cond, body, orelse } => {
+                visit_expr(w, mut t, arena, mut b, cond)?
+                visit_expr(w, mut t, arena, mut b, body)?
+                spine.push(cur)
+                cur = orelse
+            },
             .Attribute { value, attr, ctx } => {
                 if ctx == .Store {
                     arena.check_not_debug_assign(w, mut t, attr, ce.span)?
@@ -1533,69 +1587,72 @@ priv fn visit_expr_one(w: World, mut t: Thread, arena: AstArena,
         },
         .Await { value } => {
             if b.in_annotation > 0 {
-                fail arena.syntax_error(w, mut t,
+                fail arena.binding_error(w, mut t,
                     "await expression cannot be used within an annotation", sp)
             }
             if b.tparam_ctx != .None {
                 let desc = st_tparam_ctx_desc(b.tparam_ctx)
-                fail arena.syntax_error(w, mut t,
+                fail arena.binding_error(w, mut t,
                     "await expression cannot be used within $desc", sp)
             }
-            check_async_ctx(w, mut t, arena, mut b,
-                "'await' outside function", sp)?
+            // Module-level await is rejected at code generation, after
+            // the symbol table has checked comprehension bindings.
+            if b.st.blocks[b.cur.to_u64()].kind != .Module
+                || b.st.allow_top_await {
+                let msg = if b.st.blocks[b.cur.to_u64()].kind == .Function {
+                    "'await' outside async function"
+                } else { "'await' outside function" }
+                check_async_ctx(w, mut t, arena, mut b, msg, sp)?
+            }
             visit_expr(w, mut t, arena, mut b, value)?
         },
         .Yield { value } => {
             if b.in_annotation > 0 {
-                fail arena.syntax_error(w, mut t,
+                fail arena.binding_error(w, mut t,
                     "yield expression cannot be used within an annotation", sp)
             }
             if b.tparam_ctx != .None {
                 let desc = st_tparam_ctx_desc(b.tparam_ctx)
-                fail arena.syntax_error(w, mut t,
+                fail arena.binding_error(w, mut t,
                     "yield expression cannot be used within $desc", sp)
             }
             let ci = b.cur.to_u64()
             let k = b.st.blocks[ci].kind
             if k == .Comprehension {
                 let what = b.st.blocks[ci].comp_kind.description()
-                fail arena.syntax_error(w, mut t, "'yield' inside $what", sp)
+                fail arena.binding_error(w, mut t, "'yield' inside $what", sp)
             }
-            if !is_function_like(k) || k == .TypeParameters {
-                fail arena.syntax_error(w, mut t, "'yield' outside function",
-                    sp)
+            if is_function_like(k) {
+                b.st.blocks[ci].is_generator = true
             }
-            b.st.blocks[ci].is_generator = true
             if value is .Some(id) {
                 visit_expr(w, mut t, arena, mut b, id)?
             }
         },
         .YieldFrom { value } => {
             if b.in_annotation > 0 {
-                fail arena.syntax_error(w, mut t,
+                fail arena.binding_error(w, mut t,
                     "yield expression cannot be used within an annotation", sp)
             }
             if b.tparam_ctx != .None {
                 let desc = st_tparam_ctx_desc(b.tparam_ctx)
-                fail arena.syntax_error(w, mut t,
+                fail arena.binding_error(w, mut t,
                     "yield expression cannot be used within $desc", sp)
             }
             let ci = b.cur.to_u64()
             let k = b.st.blocks[ci].kind
+            visit_expr(w, mut t, arena, mut b, value)?
             if k == .Comprehension {
                 let what = b.st.blocks[ci].comp_kind.description()
-                fail arena.syntax_error(w, mut t, "'yield' inside $what", sp)
+                fail arena.binding_error(w, mut t, "'yield' inside $what", sp)
             }
-            if !is_function_like(k) || k == .TypeParameters {
-                fail arena.syntax_error(w, mut t,
-                    "'yield from' outside function", sp)
-            }
-            if b.st.blocks[ci].is_async {
+            if is_function_like(k) && b.st.blocks[ci].is_async {
                 fail arena.syntax_error(w, mut t,
                     "'yield from' inside async function", sp)
             }
-            b.st.blocks[ci].is_generator = true
-            visit_expr(w, mut t, arena, mut b, value)?
+            if is_function_like(k) {
+                b.st.blocks[ci].is_generator = true
+            }
         },
         .Compare { left, comparators, .. } => {
             visit_expr(w, mut t, arena, mut b, left)?
@@ -1645,19 +1702,18 @@ priv fn visit_expr_one(w: World, mut t: Thread, arena: AstArena,
                 .Store => SYM_LOCAL,
                 .Del => SYM_LOCAL | SYM_DEL,
             }
-            if ctx == .Store {
+            // Loads in attribute and subscript targets count too.
+            if b.st.blocks[b.cur.to_u64()].comp_iter_target {
                 let ci = b.cur.to_u64()
-                if b.st.blocks[ci].comp_iter_target {
-                    let identifier = id.clone()
-                    let m = b.st.blocks[ci].mangle(identifier)
-                    let idx = b.st.blocks[ci].find_symbol(m)
-                    if idx >= 0
-                        && (b.st.blocks[ci].syms[idx.to_u64()].flags
-                            & SYM_COMP_NAMED) != 0 {
-                        fail arena.syntax_error_parts(w, mut t,
-                            "comprehension inner loop cannot rebind ",
-                            "assignment expression target '$id'", sp)
-                    }
+                let identifier = id.clone()
+                let m = b.st.blocks[ci].mangle(identifier)
+                let idx = b.st.blocks[ci].find_symbol(m)
+                if idx >= 0
+                    && (b.st.blocks[ci].syms[idx.to_u64()].flags
+                        & SYM_COMP_NAMED) != 0 {
+                    fail arena.syntax_error_parts(w, mut t,
+                        "comprehension inner loop cannot rebind ",
+                        "assignment expression target '$id'", sp)
                 }
             }
             b.add_def(id, fl, sp)
@@ -1668,10 +1724,25 @@ priv fn visit_expr_one(w: World, mut t: Thread, arena: AstArena,
                 }
             }
         },
-        .List { elts, .. } => {
-            visit_exprs(w, mut t, arena, mut b, elts)?
-        },
-        .Tuple { elts, .. } => {
+        .List { elts, ctx } | .Tuple { elts, ctx } => {
+            // AST-only parsing permits multiple stars in an assignment.
+            if ctx == .Store {
+                let seen_star = false
+                for item in elts {
+                    let starred = match arena.exprs.at_view(item).kind {
+                        .Starred { .. } => true,
+                        _ => false,
+                    }
+                    if starred {
+                        if seen_star {
+                            fail arena.syntax_error(w, mut t,
+                                "multiple starred expressions in assignment",
+                                sp)
+                        }
+                        seen_star = true
+                    }
+                }
+            }
             visit_exprs(w, mut t, arena, mut b, elts)?
         },
         .Slice { lower, upper, step } => {
@@ -2185,6 +2256,7 @@ pub fn AstArena.symbol_table(arena: AstArena, w: World, mut t: Thread,
         blocks: [],
         scope_index: Map.new(),
         future_flags: ff,
+        future_imports: 0,
         allow_top_await: allow_await,
         filename: arena.filename.clone(),
     }
@@ -2197,9 +2269,9 @@ pub fn AstArena.symbol_table(arena: AstArena, w: World, mut t: Thread,
         comp_iter_expr: 0,
         in_annotation: 0,
         tparam_ctx: .None,
+        alias_async_comp: .None,
         skip_ann_syms: false,
         except_star_loops: [],
-        future_done: false,
         depth: 0,
         vdepth: 0,
     }
@@ -2208,27 +2280,21 @@ pub fn AstArena.symbol_table(arena: AstArena, w: World, mut t: Thread,
 
     match arena.root {
         .Module { body, .. } => {
-            let fut_end = arena.scan_futures(w, mut t, body, true, mut ff)?
+            b.st.future_imports = arena.scan_futures(w, mut t, body,
+                true, mut ff)?
             b.st.future_flags = ff
-            for i in 0..body.len() {
-                if i >= fut_end { b.future_done = true }
-                visit_stmt(w, mut t, arena, mut b, body[i])?
-            }
+            visit_stmts(w, mut t, arena, mut b, body)?
         },
         .Interactive { body } => {
-            let fut_end = arena.scan_futures(w, mut t, body, false, mut ff)?
+            b.st.future_imports = arena.scan_futures(w, mut t, body,
+                false, mut ff)?
             b.st.future_flags = ff
-            for i in 0..body.len() {
-                if i >= fut_end { b.future_done = true }
-                visit_stmt(w, mut t, arena, mut b, body[i])?
-            }
+            visit_stmts(w, mut t, arena, mut b, body)?
         },
         .Expression { body } => {
-            b.future_done = true
             visit_expr(w, mut t, arena, mut b, body)?
         },
         .FunctionType { argtypes, returns } => {
-            b.future_done = true
             visit_exprs(w, mut t, arena, mut b, argtypes)?
             visit_expr(w, mut t, arena, mut b, returns)?
         },

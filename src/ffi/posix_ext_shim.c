@@ -3108,8 +3108,13 @@ static void bp_child_exec_loop(char **execs, int32_t nexec, char **argv,
             saved_errno = e;
         }
     }
-    if (saved_errno == 0) { saved_errno = ENOENT; }
-    bp_errpipe_write_errno(errpipe_write, saved_errno);
+    if (nexec == 0) {
+        /* No execve call supplied an errno for the parent. */
+        static const char msg[] = "SubprocessError:0:";
+        bp_write_all_safe(errpipe_write, msg, sizeof(msg) - 1);
+    } else {
+        bp_errpipe_write_errno(errpipe_write, saved_errno);
+    }
     _exit(255);
 }
 

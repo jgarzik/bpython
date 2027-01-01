@@ -40,6 +40,7 @@ ARGS = {
     "int": ("int", "(uint64_t)(int64_t){}", "ct_load_ptr({}).to_i64()"),
     "ssize": ("Py_ssize_t", "(uint64_t){}", "ct_load_ptr({}).to_i64()"),
     "long": ("int64_t", "(uint64_t){}", "ct_load_ptr({}).to_i64()"),
+    "uint": ("unsigned int", "(uint64_t){}", "ct_load_ptr({})"),
     "size": ("uint64_t", "{}", "ct_load_ptr({})"),
     "pointer": ("const void *", "WORD({})", "ct_load_ptr({})"),
     "text": ("const char *", "WORD({})", "c_text(ct_load_ptr({}))"),

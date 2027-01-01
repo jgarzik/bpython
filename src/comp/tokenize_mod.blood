@@ -10,7 +10,12 @@ priv const TI_READLINE: u64 = 6  // readline callable (until first next)
 priv const TI_EXTRA: u64 = 7     // extra_tokens flag (0/1)
 priv const TI_ENCODING: u64 = 8  // encoding str (or NULL)
 priv const TI_STARTED: u64 = 9  // 1 once built (incl. after exhaustion)
-priv const TI_WORDS: u64 = 10
+priv const TI_BUSY: u64 = 10
+priv const TI_LINE: u64 = 11    // retained input after a lexical failure
+priv const TI_CURSOR: u64 = 12  // byte position to resume within TI_LINE
+priv const TI_ROW: u64 = 13
+priv const TI_CONT: u64 = 14
+priv const TI_WORDS: u64 = 15
 
 // @setup
 pub fn tokenize_mod_setup(w: World) {
@@ -129,11 +134,14 @@ priv fn tok_pair(w: World, mut t: Thread, a: i64, b: i64) -> Val needs { Sys } {
 }
 
 priv fn tok_read_source(w: World, mut t: Thread, readline: Val, encoding: Val)
-    -> str needs { Sys } fails { PyErr } {
+    -> (str, Vec<str>) needs { Sys } fails { PyErr } {
+    let chunks: Vec<str> = []
     let out = std.bytes.Bytes.new()
     let enc = if !encoding.is_null() && encoding.bits != NONE.bits {
         encoding
     } else { NULL }
+    let replace = str_new(w, mut t, "replace")
+    defer decref(w, mut t, replace)
     loop {
         let stop = false
         let chunk = try {
@@ -151,13 +159,14 @@ priv fn tok_read_source(w: World, mut t: Thread, readline: Val, encoding: Val)
         }
         if stop { break }
         defer decref(w, mut t, chunk)
-        if is_str(w, chunk) {
+        let text = if is_str(w, chunk) {
             if !enc.is_null() {
                 fail type_error(w, mut t,
                     "readline() returned a non-bytes object")
             }
             if str_len(w, chunk.bits) == 0 { break }
-            out.push_str(str_text(w, chunk.bits))
+            check_source_no_surrogates(w, mut t, chunk.bits)?
+            str_text(w, chunk.bits)
         } else if buffer_check(w, chunk) {
             if enc.is_null() {
                 fail type_error(w, mut t,
@@ -165,15 +174,30 @@ priv fn tok_read_source(w: World, mut t: Thread, readline: Val, encoding: Val)
             }
             let raw = bytes_like_vec(w, mut t, chunk)?
             if raw.len() == 0 { break }
-            let dec = codec_decode(w, mut t, raw, enc, NULL)?
+            let dec = codec_decode(w, mut t, raw, enc, replace)?
             defer decref(w, mut t, dec)
-            out.push_str(str_text(w, dec.bits))
+            str_text(w, dec.bits)
         } else {
             fail type_error(w, mut t,
                 "readline() returned a non-string object")
         }
+        if !chunks.is_empty() {
+            let prev = chunks.len() - 1
+            if !chunks[prev].ends_with("\n") && !chunks[prev].ends_with("\r") {
+                out.push_byte('\n')
+            }
+        }
+        if std.bytes.find_byte_opt(text, 0) is .Some(pos) {
+            let row = chunks.len().to_u32() + 1
+            let sp = Span.new(row, 0xFFFF_FFFF, row, 0xFFFF_FFFF)
+            fail comp_syntax_error_raw(w, mut t, T_SYNTAX_ERROR,
+                "source code cannot contain null bytes", "<string>", sp,
+                text[..pos])
+        }
+        out.push_str(text)
+        chunks.push(move text)
     }
-    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) ?? ""
+    (out.to_str() ?? "", move chunks)
 }
 
 // @slot T_TOKENIZER_ITER.tp_new
@@ -181,16 +205,27 @@ pub fn tokiter_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     let names: Vec<u64> = [S_READLINE, S_EXTRA_TOKENS, S_ENCODING]
     let got: Vec<Val> = [NULL, NULL, NULL]
-    unpack_args(w, mut t, args, "TokenizerIter", names, 1, 1, 1, mut got)?
-    let extra = if !got[1].is_null() { obj_truth(w, mut t, got[1])? }
-        else { false }
-    if !got[2].is_null() && got[2].bits != NONE.bits && !is_str(w, got[2]) {
+    if args.n == 0 {
         fail type_error(w, mut t,
-            "encoding must be str, not ${tname(w, got[2])}")
+            "tokenizeriter() takes exactly 1 positional argument (0 given)")
+    }
+    unpack_args(w, mut t, args, "tokenizeriter", names, 1, 1, 2, mut got)?
+    let extra = obj_truth(w, mut t, got[1])?
+    if !got[2].is_null() {
+        if !is_str(w, got[2]) {
+            fail bad_arg(w, mut t, "tokenizeriter", "argument 'encoding'",
+                "str", got[2])
+        }
+        if str_text(w, got[2].bits).contains("\x00") {
+            fail value_error(w, mut t, "embedded null character")
+        }
     }
     // Lazy: tokenize on first __next__ so SyntaxErrors raise there,
     // not at construction (CPython semantics).
     let o = type_alloc(w, mut t, T_TOKENIZER_ITER, 0)
+    st(w, o + TI_LINE, 0)
+    st(w, o + TI_BUSY, 0)
+    st(w, o + TI_STARTED, 0)
     st(w, o + TI_ITEMS, 0)
     st(w, o + TI_POS, 0)
     st(w, o + TI_ERR, 0)
@@ -202,23 +237,114 @@ pub fn tokiter_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
     ptr(o)
 }
 
+/// At EOF the C tokenizer sets the location attributes separately,
+/// leaving only the message in SyntaxError.args.
+priv fn tok_eof_error(w: World, mut t: Thread, line: u64, off: u32) -> Val
+    needs { Sys } {
+    let msg = str_new(w, mut t, "unexpected EOF in multi-line statement")
+    let args = tuple1(w, mut t, msg)
+    let e = exc_new(w, mut t, T_SYNTAX_ERROR, args)
+    stv(w, e.bits + EXC_X0, msg)
+    stv(w, e.bits + EXC_X1, str_new(w, mut t, "<string>"))
+    stv(w, e.bits + EXC_X2, imm(line.to_i64()))
+    stv(w, e.bits + EXC_X3, imm(off.to_i64()))
+    stv(w, e.bits + EXC_X4, NONE)
+    stv(w, e.bits + EXC_X5, imm(line.to_i64()))
+    stv(w, e.bits + EXC_X6, NONE)
+    e
+}
+
+/// Convert compiler spans to the C tokenizer's cursor positions.
+/// The text excludes the physical newline. Indentation and continuation
+/// failures report the end of the line and omit the end position.
+priv fn tok_error(w: World, mut t: Thread, e: Val, lines: [str]) -> Val
+    needs { Sys } {
+    if e.is_null() { return NULL }
+    let msg = ldv(w, e.bits + EXC_X0)
+    let line = ldv(w, e.bits + EXC_X2)
+    let offset = ldv(w, e.bits + EXC_X3)
+    if !is_str(w, msg) || !line.is_int() || !offset.is_int()
+        || line.int() <= 0 || line.int().to_u64() > lines.len() {
+        return e
+    }
+    let text = str_text(w, msg.bits)
+    if text == "unexpected EOF in multi-line statement" { return e }
+    defer decref(w, mut t, e)
+    let row = line.int().to_u32()
+    let source = lines[row.to_u64() - 1]
+    let off = offset.int()
+    if text == "unexpected EOF while parsing" {
+        return tok_eof_error(w, mut t, lines.len(), off.to_u32())
+    }
+    let end = ldv(w, e.bits + EXC_X6)
+    if text.starts_with("invalid ") && text.ends_with(" literal")
+        && end.is_int() && end.int() > off {
+        off = end.int() - 1
+    }
+    if text.starts_with("invalid escape sequence") { off += 1 }
+    let col = if off > 0 { (off - 1).to_u32() } else { 0xFFFF_FFFFu32 }
+    let last = col
+    if type_is_subtype(w, type_of(w, e), T_INDENTATION_ERROR)
+        || text.starts_with("unexpected character after line continuation") {
+        col = tok_utf8_byte_to_char(source, source.len()).to_u32()
+        last = 0xFFFF_FFFEu32
+    } else if text.starts_with("leading zeros") {
+        last = col + 1
+    }
+    let span = Span.new(row, col, row, last)
+    let _ = comp_syntax_error_raw(w, mut t, type_of(w, e), text,
+        "<string>", span, source)
+    err_take(mut t)
+}
+
 // Tokenize the stored source and build the 5-tuple list.
 priv fn tokiter_build(w: World, mut t: Thread, readline: Val, extra: bool,
-    encoding: Val) -> (Val, Val) needs { Sys } fails { PyErr } {
+    encoding: Val, it: u64) -> (Val, Val) needs { Sys } fails { PyErr } {
     let enc = if !encoding.is_null() && encoding.bits != NONE.bits {
         encoding
     } else { NULL }
-    let src = tok_read_source(w, mut t, readline, enc)?
-    let res = if extra {
-        lex_tokenize_raw(w, mut t, src, "<string>")?
-    } else {
-        lex_tokenize(w, mut t, src, "<string>")?
+    let (src, chunks) = tok_read_source(w, mut t, readline, enc)?
+    let mode = if extra { LexMode.TokenizeExtra } else { LexMode.Tokenize }
+    let res = lex_tokenize_mode(w, mut t, src, "<string>", mode, 0, 12,
+        PARSE_EXEC)?
+    let err = res.deferred_exc
+    let cursor = if err.is_null() { NULL } else { ldv(w, err.bits + EXC_X3) }
+    let deferred = tok_error(w, mut t, err, res.lines)
+    if !deferred.is_null() && cursor.is_int() && cursor.int() > 0 {
+        let line = ldv(w, deferred.bits + EXC_X4)
+        let row = ldv(w, deferred.bits + EXC_X2)
+        if is_str(w, line) && row.is_int() && row.int() > 0 {
+            let msg = ld(w, deferred.bits + EXC_X0)
+            let cont = str_text(w, msg).starts_with(
+                "unexpected character after line continuation")
+            st(w, it + TI_CONT, if cont { 1 } else { 0 })
+            stv(w, it + TI_LINE, newref(w, t, line))
+            st(w, it + TI_CURSOR, cursor.int().to_u64())
+            st(w, it + TI_ROW, row.int().to_u64())
+        }
     }
-    let deferred = res.deferred_exc
-    errdefer decref(w, mut t, deferred)
+    (tok_items(w, mut t, res, chunks, extra, 0), deferred)
+}
+
+priv fn tok_items(w: World, mut t: Thread, res: LexResult, chunks: [str],
+    extra: bool, row_offset: u64) -> Val needs { Sys } {
     let lst = list_new(w, mut t)
-    errdefer decref(w, mut t, lst)
-    let nlines = res.lines.len()
+    // A readline result counts as one input line, even if it lacks
+    // a newline or contains several of them. Map the lexer's physical
+    // lines back to callback numbers and byte offsets.
+    let nlines = chunks.len()
+    let rows: Vec<(u64, u64)> = []
+    for i in 0..nlines {
+        rows.push((i + 1, 0))
+        let chunk = chunks[i]
+        for j in 0..chunk.len() {
+            if j + 1 < chunk.len() && (chunk.byte(j) == '\n'
+                || (chunk.byte(j) == '\r' && chunk.byte(j + 1) != '\n')) {
+                rows.push((i + 1, j + 1))
+            }
+        }
+    }
+    rows.push((nlines + 1, 0))
     for i in 0..res.tokens.len() {
         let tk_kind = res.tokens[i].kind
         let tk_text = if !extra && (tk_kind == .Newline
@@ -228,8 +354,9 @@ priv fn tokiter_build(w: World, mut t: Thread, readline: Val, extra: bool,
             res.tokens[i].text.clone()
         }
         let sp = res.tokens[i].span
-        let py_type = if tk_kind == .ErrorToken && extra
-            && tk_text == "$$" {
+        let py_type = if tk_kind == .ErrorToken
+            && tk_text.len() == 1 && tk_text.byte(0) >= 32
+            && tk_text.byte(0) < 127 {
             55
         } else {
             tok_kind_to_py(tk_kind, extra)
@@ -237,39 +364,63 @@ priv fn tokiter_build(w: World, mut t: Thread, readline: Val, extra: bool,
         let is_end = tk_kind == .EndMarker
         let is_ind = !extra && (tk_kind == .Indent
             || tk_kind == .Dedent || is_end)
-        let sl = sp.lineno.to_u64()
-        let el = if is_ind { sl } else { sp.end_lineno.to_u64() }
-        let line_s: str = if is_end && extra {
-            ""
-        } else if sl >= 1 && sl <= nlines {
-            let base = res.lines[sl - 1].clone()
-            if sl <= res.line_ends.len() {
-                match res.line_ends[sl - 1] {
-                    1 => "${base}\r\n",
-                    2 => "${base}\r",
-                    0 => "${base}\n",
-                    _ => base,
-                }
-            } else { base }
-        } else { "" }
-        // CPython's C tokenizer in extra_tokens=False mode reports
-        // NEWLINE zero-width and INDENT/DEDENT/ENDMARKER at column -1.
+        let (sl, base) = rows[sp.lineno.to_u64() - 1]
+        let (el, end_base) = rows[sp.end_lineno.to_u64() - 1]
+        if !extra && is_end { sl = nlines }
+        if is_ind { el = sl }
+        let line_s = ""
+        if !is_end && sl >= 1 && sl <= nlines {
+            let last = if el > sl && el <= nlines { el } else { sl }
+            for idx in (sl - 1)..last { line_s.push(chunks[idx]) }
+        }
+        if extra && (tk_kind == .Newline || tk_kind == .Nl)
+            && !line_s.ends_with("\n") && !line_s.ends_with("\r") {
+            tk_text = ""
+        }
+        if extra && tk_kind == .Indent && base != 0 {
+            tk_text = line_s[..base + sp.end_col.to_u64()].clone()
+        }
+        // The compiler normalizes identifiers. TokenizerIter returns
+        // the original spelling, even in exact-token mode.
+        if tk_kind == .Name && !extra {
+            let a = base + sp.col.to_u64()
+            let b = base + sp.end_col.to_u64()
+            tk_text = line_s[a..b].clone()
+        }
+        // In exact-token mode NEWLINE starts at the trailing comment
+        // (if any) and stops just before LF. A CR remains part of it.
+        let start = if tk_kind == .Indent { 0 } else {
+            base + sp.col.to_u64()
+        }
+        if !extra && tk_kind == .Newline {
+            let prev = if i == 0 { 0 } else {
+                res.tokens[i - 1].span.end_col.to_u64()
+            }
+            start = line_s.find_from("#", prev) ?? start
+            let end = if line_s.ends_with("\n") {
+                line_s.len() - 1
+            } else { line_s.len() }
+            if start <= end { tk_text = line_s[start..end].clone() }
+        }
         let sc = if is_ind {
             (-1i64).to_u64()
         } else if is_end && extra { 0 }
-        else { tok_utf8_byte_to_char(line_s, sp.col.to_u64()) }
+        else { tok_utf8_byte_to_char(line_s, start) }
         let ec = if is_ind {
             (-1i64).to_u64()
         } else if !extra && tk_kind == .Newline {
-            sc
+            sc + tok_utf8_byte_to_char(tk_text, tk_text.len())
         } else if is_end && extra { 0 }
         else if el == sl {
-            tok_utf8_byte_to_char(line_s, sp.end_col.to_u64())
+            tok_utf8_byte_to_char(line_s, end_base + sp.end_col.to_u64())
         } else if el >= 1 && el <= nlines {
-            tok_utf8_byte_to_char(res.lines[el - 1], sp.end_col.to_u64())
+            let stop = end_base + sp.end_col.to_u64()
+            tok_utf8_byte_to_char(chunks[el - 1], stop)
         } else { 0 }
-        let start_pair = tok_pair(w, mut t, sl.to_i64(), sc.to_i64())
-        let end_pair = tok_pair(w, mut t, el.to_i64(), ec.to_i64())
+        let start_pair = tok_pair(w, mut t, (sl + row_offset).to_i64(),
+            sc.to_i64())
+        let end_pair = tok_pair(w, mut t, (el + row_offset).to_i64(),
+            ec.to_i64())
         let tstr = str_new(w, mut t, tk_text)
         let lstr = str_new(w, mut t, line_s)
         let tup = tuple_alloc(w, mut t, 5)
@@ -280,7 +431,64 @@ priv fn tokiter_build(w: World, mut t: Thread, readline: Val, extra: bool,
         st(w, tup + TUPLE_ITEMS + 4, lstr.bits)
         list_push(w, mut t, lst.bits, ptr(tup))
     }
-    (lst, deferred)
+    lst
+}
+
+// The tokenizer's error state survives further next() calls. Tokens
+// still buffered on the failed line remain readable, but attempting
+// to fetch another line reports the error state again.
+priv fn tok_resume_error(w: World, mut t: Thread, it: u64, line: str)
+    -> PyErr needs { Sys } {
+    let msg = if ld(w, it + TI_CONT) != 0 {
+        "unexpected character after line continuation character"
+    } else { "unknown tokenization error" }
+    let row = ld(w, it + TI_ROW).to_u32()
+    let col = tok_utf8_byte_to_char(line, line.len()).to_u32()
+    let sp = Span.new(row, col, row, 0xFFFF_FFFEu32)
+    comp_syntax_error_raw(w, mut t, T_SYNTAX_ERROR, msg, "<string>", sp, line)
+}
+
+priv fn tok_resume(w: World, mut t: Thread, it: u64)
+    needs { Sys } fails { PyErr } {
+    let line = str_text(w, ld(w, it + TI_LINE))
+    let pos = ld(w, it + TI_CURSOR)
+    if pos > line.len() { fail tok_resume_error(w, mut t, it, line) }
+    // The C tokenizer advances in bytes, including on errors.
+    if !line.is_char_boundary(pos) {
+        let end = pos + 1
+        while !line.is_char_boundary(end) { end += 1 }
+        st(w, it + TI_CURSOR, end)
+        let raw: [u8] = line
+        let decoded = utf8_decode_strict(w, mut t, raw[pos..end])?
+        decref(w, mut t, decoded)
+    }
+    let extra = ld(w, it + TI_EXTRA) != 0
+    let mode = if extra { LexMode.TokenizeExtra } else { LexMode.Tokenize }
+    let src = "$line\n"
+    let res = lex_tokenize_from(w, mut t, src, "<string>", mode, 0, 12,
+        PARSE_EXEC, pos)?
+    let failed = !res.deferred_exc.is_null()
+    if failed {
+        decref(w, mut t, res.deferred_exc)
+        // Once a tokenizer error is pending the scanner also consumes
+        // the byte that would normally have been pushed back.
+        let next = if pos < line.len() && (line.byte(pos) == 39
+            || line.byte(pos) == 34) { pos + 2 } else { pos + 1 }
+        st(w, it + TI_CURSOR, next)
+    } else {
+        st(w, it + TI_CURSOR, line.len() + 1)
+        if !res.tokens.is_empty()
+            && res.tokens[res.tokens.len() - 1].kind == .EndMarker {
+            res.tokens.truncate(res.tokens.len() - 1)
+        }
+    }
+    let items = tok_items(w, mut t, res, [src], extra, ld(w, it + TI_ROW) - 1)
+    stv(w, it + TI_ITEMS, items)
+    st(w, it + TI_POS, 0)
+    if failed {
+        let _ = tok_resume_error(w, mut t, it, line)
+        stv(w, it + TI_ERR, err_take(mut t))
+    }
 }
 
 // @slot T_TOKENIZER_ITER.tp_iter
@@ -292,6 +500,12 @@ pub fn tokiter_iter(w: World, mut t: Thread, v: Val) -> Val
 // @slot T_TOKENIZER_ITER.tp_iternext
 pub fn tokiter_next(w: World, mut t: Thread, v: Val) -> Val
     needs { Sys } fails { PyErr } {
+    // A readline callback can reenter this iterator, and other threads
+    // can advance it while the first call is still building the list.
+    if !mem_cas(w, v.bits + TI_BUSY, 0, 1) {
+        fail value_error(w, mut t, "tokenizer already executing")
+    }
+    defer st_rel(w, v.bits + TI_BUSY, 0)
     if ld(w, v.bits + TI_STARTED) == 0 {
         st(w, v.bits + TI_STARTED, 1)
         let readline = newref(w, t, ldv(w, v.bits + TI_READLINE))
@@ -302,21 +516,29 @@ pub fn tokiter_next(w: World, mut t: Thread, v: Val) -> Val
         clear_slot(w, mut t, v.bits + TI_READLINE)
         clear_slot(w, mut t, v.bits + TI_ENCODING)
         let (lst, deferred) = tokiter_build(w, mut t, readline, extra,
-            encoding)?
+            encoding, v.bits)?
         st(w, v.bits + TI_ITEMS, lst.bits)
         stv(w, v.bits + TI_ERR, deferred)
     }
+    if ld(w, v.bits + TI_ITEMS) == 0 && ld(w, v.bits + TI_LINE) != 0 {
+        tok_resume(w, mut t, v.bits)?
+    }
     let lst = ld(w, v.bits + TI_ITEMS)
-    if lst == 0 { return NULL }
     let pos = ld(w, v.bits + TI_POS)
-    if pos >= list_len(w, lst) {
+    if lst == 0 || pos >= list_len(w, lst) {
         clear_slot(w, mut t, v.bits + TI_ITEMS)
         let err = ldv(w, v.bits + TI_ERR)
         if !err.is_null() {
             st(w, v.bits + TI_ERR, 0)
             fail err_restore(w, mut t, err)
         }
-        return NULL
+        if ld(w, v.bits + TI_LINE) != 0 {
+            let line = str_text(w, ld(w, v.bits + TI_LINE))
+            fail tok_resume_error(w, mut t, v.bits, line)
+        }
+        let eof = str_new(w, mut t, "EOF")
+        defer decref(w, mut t, eof)
+        fail raise_stop(w, mut t, eof)
     }
     st(w, v.bits + TI_POS, pos + 1)
     newref(w, t, list_get(w, lst, pos))
@@ -324,6 +546,8 @@ pub fn tokiter_next(w: World, mut t: Thread, v: Val) -> Val
 
 // @slot T_TOKENIZER_ITER.tp_traverse
 pub fn tokiter_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let line = ld(w, a + TI_LINE)
+    if line != 0 { out.push(line) }
     let lst = ld(w, a + TI_ITEMS)
     if lst != 0 { out.push(lst) }
     let err = ld(w, a + TI_ERR)
@@ -336,6 +560,7 @@ pub fn tokiter_traverse(w: World, a: u64, mut out: Vec<u64>) {
 
 // @slot T_TOKENIZER_ITER.tp_clear
 pub fn tokiter_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + TI_LINE)
     clear_slot(w, mut t, a + TI_ITEMS)
     clear_slot(w, mut t, a + TI_ERR)
     clear_slot(w, mut t, a + TI_READLINE)
@@ -345,6 +570,7 @@ pub fn tokiter_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
 // @slot T_TOKENIZER_ITER.tp_dealloc
 pub fn tokiter_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
     gc_untrack(w, a)
+    clear_slot(w, mut t, a + TI_LINE)
     clear_slot(w, mut t, a + TI_ITEMS)
     clear_slot(w, mut t, a + TI_ERR)
     clear_slot(w, mut t, a + TI_READLINE)

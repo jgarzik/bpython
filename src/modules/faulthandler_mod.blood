@@ -14,7 +14,8 @@ priv const FH_WD_ALL_THREADS: u64 = 4
 
 /// Enables faulthandler on stderr for `-X faulthandler`, `-X dev`, or
 /// `PYTHONFAULTHANDLER` startup flags.
-pub fn fh_enable_startup(w: World) {
+pub fn fh_enable_startup(w: World) needs { Sys } {
+    FcntlHost.fault_configure(2i32)
     st(w, G_FH_FD, 2)
     st(w, G_FH_ALL_THREADS, 1)
     st_rel(w, G_FH_ENABLED, 1)
@@ -118,14 +119,24 @@ priv fn fh_ascii_escape(w: World, s_addr: u64) -> str {
     out
 }
 
-priv fn fh_dump_frame_chain(w: World, fd: i32, top_frame: u64, tid: u64,
-    is_current: bool) needs { Sys } {
-    let hdr = if is_current {
-        "Current thread 0x${fh_hex_u64(tid)} (most recent call first):\n"
-    } else {
-        "Thread 0x${fh_hex_u64(tid)} (most recent call first):\n"
+priv fn fh_dump_frame_chain(w: World, fd: i32, top_frame: u64, label: str)
+    needs { Sys } {
+    fh_write_str(fd, fh_frame_text(w, top_frame, label))
+}
+
+/// Save the calling thread's frames while VM objects are accessible.
+pub fn fh_enter_foreign(w: World, t: Thread) -> bool needs { Sys } {
+    if ld_acq(w, G_FH_ENABLED) == 0 { return false }
+    let label = if ld(w, G_FH_ALL_THREADS) == 0 { "Stack" } else {
+        "Current thread 0x${fh_hex_u64(t.tid)}"
     }
-    fh_write_str(fd, hdr)
+    let text = fh_frame_text(w, t.frame, label)
+    let raw = std.bytes.of_str(text)
+    FcntlHost.fault_push(raw.view_of()) != 0
+}
+
+priv fn fh_frame_text(w: World, top_frame: u64, label: str) -> str {
+    let text = "$label (most recent call first):\n"
     let f = top_frame
     let depth: u64 = 0
     while f != 0 && depth < 100 {
@@ -134,20 +145,25 @@ priv fn fh_dump_frame_chain(w: World, fd: i32, top_frame: u64, tid: u64,
             let fname = fh_ascii_escape(w, ld(w, code + CODE_FILENAME))
             let cname = fh_ascii_escape(w, ld(w, code + CODE_NAME))
             let line = frame_line(w, f)
-            fh_write_str(fd, "  File \"$fname\", line $line in $cname\n")
+            text.push("  File \"$fname\", line $line in $cname\n")
         }
         f = ld(w, f + F_BACK)
         depth += 1
     }
     if depth == 0 {
-        fh_write_str(fd, "  <no Python frame>\n")
+        text.push("  <no Python frame>\n")
     }
+    text
 }
 
 priv fn fh_dump_all_to_fd(w: World, mut t: Thread, fd: i32, all_threads: bool)
     needs { Sys } {
-    fh_dump_frame_chain(w, fd, t.frame, t.tid, true)
-    if !all_threads { return }
+    if !all_threads {
+        fh_dump_frame_chain(w, fd, t.frame, "Stack")
+        return
+    }
+    let current = "Current thread 0x${fh_hex_u64(t.tid)}"
+    fh_dump_frame_chain(w, fd, t.frame, current)
     let others: Vec<(u64, u64)> = []
     let stw = stw_enter(w, mut t)
     let thread_reg_guard = spin_lock(w, G_THREAD_REG_LOCK)
@@ -164,7 +180,7 @@ priv fn fh_dump_all_to_fd(w: World, mut t: Thread, fd: i32, all_threads: bool)
     stw_leave(w, stw)
     for (tid, fr) in others {
         fh_write_str(fd, "\n")
-        fh_dump_frame_chain(w, fd, fr, tid, false)
+        fh_dump_frame_chain(w, fd, fr, "Thread 0x${fh_hex_u64(tid)}")
         decref(w, mut t, ptr(fr))
     }
 }
@@ -259,6 +275,7 @@ pub fn fh_enable(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let fd = fh_resolve_fd(w, mut t, out[0])?
     let all_t = if out[1].is_null() { true } else { obj_truth(w, mut t,
         out[1])? }
+    FcntlHost.fault_configure(fd)
     sti(w, G_FH_FD, fd.to_i64())
     st(w, G_FH_ALL_THREADS, if all_t { 1 } else { 0 })
     st_rel(w, G_FH_ENABLED, 1)
@@ -268,6 +285,7 @@ pub fn fh_enable(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 // @func0 faulthandler.disable
 pub fn fh_disable(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
     st_rel(w, G_FH_ENABLED, 0)
+    FcntlHost.fault_configure(-1i32)
     NONE
 }
 
@@ -393,8 +411,28 @@ pub fn fh_sigsegv(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     if args.n > 1 {
         fail type_error(w, mut t, "_sigsegv takes at most 1 argument")
     }
+    fh_explicit_fault(w, mut t)
+}
+
+// @func0 faulthandler._stack_overflow
+pub fn fh_stack_overflow(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    // Deliver the fatal signal with stack space still available for
+    // the diagnostic, without corrupting the Blood runtime stack.
+    fh_explicit_fault(w, mut t)
+}
+
+priv fn fh_explicit_fault(w: World, mut t: Thread) -> Val needs { Sys } {
     let _ = flush_stream(w, mut t, "stdout")
     let _ = flush_stream(w, mut t, "stderr")
+    // This explicit fault can report the stack in normal VM context,
+    // before the default signal disposition terminates the process.
+    if ld_acq(w, G_FH_ENABLED) != 0 {
+        let fd = ldi(w, G_FH_FD).to_i32()
+        let all_threads = ld(w, G_FH_ALL_THREADS) != 0
+        fh_write_str(fd, "Fatal Python error: Segmentation fault\n\n")
+        fh_dump_all_to_fd(w, mut t, fd, all_threads)
+    }
     FcntlHost.raise_default_signal(11i32)
     NONE
 }

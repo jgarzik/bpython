@@ -1,0 +1,88 @@
+/// Linux perf trampolines. The native call is synchronous on this thread.
+namespace bpython
+
+pub shareable extern service PerfRaw {
+    @c_symbol("bp_perf_eval")
+    fn callback() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    fn room(reserve: u64) -> i32 = "bp_perf_room"
+    fn enable() -> i32 = "bp_perf_enable"
+    fn register(name: [u8], file: [u8]) -> u64 = "bp_perf_register"
+    fn release(slot: u64) = "bp_perf_release"
+    fn run(slot: u64, handle: u64, f: u64, mode: u64,
+        callback: std.ffi.CFn<fn(u64, u64, u64) -> u64>) -> u64 = "bp_perf_run"
+}
+
+@inline
+pub fn perf_active(w: World) -> bool {
+    w.perf_enabled.load(.Relaxed) != 0
+}
+
+priv const PERF_ENTRY: u64 = 0
+priv const PERF_CALL: u64 = 1
+priv const PERF_THROW: u64 = 2
+
+priv fn perf_ready(w: World, t: Thread) -> bool needs { Sys } {
+    perf_active(w) && !t.world_owner.is_empty()
+        && PerfRaw.room(t.eval_native_max * 3072) != 0
+}
+
+/// Reenter the VM with the same thread state on the native trampoline.
+@c_fn("bp_perf_eval")
+pub fn perf_eval(handle: u64, f: u64, mode: u64) -> u64 {
+    provide { Sys } {
+        std.hot.try_with_box_mut<Thread, u64>(handle, { mut t =>
+            perf_inner(mut t, f, mode)
+        }) ?? 0
+    }
+}
+
+priv fn perf_inner(mut t: Thread, f: u64, mode: u64) -> u64 needs { Sys } {
+    let root = std.sync.Shared.share(t.world_owner[0].inner)
+    defer std.sync.Shared.release(move root)
+    std.sync.Shared.with(root, { w =>
+        let result = perf_dispatch(w, mut t, f, mode) ?? NULL
+        result.bits
+    })
+}
+
+priv fn perf_dispatch(w: World, mut t: Thread, f: u64, mode: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if mode == PERF_THROW { return eval_throw_inner(w, mut t, f)? }
+    if mode == PERF_CALL { return eval_linked_call(w, mut t, f)? }
+    eval_frame_inner(w, mut t, f)?
+}
+
+@cold
+priv fn perf_frame(w: World, mut t: Thread, f: u64, mode: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let code = ld(w, f + F_CODE)
+    let slot = ld_acq(w, code + CODE_PERF)
+    if slot == 0 {
+        let name = str_text(w, ld(w, code + CODE_QUALNAME))
+        let file = str_text(w, ld(w, code + CODE_FILENAME))
+        slot = PerfRaw.register(name, file)
+        if slot == 0 {
+            return perf_dispatch(w, mut t, f, mode)?
+        }
+        if !mem_cas(w, code + CODE_PERF, 0, slot) {
+            PerfRaw.release(slot)
+            slot = ld_acq(w, code + CODE_PERF)
+        }
+    }
+    let state = std.mem.replace(mut t, Thread.new(0))
+    let handle = match move std.hot.try_box_new(move state) {
+        .Ok(h) => h,
+        .Err(original) => {
+            Thread.release(std.mem.replace(mut t, move original))
+            return perf_dispatch(w, mut t, f, mode)?
+        },
+    }
+    let bits = PerfRaw.run(slot, handle, f, mode, PerfRaw.callback())
+    let .Some(restored) = std.hot.try_box_into_inner<Thread>(handle) else {
+        fatal("lost perf callback state")
+        fail PyErr {}
+    }
+    Thread.release(std.mem.replace(mut t, move restored))
+    if bits == 0 { fail PyErr {} }
+    Val { bits }
+}

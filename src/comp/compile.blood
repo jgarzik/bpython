@@ -947,7 +947,9 @@ priv fn push_fblock(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             sp)
     }
     let f = move fb
-    f.span = sp
+    // A with item owns its nesting error, but the entire statement
+    // owns the bytecode emitted when the block unwinds.
+    if f.span.is_unlocated() { f.span = sp }
     c.units[ui].fblocks.push(move f)
 }
 
@@ -1260,8 +1262,8 @@ priv fn compile_stmt(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             let ui = c.cur_unit_idx()
             let end_lbl = c.units[ui].em.new_label()
             let cond_sp = arena.exprs.at_view(cond).span
-            compile_expr(w, mut t, arena, mut c, cond)?
-            c.units[ui].em.jump(OP_POP_JUMP_IF_TRUE, end_lbl, sp)
+            compile_jump_if(w, mut t, arena, mut c, cond,
+                end_lbl, true)?
             if msg is .Some(msg_id) {
                 c.units[ui].em.op(OP_PUSH_NULL, 0, cond_sp)
                 c.units[ui].em.op(OP_LOAD_ASSERTION_ERROR, 0, cond_sp)
@@ -1278,6 +1280,17 @@ priv fn compile_stmt(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             c.compile_import(w, mut t, names, sp)
         },
         .ImportFrom { module, names, level } => {
+            // Only the prefix scanned before symbol collection can
+            // change the module's future flags. Diagnose later imports
+            // here so earlier code generation errors take precedence.
+            if level == 0 && module is .Some("__future__") {
+                if c.st.future_imports == 0 {
+                    fail arena.syntax_error_parts(w, mut t,
+                        "from __future__ imports must occur at the beginning ",
+                        "of the file", sp)
+                }
+                c.st.future_imports -= 1
+            }
             c.compile_import_from(w, mut t, module.clone(),
                 names, level, sp)
         },
@@ -1469,8 +1482,8 @@ priv fn compile_while(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         finalbody: [],
             span: Span.unlocated(),
     }, sp)?
-    compile_expr(w, mut t, arena, mut c, cond)?
-    c.units[ui].em.jump(OP_POP_JUMP_IF_FALSE, anchor_lbl, sp)
+    compile_jump_if(w, mut t, arena, mut c, cond,
+        anchor_lbl, false)?
     compile_stmts(w, mut t, arena, mut c, body)?
     c.units[ui].em.jump(OP_JUMP_BACKWARD, loop_lbl, Span.unlocated())
     c.pop_fblock()
@@ -1478,6 +1491,83 @@ priv fn compile_while(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     c.units[ui].em.label(anchor_lbl)
     compile_stmts(w, mut t, arena, mut c, orelse)?
     c.units[ui].em.label(end_lbl)
+}
+
+// In branch context the result is consumed immediately. In particular,
+// keeping a short-circuited operand on the stack and testing it again
+// can call user-defined __bool__ twice.
+priv fn compile_jump_if(w: World, mut t: Thread, arena: AstArena,
+    mut c: CompCtx, cond: ExprId, target: Label, when_true: bool)
+    needs { Sys } fails { PyErr } {
+    let ui = c.cur_unit_idx()
+    let expr = cond
+    let sense = when_true
+    let base_depth = c.vdepth
+    defer { c.vdepth = base_depth }
+    loop {
+        match arena.exprs.at_view(expr).kind {
+            .UnaryOp { op: .Not, operand } => {
+                if c.vdepth >= COMP_MAX_DEPTH {
+                    fail recursion_error(w, mut t, " during compilation")
+                }
+                c.vdepth += 1
+                expr = operand
+                sense = !sense
+            },
+            _ => break,
+        }
+    }
+
+    let e = arena.exprs.at_view(expr)
+    match e.kind {
+        .BoolOp { op, values } => {
+            c.enter(w, mut t)?
+            defer c.leave()
+            if values.len() < 2 {
+                fail value_error(w, mut t,
+                    "BoolOp must have at least 2 values")
+            }
+            // An OR short-circuits on true, an AND on false. If this
+            // skips the requested branch, resume after the final test.
+            let stop = op == .Or
+            let done = if stop == sense { target } else {
+                c.units[ui].em.new_label()
+            }
+            let last = values.len() - 1
+            for i in 0..last {
+                compile_jump_if(w, mut t, arena, mut c, values[i],
+                    done, stop)?
+            }
+            compile_jump_if(w, mut t, arena, mut c, values[last],
+                target, sense)?
+            if stop != sense { c.units[ui].em.label(done) }
+            return
+        },
+        .Compare { left, ops, comparators } if ops.len() == 1
+            && comparators.len() == 1
+            && (ops[0] == .Is || ops[0] == .IsNot) => {
+            let rhs = arena.exprs.at_view(comparators[0])
+            if rhs.kind is .Constant { val: .NoneVal, .. } {
+                compile_expr(w, mut t, arena, mut c, left)?
+                let jump = if (ops[0] == .Is) == sense {
+                    OP_POP_JUMP_IF_NONE
+                } else { OP_POP_JUMP_IF_NOT_NONE }
+                c.units[ui].em.jump(jump, target, e.span)
+                return
+            }
+        },
+        _ => {},
+    }
+    // A negated identity or membership test can invert its own
+    // opcode. Keep that fold when no direct None jump was possible.
+    if sense != when_true
+        && c.fold_unary_op(w, mut t, arena, cond, .Not, expr, e.span)? {
+        sense = when_true
+    } else {
+        compile_expr(w, mut t, arena, mut c, expr)?
+    }
+    let jump = if sense { OP_POP_JUMP_IF_TRUE } else { OP_POP_JUMP_IF_FALSE }
+    c.units[ui].em.jump(jump, target, e.span)
 }
 
 priv fn compile_if(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
@@ -1493,9 +1583,8 @@ priv fn compile_if(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     loop {
         let cond_sp = arena.exprs.at_view(cur_cond).span
         if cur_orelse.len() == 0 {
-            compile_expr(w, mut t, arena, mut c, cur_cond)?
-            c.units[ui].em.jump(OP_POP_JUMP_IF_FALSE, end_lbl,
-                cond_sp)
+            compile_jump_if(w, mut t, arena, mut c, cur_cond,
+                end_lbl, false)?
             compile_stmts_tail(w, mut t, arena, mut c, cur_body)?
             if c.fin_reraise {
                 c.units[ui].em.op(OP_RERAISE, 0,
@@ -1522,8 +1611,8 @@ priv fn compile_if(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             break
         }
         let next_lbl = c.units[ui].em.new_label()
-        compile_expr(w, mut t, arena, mut c, cur_cond)?
-        c.units[ui].em.jump(OP_POP_JUMP_IF_FALSE, next_lbl, cond_sp)
+        compile_jump_if(w, mut t, arena, mut c, cur_cond,
+            next_lbl, false)?
         compile_stmts_tail(w, mut t, arena, mut c, cur_body)?
         if c.fin_reraise {
             c.units[ui].em.op(OP_RERAISE, 0,
@@ -1639,12 +1728,12 @@ priv fn compile_augassign(w: World, mut t: Thread, arena: AstArena,
             let nidx = c.units[ui].em.add_name(w, mut t, m)
             compile_expr(w, mut t, arena, mut c, obj)?
             c.units[ui].em.op(OP_COPY, 1, te.span)
-            c.units[ui].em.op(OP_LOAD_ATTR, nidx << 1,
-                attr_load_span(te.span, attr))
+            let attr_sp = attr_load_span(te.span, attr)
+            c.units[ui].em.op(OP_LOAD_ATTR, nidx << 1, attr_sp)
             compile_expr(w, mut t, arena, mut c, value)?
             c.units[ui].em.op(OP_BINARY_OP, iop, sp)
-            c.units[ui].em.op(OP_SWAP, 2, te.span)
-            c.units[ui].em.op(OP_STORE_ATTR, nidx, te.span)
+            c.units[ui].em.op(OP_SWAP, 2, attr_sp)
+            c.units[ui].em.op(OP_STORE_ATTR, nidx, attr_sp)
         },
         .Subscript { value: obj, slice, .. } => {
             let se = arena.exprs.at_view(slice)
@@ -1835,7 +1924,7 @@ priv fn CompCtx.compile_import_from(mut c: CompCtx, w: World, mut t: Thread,
             return
         }
         let fidx = c.units[ui].em.add_name(w, mut t, a.name)
-        c.units[ui].em.op(OP_IMPORT_FROM, fidx, a.span)
+        c.units[ui].em.op(OP_IMPORT_FROM, fidx, sp)
         let target = a.from_binding()
         c.name_op(w, mut t, target, .Store, a.span)
     }
@@ -2230,7 +2319,8 @@ priv fn compile_try_finally(w: World, mut t: Thread, arena: AstArena,
 }
 
 priv fn compile_with(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
-    is_async: bool, items: [AstWithItem], pos: u64, body: [StmtId], sp: Span)
+    is_async: bool, items: [AstWithItem], pos: u64, body: [StmtId],
+    statement: Span)
     needs { Sys } fails { PyErr } {
     c.tail = false
     if pos >= items.len() {
@@ -2238,20 +2328,24 @@ priv fn compile_with(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     }
     let ui = c.cur_unit_idx()
     let item = items[pos]
+    // With several managers the exception location identifies which
+    // expression failed in __enter__ or __exit__.
+    let sp = if items.len() == 1 { statement } else {
+        arena.exprs.at_view(item.context_expr).span
+    }
     let final_lbl = c.units[ui].em.new_label()
     let exit_lbl = c.units[ui].em.new_label()
     let cleanup_lbl = c.units[ui].em.new_label()
     let suppress_lbl = c.units[ui].em.new_label()
 
-    let csp = arena.exprs.at_view(item.context_expr).span
     compile_expr(w, mut t, arena, mut c, item.context_expr)?
     if is_async {
-        c.units[ui].em.op(OP_BEFORE_ASYNC_WITH, 0, csp)
-        c.units[ui].em.op(OP_GET_AWAITABLE, 1, csp)
-        c.load_const_val(w, mut t, NONE, csp)
-        c.yield_from(w, mut t, true, csp)
+        c.units[ui].em.op(OP_BEFORE_ASYNC_WITH, 0, sp)
+        c.units[ui].em.op(OP_GET_AWAITABLE, 1, sp)
+        c.load_const_val(w, mut t, NONE, sp)
+        c.yield_from(w, mut t, true, sp)
     } else {
-        c.units[ui].em.op(OP_BEFORE_WITH, 0, csp)
+        c.units[ui].em.op(OP_BEFORE_WITH, 0, sp)
     }
 
     // SETUP_WITH: restore depth is current - 1 (keeps `exit`), pushes lasti.
@@ -2264,54 +2358,54 @@ priv fn compile_with(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         is_async,
         name: .None,
         finalbody: [],
-            span: Span.unlocated(),
-    }, csp)?
+        span: sp,
+    }, arena.exprs.at_view(item.context_expr).span)?
     if item.optional_vars is .Some(target) {
         compile_target(w, mut t, arena, mut c, target,
             .Store)?
     } else {
-        c.units[ui].em.op(OP_POP_TOP, 0, csp)
+        c.units[ui].em.op(OP_POP_TOP, 0, sp)
     }
     if pos + 1 == items.len() {
         compile_stmts(w, mut t, arena, mut c, body)?
     } else {
         compile_with(w, mut t, arena, mut c, is_async, items, pos + 1, body,
-            sp)?
+            statement)?
     }
     c.pop_fblock()
     let _ = c.units[ui].em.exc_pop()
 
     // Normal exit: call exit(None, None, None).
-    c.call_exit_nones(w, mut t, csp)
+    c.call_exit_nones(w, mut t, sp)
     if is_async {
-        c.units[ui].em.op(OP_GET_AWAITABLE, 2, csp)
-        c.load_const_val(w, mut t, NONE, csp)
-        c.yield_from(w, mut t, true, csp)
+        c.units[ui].em.op(OP_GET_AWAITABLE, 2, sp)
+        c.load_const_val(w, mut t, NONE, sp)
+        c.yield_from(w, mut t, true, sp)
     }
-    c.units[ui].em.op(OP_POP_TOP, 0, csp)
-    c.units[ui].em.jump(OP_JUMP_FORWARD, exit_lbl, Span.unlocated())
+    c.units[ui].em.op(OP_POP_TOP, 0, sp)
+    c.units[ui].em.jump(OP_JUMP_FORWARD, exit_lbl, sp)
 
     // Exceptional exit.
     c.units[ui].em.label(final_lbl)
     let _ = c.units[ui].em.exc_push(cleanup_lbl, 0, true)
-    c.units[ui].em.op(OP_PUSH_EXC_INFO, 0, Span.unlocated())
-    c.units[ui].em.op(OP_WITH_EXCEPT_START, 0, csp)
+    c.units[ui].em.op(OP_PUSH_EXC_INFO, 0, sp)
+    c.units[ui].em.op(OP_WITH_EXCEPT_START, 0, sp)
     if is_async {
-        c.units[ui].em.op(OP_GET_AWAITABLE, 2, csp)
-        c.load_const_val(w, mut t, NONE, csp)
-        c.yield_from(w, mut t, true, csp)
+        c.units[ui].em.op(OP_GET_AWAITABLE, 2, sp)
+        c.load_const_val(w, mut t, NONE, sp)
+        c.yield_from(w, mut t, true, sp)
     }
     c.units[ui].em.jump(OP_POP_JUMP_IF_TRUE, suppress_lbl,
-        Span.unlocated())
-    c.units[ui].em.op(OP_RERAISE, 2, Span.unlocated())
+        sp)
+    c.units[ui].em.op(OP_RERAISE, 2, sp)
 
     c.units[ui].em.label(suppress_lbl)
-    c.units[ui].em.op(OP_POP_TOP, 0, Span.unlocated())
+    c.units[ui].em.op(OP_POP_TOP, 0, sp)
     let _ = c.units[ui].em.exc_pop()
-    c.units[ui].em.op(OP_POP_EXCEPT, 0, Span.unlocated())
-    c.units[ui].em.op(OP_POP_TOP, 0, Span.unlocated())
-    c.units[ui].em.op(OP_POP_TOP, 0, Span.unlocated())
-    c.units[ui].em.jump(OP_JUMP_FORWARD, exit_lbl, Span.unlocated())
+    c.units[ui].em.op(OP_POP_EXCEPT, 0, sp)
+    c.units[ui].em.op(OP_POP_TOP, 0, sp)
+    c.units[ui].em.op(OP_POP_TOP, 0, sp)
+    c.units[ui].em.jump(OP_JUMP_FORWARD, exit_lbl, sp)
 
     c.units[ui].em.label(cleanup_lbl)
     c.pop_except_reraise(Span.unlocated())
@@ -3115,8 +3209,8 @@ priv fn compile_match(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         }
         if mc.guard is .Some(guard) {
             let f0 = c.pat_ensure_fail(mut pc, 0)
-            compile_expr(w, mut t, arena, mut c, guard)?
-            c.units[ui].em.jump(OP_POP_JUMP_IF_FALSE, f0, psp)
+            compile_jump_if(w, mut t, arena, mut c, guard,
+                f0, false)?
         }
         if keep_subj {
             c.units[ui].em.op(OP_POP_TOP, 0, psp)
@@ -3130,8 +3224,8 @@ priv fn compile_match(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         let mc = cases[nc - 1]
         let psp = arena.pats.at_view(mc.pattern).span
         if mc.guard is .Some(guard) {
-            compile_expr(w, mut t, arena, mut c, guard)?
-            c.units[ui].em.jump(OP_POP_JUMP_IF_FALSE, end_lbl, psp)
+            compile_jump_if(w, mut t, arena, mut c, guard,
+                end_lbl, false)?
         } else {
             c.units[ui].em.op(OP_NOP, 0, psp)
         }
@@ -3155,6 +3249,12 @@ priv fn compile_pat(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     let sp = p.span
     match p.kind {
         .MatchValue { value } => {
+            match arena.exprs.at_view(value).kind {
+                .JoinedStr { .. } => fail arena.syntax_error(w, mut t,
+                    "patterns may only match literals and attribute lookups",
+                    sp),
+                _ => {},
+            }
             compile_expr(w, mut t, arena, mut c, value)?
             c.units[ui].em.op(OP_COMPARE_OP, cmp_oparg(CMP_EQ), sp)
             c.pat_jump_fail(mut pc, OP_POP_JUMP_IF_FALSE, sp)
@@ -3345,8 +3445,16 @@ priv fn compile_pat_map(w: World, mut t: Thread, arena: AstArena,
     let ui = c.cur_unit_idx()
     let sz = keys.len()
     let const_keys: Vec<Val> = []
+    errdefer {
+        for i in 0..const_keys.len() { decref(w, mut t, const_keys[i]) }
+    }
     for ki in 0..sz {
-        let ke = arena.exprs.at_view(keys[ki])
+        match arena.exprs.at_view(keys[ki]).kind {
+            .JoinedStr { .. } => fail arena.syntax_error_parts(w, mut t,
+                "mapping pattern keys may only match literals ",
+                "and attribute lookups", sp),
+            _ => {},
+        }
         let kv = arena.eval_pat_const(w, mut t, keys[ki])
         if !kv.is_null() {
             let dup = for prev in const_keys {
@@ -3356,16 +3464,16 @@ priv fn compile_pat_map(w: World, mut t: Thread, arena: AstArena,
                 if eq { break true }
             } else { false }
             if dup {
-                let kr = repr_text(w, mut t, kv) ?? "?"
-                decref(w, mut t, kv)
-                for prev in const_keys { decref(w, mut t, prev) }
+                defer decref(w, mut t, kv)
+                let kr = repr_text(w, mut t, kv)?
                 fail arena.syntax_error(w, mut t,
-                    "mapping pattern checks duplicate key ($kr)", ke.span)
+                    "mapping pattern checks duplicate key ($kr)", sp)
             }
             const_keys.push(kv)
         }
     }
     for prev in const_keys { decref(w, mut t, prev) }
+    const_keys.clear()
     pc.on_top += 1
     c.units[ui].em.op(OP_MATCH_MAPPING, 0, sp)
     c.pat_jump_fail(mut pc, OP_POP_JUMP_IF_FALSE, sp)
@@ -3428,11 +3536,15 @@ priv fn compile_pat_class(w: World, mut t: Thread, arena: AstArena,
     let nargs = patterns.len()
     let nattrs = kwd_attrs.len()
     for i in 0..nattrs {
+        if kwd_attrs[i] == "__debug__" {
+            fail arena.syntax_error(w, mut t, "cannot assign to __debug__",
+                arena.pats.at_view(kwd_patterns[i]).span)
+        }
         for j in (i + 1)..nattrs {
             if kwd_attrs[i] == kwd_attrs[j] {
                 fail arena.syntax_error_parts(w, mut t,
                     "attribute name repeated in class pattern: ",
-                    "${kwd_attrs[j]}", sp)
+                    "${kwd_attrs[j]}", arena.pats.at_view(kwd_patterns[j]).span)
             }
         }
     }
@@ -3796,7 +3908,16 @@ priv fn AstArena.has_starred(arena: AstArena, elts: [ExprId]) -> bool {
     false
 }
 
-priv fn has_double_star(kws: [AstKeyword]) -> bool {
+// Match CPython's stack budget for bulk construction. Each keyword or
+// dictionary entry may require both a key and a value on the stack.
+priv const STACK_USE_GUIDELINE: u64 = 30
+
+priv fn AstArena.needs_call_ex(arena: AstArena, args: [ExprId],
+    kws: [AstKeyword]) -> bool {
+    if args.len() + 2 * kws.len() > STACK_USE_GUIDELINE
+        || arena.has_starred(args) {
+        return true
+    }
     for kw in kws {
         if kw.arg.is_none() { return true }
     }
@@ -3809,7 +3930,16 @@ priv fn compile_call_tail(w: World, mut t: Thread, arena: AstArena,
     mut c: CompCtx, extra_pos: u64, args: [ExprId], keywords: [AstKeyword],
     add_generic_base: bool, sp: Span) needs { Sys } fails { PyErr } {
     let ui = c.cur_unit_idx()
-    let use_ex = arena.has_starred(args) || has_double_star(keywords)
+    let use_ex = arena.needs_call_ex(args, keywords)
+    if keywords.len() > 1 {
+        let seen = std.Set.new<str>()
+        for kw in keywords {
+            if kw.arg is .Some(key) && !seen.insert(key.clone()) {
+                fail arena.syntax_error(w, mut t,
+                    "keyword argument repeated: $key", kw.span)
+            }
+        }
+    }
     if !use_ex {
         let nargs = extra_pos + args.len()
         for a in args { compile_expr(w, mut t, arena, mut c, a)? }
@@ -3819,16 +3949,6 @@ priv fn compile_call_tail(w: World, mut t: Thread, arena: AstArena,
         }
         let nkw = keywords.len()
         if nkw > 0 {
-            for i in 0..nkw {
-                for j in (i + 1)..nkw {
-                    if keywords[i].arg is .Some(first)
-                        && keywords[j].arg is .Some(second) && first == second {
-                        fail arena.syntax_error(w, mut t,
-                            "keyword argument repeated: $second",
-                            keywords[j].span)
-                    }
-                }
-            }
             for i in 0..nkw {
                 compile_expr(w, mut t, arena, mut c, keywords[i].value)?
             }
@@ -4005,7 +4125,7 @@ priv fn compile_call(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     func: ExprId, args: [ExprId], keywords: [AstKeyword], sp: Span)
     needs { Sys } fails { PyErr } {
     let ui = c.cur_unit_idx()
-    let use_ex = arena.has_starred(args) || has_double_star(keywords)
+    let use_ex = arena.needs_call_ex(args, keywords)
     let fe = arena.exprs.at_view(func)
     if !use_ex {
         match fe.kind {
@@ -4099,9 +4219,8 @@ priv fn compile_comp_gen(w: World, mut t: Thread, arena: AstArena,
         let _ = c.units[ui].em.exc_pop()
         compile_target(w, mut t, arena, mut c, gen.target, .Store)?
         for cond in gen.ifs {
-            compile_expr(w, mut t, arena, mut c, cond)?
-            c.units[ui].em.jump(OP_POP_JUMP_IF_FALSE, if_clean_lbl,
-                sp)
+            compile_jump_if(w, mut t, arena, mut c, cond,
+                if_clean_lbl, false)?
         }
         if gi + 1 < gens.len() {
             compile_comp_gen(w, mut t, arena, mut c, gens, gi + 1, d, elt,
@@ -4135,8 +4254,8 @@ priv fn compile_comp_gen(w: World, mut t: Thread, arena: AstArena,
     c.units[ui].em.jump(OP_FOR_ITER, anchor_lbl, loop_sp)
     compile_target(w, mut t, arena, mut c, gen.target, .Store)?
     for cond in gen.ifs {
-        compile_expr(w, mut t, arena, mut c, cond)?
-        c.units[ui].em.jump(OP_POP_JUMP_IF_FALSE, if_clean_lbl, sp)
+        compile_jump_if(w, mut t, arena, mut c, cond,
+            if_clean_lbl, false)?
     }
     if gi + 1 < gens.len() {
         compile_comp_gen(w, mut t, arena, mut c, gens, gi + 1, d, elt, val,
@@ -4504,8 +4623,7 @@ priv fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                         cur = value
                     },
                     .Call { func, args, keywords } => {
-                        let use_ex = arena.has_starred(args)
-                            || has_double_star(keywords)
+                        let use_ex = arena.needs_call_ex(args, keywords)
                         let next_cur = func
                         let meth = false
                         let stop_super = false
@@ -4643,22 +4761,33 @@ priv fn compile_expr_one(w: World, mut t: Thread, arena: AstArena,
             compile_expr(w, mut t, arena, mut c, right)?
             c.units[ui].em.op(OP_BINARY_OP, normal_bnb(op), sp)
         },
-        .UnaryOp { op, operand } => {
-            c.compile_unary_op(w, mut t, arena, eid, op, operand, sp)?
+        .UnaryOp { .. } => {
+            c.compile_unary_op(w, mut t, arena, eid)?
         },
         .Lambda { args, body } => {
             c.compile_lambda(w, mut t, arena, eid, args, body, sp)?
         },
-        .IfExp { cond, body, orelse } => {
-            let else_lbl = c.units[ui].em.new_label()
+        .IfExp { .. } => {
+            // Every arm of a conditional chain joins at the same label.
             let end_lbl = c.units[ui].em.new_label()
-            compile_expr(w, mut t, arena, mut c, cond)?
-            c.units[ui].em.jump(OP_POP_JUMP_IF_FALSE, else_lbl, sp)
-            compile_expr(w, mut t, arena, mut c, body)?
-            c.units[ui].em.jump(OP_JUMP_FORWARD, end_lbl,
-                Span.unlocated())
-            c.units[ui].em.label(else_lbl)
-            compile_expr(w, mut t, arena, mut c, orelse)?
+            let cur = eid
+            loop {
+                let branch = arena.exprs.at_view(cur)
+                match branch.kind {
+                    .IfExp { cond, body, orelse } => {
+                        let next = c.units[ui].em.new_label()
+                        compile_jump_if(w, mut t, arena, mut c, cond,
+                            next, false)?
+                        compile_expr(w, mut t, arena, mut c, body)?
+                        c.units[ui].em.jump(OP_JUMP_FORWARD, end_lbl,
+                            Span.unlocated())
+                        c.units[ui].em.label(next)
+                        cur = orelse
+                    },
+                    _ => break,
+                }
+            }
+            compile_expr(w, mut t, arena, mut c, cur)?
             c.units[ui].em.label(end_lbl)
         },
         .Dict { keys, values } => {
@@ -4688,12 +4817,22 @@ priv fn compile_expr_one(w: World, mut t: Thread, arena: AstArena,
                 .None, generators, sp)?
         },
         .Await { value } => {
+            let kind = c.st.blocks[c.cur_block_id().to_u64()].kind
+            if kind == .Module && !c.st.allow_top_await {
+                fail arena.syntax_error(w, mut t,
+                    "'await' outside function", sp)
+            }
             compile_expr(w, mut t, arena, mut c, value)?
             c.units[ui].em.op(OP_GET_AWAITABLE, 0, sp)
             c.load_const_val(w, mut t, NONE, sp)
             c.yield_from(w, mut t, true, sp)
         },
         .Yield { value } => {
+            let kind = c.st.blocks[c.cur_block_id().to_u64()].kind
+            if !is_function_like(kind) || kind == .TypeParameters {
+                fail arena.syntax_error(w, mut t,
+                    "'yield' outside function", sp)
+            }
             compile_opt_none(w, mut t, arena, mut c, value, sp)?
             if (c.units[ui].em.flags & CO_ASYNC_GENERATOR) != 0 {
                 c.units[ui].em.op(OP_CALL_INTRINSIC_1,
@@ -4703,6 +4842,11 @@ priv fn compile_expr_one(w: World, mut t: Thread, arena: AstArena,
             c.units[ui].em.op(OP_RESUME, 1, sp)
         },
         .YieldFrom { value } => {
+            let kind = c.st.blocks[c.cur_block_id().to_u64()].kind
+            if !is_function_like(kind) || kind == .TypeParameters {
+                fail arena.syntax_error(w, mut t,
+                    "'yield from' outside function", sp)
+            }
             compile_expr(w, mut t, arena, mut c, value)?
             c.units[ui].em.op(OP_GET_YIELD_FROM_ITER, 0, sp)
             c.load_const_val(w, mut t, NONE, sp)
@@ -4821,9 +4965,9 @@ priv fn CompCtx.compile_bool_op(mut c: CompCtx, w: World, mut t: Thread,
     c.units[ui].em.label(end_lbl)
 }
 
-priv fn CompCtx.compile_unary_op(mut c: CompCtx, w: World, mut t: Thread,
+priv fn CompCtx.fold_unary_op(mut c: CompCtx, w: World, mut t: Thread,
     arena: AstArena, eid: ExprId, op: UnaryOpKind, operand: ExprId, sp: Span)
-    needs { Sys } fails { PyErr } {
+    -> bool needs { Sys } fails { PyErr } {
     let ui = c.cur_unit_idx()
     if match op { .Not => true, _ => false } {
         let oe = arena.exprs.at_view(operand)
@@ -4867,15 +5011,49 @@ priv fn CompCtx.compile_unary_op(mut c: CompCtx, w: World, mut t: Thread,
             },
             _ => false,
         }
-        if folded { return }
+        if folded { return true }
     } else {
         let folded = arena.try_fold_const(w, mut t, eid, 0)
         if !folded.is_null() {
             c.load_const_val(w, mut t, folded, sp)
-            return
+            return true
         }
     }
-    compile_expr(w, mut t, arena, mut c, operand)?
+    false
+}
+
+priv fn CompCtx.compile_unary_op(mut c: CompCtx, w: World, mut t: Thread,
+    arena: AstArena, eid: ExprId) needs { Sys } fails { PyErr } {
+    let pending: Vec<ExprId> = []
+    let cur = eid
+    loop {
+        let node = arena.exprs.at_view(cur)
+        match node.kind {
+            .UnaryOp { op, operand } => {
+                if c.fold_unary_op(w, mut t, arena, cur, op, operand,
+                    node.span)? { break }
+                pending.push(cur)
+                cur = operand
+            },
+            _ => {
+                compile_expr(w, mut t, arena, mut c, cur)?
+                break
+            },
+        }
+    }
+    let i = pending.len()
+    while i > 0 {
+        i -= 1
+        let node = arena.exprs.at_view(pending[i])
+        match node.kind {
+            .UnaryOp { op, .. } => c.emit_unary_op(op, node.span),
+            _ => {},
+        }
+    }
+}
+
+priv fn CompCtx.emit_unary_op(mut c: CompCtx, op: UnaryOpKind, sp: Span) {
+    let ui = c.cur_unit_idx()
     match op {
         .Invert =>
             c.units[ui].em.op(OP_UNARY_INVERT, 0, sp),
@@ -4936,7 +5114,7 @@ priv fn CompCtx.compile_set(mut c: CompCtx, w: World, mut t: Thread,
     arena: AstArena, elts: [ExprId], sp: Span)
     needs { Sys } fails { PyErr } {
     let ui = c.cur_unit_idx()
-    if arena.has_starred(elts) {
+    if elts.len() > STACK_USE_GUIDELINE || arena.has_starred(elts) {
         c.units[ui].em.op(OP_BUILD_SET, 0, sp)
         for elt in elts {
             let ee = arena.exprs.at_view(elt)
@@ -5209,7 +5387,7 @@ priv fn CompCtx.compile_list(mut c: CompCtx, w: World, mut t: Thread,
             c.units[ui].em.op(OP_LIST_EXTEND, 1, sp)
         } else {
             for x in folded_vals { decref(w, mut t, x) }
-            if elts.len() > 30 {
+            if elts.len() > STACK_USE_GUIDELINE {
                 c.units[ui].em.op(OP_BUILD_LIST, 0, sp)
                 for elt in elts {
                     compile_expr(w, mut t, arena, mut c, elt)?
@@ -5242,7 +5420,7 @@ priv fn CompCtx.compile_tuple(mut c: CompCtx, w: World, mut t: Thread,
             return
         }
     }
-    if arena.has_starred(elts) {
+    if elts.len() > STACK_USE_GUIDELINE || arena.has_starred(elts) {
         c.units[ui].em.op(OP_BUILD_LIST, 0, sp)
         for elt in elts {
             let ee = arena.exprs.at_view(elt)
@@ -5278,8 +5456,8 @@ priv fn compile_dict(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     }
     let ui = c.cur_unit_idx()
     let n = keys.len()
-    let has_unpack = false
-    let all_const_keys = n > 0
+    let incremental = n > STACK_USE_GUIDELINE / 2
+    let all_const_keys = n > 0 && !incremental
     for k in keys {
         if k is .Some(id) {
             match arena.exprs.at_view(id).kind {
@@ -5287,7 +5465,7 @@ priv fn compile_dict(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                 _ => { all_const_keys = false },
             }
         } else {
-            has_unpack = true
+            incremental = true
             all_const_keys = false
         }
     }
@@ -5308,18 +5486,18 @@ priv fn compile_dict(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         c.units[ui].em.op(OP_BUILD_CONST_KEY_MAP, n, sp)
         return
     }
-    if has_unpack { c.units[ui].em.op(OP_BUILD_MAP, 0, sp) }
+    if incremental { c.units[ui].em.op(OP_BUILD_MAP, 0, sp) }
     for i in 0..n {
         if keys[i] is .Some(key) {
             compile_expr(w, mut t, arena, mut c, key)?
             compile_expr(w, mut t, arena, mut c, values[i])?
-            if has_unpack { c.units[ui].em.op(OP_MAP_ADD, 1, sp) }
+            if incremental { c.units[ui].em.op(OP_MAP_ADD, 1, sp) }
         } else {
             compile_expr(w, mut t, arena, mut c, values[i])?
             c.units[ui].em.op(OP_DICT_UPDATE, 1, sp)
         }
     }
-    if !has_unpack { c.units[ui].em.op(OP_BUILD_MAP, n, sp) }
+    if !incremental { c.units[ui].em.op(OP_BUILD_MAP, n, sp) }
 }
 
 // ---- public entry point ------------------------------------------------

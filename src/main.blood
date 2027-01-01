@@ -54,6 +54,7 @@ priv struct CliOptions {
     priv no_debug_ranges: bool
     priv no_frozen: bool
     priv import_time: bool
+    priv perf: bool
     priv faulthandler: bool
     priv tracemalloc: NumericOption
     priv check_hash_pycs: u64
@@ -111,6 +112,8 @@ priv fn CliOptions.apply_xoption(mut opts: CliOptions, opt: str) {
     if opt == "dev" {
         opts.dev_mode = true
         opts.faulthandler = true
+    } else if opt == "perf" || opt.starts_with("perf=") {
+        opts.perf = true
     } else if opt == "faulthandler" {
         opts.faulthandler = true
     } else if opt == "utf8" || opt == "utf8=1" {
@@ -175,6 +178,7 @@ priv fn parse_cli(args: [str]) -> (CliOptions, bool) needs { std.sys.Stdio } {
         no_debug_ranges: false,
         no_frozen: false,
         import_time: false,
+        perf: false,
         faulthandler: false,
         tracemalloc: .Unset,
         check_hash_pycs: 0,
@@ -655,8 +659,15 @@ priv fn run_file_path(w: World, mut t: Thread, path: str, raw_target: [u8],
         .Ok(d) => d,
         .Err(std.os.Errno { code }) => {
             let emsg = posix_errno_text(code.to_i64())
+            let key = str_new(w, mut t, "executable")
+            defer decref(w, mut t, key)
+            let exe = dict_get_str(w, t, ld(w, G_SYS_DICT), key)
+            defer decref(w, mut t, exe)
+            let name = if is_str(w, exe) { str_text(w, exe.bits) }
+                else { "bpython" }
+            let full = path_abs(path)
             std.sys.Stdio.eprintln(
-                "bpython: can't open file '${path_abs(path)}': [Errno $code] $emsg")
+                "$name: can't open file '$full': [Errno $code] $emsg")
             let exc = call1(w, mut t, ptr(T_SYSTEM_EXIT), imm(2))?
             fail raise_obj(w, mut t, exc)
         }
@@ -706,7 +717,7 @@ priv fn run_file_path(w: World, mut t: Thread, path: str, raw_target: [u8],
     // Only an explicit bytecode entry point may bypass source compilation.
     let code = if source {
         compile_main_file(w, mut t, move raw_data, path_abs(path),
-            abs_file_v, optimize, skip_first)?
+            abs_file_v, optimize, skip_first, CLI_FILE)?
     } else {
         pyc_load(w, mut t, raw_data)?
     }
@@ -716,7 +727,7 @@ priv fn run_file_path(w: World, mut t: Thread, path: str, raw_target: [u8],
 }
 
 priv fn compile_main_file(w: World, mut t: Thread, move raw: Vec<u8>,
-    abs_p: str, abs_file_v: Val, optimize: i64, skip_first: bool)
+    abs_p: str, abs_file_v: Val, optimize: i64, skip_first: bool, origin: u64)
     -> Val needs { Sys } fails { PyErr } {
     if skip_first {
         let nl: u64 = 0
@@ -741,15 +752,16 @@ priv fn compile_main_file(w: World, mut t: Thread, move raw: Vec<u8>,
         let pbuf = std.bytes.Bytes.with_capacity(nul_pos - nul_line_start)
         for pi in nul_line_start..nul_pos { pbuf.push_byte(raw[pi]) }
         let prefix = std.text.from_utf8_lossy(pbuf.view_of())
-        let err = comp_syntax_error(w, mut t, T_SYNTAX_ERROR,
+        let err = comp_syntax_error_ex(w, mut t, T_SYNTAX_ERROR,
             "source code cannot contain null bytes", abs_p,
             Span.new(nul_ln, 0xFFFF_FFFFu32, nul_ln, 0xFFFF_FFFFu32),
-            prefix)
+            prefix, false, true)
         patch_syntax_err_filename(w, mut t, abs_file_v)
         fail err
     }
+    let src = lex_decode_startup(w, mut t, raw, abs_p)?
     let code = try {
-        compile_bytes(w, mut t, raw, abs_p, PARSE_EXEC, 0, optimize)?
+        compile_str(w, mut t, src, abs_p, PARSE_EXEC, origin, optimize)?
     } catch {
         PyErr { .. } => {
             patch_syntax_err_filename(w, mut t, abs_file_v)
@@ -776,6 +788,31 @@ priv fn read_all_stdin() -> Vec<u8> needs { std.sys.Stdio } {
     out
 }
 
+// argv uses surrogateescape. Re-encoding the command as UTF-8 fails on
+// the first run of escaped bytes, with positions measured in characters.
+priv fn report_command_encoding(raw: [u8]) needs { std.sys.Stdio } {
+    let i: u64 = 0
+    let pos: u64 = 0
+    while i < raw.len() {
+        let step = utf8_scan(raw, i)
+        if step < UTF8_OK { break }
+        i += step - UTF8_OK
+        pos += 1
+    }
+    let end = i
+    while end < raw.len() && utf8_scan(raw, end) < UTF8_OK { end += 1 }
+    let what = if end == i + 1 {
+        let hex = std.enc.hex_str(raw[i..end])
+        "character '\\udc$hex' in position $pos"
+    } else {
+        "characters in position $pos-${pos + end - i - 1}"
+    }
+    std.sys.Stdio.eprintln(
+        "Unable to decode the command from the command line:")
+    let prefix = "UnicodeEncodeError: 'utf-8' codec can't encode"
+    std.sys.Stdio.eprintln("$prefix $what: surrogates not allowed")
+}
+
 priv fn run_cli_body(w: World, mut t: Thread, opts: CliOptions)
     needs { Sys } fails { PyErr } {
     let opt = opts.optimize.to_i64()
@@ -785,8 +822,8 @@ priv fn run_cli_body(w: World, mut t: Thread, opts: CliOptions)
             defer decref(w, mut t, cv)
             audit1(w, mut t, "cpython.run_command", cv)?
         }
-        let code = compile_str(w, mut t, opts.target, "<string>",
-            PARSE_EXEC, 0, opt)?
+        let code = compile_str(w, mut t, "${opts.target}\n", "<string>",
+            PARSE_EXEC, CLI_COMMAND, opt)?
         defer decref(w, mut t, code)
         run_main_code(w, mut t, code, "", false, MAIN_LDR_BUILTIN)?
         return
@@ -818,8 +855,10 @@ priv fn run_cli(w: World, mut t: Thread, opts: CliOptions)
         }
         audit0(w, mut t, "cpython.run_stdin")?
         let raw = read_all_stdin()
-        let code = compile_bytes(w, mut t, raw, "<stdin>",
-            PARSE_EXEC, 0, opt)?
+        let name = str_new(w, mut t, "<stdin>")
+        defer decref(w, mut t, name)
+        let code = compile_main_file(w, mut t, move raw, "<stdin>", name,
+            opt, false, CLI_STDIN)?
         defer decref(w, mut t, code)
         run_main_code(w, mut t, code, "<stdin>", true, MAIN_LDR_BUILTIN)?
         return
@@ -1526,6 +1565,10 @@ priv fn CliOptions.resolve_environment(mut opts: CliOptions,
             opts.dev_mode = true
             opts.faulthandler = true
         }
+        let perf = env.get("PYTHONPERFSUPPORT") ?? ""
+        if NumericOption.parse(perf, 2_147_483_647) is .Value(n) && n > 0 {
+            opts.perf = true
+        }
         if (env.get("PYTHONFAULTHANDLER") ?? "").len() > 0 {
             opts.faulthandler = true
         }
@@ -1621,8 +1664,7 @@ priv fn main_inner() -> u8 needs { Sys, std.sys.Env, ProfileHost } {
                 }
             }
         } else if !std.bytes.is_valid_utf8(raw_c) {
-            std.sys.Stdio.eprintln(
-                "Unable to decode the command from the command line:\nUnicodeDecodeError: 'utf-8' codec can't decode byte: invalid start byte")
+            report_command_encoding(raw_c)
             return 1
         }
     }
@@ -1684,7 +1726,12 @@ priv fn main_inner() -> u8 needs { Sys, std.sys.Env, ProfileHost } {
         x_options: opts.xoptions.clone(),
         pycache_prefix: cache_prefix,
     }
-    let owner = WorldOwner.new_main(HEAP_WORDS, move env, move cfg)
+    // Leave address space for native stacks and the compiler when the
+    // caller has already imposed an address-space limit.
+    let budget = FcntlHost.address_room() / 12
+    let words = if budget < HEAP_WORDS { budget } else { HEAP_WORDS }
+    if words < (1 << 19) { fatal("not enough memory to start Python") }
+    let owner = WorldOwner.new_main(words, move env, move cfg)
     defer WorldOwner.release(move owner)
     let exit_code: u8 = std.sync.Shared.with(owner.inner, { w =>
         let t = Thread.new_with_owner(1, WorldOwner.share(owner))
@@ -1765,6 +1812,9 @@ priv fn run_main_interp(w: World, mut t: Thread, cfg: StartConfig,
     let sigint_exit = false
     if code == 0 && opts.faulthandler {
         fh_enable_startup(w)
+    }
+    if code == 0 && opts.perf && PerfRaw.enable() == 0 {
+        w.perf_enabled.store(1, .Release)
     }
     if opts.tracemalloc is .Value(n) && code == 0 && n > 0 {
         tm_start_nframe(w, mut t, n)

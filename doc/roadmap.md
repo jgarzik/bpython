@@ -7,32 +7,27 @@ run.
 
 ## 1. Conformance burn-down
 
-The [conformance table](../README.md#conformance) separates Linux CI
-from the local CPython survey. At `f61b663`, 46 runnable
-cases differed from CPython in each CI configuration. The runner excludes
-cases that fail under the reference interpreter. See `tests/passing.txt` for
-the regression floor.
+The [conformance table](../README.md#conformance) counts all modules
+in CPython's test inventory. The separate
+[project checks](../README.md#project-regression-checks) show one
+runnable difference in each Linux CI configuration at `b049592`. See
+`tests/passing.txt` for the regression floor.
 
-The local CPython 3.12.3 comparison has 34 gaps outside the regression
-floor. Each file appears once under its primary subject. A file can
-exercise several defects.
+`test_memory_exhausted` checks whether the interpreter recovers after
+many small allocations, including cycles and allocations in a worker
+thread. Lowering the address-space limit below the existing heap
+reservation leaves no room for some native allocations. The VM needs
+enough space to raise `MemoryError`, unwind and continue executing.
 
-| Area | Files | Example |
-| --- | ---: | --- |
-| Compiler and tokenization | 10 | Named expressions in loop targets |
-| Builtins and descriptors | 8 | Keyword names and type attributes |
-| Tracing and diagnostics | 5 | Trace positions and exception reporting |
-| Native modules and serialization | 4 | Pickle reductions and CSV |
-| POSIX and subprocess | 2 | Fork arguments and audit events |
-| Memory limits | 3 | Allocation failure and heap growth |
-| Startup and streams | 1 | Syntax locations at startup |
-| Mixed regression tests | 1 | AST validation and filename decoding |
+The upstream 3.12.16 CSV suite expects an escaped leading decimal
+point to allow numeric conversion under `QUOTE_NONNUMERIC`. The local
+3.12.3 reference treats that field as a string.
 
 Run `python3.12 tools/difftest.py --gaps DIR` to collect current differences
-in a new directory. Run `python3.12 tools/difftest.py test_walrus_places`
-to see the first differences. The local reference also differs on
-`math.acosh` rounding, executable location and the zlib version check.
-These three remain in the regression floor for CI.
+in a new directory. Run `python3.12 tools/difftest.py test_memory_exhausted`
+to inspect the remaining case. Local comparisons also depend on whether
+the interpreter is installed under its prefix, the zlib headers used
+at build time, the extension search path and optional socket features.
 
 The TLS 1.3 test `test_ssl.ThreadedTests.test_wrong_cert_tls13` can
 receive a connection reset before the client reads the certificate
@@ -42,16 +37,10 @@ expects an alert or EOF. Keep checking both orders with that test and
 `tests/test_ssl_reset.py`.
 See `tests/cpython_known_failures.txt` for other outstanding cases.
 
-- Allocation failure still reaches the fatal heap path during container
-  growth. A recoverable failure must leave the original object usable.
-  Test recovery under address-space limits as well as large single requests.
-- Marshal can restore tuple cycles through list items and dictionary
-  values. Check nested immutable containers and streamed cycles beyond
-  the early allocation budget separately.
-- Bytecode: about 40% of stdlib functions compile to exactly CPython's
-  code. The largest gaps are `LOAD_FAST` for locals known to be assigned
-  (bpython emits `LOAD_FAST_CHECK`), jumps on `not x` and `x is None`, and
-  the unreachable handler of `try: pass` with a `finally`.
+- Bytecode differences include `LOAD_FAST_CHECK` for locals known to
+  be assigned and the unreachable handler of `try: pass` with a
+  `finally`. The upstream `test_dis` suite imports compiler hooks from
+  `_testinternalcapi` through `test.support.bytecode_helper`.
 - Static type dicts: many attributes that CPython exposes as member
   descriptors are getset descriptors here. Extend `tools/members.txt`
   to cover them.
@@ -77,13 +66,11 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
 - `threading.active_count()` grows with every C thread that calls Python
   back. CPython reuses thread idents, so a new `_DummyThread` replaces the
   one of a finished thread; bpython idents are never reused.
-- `test_pickle_native_engine` still differs on cyclic objects in fast
-  mode, persistent IDs, invalid reductions and file reads.
 - In `test_marshal`, `InstancingTestCase.testInt` and `testFloat` expect
   version 2 to decode equal numbers as distinct objects. Equal immediate
   values share identity in bpython. See [the value layout](../DESIGN.md).
 - Unrun `regrtest` candidates: `test_capi`, `test_cext`, `test_cppext`,
-  `test_embed`, `test_xxlimited`, `test_io`, `test_import`, `test_dis`,
+  `test_embed`, `test_xxlimited`, `test_io`, `test_import`,
   `test_monitoring`, `test_faulthandler`, `test_gdb`, `test_idle`,
   `test_tkinter`, `test_ttk`, `test_turtle`, `test_dtrace`,
   `test_lltrace`, `test_peepholer`, `test_perfmaps`, `test_asdl_parser`,
@@ -94,9 +81,6 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
   Windows and legacy suites.
 - Extend the generated built-in and socket documentation to other native
   modules. Check why `DocTestFinder` includes `builtins.open` here.
-- Opt-in local tiers: `--network` (live-network suites) and
-  `--bigmem` (multi-GB `test_bigmem`, `test_largefile`,
-  `test_bigaddrspace`, `test_zipfile64`), never enabled in CI.
 
 ### Missing modules and subsystems
 
@@ -145,11 +129,8 @@ and write the words of a `bytes` object directly.
 - `@layout` annotation in `tools/gen.py` to generate field offsets,
   `type_spec`, `tp_traverse`/`tp_clear`/`tp_dealloc`, and member
   getters.
-- `@forward` native and slot-table generation (`weakref.blood`,
-  `typeslots.blood`) and a unified AST node table (`pyast.blood`).
+- Unify the AST node table in `pyast.blood`.
 - Hoist shared module helpers into `src/modules/mod_util.blood`.
-- Separate repeat and assertion handling in `sre_match_inner`.
-  Preserve capture state across failed branches and backtracking.
 - Unify duplicated `str`/`bytes` search and method logic.
 
 ## 4. Blood idiom audit
@@ -157,23 +138,7 @@ and write the words of a `bytes` object directly.
 - Make heap exhaustion recoverable. The 1 GiB heap still ends the
   process when full. Raising `MemoryError` requires a fallible path
   from `heap_grow` through callers and room to report the error.
+  Container growth must leave the original object usable on failure.
+  Keep `test_out_of_memory_growth` passing under address-space limits.
 - Continue separating opaque host handles from integer values at
   native boundaries. Keep raw conversions in service implementations.
-
-## Known platform and stdlib limits
-
-- **Allocator page return:** freed blocks recycle across threads
-  via `G_GLOBAL_FREE` and `G_BUMP_FREE`, but committed pages are
-  not unmapped back to the OS.
-- **Optional libraries:** `_gdbm`, `_dbm`, `readline` and `_crypt` load
-  their library with `dlopen` at import, so none is needed to build or
-  link.
-- **Process / OS / signals:** STW-safe multithreaded
-  `os.fork()`/`forkpty()`, async-signal-safe C11
-  `_posixsubprocess.fork_exec()` (including `preexec_fn`,
-  `pass_fds`, `uid`/`gid`/`extra_groups`, `umask`),
-  `posix_spawn*`, `*xattr`, `copy_file_range`/`splice`, `pipe2`,
-  `closerange`, `sysconf`/`confstr`, OS-backed `mmap(2)`,
-  `_posixshmem`, `_multiprocessing.SemLock`, `_zoneinfo`,
-  `_elementtree`, `_curses`/`_curses_panel`, `_opcode`, and
-  `_statistics` are implemented.

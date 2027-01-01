@@ -35,22 +35,29 @@ pub fn subp_waitpid(w: World, mut t: Thread, want_pid: i64, opts: i64) -> Val
     }
 }
 
-priv fn subp_pack_seq(w: World, mut t: Thread, seq: Val, label: str,
-    allow_none: bool) -> (std.bytes.Bytes, i32) needs { Sys } fails { PyErr } {
-    if allow_none && seq.bits == NONE.bits {
-        return (std.bytes.Bytes.new(), 0i32)
+// Only argv accepts an arbitrary iterable of path-like objects.
+// Executable candidates and environment entries are already encoded.
+priv fn subp_pack_seq(w: World, mut t: Thread, seq: Val, argv: bool)
+    -> (std.bytes.Bytes, i32) needs { Sys } fails { PyErr } {
+    let items = if argv {
+        seq_fast(w, mut t, seq, "argv must be a tuple")?
+    } else {
+        newref(w, t, seq)
     }
-    if !has_flag(w, seq, TPF_LIST | TPF_TUPLE) {
-        fail type_error(w, mut t, "$label must be a tuple or list")
+    defer decref(w, mut t, items)
+    let n = obj_len(w, mut t, items)?
+    if n > 0x7fff_ffff {
+        fail overflow_error(w, mut t, "too many arguments")
     }
-    let n = obj_len(w, mut t, seq)?
     let buf = std.bytes.Bytes.new()
     for i in 0..n {
-        let el = seq_get_item(w, mut t, seq, i)?
+        let el = seq_get_item(w, mut t, items, i)?
         defer decref(w, mut t, el)
-        let (bs, _, orig) = posix_path_to_bytes(w, mut t, el, "fork_exec")?
-        decref(w, mut t, orig)
-        buf.push_bytes(bs.view_of())
+        if !argv && !is_bytes(w, el) {
+            fail type_error(w, mut t, "expected bytes, ${tname(w, el)} found")
+        }
+        let bs = mod_fspath_bytes(w, mut t, el)?
+        buf.push_bytes(bs)
         buf.push_byte(0u8)
     }
     (move buf, n.to_i32())
@@ -59,32 +66,24 @@ priv fn subp_pack_seq(w: World, mut t: Thread, seq: Val, label: str,
 priv fn subp_parse_uid_opt(w: World, mut t: Thread, v: Val, label: str)
     -> (i64, i64) needs { Sys } fails { PyErr } {
     if v.bits == NONE.bits { return (0, 0) }
-    if !is_int(w, v) {
-        fail type_error2(w, mut t, "$label must be an int or None, not ",
-            tname(w, v))
-    }
-    let n = as_ssize(w, mut t, v, T_OVERFLOW_ERROR)?
-    if n < 0 || n > 0xFFFF_FFFF {
-        if n == -1 {
-            fail value_error(w, mut t, "$label cannot be -1")
-        }
-        fail overflow_error(w, mut t, "$label out of range")
-    }
-    (1, n)
+    (1, posix_as_uid_gid(w, mut t, v, label)?)
 }
 
 // @func _posixsubprocess.fork_exec
 pub fn subp_fork_exec_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
-    no_kwargs(w, mut t, args, "fork_exec")?
-    if args.n < 22 || args.n > 23 {
+    no_kwargs(w, mut t, args, "_posixsubprocess.fork_exec")?
+    if args.n != 23 {
         fail type_error(w, mut t,
-            "fork_exec() takes 22 or 23 arguments (${args.n} given)")
+            "fork_exec expected 23 arguments, got ${args.n}")
     }
     let py_args = arg(w, args, 0)
     let exec_list = arg(w, args, 1)
     let close_fds = obj_truth(w, mut t, arg(w, args, 2))?
     let fds_to_keep = arg(w, args, 3)
+    if !has_flag(w, fds_to_keep, TPF_TUPLE) {
+        fail bad_arg(w, mut t, "fork_exec", "argument 4", "tuple", fds_to_keep)
+    }
     let cwd_v = arg(w, args, 4)
     let env_v = arg(w, args, 5)
     let p2cread = mod_as_i32(w, mut t, arg(w, args, 6))?
@@ -103,9 +102,7 @@ pub fn subp_fork_exec_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let uid_v = arg(w, args, 19)
     let child_umask = mod_as_i32(w, mut t, arg(w, args, 20))?
     let preexec_fn = arg(w, args, 21)
-    if args.n == 23 {
-        let _ = obj_truth(w, mut t, arg(w, args, 22))?
-    }
+    let _ = obj_truth(w, mut t, arg(w, args, 22))?
 
     if preexec_fn.bits != NONE.bits {
         if ld(w, G_SHUTTING_DOWN) != 0 {
@@ -116,18 +113,12 @@ pub fn subp_fork_exec_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             fail runtime_error(w, mut t,
                 "preexec_fn not supported within subinterpreters")
         }
-        if !is_callable(w, preexec_fn) {
-            fail type_error(w, mut t, "preexec_fn must be callable or None")
-        }
     }
     if close_fds && errpipe_write < 3 && errpipe_write != -1 {
         fail value_error(w, mut t, "errpipe_write must be >= 3")
     }
 
-    // Validate pass_fds: must be a tuple of strictly increasing non-negative ints
-    if !is_exact(w, fds_to_keep, T_TUPLE) {
-        fail type_error(w, mut t, "fds_to_keep must be a tuple")
-    }
+    // Keep only strictly increasing, non-negative file descriptors.
     let keep: Vec<i32> = []
     let nkeep = tuple_len(w, fds_to_keep.bits)
     let prev_fd: i64 = -1
@@ -137,42 +128,37 @@ pub fn subp_fork_exec_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             fail value_error(w, mut t, "bad value(s) in fds_to_keep")
         }
         let (n, fits) = int_as_i64(w, fv)
-        if !fits || n < 0 || n > 0x7FFF_FFFF {
+        if !fits || n <= prev_fd || n > 0x7FFF_FFFF {
             fail value_error(w, mut t, "bad value(s) in fds_to_keep")
-        }
-        if n <= prev_fd {
-            fail value_error(w, mut t, "fds_to_keep must be sorted")
         }
         prev_fd = n
         keep.push(n.to_i32())
     }
 
-    let (xbuf, nexec) = subp_pack_seq(w, mut t, exec_list, "executable_list",
-        false)?
-    if nexec == 0 {
-        fail value_error(w, mut t, "executable_list cannot be empty")
-    }
-    let (abuf, argc) = subp_pack_seq(w, mut t, py_args, "args", true)?
+    let (xbuf, nexec) = subp_pack_seq(w, mut t, exec_list, false)?
     let has_env: i32 = if env_v.bits != NONE.bits { 1i32 } else { 0i32 }
-    let (ebuf, envc) = subp_pack_seq(w, mut t, env_v, "env_list", true)?
-
-    let has_cwd: i32 = 0i32
-    let cwd_buf = std.bytes.Bytes.new()
-    if cwd_v.bits != NONE.bits {
-        has_cwd = 1i32
-        let (cbs, _, corig) = posix_path_to_bytes(w, mut t, cwd_v,
-            "fork_exec")?
-        decref(w, mut t, corig)
-        cwd_buf = move cbs
+    let (ebuf, envc) = if has_env != 0 {
+        subp_pack_seq(w, mut t, env_v, false)?
+    } else {
+        (std.bytes.Bytes.new(), 0i32)
     }
+    let (abuf, argc) = if py_args.bits != NONE.bits {
+        subp_pack_seq(w, mut t, py_args, true)?
+    } else {
+        (std.bytes.Bytes.new(), 0i32)
+    }
+    let has_cwd: i32 = if cwd_v.bits != NONE.bits { 1i32 } else { 0i32 }
+    let cwd_buf: Vec<u8> = if has_cwd != 0 {
+        mod_fspath_bytes(w, mut t, cwd_v)?
+    } else { [] }
 
     let (has_gid, gid_val) = subp_parse_uid_opt(w, mut t, gid_v, "gid")?
     let (has_uid, uid_val) = subp_parse_uid_opt(w, mut t, uid_v, "uid")?
     let has_groups: i64 = 0
     let groups: Vec<u32> = []
     if gids_v.bits != NONE.bits {
-        if !is_exact(w, gids_v, T_LIST) && !is_exact(w, gids_v, T_TUPLE) {
-            fail type_error(w, mut t, "extra_groups must be a list or None")
+        if !has_flag(w, gids_v, TPF_LIST) {
+            fail type_error(w, mut t, "setgroups argument must be a list")
         }
         has_groups = 1
         let ng = obj_len(w, mut t, gids_v)?
@@ -182,17 +168,11 @@ pub fn subp_fork_exec_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         for i in 0..ng {
             let gv = seq_get_item(w, mut t, gids_v, i)?
             defer decref(w, mut t, gv)
-            if gv.bits == NONE.bits {
-                fail type_error(w, mut t,
-                    "extra_groups elements must be integers, not NoneType")
-            }
             if !is_int(w, gv) {
-                fail type_error2(w, mut t,
-                    "extra_groups elements must be integers, not ",
-                    tname(w, gv))
+                fail type_error(w, mut t, "extra_groups must be integers")
             }
-            let gval = as_ssize(w, mut t, gv, T_VALUE_ERROR)?
-            if gval < 0 || gval > 0xFFFF_FFFF {
+            let (gval, fits) = int_as_i64(w, gv)
+            if !fits || gval < -1 || gval > 0xFFFF_FFFF {
                 fail value_error(w, mut t, "invalid group id")
             }
             groups.push(gval.to_u32())

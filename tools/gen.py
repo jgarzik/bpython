@@ -19,9 +19,11 @@ name strings all come from here, so each is stated once:
 
 A function may carry several annotations, on the lines before `pub fn`:
 
+    // @forward name helper(args)  dispatch a native to a shared helper
     // @slot T_X.tp_repr        fills that slot of a static type
     // @native CLASS            a native of that signature class
     // @meth T_X.name [class|static]     also @meth0, @meth1
+    // @func1 module.name param         allow the named keyword
     // @func module.name                 also @func0, @func1
     // @getter T_X.name / @setter T_X.name
     // @setup                   a `fn(w: World)` that declares static types
@@ -319,17 +321,23 @@ def strip_comments_and_strings(text):
     return "".join(out)
 
 
-def scan_name_tokens(names):
+def scan_name_tokens(names, forwards):
     """Add every S_/SD_ token the sources use and do not define."""
     for path in sources():
         text = strip_comments_and_strings(path.read_text())
         local = set(CONST_DEF.findall(text))
-        for const in set(NAME_TOKEN.findall(text)) - local:
+        tokens = set(NAME_TOKEN.findall(text))
+        for args in forwards.get(path, ()):
+            tokens.update(NAME_TOKEN.findall(strip_comments_and_strings(args)))
+        for const in tokens - local:
             if const not in names:
                 add_name(names, const, const_name(const))
 
 
-def scan_annotations():
+FORWARD = re.compile(r"(\w+) (\w+)\((.+)\)")
+
+
+def scan_annotations(forwards, arguments):
     """Yield (annotations, function name, effects, file) for each native. The
     effects are "fails" and "thread", for a function that takes a thread."""
     found = []
@@ -338,6 +346,25 @@ def scan_annotations():
         pending = []
         for idx, line in enumerate(lines):
             m = ANNOT.match(line)
+            if m and m[1] == "forward":
+                spec = m[2].strip()
+                if " " not in spec and idx + 1 < len(lines):
+                    continuation = lines[idx + 1]
+                    if continuation.startswith("//     "):
+                        spec += " " + continuation[7:]
+                call = FORWARD.fullmatch(spec)
+                if not call or not pending or any(
+                    k not in ("slot", "native") for k, _ in pending
+                ):
+                    die(f"{path}:{idx + 1}: invalid @forward")
+                name, target, args = call.groups()
+                if name in forwards:
+                    die(f"{path}:{idx + 1}: duplicate @forward {name}")
+                forwards[name] = (target, args)
+                arguments.setdefault(path, []).append(args)
+                found.append((pending, name, {"fails", "thread"}, path))
+                pending = []
+                continue
             if m:
                 pending.append((m.group(1), m.group(2).strip()))
                 continue
@@ -407,10 +434,13 @@ def _find_fn_body_brace(raw):
 class Natives:
     def __init__(self):
         self.ids = []            # (const, class, fn, effects)
+        self.forwards = {}
+        self.arguments = {}
         self.slots = []          # (type, field, const)
         self.slot_consts = set() # natives that slots may have
         self.methods = []        # (type, name, const, kind, flag)
         self.funcs = {}          # module -> [(name, const, kind)]
+        self.keywords = {}       # @func1 native -> parameter name ID
         self.getters = {}        # (type, name) -> const
         self.setters = {}
         self.members = []        # (type, name, offset)
@@ -420,7 +450,8 @@ class Natives:
         self.capi = []           # (signature, fn, has_fails)
 
     def collect(self, names):
-        for annots, fn, effects, path in scan_annotations():
+        for annots, fn, effects, path in scan_annotations(
+                self.forwards, self.arguments):
             has_fails = "fails" in effects
             if path.name.endswith("_tests.blood"):
                 # A normal build leaves test files out, so a native in
@@ -447,7 +478,11 @@ class Natives:
                        for kind, arg in annots}
             if len(classes) != 1:
                 die(f"{path}: {fn} is annotated with classes {classes}")
-            self.ids.append((const, classes.pop(), fn, effects))
+            cls = classes.pop()
+            if fn in self.forwards and cls not in (
+                    "unary", "binary", "ternary"):
+                die(f"{path}: unsupported @forward class {cls}")
+            self.ids.append((const, cls, fn, effects))
         for key in self.setters:
             if key not in self.getters:
                 die(f"setter without getter: {key}")
@@ -476,7 +511,15 @@ class Natives:
             self.methods.append((owner, name, const, kind, flag))
             return kind
         if kind in ("func", "func0", "func1"):
-            module, name = arg.rsplit(".", 1)
+            target, _, keyword = arg.partition(" ")
+            if keyword:
+                if kind != "func1" or not keyword.isidentifier():
+                    die(f"{path}: invalid keyword on @{kind} {arg}")
+                param = name_const(keyword, names)
+                add_name(names, param, keyword)
+                if self.keywords.setdefault(const, param) != param:
+                    die(f"{path}: conflicting keywords for {const}")
+            module, name = target.rsplit(".", 1)
             cls = "meth" + kind[4:]
             add_name(names, name_const(name, names), name)
             self.funcs.setdefault(module, []).append((name, const, cls))
@@ -555,7 +598,8 @@ def gen_dispatch(nat, cls):
         if c == cls:
             q = "?" if fallible and "fails" in effects else ""
             lead = "w, mut t" if "thread" in effects else "w"
-            out.append(f"        {const} => {fn}({lead}, {args}){q},")
+            target, actual = nat.forwards.get(fn, (fn, args))
+            out.append(f"        {const} => {target}({lead}, {actual}){q},")
     if cls in C_SLOT_CLASSES:
         out.append(f"        _ => c_slot_{cls}(w, mut t, id, {args})"
                    f"{'?' * fallible},")
@@ -643,6 +687,10 @@ def gen_natives(nat, names):
     for const, _, fn, _ in nat.ids:
         out.append(f"        {const} => {blood_str(fn)},")
     out.append('        _ => "?",\n    }\n}\n')
+    out.append("pub fn native_keyword(id: u64) -> u64 {\n    match id {")
+    for const, param in sorted(nat.keywords.items()):
+        out.append(f"        {const} => {param},")
+    out.append("        _ => 0,\n    }\n}\n")
     for cls in CLASSES:
         out.append(gen_dispatch(nat, cls))
     out.append(gen_slots(nat))
@@ -823,7 +871,7 @@ def main():
     for owner, name, _ in nat.members:
         if (owner, name) in nat.getters:
             die(f"{owner}.{name} is both a member and a getter")
-    scan_name_tokens(names)
+    scan_name_tokens(names, nat.arguments)
     changed = [
         emit(GEN / "curses_ops.blood", gen_curses_ops(), check),
         emit(ROOT / "src/ffi/curses_ops.h", gen_curses_header(), check),

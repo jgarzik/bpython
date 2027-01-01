@@ -1,18 +1,58 @@
 #!/usr/bin/env python3
 """Snapshot native built-in docstrings from the Python 3.12 reference."""
 
+import _asyncio
+import _csv
 import _decimal
+import _io
+import _pickle
+import _queue
+import _thread
+import array
 import builtins
+import collections
+import importlib
+import io
 import json
 import posix
+import re
 import sys
-from types import WrapperDescriptorType
+import time
+import types as pytypes
+from types import MethodDescriptorType, WrapperDescriptorType
 
 import gen
 
 
 def literal(text):
     return json.dumps(text, ensure_ascii=False).replace("$", "$$")
+
+
+def method_receivers():
+    """Bind descriptors without calling them to identify METH_METHOD."""
+    pattern = re.compile("")
+    with posix.scandir(gen.GEN) as entries:
+        entry = next(entries)
+    return {
+        "T_SRE_PATTERN": pattern,
+        "T_SRE_MATCH": pattern.match(""),
+        "T_SRE_SCANNER": pattern.scanner(""),
+        "T_DIR_ENTRY": entry,
+        "T_DEFAULTDICT": collections.defaultdict(),
+        "T_CSV_READER": _csv.reader([]),
+        "T_CSV_WRITER": _csv.writer(io.StringIO()),
+        "T_CSV_DIALECT": _csv.reader([]).dialect,
+        "T_LOCK": _thread.allocate_lock(),
+        "T_ARRAY": array.array("i"),
+        "T_BYTES_IO": _io.BytesIO(),
+        "T_BUFFERED_READER": _io.BufferedReader(_io.BytesIO()),
+        "T_BUFFERED_WRITER": _io.BufferedWriter(_io.BytesIO()),
+        "T_BUFFERED_RANDOM": _io.BufferedRandom(_io.BytesIO()),
+        "T_SIMPLE_QUEUE": _queue.SimpleQueue(),
+        "T_PICKLER": _pickle.Pickler(_io.BytesIO()),
+        "T_UNPICKLER": _pickle.Unpickler(_io.BytesIO()),
+        "T_ASYNCIO_FUTURE": _asyncio.Future.__new__(_asyncio.Future),
+    }
 
 
 def generate():
@@ -22,7 +62,8 @@ def generate():
         if isinstance(vars(builtins).get(name), type)
     }
     natives = gen.Natives()
-    natives.collect(gen.read_names())
+    names = gen.read_names()
+    natives.collect(names)
     docs = {}
     for name, key, _ in natives.funcs["builtins"]:
         obj = vars(builtins).get(name)
@@ -35,6 +76,53 @@ def generate():
             obj = getattr(posix, name)
             docs[key] = obj.__doc__
             signatures[key] = obj.__text_signature__
+
+    for module in (
+        "_bisect", "_codecs", "_imp", "_io", "_signal", "_socket",
+        "_posixsubprocess", "_string", "_thread", "audioop", "fcntl", "resource",
+        "select",
+        "sys", "termios", "time", "zlib",
+    ):
+        ref = importlib.import_module(module)
+        for name, key, _ in natives.funcs.get(module, ()):
+            obj = getattr(ref, name, None)
+            if obj and obj.__doc__:
+                docs[key] = obj.__doc__
+            if sig := getattr(obj, "__text_signature__", None):
+                signatures[key] = sig
+
+    receivers = method_receivers()
+    bound_type = type(receivers["T_SRE_PATTERN"].match)
+    class_methods = set()
+    for owner, name, key, *_ in natives.methods:
+        if owner not in receivers:
+            continue
+        receiver = receivers[owner]
+        method = vars(type(receiver)).get(name)
+        if isinstance(method, MethodDescriptorType):
+            if type(getattr(receiver, name)) is bound_type:
+                class_methods.add(key)
+        if sig := getattr(method, "__text_signature__", None):
+            if signatures.setdefault(key, sig) != sig:
+                raise ValueError(f"conflicting signatures for {key}")
+        if method and method.__doc__:
+            docs[key] = method.__doc__
+
+    fields = {
+        **types,
+        **{owner: type(obj) for owner, obj in receivers.items()},
+        "T_CODE": pytypes.CodeType,
+        "T_FUNCTION": pytypes.FunctionType,
+        "T_METHOD": pytypes.MethodType,
+        "T_BUILTIN": pytypes.BuiltinFunctionType,
+        "T_FRAME": pytypes.FrameType,
+        "T_TRACEBACK": pytypes.TracebackType,
+        "T_GENERIC_ALIAS": pytypes.GenericAlias,
+        "T_MODULE": pytypes.ModuleType,
+    }
+    for owner, name, key, *_ in natives.methods:
+        if name == "__length_hint__" and owner.endswith("ITER"):
+            docs[key] = type(iter([])).__length_hint__.__doc__
 
     # Several types share the same native ID. Only share identical prose.
     methods = {}
@@ -55,6 +143,12 @@ def generate():
         header = cls.__name__ + cls.__text_signature__
         text = header + "\n--\n\n" + cls.__doc__
         yield f"    if tp == {key} {{ return {literal(text)} }}"
+    for key, receiver in receivers.items():
+        cls = type(receiver)
+        if doc := cls.__doc__:
+            if sig := cls.__text_signature__:
+                doc = cls.__name__ + sig + "\n--\n\n" + doc
+            yield f"    if tp == {key} {{ return {literal(doc)} }}"
     for key, cls in types.items():
         if cls.__doc__:
             yield f"    if tp == {key} {{ return {literal(cls.__doc__)} }}"
@@ -86,6 +180,68 @@ def generate():
     yield "    match id {"
     for key, sig in sorted(signatures.items()):
         yield f"        {key} => {literal(sig)},"
+    yield '        _ => "",'
+    yield "    }"
+    yield "}"
+    yield ""
+
+    yield "pub fn native_takes_class(id: u64) -> bool {"
+    yield "    match id {"
+    for key in sorted(class_methods):
+        yield f"        {key} => true,"
+    yield "        _ => false,"
+    yield "    }"
+    yield "}"
+    yield ""
+
+    yield "pub fn native_member(owner: u64, name: u64) -> bool {"
+    members = {}
+    for owner, name in sorted(natives.getters):
+        cls = fields.get(owner)
+        if cls is None:
+            continue
+        if isinstance(vars(cls).get(name), pytypes.MemberDescriptorType):
+            members.setdefault(owner, []).append(gen.name_const(name, names))
+    for owner, ids in members.items():
+        yield f"    if owner == {owner} {{"
+        yield "        return match name {"
+        for key in ids:
+            yield f"            {key} => true,"
+        yield "            _ => false,"
+        yield "        }"
+        yield "    }"
+    yield "    false"
+    yield "}"
+    yield ""
+
+    yield "pub fn native_field_doc(getter: u64) -> str {"
+    yield "    match getter {"
+    field_docs = {}
+    for (owner, name), getter in natives.getters.items():
+        if owner in receivers:
+            field = vars(fields[owner]).get(name)
+            if field and field.__doc__:
+                field_docs[getter] = field.__doc__
+    for getter, doc in sorted(field_docs.items()):
+        yield f"        {getter} => {literal(doc)},"
+    yield '        _ => "",'
+    yield "    }"
+    yield "}"
+    yield ""
+
+    yield "pub fn structseq_doc(tp: str, field: str) -> str {"
+    yield "    match tp {"
+    for cls in (type(sys.flags), type(sys.version_info), type(sys.hash_info),
+                type(sys.float_info), type(sys.int_info), type(sys.thread_info),
+                time.struct_time):
+        label = f"{cls.__module__}.{cls.__name__}"
+        yield f'        "{label}" => match field {{'
+        yield f'            "" => {literal(cls.__doc__ or "")},'
+        for name, obj in vars(cls).items():
+            if isinstance(obj, pytypes.MemberDescriptorType) and obj.__doc__:
+                yield f'            "{name}" => {literal(obj.__doc__)},'
+        yield '            _ => "",'
+        yield "        },"
     yield '        _ => "",'
     yield "    }"
     yield "}"

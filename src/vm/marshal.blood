@@ -18,10 +18,56 @@ pub const PYC_HEADER: u64 = 16
 priv struct Reader {
     priv pos: u64
     priv refs: Vec<Val>
-    priv pending_items: u64
+    priv open_tuples: Vec<u64>
+    priv patches: Vec<TuplePatch>
+    priv pending: bool
     priv depth: u64
     priv file: Val
     priv readinto: Val
+}
+
+/// An unfinished tuple has no storage yet. A private list stands in for
+/// it until its length is verified by consuming every item. Keeping the
+/// marker unhashable prevents incomplete tuples from becoming keys.
+@derive(Copy)
+priv struct TuplePatch {
+    priv owner: Val
+    priv index: u64
+    priv key: Val
+    priv marker: Val
+}
+
+priv fn r_finish(w: World, mut t: Thread, r: Reader) needs { Sys }
+    fails { PyErr } {
+    for patch in r.patches {
+        let a = patch.owner.bits
+        let target = list_get(w, patch.marker.bits, 0)
+        if !patch.key.is_null() {
+            // A repeated dictionary key may have overwritten this value.
+            let old = dict_get(w, mut t, a, patch.key)?
+            defer decref(w, mut t, old)
+            if old.bits == patch.marker.bits {
+                dict_set(w, mut t, a, patch.key, target)?
+            }
+        } else {
+            let base = if is_exact(w, patch.owner, T_LIST) {
+                list_buf(w, a)
+            } else { a + TUPLE_ITEMS }
+            stv(w, base + patch.index, newref(w, t, target))
+            decref(w, mut t, patch.marker)
+        }
+    }
+}
+
+priv fn r_cleanup(w: World, mut t: Thread, r: Reader) needs { Sys } {
+    for value in r.refs {
+        if !value.is_null() { decref(w, mut t, value) }
+    }
+    for patch in r.patches {
+        decref(w, mut t, patch.owner)
+        if !patch.key.is_null() { decref(w, mut t, patch.key) }
+        decref(w, mut t, patch.marker)
+    }
 }
 
 priv fn eof(w: World, mut t: Thread) -> PyErr needs { Sys } {
@@ -63,7 +109,8 @@ priv fn r_stream_bytes(w: World, mut t: Thread, r: Reader, n: u64,
                 fail raise_msg(w, mut t, T_EOF_ERROR,
                     "EOF read where object expected")
             }
-            fail eof(w, mut t)
+            fail raise_msg(w, mut t, T_EOF_ERROR,
+                "EOF read where not expected")
         }
         let got = got_i.to_u64()
         let bv = bytearray_view(w, cur_ba.bits)
@@ -77,7 +124,8 @@ priv fn r_stream_bytes(w: World, mut t: Thread, r: Reader, n: u64,
                 fail raise_msg(w, mut t, T_EOF_ERROR,
                     "EOF read where object expected")
             }
-            fail eof(w, mut t)
+            fail raise_msg(w, mut t, T_EOF_ERROR,
+                "EOF read where not expected")
         }
         got_total += got
     }
@@ -113,7 +161,7 @@ priv fn r_byte_kind(w: World, mut t: Thread, d: [u8], mut r: Reader,
             fail raise_msg(w, mut t, T_EOF_ERROR,
                 "EOF read where object expected")
         }
-        fail eof(w, mut t)
+        fail raise_msg(w, mut t, T_EOF_ERROR, "EOF read where not expected")
     }
     let b = d[r.pos]
     r.pos += 1
@@ -169,8 +217,10 @@ priv fn r_take(w: World, mut t: Thread, d: [u8], mut r: Reader, n: u64) -> u64
 }
 
 /// Records `v` for later back-references when its type byte asked for it.
-priv fn r_ref(mut r: Reader, flag: bool, v: Val) -> Val {
-    if flag { r.refs.push(v) }
+/// Own each reference until decoding ends. A dict can overwrite an entry
+/// before a subsequent back-reference asks for the original key or value.
+priv fn r_ref(w: World, t: Thread, mut r: Reader, flag: bool, v: Val) -> Val {
+    if flag { r.refs.push(newref(w, t, v)) }
     v
 }
 
@@ -182,8 +232,13 @@ priv fn r_reserve(mut r: Reader, flag: bool) -> u64 {
     idx
 }
 
-priv fn r_fill(mut r: Reader, flag: bool, idx: u64, v: Val) -> Val {
-    if flag { r.refs[idx] = v }
+priv fn r_fill(w: World, mut t: Thread, mut r: Reader, flag: bool,
+    idx: u64, v: Val) -> Val needs { Sys } {
+    if flag {
+        let old = r.refs[idx]
+        r.refs[idx] = newref(w, t, v)
+        if !old.is_null() { decref(w, mut t, old) }
+    }
     v
 }
 
@@ -192,17 +247,36 @@ priv fn r_big(w: World, mut t: Thread, d: [u8], mut r: Reader) -> Val
     needs { Sys } fails { PyErr } {
     let n = r_long(w, mut t, d, mut r)?
     let count = n.unsigned_abs()
-    let bs = r_read_vec(w, mut t, d, mut r, count * 2, false)?
+    if count > 0x7fff_ffff {
+        fail bad_marshal(w, mut t, "long size out of range")
+    }
+    // CPython reserves a 32-bit limb for each pair of digits before
+    // reading them. Preserve allocation error precedence on short data
+    // without allocating an untrusted length.
+    if count > (d.len() - r.pos) / 2 && r.file.is_null() {
+        let limit: [i64; 2] = [0, 0]
+        let _ = try { FcntlHost.getrlimit(9i32, mut limit)? } catch {
+            std.os.Errno { .. } => -1i32,
+        }
+        if limit[0] > 0 && ((count + 1) / 2) * 4 > limit[0].to_u64() {
+            fail raise_bare(w, mut t, T_MEMORY_ERROR)
+        }
+    }
+    let digits: Vec<u64> = []
+    for _ in 0..count {
+        let digit = r_uint(w, mut t, d, mut r, 2)?
+        if digit >= 0x8000 {
+            fail bad_marshal(w, mut t, "digit out of range in long")
+        }
+        digits.push(digit)
+    }
     let big = big_zero()
     let i = count
     while i > 0 {
         i -= 1
-        let digit = bs[i * 2].to_u64() | (bs[i * 2 + 1].to_u64() << 8)
-        if digit >= 0x8000 {
-            fail bad_marshal(w, mut t, "digit out of range in long")
-        }
+        let digit = digits[i]
         if i + 1 == count && digit == 0 {
-            fail bad_marshal(w, mut t, "unnormalized long")
+            fail bad_marshal(w, mut t, "unnormalized long data")
         }
         big = big_add(big_shl(big, 15), big_from_u64(digit))
     }
@@ -214,7 +288,12 @@ priv fn r_float_text(w: World, mut t: Thread, d: [u8], mut r: Reader) -> f64
     needs { Sys } fails { PyErr } {
     let n = r_byte(w, mut t, d, mut r)?.to_u64()
     let bs = r_read_vec(w, mut t, d, mut r, n, false)?
-    std.num.parse_f64_bytes(bs) ?? 0.0
+    let size: u64 = 0
+    while size < n && bs[size] != 0 { size += 1 }
+    let (value, end) = float_scan(bs[0..size], 0)
+    if end != 0 && end == size { return value }
+    let text = std.text.from_utf8_lossy(bs[0..std.num.min(size, 200)])
+    fail value_error(w, mut t, "could not convert string to float: '$text'")
 }
 
 priv fn r_float_bin(w: World, mut t: Thread, d: [u8], mut r: Reader) -> f64
@@ -223,8 +302,12 @@ priv fn r_float_bin(w: World, mut t: Thread, d: [u8], mut r: Reader) -> f64
 }
 
 priv fn r_str(w: World, mut t: Thread, d: [u8], mut r: Reader, n: u64,
-    interned: bool) -> Val needs { Sys } fails { PyErr } {
-    let s = if !r.file.is_null() {
+    interned: bool, ascii: bool) -> Val needs { Sys } fails { PyErr } {
+    let s = if ascii {
+        // The ASCII tags store one code point per byte.
+        let bs = r_read_vec(w, mut t, d, mut r, n, false)?
+        latin1_decode(w, mut t, bs)
+    } else if !r.file.is_null() {
         let bs = r_stream_bytes(w, mut t, r, n, false)?
         codec_decode_id(w, mut t, CODEC_UTF8, bs, nm(w, S_SURROGATEPASS))?
     } else {
@@ -235,70 +318,69 @@ priv fn r_str(w: World, mut t: Thread, d: [u8], mut r: Reader, n: u64,
     if interned { intern(w, mut t, s) } else { s }
 }
 
-/// Reads `n` objects into consecutive references, releasing them all if
-/// one fails. A NULL object is an error inside a container.
+priv fn r_drop_items(w: World, mut t: Thread, items: [Val]) needs { Sys } {
+    for x in items { decref(w, mut t, x) }
+}
+
+/// Wait for all the items before allocating a tuple. A stream can
+/// announce an arbitrarily large size and end after its first item.
 priv fn r_items(w: World, mut t: Thread, d: [u8], mut r: Reader, n: u64,
-    mut out: Vec<Val>, mutable_item: bool) needs { Sys } fails { PyErr } {
-    for _ in 0..n {
-        let v = try {
-            r_object(w, mut t, d, mut r, mutable_item)?
-        } catch {
-            PyErr { .. } => NULL
-        }
+    list: Val) -> Val needs { Sys } fails { PyErr } {
+    let items: Vec<Val> = []
+    let pending: Vec<u64> = []
+    errdefer r_drop_items(w, mut t, items)
+    for i in 0..n {
+        let v = r_object(w, mut t, d, mut r, true)?
         if v.is_null() {
-            if t.exc.is_null() {
-                let what = if mutable_item { "list" } else { "tuple" }
-                let _ = type_error(w, mut t,
-                    "NULL object in marshal data for $what")
-            }
-            for x in out { decref(w, mut t, x) }
-            fail PyErr {}
+            let what = if list.is_null() { "tuple" } else { "list" }
+            fail type_error(w, mut t, "NULL object in marshal data for $what")
         }
-        out.push(v)
+        if r.pending {
+            pending.push(i)
+            r.pending = false
+        }
+        items.push(v)
     }
+    let owner = list
+    if list.is_null() {
+        owner = ptr(tuple_alloc(w, mut t, n))
+        for i in 0..n { tuple_put(w, owner.bits, i, items[i]) }
+    } else {
+        for x in items { list_push(w, mut t, list.bits, x) }
+    }
+    for index in pending {
+        r.patches.push(TuplePatch { owner: newref(w, t, owner), index,
+            key: NULL, marker: newref(w, t, items[index]) })
+    }
+    owner
 }
 
 priv fn r_tuple(w: World, mut t: Thread, d: [u8], mut r: Reader, n: u64,
     flag: bool) -> Val needs { Sys } fails { PyErr } {
     let idx = r_reserve(mut r, flag)
-    // Each item needs at least one byte. For streams the length is
-    // unknown, so defer large allocations until the items have arrived.
-    let budget = if r.file.is_null() { d.len() } else { 1_048_576 }
-    let early = flag && n > 0 && r.pending_items + n <= budget
-    let tup: u64 = 0
-    if early {
-        tup = tuple_alloc(w, mut t, n)
-        r.refs[idx] = ptr(tup)
-        r.pending_items += n
+    if flag { r.open_tuples.push(idx) }
+    let tup = r_items(w, mut t, d, mut r, n, NULL)?
+    if flag {
+        let _ = r.open_tuples.pop() ?? 0
+        let marker = r.refs[idx]
+        if !marker.is_null() { list_append(w, mut t, marker.bits, tup) }
     }
-    errdefer {
-        if early { decref(w, mut t, ptr(tup)) }
-    }
-    let items: Vec<Val> = []
-    r_items(w, mut t, d, mut r, n, mut items, false)?
-    if early {
-        r.pending_items -= n
-    } else {
-        tup = tuple_alloc(w, mut t, n)
-    }
-    for i in 0..n { tuple_put(w, tup, i, items[i]) }
-    r_fill(mut r, flag, idx, ptr(tup))
+    r_fill(w, mut t, mut r, flag, idx, tup)
 }
 
 priv fn r_list(w: World, mut t: Thread, d: [u8], mut r: Reader, flag: bool)
     -> Val needs { Sys } fails { PyErr } {
     let n = r_size(w, mut t, d, mut r, "list")?
-    let l = r_ref(mut r, flag, list_new(w, mut t))
+    let empty = list_new(w, mut t)
+    let l = r_ref(w, t, mut r, flag, empty)
     errdefer decref(w, mut t, l)
-    let items: Vec<Val> = []
-    r_items(w, mut t, d, mut r, n, mut items, true)?
-    for v in items { list_push(w, mut t, l.bits, v) }
-    l
+    r_items(w, mut t, d, mut r, n, l)?
 }
 
 priv fn r_dict(w: World, mut t: Thread, d: [u8], mut r: Reader, flag: bool)
     -> Val needs { Sys } fails { PyErr } {
-    let dict = r_ref(mut r, flag, dict_new(w, mut t))
+    let empty = dict_new(w, mut t)
+    let dict = r_ref(w, t, mut r, flag, empty)
     errdefer decref(w, mut t, dict)
     loop {
         let k = r_object(w, mut t, d, mut r, false)?
@@ -308,6 +390,11 @@ priv fn r_dict(w: World, mut t: Thread, d: [u8], mut r: Reader, flag: bool)
         if v.is_null() { return dict }
         defer decref(w, mut t, v)
         dict_set(w, mut t, dict.bits, k, v)?
+        if r.pending {
+            r.patches.push(TuplePatch { owner: newref(w, t, dict), index: 0,
+                key: newref(w, t, k), marker: newref(w, t, v) })
+            r.pending = false
+        }
     }
 }
 
@@ -317,7 +404,7 @@ priv fn r_set(w: World, mut t: Thread, d: [u8], mut r: Reader, flag: bool,
     let s = if frozen { frozenset_new(w, mut t) } else { set_new(w, mut t) }
     errdefer decref(w, mut t, s)
     let idx = r_reserve(mut r, flag)
-    if !frozen && flag { r.refs[idx] = s }
+    if !frozen && flag { r.refs[idx] = newref(w, t, s) }
     for _ in 0..n {
         let v = r_object(w, mut t, d, mut r, false)?
         if v.is_null() {
@@ -326,7 +413,7 @@ priv fn r_set(w: World, mut t: Thread, d: [u8], mut r: Reader, flag: bool,
         defer decref(w, mut t, v)
         set_add(w, mut t, s.bits, v)?
     }
-    r_fill(mut r, flag, idx, s)
+    r_fill(w, mut t, mut r, flag, idx, s)
 }
 
 /// Reads one object that must be present, for a code object field.
@@ -334,7 +421,7 @@ priv fn r_field(w: World, mut t: Thread, d: [u8], mut r: Reader,
     mut keep: Vec<Val>) -> Val needs { Sys } fails { PyErr } {
     let v = r_object(w, mut t, d, mut r, false)?
     if v.is_null() {
-        fail type_error(w, mut t, "NULL object in marshal data for code")
+        fail type_error(w, mut t, "NULL object in marshal data for code object")
     }
     keep.push(v)
     v
@@ -358,6 +445,30 @@ priv fn r_code_fields(w: World, mut t: Thread, d: [u8], mut r: Reader,
     let firstlineno = r_long(w, mut t, d, mut r)?.to_u64()
     let linetable = r_field(w, mut t, d, mut r, mut keep)?
     let exctable = r_field(w, mut t, d, mut r, mut keep)?
+    // code_new reads the concrete tuple and bytes layouts directly.
+    if argcount > 0x7fff_ffff || posonly > argcount || kwonly > 0x7fff_ffff
+        || stacksize > 0x7fff_ffff || flags > 0x7fff_ffff
+        || !is_exact(w, code, T_BYTES) || !is_exact(w, consts, T_TUPLE)
+        || !is_exact(w, names, T_TUPLE) || !is_exact(w, lpnames, T_TUPLE)
+        || !is_exact(w, lpkinds, T_BYTES) || !is_str(w, filename)
+        || !is_str(w, name) || !is_str(w, qualname)
+        || !is_exact(w, linetable, T_BYTES) || !is_exact(w, exctable, T_BYTES)
+        || tuple_len(w, lpnames.bits) != bytes_len(w, lpkinds.bits) {
+        fail system_error(w, mut t, "bad argument to internal function")
+    }
+    if bytes_len(w, code.bits) % 2 != 0 {
+        fail value_error(w, mut t, "code: co_code is malformed")
+    }
+    let locals = count_kinds(w, lpkinds.bits, CO_FAST_LOCAL)
+    code_validate_counts(w, mut t, argcount, posonly, kwonly, flags, locals)?
+    let slots: Vec<Val> = [names, lpnames]
+    for slot in slots {
+        for i in 0..tuple_len(w, slot.bits) {
+            if !is_str(w, tuple_get(w, slot.bits, i)) {
+                fail system_error(w, mut t, "non-string found in code slot")
+            }
+        }
+    }
     code_new(w, mut t, CodeInit { argcount, posonly, kwonly, stacksize,
         flags, firstlineno, code, consts, names, lpnames, lpkinds,
         filename, name, qualname, linetable, exctable })
@@ -372,23 +483,28 @@ priv fn r_code(w: World, mut t: Thread, d: [u8], mut r: Reader, flag: bool)
     }
     for v in keep { decref(w, mut t, v) }
     if c.is_null() { fail PyErr {} }
-    r_fill(mut r, flag, idx, c)
+    r_fill(w, mut t, mut r, flag, idx, c)
 }
 
 priv fn r_backref(w: World, mut t: Thread, d: [u8], mut r: Reader,
-    mutable_item: bool) -> Val needs { Sys } fails { PyErr } {
+    allow_pending: bool) -> Val needs { Sys } fails { PyErr } {
     let n = r_long(w, mut t, d, mut r)?
     if n < 0 || n.to_u64() >= r.refs.len() {
         fail bad_marshal(w, mut t, "invalid reference")
     }
-    let v = r.refs[n.to_u64()]
-    if v.is_null() { fail bad_marshal(w, mut t, "invalid reference") }
-    // A new tuple has zeroed slots until r_items finishes. Only lists
-    // and dictionary values may retain it without inspecting its fields.
-    if !mutable_item && is_exact(w, v, T_TUPLE)
-        && tuple_len(w, v.bits) != 0 && tuple_get(w, v.bits, 0).is_null() {
-        fail bad_marshal(w, mut t, "invalid reference")
+    let idx = n.to_u64()
+    let v = r.refs[idx]
+    if (v.is_null() || is_exact(w, v, T_LIST))
+        && r.open_tuples.contains(idx) {
+        if !allow_pending { fail bad_marshal(w, mut t, "invalid reference") }
+        r.pending = true
+        if v.is_null() {
+            let marker = list_new(w, mut t)
+            r.refs[idx] = newref(w, t, marker)
+            return marker
+        }
     }
+    if v.is_null() { fail bad_marshal(w, mut t, "invalid reference") }
     newref(w, t, v)
 }
 
@@ -402,33 +518,38 @@ priv fn r_typed(w: World, mut t: Thread, d: [u8], mut r: Reader, kind: u8,
     if kind == 'S' { return ptr(T_STOP_ITERATION) }
     if kind == 'i' {
         let i = r_long(w, mut t, d, mut r)?
-        return r_ref(mut r, flag, imm(i))
+        return r_ref(w, t, mut r, flag, imm(i))
     }
     if kind == 'I' {
         let u = r_uint(w, mut t, d, mut r, 8)?
-        return r_ref(mut r, flag, int_from_i64(w, mut t, as_signed(u)))
+        let value = int_from_i64(w, mut t, as_signed(u))
+        return r_ref(w, t, mut r, flag, value)
     }
     if kind == 'l' {
         let v = r_big(w, mut t, d, mut r)?
-        return r_ref(mut r, flag, v)
+        return r_ref(w, t, mut r, flag, v)
     }
     if kind == 'f' {
         let x = r_float_text(w, mut t, d, mut r)?
-        return r_ref(mut r, flag, float_new(w, mut t, x))
+        let value = float_new(w, mut t, x)
+        return r_ref(w, t, mut r, flag, value)
     }
     if kind == 'g' {
         let x = r_float_bin(w, mut t, d, mut r)?
-        return r_ref(mut r, flag, float_new(w, mut t, x))
+        let value = float_new(w, mut t, x)
+        return r_ref(w, t, mut r, flag, value)
     }
     if kind == 'x' {
         let re = r_float_text(w, mut t, d, mut r)?
         let im = r_float_text(w, mut t, d, mut r)?
-        return r_ref(mut r, flag, complex_new(w, mut t, re, im))
+        let value = complex_new(w, mut t, re, im)
+        return r_ref(w, t, mut r, flag, value)
     }
     if kind == 'y' {
         let re = r_float_bin(w, mut t, d, mut r)?
         let im = r_float_bin(w, mut t, d, mut r)?
-        return r_ref(mut r, flag, complex_new(w, mut t, re, im))
+        let value = complex_new(w, mut t, re, im)
+        return r_ref(w, t, mut r, flag, value)
     }
     if kind == 's' {
         let n = r_size(w, mut t, d, mut r, "bytes object")?
@@ -439,17 +560,18 @@ priv fn r_typed(w: World, mut t: Thread, d: [u8], mut r: Reader, kind: u8,
             let at = r_take(w, mut t, d, mut r, n)?
             bytes_new(w, mut t, d[at..at + n])
         }
-        return r_ref(mut r, flag, b)
+        return r_ref(w, t, mut r, flag, b)
     }
     if kind == 'u' || kind == 't' || kind == 'a' || kind == 'A' {
         let n = r_size(w, mut t, d, mut r, "string")?
-        let s = r_str(w, mut t, d, mut r, n, kind == 't' || kind == 'A')?
-        return r_ref(mut r, flag, s)
+        let s = r_str(w, mut t, d, mut r, n, kind == 't' || kind == 'A',
+            kind == 'a' || kind == 'A')?
+        return r_ref(w, t, mut r, flag, s)
     }
     if kind == 'z' || kind == 'Z' {
         let n = r_byte(w, mut t, d, mut r)?.to_u64()
-        let s = r_str(w, mut t, d, mut r, n, kind == 'Z')?
-        return r_ref(mut r, flag, s)
+        let s = r_str(w, mut t, d, mut r, n, kind == 'Z', true)?
+        return r_ref(w, t, mut r, flag, s)
     }
     if kind == ')' {
         let n = r_byte(w, mut t, d, mut r)?.to_u64()
@@ -469,13 +591,13 @@ priv fn r_typed(w: World, mut t: Thread, d: [u8], mut r: Reader, kind: u8,
 
 /// Reads one object; NULL for the marker that ends a dict.
 priv fn r_object(w: World, mut t: Thread, d: [u8], mut r: Reader,
-    mutable_item: bool) -> Val needs { Sys } fails { PyErr } {
+    allow_pending: bool) -> Val needs { Sys } fails { PyErr } {
     let code = r_byte_kind(w, mut t, d, mut r, true)?
     if r.depth >= MARSHAL_DEPTH_MAX {
         fail value_error(w, mut t, "recursion limit exceeded")
     }
     if (code & ~FLAG_REF) == 'r' {
-        return r_backref(w, mut t, d, mut r, mutable_item)?
+        return r_backref(w, mut t, d, mut r, allow_pending)?
     }
     r.depth += 1
     let v = try {
@@ -494,11 +616,15 @@ priv fn r_object(w: World, mut t: Thread, d: [u8], mut r: Reader,
 pub fn marshal_loads(w: World, mut t: Thread, data: [u8]) -> Val
     needs { Sys } fails { PyErr } {
     let r = Reader { pos: 0, refs: [],
-        pending_items: 0, depth: 0, file: NULL, readinto: NULL }
+        open_tuples: [], patches: [], pending: false,
+        depth: 0, file: NULL, readinto: NULL }
+    defer r_cleanup(w, mut t, r)
     let v = r_object(w, mut t, data, mut r, false)?
     if v.is_null() {
         fail type_error(w, mut t, "NULL object in marshal data for object")
     }
+    errdefer decref(w, mut t, v)
+    r_finish(w, mut t, r)?
     v
 }
 
@@ -518,11 +644,15 @@ pub fn marshal_load_file(w: World, mut t: Thread, file: Val) -> Val
     defer decref(w, mut t, ri_fn)
     let empty: Vec<u8> = []
     let r = Reader { pos: 0, refs: [],
-        pending_items: 0, depth: 0, file, readinto: ri_fn }
+        open_tuples: [], patches: [], pending: false,
+        depth: 0, file, readinto: ri_fn }
+    defer r_cleanup(w, mut t, r)
     let v = r_object(w, mut t, empty, mut r, false)?
     if v.is_null() {
         fail type_error(w, mut t, "NULL object in marshal data for object")
     }
+    errdefer decref(w, mut t, v)
+    r_finish(w, mut t, r)?
     v
 }
 

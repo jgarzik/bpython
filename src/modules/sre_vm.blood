@@ -251,8 +251,7 @@ pub fn sre_state_new(inp: SreInput, groups: u64, start: u64, end: u64)
     // Allocate one extra pair so CPython's `arg <= 2 * groups + 1` validator
     // bound never overflows `marks`.
     let nmarks = (groups + 1) * 2
-    let marks: Vec<i64> = Vec.with_capacity(nmarks)
-    for _ in 0..nmarks { marks.push(-1) }
+    let marks: Vec<i64> = Vec.filled(nmarks, -1i64)
     SreState {
         inp,
         start,
@@ -489,18 +488,16 @@ priv fn sre_count(w: World, mut t: Thread, mut st: SreState, code: [u32],
 priv enum SreResume {
     None,
     Branch,
-    RepeatOne1,
-    RepeatOne2,
+    RepeatOne,
     MinRepeatOne,
     Repeat,
-    MaxUntil1,
-    MaxUntil2,
-    MaxUntil3,
-    MinUntil1,
-    MinUntil2,
-    MinUntil3,
-    PossessiveRepeat1,
-    PossessiveRepeat2,
+    Required,
+    GreedyItem,
+    GreedyTail,
+    LazyTail,
+    LazyItem,
+    PossessiveRequired,
+    PossessiveItem,
     AtomicGroup,
     Assert,
     AssertNot,
@@ -518,53 +515,53 @@ priv struct SreCtx {
     priv pat: u64
     priv ptr: i64
     priv count: i64
-    priv chr: u32
     priv rep_idx: i64
     priv saved_last_ptr: i64
     priv saved_lastmark: i64
     priv saved_lastindex: i64
     priv mark_base: u64
     priv mark_count: u64
-    priv mark_saved: bool
     priv toplevel: bool
     priv jmp: SreResume
 }
 
+@inline(always)
 priv fn SreCtx.new(pat: u64, toplevel: bool, jmp: SreResume) -> SreCtx {
     SreCtx {
         pat,
         ptr: 0,
         count: 0,
-        chr: 0,
         rep_idx: -1,
         saved_last_ptr: -1,
         saved_lastmark: -1,
         saved_lastindex: -1,
         mark_base: 0,
         mark_count: 0,
-        mark_saved: false,
         toplevel,
         jmp,
     }
 }
 
+@inline(always)
 priv fn SreCtx.save_marks(mut ctx: SreCtx, mut st: SreState, copy: bool) {
     ctx.saved_lastmark = st.lastmark
     ctx.saved_lastindex = st.lastindex
-    ctx.mark_saved = copy
-    if copy {
+    ctx.mark_count = 0
+    if copy && st.lastmark >= 0 {
         let (base, count) = sre_marks_push(mut st, st.lastmark)
         ctx.mark_base = base
         ctx.mark_count = count
     }
 }
 
+@inline(always)
 priv fn SreCtx.discard_marks(ctx: SreCtx, mut st: SreState) {
-    if ctx.mark_saved { sre_marks_discard(mut st, ctx.mark_base) }
+    if ctx.mark_count != 0 { sre_marks_discard(mut st, ctx.mark_base) }
 }
 
+@inline(always)
 priv fn SreCtx.restore_marks(ctx: SreCtx, mut st: SreState, discard: bool) {
-    if ctx.mark_saved {
+    if ctx.mark_count != 0 {
         sre_marks_restore(mut st, ctx.mark_base, ctx.mark_count, discard)
     }
     st.lastmark = ctx.saved_lastmark
@@ -573,6 +570,7 @@ priv fn SreCtx.restore_marks(ctx: SreCtx, mut st: SreState, discard: bool) {
 
 // Initial dispatch and backtracking must apply the same first-character
 // filter and release saved captures only after exhausting all alternatives.
+@inline(always)
 priv fn SreState.next_branch(mut st: SreState, w: World, code: [u32],
     mut stack: Vec<SreCtx>, first: u64, ptr: i64) -> Option<u64>
     needs { PosixExtHost } {
@@ -601,9 +599,326 @@ priv fn SreState.next_branch(mut st: SreState, w: World, code: [u32],
     .None
 }
 
+// A child starts at st.ptr. Its parent keeps the input and pattern
+// positions to which a failed match must backtrack.
+@derive(Copy)
+priv enum SreStep {
+    Enter(u64),
+    Dispatch { next: u64, pos: i64 },
+    Return(i64),
+}
+
+@inline(always)
+priv fn SreStep.apply(step: SreStep, mut pat: u64, mut ptr: i64,
+    mut ret: i64) -> SrePhase {
+    match step {
+        .Enter(next) => {
+            pat = next
+            .Enter
+        },
+        .Dispatch { next, pos } => {
+            pat = next
+            ptr = pos
+            .Dispatch
+        },
+        .Return(result) => {
+            ret = result
+            .Return
+        },
+    }
+}
+
+@inline(always)
+priv fn sre_child(mut stack: Vec<SreCtx>, next: u64, resume: SreResume)
+    -> SreStep {
+    let top = match resume {
+        .AtomicGroup | .Assert | .AssertNot
+        | .PossessiveRequired | .PossessiveItem => false,
+        _ => stack[stack.len() - 1].toplevel,
+    }
+    stack.push(SreCtx.new(next, top, resume))
+    .Enter(next)
+}
+
+// A greedy one-character repeat walks backwards, skipping positions
+// that cannot match a literal tail. A lazy one advances one item at a time.
+@inline(always)
+priv fn SreState.try_one_tail(mut st: SreState, w: World, code: [u32],
+    mut stack: Vec<SreCtx>, lazy: bool) -> SreStep needs { PosixExtHost } {
+    let ci = stack.len() - 1
+    let pat = stack[ci].pat
+    let tail = pat + code[pat].to_u64()
+    let minc = code[pat + 1].to_i64()
+    let maxc = code[pat + 2]
+    if !lazy && code[tail] == SRE_OP_LITERAL {
+        let want = code[tail + 1]
+        while stack[ci].count >= minc {
+            let pos = stack[ci].ptr.to_u64()
+            if pos < st.end && sre_ch(w, st.inp, pos) == want { break }
+            stack[ci].ptr -= 1
+            stack[ci].count -= 1
+        }
+    }
+    if stack[ci].count < minc || (maxc != SRE_MAXREPEAT.to_u32()
+        && stack[ci].count > maxc.to_i64()) {
+        stack[ci].discard_marks(mut st)
+        return .Return(0)
+    }
+    st.ptr = stack[ci].ptr.to_u64()
+    let resume = if lazy { SreResume.MinRepeatOne } else { SreResume.RepeatOne }
+    sre_child(mut stack, tail, resume)
+}
+
+@inline(always)
+priv fn SreState.repeat_one(mut st: SreState, w: World, mut t: Thread,
+    code: [u32], mut stack: Vec<SreCtx>, op: u32) -> SreStep
+    needs { Sys } fails { PyErr } {
+    let ci = stack.len() - 1
+    let pat = stack[ci].pat
+    let start = stack[ci].ptr.to_u64()
+    let minc = code[pat + 1]
+    if minc.to_u64() > st.end - start { return .Return(0) }
+    let lazy = op == SRE_OP_MIN_REPEAT_ONE
+    let limit = if lazy { minc } else { code[pat + 2] }
+    st.ptr = start
+    let count = if lazy && minc == 0 { 0 } else {
+        sre_count(w, mut t, mut st, code, pat + 3, limit)?
+    }
+    if count < 0 { return .Return(count) }
+    if count < minc.to_i64() { return .Return(0) }
+    let pos = start + count.to_u64()
+    let tail = pat + code[pat].to_u64()
+    let top = stack[ci].toplevel
+    if code[tail] == SRE_OP_SUCCESS
+        && (pos == st.end || (lazy && !(top && st.match_all)))
+        && !(top && st.must_advance && pos == st.start) {
+        st.ptr = pos
+        return .Return(1)
+    }
+    if op == SRE_OP_POSSESSIVE_REPEAT_ONE {
+        return .Dispatch { next: tail, pos: pos.to_i64() }
+    }
+    stack[ci].count = count
+    stack[ci].ptr = pos.to_i64()
+    stack[ci].save_marks(mut st, st.repeat_idx >= 0)
+    st.try_one_tail(w, code, mut stack, lazy)
+}
+
+@inline(always)
+priv fn SreState.retry_one(mut st: SreState, w: World, mut t: Thread,
+    code: [u32], mut stack: Vec<SreCtx>, lazy: bool, ret: i64) -> SreStep
+    needs { Sys } fails { PyErr } {
+    let ci = stack.len() - 1
+    if ret != 0 {
+        stack[ci].discard_marks(mut st)
+        return .Return(ret)
+    }
+    stack[ci].restore_marks(mut st, false)
+    if lazy {
+        st.ptr = stack[ci].ptr.to_u64()
+        let body = stack[ci].pat + 3
+        let count = sre_count(w, mut t, mut st, code, body, 1)?
+        if count <= 0 {
+            stack[ci].discard_marks(mut st)
+            return .Return(count)
+        }
+        stack[ci].ptr += 1
+        stack[ci].count += 1
+    } else {
+        stack[ci].ptr -= 1
+        stack[ci].count -= 1
+    }
+    st.try_one_tail(w, code, mut stack, lazy)
+}
+
+@inline(always)
+priv fn SreState.end_repeat(mut st: SreState, ri: u64) {
+    st.repeat_idx = st.repeats[ri].prev
+    st.repeats.truncate(ri)
+}
+
+@inline(always)
+priv fn SreState.start_repeat(mut st: SreState, code: [u32],
+    mut stack: Vec<SreCtx>, possessive: bool) -> SreStep {
+    let ci = stack.len() - 1
+    let pat = stack[ci].pat
+    let ri = st.repeats.len().to_i64()
+    st.repeats.push(SreRepeat {
+        count: -1,
+        pat: if possessive { 0 } else { pat },
+        last_ptr: -1,
+        prev: st.repeat_idx,
+    })
+    st.repeat_idx = ri
+    stack[ci].rep_idx = ri
+    st.ptr = stack[ci].ptr.to_u64()
+    if !possessive {
+        return sre_child(mut stack, pat + code[pat].to_u64(), .Repeat)
+    }
+    stack[ci].count = 0
+    st.possessive_item(code, mut stack, -1)
+}
+
+// After the required items, a possessive repeat commits every successful
+// iteration. Only the last failed attempt can roll back its captures.
+@inline(always)
+priv fn SreState.possessive_item(mut st: SreState, code: [u32],
+    mut stack: Vec<SreCtx>, previous: i64) -> SreStep {
+    let ci = stack.len() - 1
+    let pat = stack[ci].pat
+    if stack[ci].count < code[pat + 1].to_i64() {
+        return sre_child(mut stack, pat + 3, .PossessiveRequired)
+    }
+    let pos = st.ptr.to_i64()
+    let maxc = code[pat + 2]
+    if pos != previous && (maxc == SRE_MAXREPEAT.to_u32()
+        || stack[ci].count < maxc.to_i64()) {
+        stack[ci].save_marks(mut st, true)
+        stack[ci].ptr = pos
+        return sre_child(mut stack, pat + 3, .PossessiveItem)
+    }
+    st.end_repeat(stack[ci].rep_idx.to_u64())
+    .Dispatch { next: pat + code[pat].to_u64() + 1, pos }
+}
+
+@inline(always)
+priv fn SreState.resume_possessive(mut st: SreState, code: [u32],
+    mut stack: Vec<SreCtx>, required: bool, ret: i64) -> SreStep {
+    let ci = stack.len() - 1
+    let ptr = stack[ci].ptr
+    if ret == 0 {
+        st.ptr = ptr.to_u64()
+        if required {
+            st.end_repeat(stack[ci].rep_idx.to_u64())
+            return .Return(0)
+        }
+        stack[ci].restore_marks(mut st, true)
+        return st.possessive_item(code, mut stack, ptr)
+    }
+    if !required { stack[ci].discard_marks(mut st) }
+    stack[ci].count += 1
+    let previous = if required { -1 } else { ptr }
+    st.possessive_item(code, mut stack, previous)
+}
+
+// Until owns the zero-width guard while matching another item. Its tail
+// runs under the enclosing repeat, which may need its own capture snapshot.
+@inline(always)
+priv fn SreState.until_item(mut st: SreState, code: [u32],
+    mut stack: Vec<SreCtx>, lazy: bool) -> SreStep {
+    let ci = stack.len() - 1
+    let ri = stack[ci].rep_idx.to_u64()
+    let body = st.repeats[ri].pat + 3
+    let maxc = code[body - 1]
+    let ptr = stack[ci].ptr
+    let count = stack[ci].count
+    if ptr == st.repeats[ri].last_ptr
+        || (maxc != SRE_MAXREPEAT.to_u32() && count >= maxc.to_i64()) {
+        if lazy { return .Return(0) }
+        st.repeat_idx = st.repeats[ri].prev
+        let tail = stack[ci].pat
+        return sre_child(mut stack, tail, .GreedyTail)
+    }
+    st.repeats[ri].count = count
+    if !lazy { stack[ci].save_marks(mut st, true) }
+    stack[ci].saved_last_ptr = st.repeats[ri].last_ptr
+    st.repeats[ri].last_ptr = ptr
+    let resume = if lazy { SreResume.LazyItem } else { SreResume.GreedyItem }
+    sre_child(mut stack, body, resume)
+}
+
+@inline(always)
+priv fn SreState.start_until(mut st: SreState, code: [u32],
+    mut stack: Vec<SreCtx>, lazy: bool) -> SreStep {
+    if st.repeat_idx < 0 { return .Return(SRE_ERR_STATE) }
+    let ci = stack.len() - 1
+    let ri = st.repeat_idx.to_u64()
+    stack[ci].rep_idx = st.repeat_idx
+    st.ptr = stack[ci].ptr.to_u64()
+    let count = st.repeats[ri].count + 1
+    stack[ci].count = count
+    let rpat = st.repeats[ri].pat
+    if count < code[rpat + 1].to_i64() {
+        st.repeats[ri].count = count
+        return sre_child(mut stack, rpat + 3, .Required)
+    }
+    if !lazy { return st.until_item(code, mut stack, false) }
+    st.repeat_idx = st.repeats[ri].prev
+    stack[ci].save_marks(mut st, st.repeat_idx >= 0)
+    let tail = stack[ci].pat
+    sre_child(mut stack, tail, .LazyTail)
+}
+
+@inline(always)
+priv fn SreState.resume_until(mut st: SreState, code: [u32],
+    mut stack: Vec<SreCtx>, resume: SreResume, ret: i64) -> SreStep {
+    let ci = stack.len() - 1
+    let ri = stack[ci].rep_idx.to_u64()
+    if resume == .GreedyTail || resume == .LazyTail {
+        st.repeat_idx = stack[ci].rep_idx
+    } else if resume != .Required {
+        st.repeats[ri].last_ptr = stack[ci].saved_last_ptr
+    }
+    let saved = resume == .GreedyItem || resume == .LazyTail
+    if ret != 0 {
+        if saved { stack[ci].discard_marks(mut st) }
+        return .Return(ret)
+    }
+    if saved { stack[ci].restore_marks(mut st, true) }
+    st.ptr = stack[ci].ptr.to_u64()
+    if resume == .LazyTail { return st.until_item(code, mut stack, true) }
+    if resume != .GreedyTail { st.repeats[ri].count = stack[ci].count - 1 }
+    if resume != .GreedyItem { return .Return(0) }
+    st.repeat_idx = st.repeats[ri].prev
+    let tail = stack[ci].pat
+    sre_child(mut stack, tail, .GreedyTail)
+}
+
+@inline(always)
+priv fn SreState.start_assertion(mut st: SreState, code: [u32],
+    mut stack: Vec<SreCtx>, op: u32) -> SreStep {
+    let ci = stack.len() - 1
+    let pat = stack[ci].pat
+    let ptr = stack[ci].ptr
+    if op == SRE_OP_ATOMIC_GROUP {
+        st.ptr = ptr.to_u64()
+        return sre_child(mut stack, pat + 1, .AtomicGroup)
+    }
+    let back = code[pat + 1].to_u64()
+    if ptr.to_u64() < back {
+        if op == SRE_OP_ASSERT { return .Return(0) }
+        return .Dispatch { next: pat + code[pat].to_u64(), pos: ptr }
+    }
+    st.ptr = ptr.to_u64() - back
+    if op == SRE_OP_ASSERT_NOT {
+        stack[ci].save_marks(mut st, st.repeat_idx >= 0)
+        return sre_child(mut stack, pat + 2, .AssertNot)
+    }
+    sre_child(mut stack, pat + 2, .Assert)
+}
+
+@inline(always)
+priv fn SreState.resume_assertion(mut st: SreState, code: [u32],
+    ctx: SreCtx, resume: SreResume, ret: i64) -> SreStep {
+    if resume == .AssertNot {
+        if ret != 0 {
+            ctx.discard_marks(mut st)
+            return .Return(0)
+        }
+        ctx.restore_marks(mut st, true)
+    } else if ret == 0 {
+        if resume == .AtomicGroup { st.ptr = ctx.ptr.to_u64() }
+        return .Return(0)
+    }
+    // Lookarounds are zero width. An atomic group consumes its match.
+    let pos = if resume == .AtomicGroup { st.ptr.to_i64() } else { ctx.ptr }
+    .Dispatch { next: ctx.pat + code[ctx.pat].to_u64(), pos }
+}
+
 priv fn sre_match_inner(w: World, mut t: Thread, mut st: SreState, code: [u32],
     start_pat: u64, toplevel: bool) -> i64 needs { Sys } fails { PyErr } {
-    let stack: Vec<SreCtx> = [SreCtx.new(start_pat, toplevel, .None)]
+    let stack: Vec<SreCtx> = Vec.with_capacity(4)
+    stack.push(SreCtx.new(start_pat, toplevel, .None))
     let phase = SrePhase.Enter
     let ret: i64 = 0
     let resume_jmp: SreResume = .None
@@ -629,6 +944,7 @@ priv fn sre_match_inner(w: World, mut t: Thread, mut st: SreState, code: [u32],
         }
 
         if phase == .Return {
+            if ret < 0 { return ret }
             let last = stack.len() - 1
             let j = stack[last].jmp
             stack.truncate(last)
@@ -666,334 +982,31 @@ priv fn sre_match_inner(w: World, mut t: Thread, mut st: SreState, code: [u32],
                         },
                     }
                 },
-                .RepeatOne1 => {
-                    if ret != 0 {
-                        stack[ci].discard_marks(mut st)
-                        if ret < 0 { return ret }
-                        ret = 1
-                        phase = .Return
-                        continue
-                    }
-                    stack[ci].restore_marks(mut st, false)
-                    ptr -= 1
-                    stack[ci].count -= 1
-                    let minc = code[pat + 1].to_i64()
-                    let want = stack[ci].chr
-                    while stack[ci].count >= minc
-                        && (ptr < 0 || ptr.to_u64() >= end
-                            || sre_ch(w, inp, ptr.to_u64()) != want) {
-                        ptr -= 1
-                        stack[ci].count -= 1
-                    }
-                    if stack[ci].count < minc {
-                        stack[ci].discard_marks(mut st)
-                        ret = 0
-                        phase = .Return
-                    } else {
-                        stack[ci].pat = pat
-                        stack[ci].ptr = ptr
-                        let tl = stack[ci].toplevel
-                        st.ptr = ptr.to_u64()
-                        let next_pat = pat + code[pat].to_u64()
-                        stack.push(SreCtx.new(next_pat, tl,
-                            .RepeatOne1))
-                        pat = next_pat
-                        phase = .Enter
-                    }
-                },
-                .RepeatOne2 => {
-                    if ret != 0 {
-                        stack[ci].discard_marks(mut st)
-                        if ret < 0 { return ret }
-                        ret = 1
-                        phase = .Return
-                        continue
-                    }
-                    stack[ci].restore_marks(mut st, false)
-                    ptr -= 1
-                    stack[ci].count -= 1
-                    if stack[ci].count < code[pat + 1].to_i64() {
-                        stack[ci].discard_marks(mut st)
-                        ret = 0
-                        phase = .Return
-                    } else {
-                        stack[ci].pat = pat
-                        stack[ci].ptr = ptr
-                        let tl = stack[ci].toplevel
-                        st.ptr = ptr.to_u64()
-                        let next_pat = pat + code[pat].to_u64()
-                        stack.push(SreCtx.new(next_pat, tl,
-                            .RepeatOne2))
-                        pat = next_pat
-                        phase = .Enter
-                    }
-                },
-                .MinRepeatOne => {
-                    if ret != 0 {
-                        stack[ci].discard_marks(mut st)
-                        if ret < 0 { return ret }
-                        ret = 1
-                        phase = .Return
-                        continue
-                    }
-                    stack[ci].restore_marks(mut st, false)
-                    st.ptr = ptr.to_u64()
-                    let c = sre_count(w, mut t, mut st, code, pat + 3, 1)?
-                    if c < 0 { return c }
-                    if c == 0 {
-                        stack[ci].discard_marks(mut st)
-                        ret = 0
-                        phase = .Return
-                        continue
-                    }
-                    ptr += 1
-                    stack[ci].count += 1
-                    let maxc = code[pat + 2]
-                    if maxc != SRE_MAXREPEAT.to_u32()
-                        && stack[ci].count > maxc.to_i64() {
-                        stack[ci].discard_marks(mut st)
-                        ret = 0
-                        phase = .Return
-                    } else {
-                        stack[ci].pat = pat
-                        stack[ci].ptr = ptr
-                        let tl = stack[ci].toplevel
-                        st.ptr = ptr.to_u64()
-                        let next_pat = pat + code[pat].to_u64()
-                        stack.push(SreCtx.new(next_pat, tl,
-                            .MinRepeatOne))
-                        pat = next_pat
-                        phase = .Enter
-                    }
+                .RepeatOne | .MinRepeatOne => {
+                    let lazy = resume_jmp == .MinRepeatOne
+                    let step = st.retry_one(w, mut t, code, mut stack,
+                        lazy, ret)?
+                    phase = step.apply(mut pat, mut ptr, mut ret)
                 },
                 .Repeat => {
-                    let ri = stack[ci].rep_idx.to_u64()
-                    st.repeat_idx = st.repeats[ri].prev
-                    st.repeats.truncate(ri)
-                    if ret < 0 { return ret }
-                    ret = if ret != 0 { 1 } else { 0 }
+                    st.end_repeat(stack[ci].rep_idx.to_u64())
                     phase = .Return
                 },
-                .MaxUntil1 => {
-                    if ret != 0 {
-                        if ret < 0 { return ret }
-                        ret = 1
-                        phase = .Return
-                        continue
-                    }
-                    let ri = stack[ci].rep_idx.to_u64()
-                    st.repeats[ri].count = stack[ci].count - 1
-                    st.ptr = ptr.to_u64()
-                    ret = 0
-                    phase = .Return
+                .Required | .GreedyItem | .GreedyTail
+                | .LazyTail | .LazyItem => {
+                    let step = st.resume_until(code, mut stack, resume_jmp, ret)
+                    phase = step.apply(mut pat, mut ptr, mut ret)
                 },
-                .MaxUntil2 => {
-                    let ri = stack[ci].rep_idx.to_u64()
-                    st.repeats[ri].last_ptr = stack[ci].saved_last_ptr
-                    if ret != 0 {
-                        sre_marks_discard(mut st, stack[ci].mark_base)
-                        if ret < 0 { return ret }
-                        ret = 1
-                        phase = .Return
-                        continue
-                    }
-                    sre_marks_restore(mut st, stack[ci].mark_base,
-                        stack[ci].mark_count, true)
-                    st.lastmark = stack[ci].saved_lastmark
-                    st.lastindex = stack[ci].saved_lastindex
-                    st.repeats[ri].count = stack[ci].count - 1
-                    st.ptr = ptr.to_u64()
-                    // Try matching tail.
-                    st.repeat_idx = st.repeats[ri].prev
-                    stack[ci].pat = pat
-                    stack[ci].ptr = ptr
-                    let tl = stack[ci].toplevel
-                    stack.push(SreCtx.new(pat, tl, .MaxUntil3))
-                    phase = .Enter
+                .PossessiveRequired | .PossessiveItem => {
+                    let required = resume_jmp == .PossessiveRequired
+                    let step = st.resume_possessive(code, mut stack,
+                        required, ret)
+                    phase = step.apply(mut pat, mut ptr, mut ret)
                 },
-                .MaxUntil3 => {
-                    st.repeat_idx = stack[ci].rep_idx
-                    if ret < 0 { return ret }
-                    if ret > 0 {
-                        ret = 1
-                        phase = .Return
-                    } else {
-                        st.ptr = ptr.to_u64()
-                        ret = 0
-                        phase = .Return
-                    }
-                },
-                .MinUntil1 => {
-                    if ret != 0 {
-                        if ret < 0 { return ret }
-                        ret = 1
-                        phase = .Return
-                        continue
-                    }
-                    let ri = stack[ci].rep_idx.to_u64()
-                    st.repeats[ri].count = stack[ci].count - 1
-                    st.ptr = ptr.to_u64()
-                    ret = 0
-                    phase = .Return
-                },
-                .MinUntil2 => {
-                    let ri = stack[ci].rep_idx.to_u64()
-                    st.repeat_idx = stack[ci].rep_idx
-                    if ret != 0 {
-                        stack[ci].discard_marks(mut st)
-                        if ret < 0 { return ret }
-                        ret = 1
-                        phase = .Return
-                        continue
-                    }
-                    stack[ci].restore_marks(mut st, true)
-                    st.ptr = ptr.to_u64()
-                    let rpat = st.repeats[ri].pat
-                    let maxc = code[rpat + 2]
-                    if (maxc != SRE_MAXREPEAT.to_u32()
-                        && stack[ci].count >= maxc.to_i64())
-                        || ptr == st.repeats[ri].last_ptr {
-                        ret = 0
-                        phase = .Return
-                        continue
-                    }
-                    st.repeats[ri].count = stack[ci].count
-                    stack[ci].saved_last_ptr = st.repeats[ri].last_ptr
-                    st.repeats[ri].last_ptr = ptr
-                    stack[ci].pat = pat
-                    stack[ci].ptr = ptr
-                    let tl = stack[ci].toplevel
-                    let next_pat = rpat + 3
-                    stack.push(SreCtx.new(next_pat, tl, .MinUntil3))
-                    pat = next_pat
-                    phase = .Enter
-                },
-                .MinUntil3 => {
-                    let ri = stack[ci].rep_idx.to_u64()
-                    st.repeats[ri].last_ptr = stack[ci].saved_last_ptr
-                    if ret != 0 {
-                        if ret < 0 { return ret }
-                        ret = 1
-                        phase = .Return
-                        continue
-                    }
-                    st.repeats[ri].count = stack[ci].count - 1
-                    st.ptr = ptr.to_u64()
-                    ret = 0
-                    phase = .Return
-                },
-                .PossessiveRepeat1 => {
-                    let ri = stack[ci].rep_idx.to_u64()
-                    if ret < 0 { return ret }
-                    if ret == 0 {
-                        st.ptr = ptr.to_u64()
-                        st.repeat_idx = st.repeats[ri].prev
-                        st.repeats.truncate(ri)
-                        ret = 0
-                        phase = .Return
-                        continue
-                    }
-                    stack[ci].count += 1
-                    if stack[ci].count < code[pat + 1].to_i64() {
-                        stack[ci].pat = pat
-                        stack[ci].ptr = ptr
-                        let next_pat = pat + 3
-                        stack.push(SreCtx.new(next_pat, false,
-                            .PossessiveRepeat1))
-                        pat = next_pat
-                        phase = .Enter
-                        continue
-                    }
-                    // Satisfied minimum; enter greedy possessive loop.
-                    ptr = -1
-                    let maxc = code[pat + 2]
-                    if (maxc == SRE_MAXREPEAT.to_u32()
-                        || stack[ci].count < maxc.to_i64())
-                        && st.ptr.to_i64() != ptr {
-                        stack[ci].save_marks(mut st, true)
-                        ptr = st.ptr.to_i64()
-                        stack[ci].pat = pat
-                        stack[ci].ptr = ptr
-                        let next_pat = pat + 3
-                        stack.push(SreCtx.new(next_pat, false,
-                            .PossessiveRepeat2))
-                        pat = next_pat
-                        phase = .Enter
-                    } else {
-                        st.repeat_idx = st.repeats[ri].prev
-                        st.repeats.truncate(ri)
-                        pat += code[pat].to_u64() + 1
-                        ptr = st.ptr.to_i64()
-                        phase = .Dispatch
-                    }
-                },
-                .PossessiveRepeat2 => {
-                    let ri = stack[ci].rep_idx.to_u64()
-                    if ret != 0 {
-                        sre_marks_discard(mut st, stack[ci].mark_base)
-                        if ret < 0 { return ret }
-                        stack[ci].count += 1
-                        let maxc = code[pat + 2]
-                        if (maxc == SRE_MAXREPEAT.to_u32()
-                            || stack[ci].count < maxc.to_i64())
-                            && st.ptr.to_i64() != ptr {
-                            stack[ci].save_marks(mut st, true)
-                            ptr = st.ptr.to_i64()
-                            stack[ci].pat = pat
-                            stack[ci].ptr = ptr
-                            let next_pat = pat + 3
-                            stack.push(SreCtx.new(next_pat, false,
-                                .PossessiveRepeat2))
-                            pat = next_pat
-                            phase = .Enter
-                            continue
-                        }
-                    } else {
-                        sre_marks_restore(mut st, stack[ci].mark_base,
-                            stack[ci].mark_count, true)
-                        st.lastmark = stack[ci].saved_lastmark
-                        st.lastindex = stack[ci].saved_lastindex
-                        st.ptr = ptr.to_u64()
-                    }
-                    st.repeat_idx = st.repeats[ri].prev
-                    st.repeats.truncate(ri)
-                    pat += code[pat].to_u64() + 1
-                    ptr = st.ptr.to_i64()
-                    phase = .Dispatch
-                },
-                .AtomicGroup => {
-                    if ret < 0 { return ret }
-                    if ret == 0 {
-                        st.ptr = ptr.to_u64()
-                        ret = 0
-                        phase = .Return
-                    } else {
-                        pat += code[pat].to_u64()
-                        ptr = st.ptr.to_i64()
-                        phase = .Dispatch
-                    }
-                },
-                .Assert => {
-                    if ret < 0 { return ret }
-                    if ret == 0 {
-                        ret = 0
-                        phase = .Return
-                    } else {
-                        pat += code[pat].to_u64()
-                        phase = .Dispatch
-                    }
-                },
-                .AssertNot => {
-                    if ret != 0 {
-                        stack[ci].discard_marks(mut st)
-                        if ret < 0 { return ret }
-                        ret = 0
-                        phase = .Return
-                    } else {
-                        stack[ci].restore_marks(mut st, true)
-                        pat += code[pat].to_u64()
-                        phase = .Dispatch
-                    }
+                .AtomicGroup | .Assert | .AssertNot => {
+                    let step = st.resume_assertion(code, stack[ci],
+                        resume_jmp, ret)
+                    phase = step.apply(mut pat, mut ptr, mut ret)
                 },
                 .None => return ret,
             }
@@ -1214,280 +1227,32 @@ priv fn sre_match_inner(w: World, mut t: Thread, mut st: SreState, code: [u32],
                     },
                 }
             },
-            SRE_OP_REPEAT_ONE => {
-                let minc = code[pat + 1].to_i64()
-                if minc > (end - ptr.to_u64()).to_i64() {
-                    ret = 0
-                    phase = .Return
-                    continue
-                }
-                st.ptr = ptr.to_u64()
-                let c = sre_count(w, mut t, mut st, code, pat + 3,
-                    code[pat + 2])?
-                if c < 0 { return c }
-                stack[ci].count = c
-                ptr += c
-                if c < minc {
-                    ret = 0
-                    phase = .Return
-                    continue
-                }
-                let tail = pat + code[pat].to_u64()
-                if code[tail] == SRE_OP_SUCCESS && ptr.to_u64() == end
-                    && !(stack[ci].toplevel && st.must_advance
-                        && ptr.to_u64() == st.start) {
-                    st.ptr = ptr.to_u64()
-                    ret = 1
-                    phase = .Return
-                    continue
-                }
-                stack[ci].save_marks(mut st, st.repeat_idx >= 0)
-                if code[tail] == SRE_OP_LITERAL {
-                    let want = code[tail + 1]
-                    stack[ci].chr = want
-                    while stack[ci].count >= minc
-                        && (ptr < 0 || ptr.to_u64() >= end
-                            || sre_ch(w, inp, ptr.to_u64()) != want) {
-                        ptr -= 1
-                        stack[ci].count -= 1
-                    }
-                    if stack[ci].count < minc {
-                        stack[ci].discard_marks(mut st)
-                        ret = 0
-                        phase = .Return
-                    } else {
-                        stack[ci].pat = pat
-                        stack[ci].ptr = ptr
-                        let tl = stack[ci].toplevel
-                        st.ptr = ptr.to_u64()
-                        stack.push(SreCtx.new(tail, tl, .RepeatOne1))
-                        pat = tail
-                        phase = .Enter
-                    }
-                } else {
-                    stack[ci].pat = pat
-                    stack[ci].ptr = ptr
-                    let tl = stack[ci].toplevel
-                    st.ptr = ptr.to_u64()
-                    stack.push(SreCtx.new(tail, tl, .RepeatOne2))
-                    pat = tail
-                    phase = .Enter
-                }
-            },
-            SRE_OP_MIN_REPEAT_ONE => {
-                let minc = code[pat + 1].to_i64()
-                if minc > (end - ptr.to_u64()).to_i64() {
-                    ret = 0
-                    phase = .Return
-                    continue
-                }
-                st.ptr = ptr.to_u64()
-                if minc == 0 {
-                    stack[ci].count = 0
-                } else {
-                    let c = sre_count(w, mut t, mut st, code, pat + 3,
-                        code[pat + 1])?
-                    if c < 0 { return c }
-                    if c < minc {
-                        ret = 0
-                        phase = .Return
-                        continue
-                    }
-                    stack[ci].count = c
-                    ptr += c
-                }
-                let tail = pat + code[pat].to_u64()
-                if code[tail] == SRE_OP_SUCCESS
-                    && !(stack[ci].toplevel
-                        && ((st.match_all && ptr.to_u64() != end)
-                            || (st.must_advance && ptr.to_u64() == st.start))) {
-                    st.ptr = ptr.to_u64()
-                    ret = 1
-                    phase = .Return
-                    continue
-                }
-                stack[ci].save_marks(mut st, st.repeat_idx >= 0)
-                let maxc = code[pat + 2]
-                if maxc != SRE_MAXREPEAT.to_u32()
-                    && stack[ci].count > maxc.to_i64() {
-                    stack[ci].discard_marks(mut st)
-                    ret = 0
-                    phase = .Return
-                } else {
-                    stack[ci].pat = pat
-                    stack[ci].ptr = ptr
-                    let tl = stack[ci].toplevel
-                    st.ptr = ptr.to_u64()
-                    stack.push(SreCtx.new(tail, tl, .MinRepeatOne))
-                    pat = tail
-                    phase = .Enter
-                }
-            },
-            SRE_OP_POSSESSIVE_REPEAT_ONE => {
-                let minc = code[pat + 1].to_i64()
-                if minc > (end - ptr.to_u64()).to_i64() {
-                    ret = 0
-                    phase = .Return
-                    continue
-                }
-                st.ptr = ptr.to_u64()
-                let c = sre_count(w, mut t, mut st, code, pat + 3,
-                    code[pat + 2])?
-                if c < 0 { return c }
-                ptr += c
-                if c < minc {
-                    ret = 0
-                    phase = .Return
-                    continue
-                }
-                pat += code[pat].to_u64()
-                if code[pat] == SRE_OP_SUCCESS && ptr.to_u64() == end
-                    && !(stack[ci].toplevel && st.must_advance
-                        && ptr.to_u64() == st.start) {
-                    st.ptr = ptr.to_u64()
-                    ret = 1
-                    phase = .Return
-                }
-            },
-            SRE_OP_REPEAT => {
-                let ri = st.repeats.len().to_i64()
-                st.repeats.push(SreRepeat {
-                    count: -1,
-                    pat,
-                    last_ptr: -1,
-                    prev: st.repeat_idx,
-                })
-                st.repeat_idx = ri
-                stack[ci].rep_idx = ri
+            SRE_OP_REPEAT_ONE | SRE_OP_MIN_REPEAT_ONE
+            | SRE_OP_POSSESSIVE_REPEAT_ONE => {
                 stack[ci].pat = pat
                 stack[ci].ptr = ptr
-                let tl = stack[ci].toplevel
-                st.ptr = ptr.to_u64()
-                let next_pat = pat + code[pat].to_u64()
-                stack.push(SreCtx.new(next_pat, tl, .Repeat))
-                pat = next_pat
-                phase = .Enter
+                let step = st.repeat_one(w, mut t, code, mut stack, op)?
+                phase = step.apply(mut pat, mut ptr, mut ret)
             },
-            SRE_OP_MAX_UNTIL => {
-                let ri = st.repeat_idx
-                if ri < 0 { return SRE_ERR_STATE }
-                stack[ci].rep_idx = ri
-                st.ptr = ptr.to_u64()
-                let riu = ri.to_u64()
-                let cnt = st.repeats[riu].count + 1
-                stack[ci].count = cnt
-                let rpat = st.repeats[riu].pat
-                if cnt < code[rpat + 1].to_i64() {
-                    st.repeats[riu].count = cnt
-                    stack[ci].pat = pat
-                    stack[ci].ptr = ptr
-                    let tl = stack[ci].toplevel
-                    let next_pat = rpat + 3
-                    stack.push(SreCtx.new(next_pat, tl, .MaxUntil1))
-                    pat = next_pat
-                    phase = .Enter
-                    continue
-                }
-                let maxc = code[rpat + 2]
-                if (maxc == SRE_MAXREPEAT.to_u32() || cnt < maxc.to_i64())
-                    && ptr != st.repeats[riu].last_ptr {
-                    st.repeats[riu].count = cnt
-                    stack[ci].save_marks(mut st, true)
-                    stack[ci].saved_last_ptr = st.repeats[riu].last_ptr
-                    st.repeats[riu].last_ptr = ptr
-                    stack[ci].pat = pat
-                    stack[ci].ptr = ptr
-                    let tl = stack[ci].toplevel
-                    let next_pat = rpat + 3
-                    stack.push(SreCtx.new(next_pat, tl, .MaxUntil2))
-                    pat = next_pat
-                    phase = .Enter
-                    continue
-                }
-                st.repeat_idx = st.repeats[riu].prev
+            SRE_OP_REPEAT | SRE_OP_POSSESSIVE_REPEAT => {
                 stack[ci].pat = pat
                 stack[ci].ptr = ptr
-                let tl = stack[ci].toplevel
-                stack.push(SreCtx.new(pat, tl, .MaxUntil3))
-                phase = .Enter
+                let possessive = op == SRE_OP_POSSESSIVE_REPEAT
+                let step = st.start_repeat(code, mut stack, possessive)
+                phase = step.apply(mut pat, mut ptr, mut ret)
             },
-            SRE_OP_MIN_UNTIL => {
-                let ri = st.repeat_idx
-                if ri < 0 { return SRE_ERR_STATE }
-                stack[ci].rep_idx = ri
-                st.ptr = ptr.to_u64()
-                let riu = ri.to_u64()
-                let cnt = st.repeats[riu].count + 1
-                stack[ci].count = cnt
-                let rpat = st.repeats[riu].pat
-                if cnt < code[rpat + 1].to_i64() {
-                    st.repeats[riu].count = cnt
-                    stack[ci].pat = pat
-                    stack[ci].ptr = ptr
-                    let tl = stack[ci].toplevel
-                    let next_pat = rpat + 3
-                    stack.push(SreCtx.new(next_pat, tl, .MinUntil1))
-                    pat = next_pat
-                    phase = .Enter
-                    continue
-                }
-                st.repeat_idx = st.repeats[riu].prev
-                stack[ci].save_marks(mut st, st.repeat_idx >= 0)
+            SRE_OP_MAX_UNTIL | SRE_OP_MIN_UNTIL => {
                 stack[ci].pat = pat
                 stack[ci].ptr = ptr
-                let tl = stack[ci].toplevel
-                stack.push(SreCtx.new(pat, tl, .MinUntil2))
-                phase = .Enter
+                let lazy = op == SRE_OP_MIN_UNTIL
+                let step = st.start_until(code, mut stack, lazy)
+                phase = step.apply(mut pat, mut ptr, mut ret)
             },
-            SRE_OP_POSSESSIVE_REPEAT => {
-                st.ptr = ptr.to_u64()
-                let ri = st.repeats.len().to_i64()
-                st.repeats.push(SreRepeat {
-                    count: -1,
-                    pat: 0,
-                    last_ptr: -1,
-                    prev: st.repeat_idx,
-                })
-                st.repeat_idx = ri
-                stack[ci].rep_idx = ri
-                stack[ci].count = 0
-                if code[pat + 1] > 0 {
-                    stack[ci].pat = pat
-                    stack[ci].ptr = ptr
-                    let next_pat = pat + 3
-                    stack.push(SreCtx.new(next_pat, false,
-                        .PossessiveRepeat1))
-                    pat = next_pat
-                    phase = .Enter
-                    continue
-                }
-                let maxc = code[pat + 2]
-                if maxc == SRE_MAXREPEAT.to_u32() || 0 < maxc.to_i64() {
-                    stack[ci].save_marks(mut st, true)
-                    ptr = st.ptr.to_i64()
-                    stack[ci].pat = pat
-                    stack[ci].ptr = ptr
-                    let next_pat = pat + 3
-                    stack.push(SreCtx.new(next_pat, false,
-                        .PossessiveRepeat2))
-                    pat = next_pat
-                    phase = .Enter
-                } else {
-                    let riu = ri.to_u64()
-                    st.repeat_idx = st.repeats[riu].prev
-                    st.repeats.truncate(riu)
-                    pat += code[pat].to_u64() + 1
-                    ptr = st.ptr.to_i64()
-                }
-            },
-            SRE_OP_ATOMIC_GROUP => {
-                st.ptr = ptr.to_u64()
+            SRE_OP_ATOMIC_GROUP | SRE_OP_ASSERT | SRE_OP_ASSERT_NOT => {
                 stack[ci].pat = pat
                 stack[ci].ptr = ptr
-                let next_pat = pat + 1
-                stack.push(SreCtx.new(next_pat, false, .AtomicGroup))
-                pat = next_pat
-                phase = .Enter
+                let step = st.start_assertion(code, mut stack, op)
+                phase = step.apply(mut pat, mut ptr, mut ret)
             },
             SRE_OP_GROUPREF => {
                 let gi = (code[pat] * 2).to_i64()
@@ -1599,37 +1364,6 @@ priv fn sre_match_inner(w: World, mut t: Thread, mut st: SreState, code: [u32],
                     if gp >= 0 && ge >= 0 && ge >= gp { exists = true }
                 }
                 if exists { pat += 2 } else { pat += code[pat + 1].to_u64() }
-            },
-            SRE_OP_ASSERT => {
-                let back = code[pat + 1].to_u64()
-                if ptr.to_u64() < back {
-                    ret = 0
-                    phase = .Return
-                    continue
-                }
-                st.ptr = ptr.to_u64() - back
-                stack[ci].pat = pat
-                stack[ci].ptr = ptr
-                let next_pat = pat + 2
-                stack.push(SreCtx.new(next_pat, false, .Assert))
-                pat = next_pat
-                phase = .Enter
-            },
-            SRE_OP_ASSERT_NOT => {
-                let back = code[pat + 1].to_u64()
-                if ptr.to_u64() >= back {
-                    st.ptr = ptr.to_u64() - back
-                    stack[ci].save_marks(mut st, st.repeat_idx >= 0)
-                    stack[ci].pat = pat
-                    stack[ci].ptr = ptr
-                    let next_pat = pat + 2
-                    stack.push(SreCtx.new(next_pat, false,
-                        .AssertNot))
-                    pat = next_pat
-                    phase = .Enter
-                } else {
-                    pat += code[pat].to_u64()
-                }
             },
             SRE_OP_FAILURE => {
                 ret = 0

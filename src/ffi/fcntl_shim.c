@@ -102,6 +102,81 @@ static void bp_alrm_handler(int sig) {
     errno = saved_errno;
 }
 
+/* A synchronous fault cannot safely reenter the VM. Publish a copy
+ * before libffi takes control, including across nested callbacks. */
+struct bp_fault_stack {
+    struct bp_fault_stack *outer;
+    size_t length;
+    unsigned char text[];
+};
+
+static _Thread_local _Atomic(struct bp_fault_stack *) bp_stack;
+static _Atomic int bp_fault_fd = -1;
+static pthread_mutex_t bp_fault_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct sigaction bp_prior_fault;
+
+int32_t bp_fault_push(const uint8_t *data, size_t length) {
+    if (length > SIZE_MAX - sizeof(struct bp_fault_stack)) return 0;
+    struct bp_fault_stack *frame = malloc(sizeof(*frame) + length);
+    if (!frame) return 0;
+    frame->outer = atomic_load(&bp_stack);
+    frame->length = length;
+    memcpy(frame->text, data, length);
+    atomic_store(&bp_stack, frame);
+    return 1;
+}
+
+void bp_fault_pop(void) {
+    struct bp_fault_stack *frame = atomic_load(&bp_stack);
+    if (frame) {
+        atomic_store(&bp_stack, frame->outer);
+        free(frame);
+    }
+}
+
+static void bp_fault_write(int fd, const void *data, size_t length) {
+    const unsigned char *p = data;
+    while (length) {
+        ssize_t n = write(fd, p, length);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        length -= (size_t)n;
+        p += n;
+    }
+}
+
+static void bp_fatal_signal(int sig) {
+    const char msg[] = "Fatal Python error: Segmentation fault\n\n";
+    int fd = atomic_load(&bp_fault_fd);
+    struct bp_fault_stack *frame = atomic_load(&bp_stack);
+    if (fd >= 0) {
+        bp_fault_write(fd, msg, sizeof(msg) - 1);
+        if (frame) bp_fault_write(fd, frame->text, frame->length);
+    }
+    /* SA_RESETHAND restored the default disposition on entry. */
+    raise(sig);
+}
+
+void bp_fault_configure(int32_t fd) {
+    pthread_mutex_lock(&bp_fault_lock);
+    struct sigaction current;
+    if (sigaction(SIGSEGV, NULL, &current) == 0) {
+        atomic_store(&bp_fault_fd, fd);
+        /* The runtime installs its own crash reporter before Python
+         * startup. Preserve that disposition across enable/disable. */
+        if (fd >= 0 && current.sa_handler != bp_fatal_signal) {
+            struct sigaction action = {0};
+            action.sa_handler = bp_fatal_signal;
+            sigemptyset(&action.sa_mask);
+            action.sa_flags = SA_RESETHAND | SA_NODEFER | SA_ONSTACK;
+            sigaction(SIGSEGV, &action, &bp_prior_fault);
+        } else if (fd < 0 && current.sa_handler == bp_fatal_signal) {
+            sigaction(SIGSEGV, &bp_prior_fault, NULL);
+        }
+    }
+    pthread_mutex_unlock(&bp_fault_lock);
+}
+
 int32_t bp_signal_install(int32_t sig, int32_t mode) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -950,6 +1025,7 @@ double bp_pow(double x, double y) { return pow(x, y); }
 double bp_log(double x) { return log(x); }
 double bp_log2(double x) { return log2(x); }
 double bp_log10(double x) { return log10(x); }
+double bp_acosh(double x) { return acosh(x); }
 double bp_log1p(double x) { return log1p(x); }
 double bp_atan2(double y, double x) { return atan2(y, x); }
 double bp_asinh(double x) { return asinh(x); }

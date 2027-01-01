@@ -167,21 +167,73 @@ priv fn lex_find_coding_cookie(data: [u8]) -> (bool, str) {
     (false, "")
 }
 
+// Private input flags, outside the user-visible compile() mask.
+priv const CLI_FILE: u64 = 1 << 48
+priv const CLI_STDIN: u64 = 1 << 49
+priv const CLI_COMMAND: u64 = 1 << 50
+priv const CLI_STREAM: u64 = CLI_FILE | CLI_STDIN
+
+// A stream's encoding is established before parsing begins. Codec lookup
+// failures have no source location. An explicit UTF-8 cookie instead lets
+// individual tokens report the decoding failure at their own location.
+priv fn lex_decode_startup(w: World, mut t: Thread, raw: [u8], filename: str)
+    -> str needs { Sys } fails { PyErr } {
+    let bom = raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB
+        && raw[2] == 0xBF
+    let body = if bom { raw[3..] } else { raw }
+    let (cookie, enc) = lex_find_coding_cookie(body)
+    if cookie && enc != "utf-8" {
+        if bom {
+            fail comp_syntax_message(w, mut t,
+                "encoding problem: $enc with BOM")
+        }
+        if enc == "utf-16" || enc == "utf-32" {
+            fail comp_syntax_message(w, mut t, "encoding problem: $enc")
+        }
+        return try { lex_decode_source(w, mut t, raw, filename)? } catch {
+            PyErr { .. } => {
+                err_swallow(w, mut t, T_SYNTAX_ERROR)?
+                fail comp_syntax_message(w, mut t, "encoding problem: $enc")
+            }
+        }
+    }
+    try { std.text.from_utf8_slice(body)? } catch {
+        std.Malformed { .. } => {
+            if cookie {
+                return lex_invalid_utf8(w, mut t, body, filename, PARSE_SINGLE)?
+            }
+            let line: u64 = 1
+            let i: u64 = 0
+            while i < body.len() {
+                let step = utf8_scan(body, i)
+                if step < UTF8_OK { break }
+                if body[i] == '\n' { line += 1 }
+                i += step - UTF8_OK
+            }
+            let hx = std.enc.hex_str(body[i..i + 1])
+            let a = "Non-UTF-8 code starting with '\\x$hx' in file $filename"
+            let b = " on line $line, but no encoding declared"
+            let url = "https://peps.python.org/pep-0263/"
+            fail comp_syntax_message(w, mut t, "$a$b; see $url for details")
+        }
+    }
+}
+
 /// Decodes raw source bytes into UTF-8 text per PEP 263 and CPython 3.12's
 /// `compile()`, handling UTF-8 BOM, encoding cookies on line 1 or 2, BOM vs
 /// cookie conflict, codec errors, and embedded NUL bytes.
 pub fn lex_decode_source(w: World, mut t: Thread, raw: [u8], filename: str)
     -> str needs { Sys } fails { PyErr } {
-    lex_decode_input(w, mut t, raw, filename, false)?
+    lex_decode_input(w, mut t, raw, filename, false, PARSE_EXEC)?
 }
 
-priv fn lex_decode_memory(w: World, mut t: Thread, raw: [u8], filename: str)
-    -> str needs { Sys } fails { PyErr } {
-    lex_decode_input(w, mut t, raw, filename, true)?
+priv fn lex_decode_memory(w: World, mut t: Thread, raw: [u8], filename: str,
+    mode: u8) -> str needs { Sys } fails { PyErr } {
+    lex_decode_input(w, mut t, raw, filename, true, mode)?
 }
 
 priv fn lex_decode_input(w: World, mut t: Thread, raw: [u8], filename: str,
-    in_memory: bool) -> str needs { Sys } fails { PyErr } {
+    in_memory: bool, mode: u8) -> str needs { Sys } fails { PyErr } {
     if std.bytes.find_byte_opt(raw, 0).is_some() {
         fail comp_null_bytes_error(w, mut t)
     }
@@ -215,7 +267,7 @@ priv fn lex_decode_input(w: World, mut t: Thread, raw: [u8], filename: str,
             } else if err_is(w, t, T_UNICODE_DECODE_ERROR) {
                 if in_memory && (!has_cookie || enc_name == "utf-8") {
                     err_clear(w, mut t)
-                    return lex_invalid_utf8(w, mut t, body, filename)?
+                    return lex_invalid_utf8(w, mut t, body, filename, mode)?
                 }
                 if has_cookie {
                     let exc_v = t.exc
@@ -395,8 +447,8 @@ priv fn lex_decode_input(w: World, mut t: Thread, raw: [u8], filename: str,
 // CPython decodes in-memory input token by token. Mask bad bytes
 // one-for-one for the raw lexer, preserving byte columns. Only comments
 // may contain a mask in the source handed to the compiler.
-priv fn lex_invalid_utf8(w: World, mut t: Thread, body: [u8], filename: str)
-    -> str needs { Sys } fails { PyErr } {
+priv fn lex_invalid_utf8(w: World, mut t: Thread, body: [u8], filename: str,
+    mode: u8) -> str needs { Sys } fails { PyErr } {
     let masked = body.to_vec()
     let i: u64 = 0
     while i < body.len() {
@@ -437,8 +489,25 @@ priv fn lex_invalid_utf8(w: World, mut t: Thread, body: [u8], filename: str)
                 if sp.lineno == ln && sp.col <= col && sp.end_lineno == ln {
                     if raw.tokens[ti].kind == .Comment { break }
                     if sp.end_col.to_u64() <= end - start {
+                        let newline = next > end || mode == PARSE_EXEC
+                        let first: u64 = 0
+                        while first < ti && (raw.tokens[first].kind == .Nl
+                            || raw.tokens[first].kind == .Comment) {
+                            first += 1
+                        }
+                        if mode == PARSE_EVAL && ti >= first + 2
+                            && raw.tokens[first].kind == .Name
+                            && raw.tokens[first + 1].kind == .Assign
+                            && raw.tokens[first + 1].span.lineno == ln {
+                            let line = body[start..end]
+                            let text = std.text.from_utf8_lossy(line)
+                            if newline { text.push("\n") }
+                            fail comp_syntax_error(w, mut t, T_SYNTAX_ERROR,
+                                "invalid syntax", filename,
+                                raw.tokens[first + 1].span, text)
+                        }
                         return lex_bad_token(w, mut t, body[start..end],
-                            filename, sp, raw.tokens[ti].kind == .Str)?
+                            filename, sp, raw.tokens[ti].kind == .Str, newline)?
                     }
                 }
             }
@@ -453,15 +522,20 @@ priv fn lex_invalid_utf8(w: World, mut t: Thread, body: [u8], filename: str)
 }
 
 priv fn lex_bad_token(w: World, mut t: Thread, line: [u8], filename: str,
-    sp: Span, quoted: bool) -> str needs { Sys } fails { PyErr } {
+    sp: Span, quoted: bool, newline: bool) -> str
+    needs { Sys } fails { PyErr } {
     let lo = sp.col.to_u64()
     let hi = sp.end_col.to_u64()
     let text = std.text.from_utf8_lossy(line)
-    text.push("\n")
+    if newline { text.push("\n") }
     let span = if quoted && hi >= lo + 2 {
         lo += 1
         hi -= 1
-        sp
+        // The original byte offsets index the replacement-decoded line.
+        let bound = text.floor_char_boundary(sp.end_col.to_u64())
+        let first = comp_utf8_byte_to_cp(text, sp.col)
+        let last = comp_utf8_byte_to_cp(text, bound.to_u32())
+        Span.new(sp.lineno, first.to_u32(), sp.end_lineno, last.to_u32())
     } else {
         // Locate the last byte in the replacement-decoded line.
         let count = comp_utf8_byte_to_cp(text, sp.end_col)
@@ -511,6 +585,7 @@ priv struct LexFstrExpr {
 }
 
 priv struct LexFstrFrame {
+    pub decode_error: str
     pub quote: u8
     pub quote_size: u64
     pub raw: bool
@@ -539,12 +614,15 @@ priv struct Lexer {
     pub seen_line: bool
     // Compiling in eval mode: EOF after a backslash reports the
     // line-continuation error, not "unexpected EOF".
-    pub eval_mode: bool
+    pub parse_mode: u8
     pub paren_stack: Vec<LexParen>
     pub fstr_stack: Vec<LexFstrFrame>
     // Number of `}` closes owed to frames already popped by an
     // in-spec FStringEnd (the `}` follows the closing quote).
     pub fstr_owed: u64
+    pub retain_empty_specs: bool
+    /// TokenizerIter observes lexical errors after earlier tokens.
+    pub iterator: bool
     pub allow_error_tokens: bool
     pub flags: u64
     pub barry_as_bdfl: bool
@@ -640,28 +718,47 @@ priv fn Lexer.advance(mut lx: Lexer) -> u8 {
 
 priv fn Lexer.error(lx: Lexer, w: World, mut t: Thread, tp: u64, msg: str,
     span: Span) -> PyErr needs { Sys } {
-    let line = if lx.allow_error_tokens {
-        if span.lineno >= 1 && span.lineno.to_u64() <= lx.lines.len() {
-            lx.lines[(span.lineno - 1).to_u64()].clone()
-        } else {
-            ""
-        }
-    } else if msg.contains("unterminated triple-quoted f-string") {
-        // CPython reports the f-string's start line without newline.
-        if span.lineno >= 1 && span.lineno.to_u64() <= lx.lines.len() {
-            lx.lines[(span.lineno - 1).to_u64()].clone()
-        } else { "" }
-    } else {
-        ast_source_line(lx.lines, span.lineno)
+    let literal = msg.starts_with("(unicode error)")
+        || msg.starts_with("(value error)")
+        || msg.starts_with("bytes can only contain")
+    // An assignment cannot start an expression. CPython rejects it
+    // before decoding its value, after tokenizing the first RHS token.
+    let assignment = lx.parse_mode == PARSE_EVAL && lx.tokens.len() >= 2
+        && lx.tokens[0].kind == .Name && lx.tokens[1].kind == .Assign
+        && (literal || lx.tokens.len() > 2)
+    let sp = if assignment { lx.tokens[1].span } else { span }
+    let idx = sp.lineno.to_u64()
+    let line = ast_source_line(lx.lines, sp.lineno)
+    let physical = (lx.flags & CLI_STREAM) != 0
+    let command = (lx.flags & CLI_COMMAND) != 0
+    let delimiter = msg.contains("was never closed")
+        || msg.starts_with("unmatched")
+    // Tokenizer diagnostics quote just the physical line. Literal
+    // decoding and indentation errors use the parser's source text.
+    let lexical = tp == T_SYNTAX_ERROR && !literal && !assignment
+        && msg != "invalid syntax"
+        && !msg.starts_with("f-string: valid expression required")
+        && !physical && !command && !msg.contains("was never closed")
+        && !msg.contains("line continuation") && !msg.contains("EOF")
+    let trim = lexical || lx.allow_error_tokens || (lx.flags & CLI_STDIN) != 0
+        || (!physical && !command && !assignment
+            && msg.contains("was never closed")
+            && idx < lx.lines.len())
+        || (physical && msg.starts_with("unmatched"))
+        || (command && delimiter && !line.ends_with("\\\n"))
+        || ((physical || lx.parse_mode != PARSE_EXEC) && idx > 0
+            && idx <= lx.line_ends.len() && lx.line_ends[idx - 1] == 3)
+        || (!assignment && (msg.starts_with("unterminated")
+            || (literal && sp.end_lineno > sp.lineno)))
+    if trim && !line.is_empty() {
+        line = line[..line.len() - 1].clone()
     }
-    if lx.eval_mode {
-        let n = line.len()
-        while n > 0 && (line.byte(n - 1) == '\n' || line.byte(n - 1) == '\r') {
-            n -= 1
-        }
-        line = line[..n].clone()
+    if assignment {
+        return comp_syntax_error(w, mut t, T_SYNTAX_ERROR,
+            "invalid syntax", lx.filename, sp, line)
     }
-    comp_syntax_error(w, mut t, tp, msg, lx.filename, span, line)
+    if tp == T_TAB_ERROR { sp.end_col = COMP_ZERO_END_OFFSET }
+    comp_syntax_error(w, mut t, tp, msg, lx.filename, sp, line)
 }
 
 priv fn Lexer.error_here(lx: Lexer, w: World, mut t: Thread,
@@ -678,7 +775,7 @@ priv fn lex_is_expr_start_kind(k: TokKind) -> bool {
         || k == .LParen || k == .LBrack
         || k == .KwTrue || k == .KwFalse
         || k == .KwNone || k == .KwLambda
-        || k == .KwAwait || k == .Ellipsis
+        || k == .KwAwait || k == .KwYield || k == .Ellipsis
         || k == .FStringStart
 }
 
@@ -726,6 +823,7 @@ priv fn Lexer.bad_char_err(lx: Lexer, w: World, mut t: Thread, c: u32,
     if c < 128 && uni_isprintable(c) {
         return lx.error(w, mut t, T_SYNTAX_ERROR, "invalid syntax", span)
     }
+    let span = Span.new(start_line, start_col, start_line, start_col)
     let hex = lex_hex_u32(c)
     if uni_isprintable(c) {
         let ch_buf = std.bytes.Bytes.with_capacity(4)
@@ -874,6 +972,15 @@ priv fn Lexer.skip_comment(mut lx: Lexer) {
 
 // ---- line continuation & indentation -----------------------------------
 
+priv fn Lexer.continuation_eof(lx: Lexer, w: World, mut t: Thread,
+    line: u32, col: u32) -> PyErr needs { Sys } {
+    let prefix = lx.lines[line.to_u64() - 1][..col.to_u64()]
+    let empty = (lx.flags & CLI_STREAM) != 0 && prefix.trim().is_empty()
+    let offset = if empty { 0xFFFF_FFFFu32 } else { col + 1 }
+    lx.error(w, mut t, T_SYNTAX_ERROR, "unexpected EOF while parsing",
+        Span.new(line, offset, line, 0xFFFF_FFFD))
+}
+
 priv fn Lexer.line_continuation(mut lx: Lexer, w: World, mut t: Thread)
     needs { Sys } fails { PyErr } {
     let bs_line = lx.lineno
@@ -881,9 +988,12 @@ priv fn Lexer.line_continuation(mut lx: Lexer, w: World, mut t: Thread)
     let _ = lx.advance() // consume '\'
     if lx.at_end() {
         if lx.fstr_stack.len() == 0 && lx.paren_stack.len() > 0 { return }
+        if (lx.flags & CLI_STREAM) != 0 {
+            fail lx.continuation_eof(w, mut t, bs_line, bs_col)
+        }
         let msg = if (lx.flags & 0x4000) != 0 {
             "incomplete input"
-        } else if lx.eval_mode {
+        } else if lx.parse_mode != PARSE_EXEC {
             "unexpected character after line continuation character"
         } else {
             "unexpected EOF while parsing"
@@ -891,18 +1001,26 @@ priv fn Lexer.line_continuation(mut lx: Lexer, w: World, mut t: Thread)
         let sp = if bs_col == 0 {
             Span.new(bs_line, 0xFFFF_FFFFu32, bs_line, 0xFFFF_FFFFu32)
         } else {
-            Span.new(bs_line, bs_col + 1, bs_line, 0xFFFF_FFFFu32)
+            let col = if lx.parse_mode == PARSE_EXEC { bs_col + 1 }
+                else { bs_col }
+            let end = if lx.parse_mode == PARSE_EXEC { 0xFFFF_FFFD } else {
+                COMP_ZERO_END_OFFSET
+            }
+            Span.new(bs_line, col, bs_line, end)
         }
         fail lx.error(w, mut t, T_SYNTAX_ERROR, msg, sp)
     }
     if lx.peek() != '\n' {
         fail lx.error(w, mut t, T_SYNTAX_ERROR,
             "unexpected character after line continuation character",
-            Span.new(bs_line, bs_col + 1, bs_line, bs_col + 2))
+            Span.new(bs_line, bs_col + 1, bs_line, COMP_ZERO_END_OFFSET))
     }
     let _ = lx.advance() // consume '\n'
     if lx.at_end() {
         if lx.fstr_stack.len() > 0 || lx.paren_stack.len() > 0 { return }
+        if (lx.flags & (CLI_STREAM | CLI_COMMAND)) != 0 {
+            fail lx.continuation_eof(w, mut t, bs_line, bs_col)
+        }
         let msg = if (lx.flags & 0x4000) != 0 {
             "incomplete input"
         } else {
@@ -1132,8 +1250,10 @@ priv fn Lexer.handle_bol(mut lx: Lexer, w: World, mut t: Thread) -> bool
             _ => false,
         }
         if !suite_expected && !last_is_nl && !last_kw {
+            let col = if cur_col > 0 { cur_col - 1 } else { 0 }
             fail lx.error(w, mut t, T_INDENTATION_ERROR,
-                "unexpected indent", span)
+                "unexpected indent",
+                Span.new(lx.lineno, col, lx.lineno, 0xFFFF_FFFD))
         }
         if lx.indstack.len() >= LEX_MAX_INDENT {
             fail lx.error(w, mut t, T_INDENTATION_ERROR,
@@ -1167,11 +1287,13 @@ priv fn Lexer.handle_bol(mut lx: Lexer, w: World, mut t: Thread) -> bool
                 ep += 1
             }
             let line_end_col = (ep - lx.line_start).to_u32()
+            if lx.parse_mode != PARSE_EXEC && ep == lx.src.len()
+                && line_end_col > 0 { line_end_col -= 1 }
             let uspan = Span {
                 lineno: lx.lineno,
                 col: line_end_col,
                 end_lineno: lx.lineno,
-                end_col: 0xFFFF_FFFEu32,
+                end_col: 0xFFFF_FFFDu32,
             }
             fail lx.error(w, mut t, T_INDENTATION_ERROR,
                 "unindent does not match any outer indentation level", uspan)
@@ -1230,7 +1352,8 @@ priv fn Lexer.verify_number_end(lx: Lexer, w: World, mut t: Thread,
         false
     }
     if !ok_kw && !lx.allow_error_tokens {
-        let span = Span.new(lx.lineno, start_col, lx.lineno, lx.col())
+        let col = if lx.col() > 0 { lx.col() - 1 } else { 0 }
+        let span = Span.new(lx.lineno, col, lx.lineno, col)
         fail lx.error(w, mut t, T_SYNTAX_ERROR,
             "invalid $kind literal", span)
     }
@@ -1251,7 +1374,7 @@ priv fn Lexer.decimal_tail(mut lx: Lexer, w: World, mut t: Thread,
         let us_col = lx.col()
         let _ = lx.advance() // consume '_'
         if lx.at_end() || !std.text.is_ascii_digit(lx.peek()) {
-            let span = Span.new(lx.lineno, us_col, lx.lineno, lx.col())
+            let span = Span.new(lx.lineno, us_col, lx.lineno, us_col)
             fail lx.error(w, mut t, T_SYNTAX_ERROR,
                 "invalid decimal literal", span)
         }
@@ -1448,7 +1571,7 @@ priv fn Lexer.number(mut lx: Lexer, w: World, mut t: Thread)
                 let _ = lx.advance()
                 if lx.at_end() || !std.text.is_ascii_digit(lx.peek()) {
                     let span = Span.new(lx.lineno, us_col, lx.lineno,
-                        lx.col())
+                        us_col)
                     fail lx.error(w, mut t, T_SYNTAX_ERROR,
                         "invalid decimal literal", span)
                 }
@@ -1466,6 +1589,7 @@ priv fn Lexer.number(mut lx: Lexer, w: World, mut t: Thread)
                 break
             }
         }
+        let zero_end = lx.col()
         if !lx.at_end() && std.text.is_ascii_digit(lx.peek()) {
             nonzero = true
             lx.decimal_tail(w, mut t, start_col)?
@@ -1500,7 +1624,7 @@ priv fn Lexer.number(mut lx: Lexer, w: World, mut t: Thread)
             }
         }
         if nonzero && !lx.allow_error_tokens {
-            let span = Span.new(lx.lineno, start_col, lx.lineno, lx.col())
+            let span = Span.new(lx.lineno, start_col, lx.lineno, zero_end)
             let a = "leading zeros in decimal integer literals are not "
             let b = "permitted; use an 0o prefix for octal integers"
             fail lx.error(w, mut t, T_SYNTAX_ERROR, "$a$b", span)
@@ -1548,7 +1672,10 @@ priv fn lex_read_hex_n(s: [u8], at: u64, count: u64) -> (u32, u64, bool) {
 
 priv fn Lexer.syntax_warning(lx: Lexer, w: World, mut t: Thread, msg: str,
     sp: Span) needs { Sys } fails { PyErr } {
-    if lx.allow_error_tokens { return }
+    if lx.allow_error_tokens
+        && !(lx.iterator && msg.starts_with("invalid escape sequence")) {
+        return
+    }
     let ok = try {
         warn_syntax_explicit(w, mut t, msg, lx.filename, sp.lineno.to_u64())?
         true
@@ -1584,6 +1711,37 @@ priv fn lex_char_str(c: u32) -> str {
     b.to_str() ?? "?"
 }
 
+// The unicodeescape decoder sees ASCII input. Each non-ASCII character
+// becomes a ten-byte U escape, and a preceding unpaired backslash becomes
+// a six-byte u escape so it cannot consume the generated escape.
+priv fn escape_position(body: [u8], end: u64) -> u64 {
+    let i: u64 = 0
+    let pos: u64 = 0
+    let slash = false
+    while i < end {
+        if body[i] < 128 {
+            slash = !slash && body[i] == '\\'
+            pos += 1
+            i += 1
+        } else {
+            let (_, next) = utf8_next(body, i)
+            pos += if slash { 15 } else { 10 }
+            slash = false
+            i = next
+        }
+    }
+    pos
+}
+
+priv fn Lexer.escape_error(lx: Lexer, w: World, mut t: Thread, body: [u8],
+    start: u64, end: u64, reason: str, span: Span) -> PyErr needs { Sys } {
+    let first = escape_position(body, start)
+    let last = escape_position(body, end) - 1
+    let prefix = "(unicode error) 'unicodeescape' codec can't decode bytes"
+    lx.error(w, mut t, T_SYNTAX_ERROR,
+        "$prefix in position $first-$last: $reason", span)
+}
+
 priv fn Lexer.decode_str_body(lx: Lexer, w: World, mut t: Thread,
     body: [u8],
     raw: bool, span: Span, body_line: u32, body_col: u32) -> Vec<u32>
@@ -1599,6 +1757,7 @@ priv fn Lexer.decode_str_body(lx: Lexer, w: World, mut t: Thread,
         }
         return out
     }
+    let warned = false
     let cur_line = body_line
     let cur_col = body_col
     while i < n {
@@ -1684,7 +1843,8 @@ priv fn Lexer.decode_str_body(lx: Lexer, w: World, mut t: Thread,
                     break
                 }
             }
-            if val > 255 {
+            if val > 255 && !warned {
+                warned = true
                 let oct_b = std.bytes.Bytes.with_capacity(3)
                 for oi in oct_start..i { oct_b.push_byte(body[oi]) }
                 let oct_s = oct_b.to_str() ?? ""
@@ -1696,8 +1856,8 @@ priv fn Lexer.decode_str_body(lx: Lexer, w: World, mut t: Thread,
         } else if esc == 'x' {
             let (val, next, ok) = lex_read_hex_n(body, i + 1, 2)
             if !ok {
-                fail lx.error(w, mut t, T_SYNTAX_ERROR,
-                    "(unicode error) truncated \\xXX escape", span)
+                fail lx.escape_error(w, mut t, body, i - 1, next,
+                    "truncated \\xXX escape", span)
             }
             out.push(val)
             cur_col += (next - i).to_u32()
@@ -1705,8 +1865,8 @@ priv fn Lexer.decode_str_body(lx: Lexer, w: World, mut t: Thread,
         } else if esc == 'u' {
             let (val, next, ok) = lex_read_hex_n(body, i + 1, 4)
             if !ok {
-                fail lx.error(w, mut t, T_SYNTAX_ERROR,
-                    "(unicode error) truncated \\uXXXX escape", span)
+                fail lx.escape_error(w, mut t, body, i - 1, next,
+                    "truncated \\uXXXX escape", span)
             }
             out.push(val)
             cur_col += (next - i).to_u32()
@@ -1714,12 +1874,12 @@ priv fn Lexer.decode_str_body(lx: Lexer, w: World, mut t: Thread,
         } else if esc == 'U' {
             let (val, next, ok) = lex_read_hex_n(body, i + 1, 8)
             if !ok {
-                fail lx.error(w, mut t, T_SYNTAX_ERROR,
-                    "(unicode error) truncated \\UXXXXXXXX escape", span)
+                fail lx.escape_error(w, mut t, body, i - 1, next,
+                    "truncated \\UXXXXXXXX escape", span)
             }
             if val > 0x10_FFFF {
-                fail lx.error(w, mut t, T_SYNTAX_ERROR,
-                    "(unicode error) illegal Unicode character", span)
+                fail lx.escape_error(w, mut t, body, i - 1, next,
+                    "illegal Unicode character", span)
             }
             out.push(val)
             cur_col += (next - i).to_u32()
@@ -1727,16 +1887,14 @@ priv fn Lexer.decode_str_body(lx: Lexer, w: World, mut t: Thread,
         } else if esc == 'N' {
             let p = i + 1
             if p >= n || body[p] != '{' {
-                fail lx.error(w, mut t, T_SYNTAX_ERROR,
-                    "(unicode error) 'unicodeescape' codec can't decode bytes in position $i: malformed \\N character escape",
-                    span)
+                fail lx.escape_error(w, mut t, body, i - 1, p,
+                    "malformed \\N character escape", span)
             }
             let close = p + 1
             while close < n && body[close] != '}' { close += 1 }
             if close >= n || close == p + 1 {
-                fail lx.error(w, mut t, T_SYNTAX_ERROR,
-                    "(unicode error) 'unicodeescape' codec can't decode bytes in position $i: malformed \\N character escape",
-                    span)
+                fail lx.escape_error(w, mut t, body, i - 1, close,
+                    "malformed \\N character escape", span)
             }
             // Match CPython: fail if sys.modules['unicodedata'] is blocked (None).
             if ucd_module_blocked(w, mut t)? {
@@ -1746,8 +1904,8 @@ priv fn Lexer.decode_str_body(lx: Lexer, w: World, mut t: Thread,
             }
             let cp = ucd_lookup_escape_name(body[p + 1..close])
             if cp > 0x10_FFFF {
-                fail lx.error(w, mut t, T_SYNTAX_ERROR,
-                    "(unicode error) unknown Unicode character name", span)
+                fail lx.escape_error(w, mut t, body, i - 1, close + 1,
+                    "unknown Unicode character name", span)
             }
             out.push(cp)
             cur_col += (close + 1 - i).to_u32()
@@ -1759,7 +1917,8 @@ priv fn Lexer.decode_str_body(lx: Lexer, w: World, mut t: Thread,
             cur_col += (next - i).to_u32()
             i = next
             // Only ASCII characters can introduce invalid escapes.
-            if c >= 128 { continue }
+            if c >= 128 || warned { continue }
+            warned = true
             let ch_s = lex_char_str(c)
             let esp = Span.new(esc_line, esc_col, cur_line, cur_col)
             lx.syntax_warning(w, mut t,
@@ -1785,6 +1944,7 @@ priv fn Lexer.decode_bytes_body(lx: Lexer, w: World, mut t: Thread,
         for b in body { out.push(b) }
         return out
     }
+    let warned = false
     let cur_line = body_line
     let cur_col = body_col
     let i: u64 = 0
@@ -1870,7 +2030,8 @@ priv fn Lexer.decode_bytes_body(lx: Lexer, w: World, mut t: Thread,
                     break
                 }
             }
-            if val > 255 {
+            if val > 255 && !warned {
+                warned = true
                 let oct_b = std.bytes.Bytes.with_capacity(3)
                 for oi in oct_start..i { oct_b.push_byte(body[oi]) }
                 let oct_s = oct_b.to_str() ?? ""
@@ -1883,7 +2044,8 @@ priv fn Lexer.decode_bytes_body(lx: Lexer, w: World, mut t: Thread,
             let (val, next, ok) = lex_read_hex_n(body, i + 1, 2)
             if !ok {
                 fail lx.error(w, mut t, T_SYNTAX_ERROR,
-                    "(value error) invalid \\x escape", span)
+                    "(value error) invalid \\x escape at position ${i - 1}",
+                    span)
             }
             out.push(val.to_u8())
             cur_col += (next - i).to_u32()
@@ -1893,6 +2055,8 @@ priv fn Lexer.decode_bytes_body(lx: Lexer, w: World, mut t: Thread,
             out.push(esc)
             i += 1
             cur_col += 1
+            if warned { continue }
+            warned = true
             let ch_s = lex_char_str(esc.to_u32())
             let esp = Span.new(esc_line, esc_col, cur_line, cur_col)
             lx.syntax_warning(w, mut t,
@@ -1914,7 +2078,7 @@ priv fn Lexer.scan_string(mut lx: Lexer, w: World, mut t: Thread,
     needs { Sys } fails { PyErr } {
     let is_bytes = prefix is .Bytes | .RawBytes
     let is_raw = prefix is .Raw | .RawBytes
-    let is_u = prefix is .Unicode
+    let is_u = (prefix is .Unicode) && lx.src.byte(start) == 'u'
     let quote = lx.advance()
     let quote_size: u64 = 1
     if lx.peek() == quote && lx.peek_at(1) == quote {
@@ -1936,14 +2100,18 @@ priv fn Lexer.scan_string(mut lx: Lexer, w: World, mut t: Thread,
                     "incomplete input", span)
             }
             let err_line = lx.lineno
-            let span = Span.new(start_line, start_col, start_line,
-                start_col + 1)
+            if err_line.to_u64() > lx.lines.len() && err_line > 1 {
+                err_line -= 1
+            }
+            let span = Span.new(start_line, start_col, start_line, start_col)
             let fn_len = lx.fstr_stack.len()
             if fn_len > 0 {
                 let fr = lx.fstr_stack[fn_len - 1]
-                if fr.quote == quote && fr.quote_size == quote_size
-                    && fr.exprs.len() > 0
-                    && !fr.exprs[fr.exprs.len() - 1].has_expr {
+                if !lx.iterator && fr.quote == quote
+                    && fr.quote_size == quote_size && fr.exprs.len() > 0
+                    && !fr.exprs[fr.exprs.len() - 1].has_expr
+                    && lx.tokens.len() > fr.exprs[
+                        fr.exprs.len() - 1].tok_start + 1 {
                     // Closing quote with an empty expression: emit
                     // FStringEnd, let the parser report.
                     let fspan = Span.new(start_line, start_col, lx.lineno,
@@ -1959,8 +2127,8 @@ priv fn Lexer.scan_string(mut lx: Lexer, w: World, mut t: Thread,
                     lx.fstr_stack.truncate(fn_len - 1)
                     return
                 }
-                if fr.quote == quote && fr.quote_size == quote_size
-                    && fr.exprs.len() > 0
+                if !lx.iterator && fr.quote == quote
+                    && fr.quote_size == quote_size && fr.exprs.len() > 0
                     && lx.tokens.len() - 1 >= fr.exprs[
                         fr.exprs.len() - 1].tok_start + 2 {
                     // Multi-token expression at EOF: emit FStringEnd
@@ -2051,8 +2219,10 @@ priv fn Lexer.start_fstring(mut lx: Lexer, w: World, mut t: Thread,
     start: u64,
     start_line: u32, start_col: u32, is_raw: bool)
     needs { Sys } fails { PyErr } {
-    if lx.fstr_stack.len() >= LEX_MAX_FSTRING_LEVEL {
-        let span = Span.new(start_line, start_col, start_line, lx.col())
+    let max_depth = if lx.iterator { 149 } else { LEX_MAX_FSTRING_LEVEL }
+    if lx.fstr_stack.len() >= max_depth {
+        let col = if lx.iterator { lx.col() } else { start_col }
+        let span = Span.new(start_line, col, start_line, lx.col())
         fail lx.error(w, mut t, T_SYNTAX_ERROR,
             "too many nested f-strings", span)
     }
@@ -2080,6 +2250,7 @@ priv fn Lexer.start_fstring(mut lx: Lexer, w: World, mut t: Thread,
         }
     }
     lx.fstr_stack.push(LexFstrFrame {
+        decode_error: "",
         quote,
         quote_size,
         raw: is_raw,
@@ -2131,8 +2302,31 @@ priv fn Lexer.emit_fstr_middle(mut lx: Lexer, w: World, mut t: Thread,
     let span = Span.new(start_line, start_col, end_line, end_col)
     let raw_bytes: [u8] = lx.src
     let body = raw_bytes[body_start..body_end]
-    let decoded = lx.decode_str_body(w, mut t, body, raw_flag, span,
-        start_line, start_col)?
+    // PEP 701 joins the decoded pieces at the closing quote. Preserve
+    // the first decode error until that token supplies its location.
+    // TokenizerIter exposes the spelling, without evaluating escapes.
+    let decoded = if lx.iterator {
+        Vec.new<u32>()
+    } else {
+        try {
+            lx.decode_str_body(w, mut t, body, raw_flag, span,
+                start_line, start_col)?
+        } catch {
+            PyErr { .. } => {
+                if !err_is(w, t, T_SYNTAX_ERROR) { fail PyErr {} }
+                let msg = ldv(w, t.exc.bits + EXC_X0)
+                if !is_str(w, msg) { fail PyErr {} }
+                let reason = str_text(w, msg.bits)
+                if !reason.starts_with("(unicode error)") { fail PyErr {} }
+                let fi = lx.fstr_stack.len() - 1
+                if lx.fstr_stack[fi].decode_error.is_empty() {
+                    lx.fstr_stack[fi].decode_error = move reason
+                }
+                err_clear(w, mut t)
+                Vec.new<u32>()
+            }
+        }
+    }
     let text = "${lx.src[body_start..body_end]}"
     let tok = tok_new(.FStringMiddle, text, span)
     tok.str_chars = move decoded
@@ -2145,8 +2339,10 @@ priv fn Lexer.fstr_push_expr(mut lx: Lexer, w: World, mut t: Thread)
     needs { Sys } fails { PyErr } {
     let fi = lx.fstr_stack.len() - 1
     if lx.fstr_stack[fi].exprs.len() >= LEX_MAX_EXPR_NESTING {
-        fail lx.error_here(w, mut t, T_SYNTAX_ERROR,
-            "f-string: expressions nested too deeply")
+        let col = if lx.col() > 0 { lx.col() - 1 } else { 0 }
+        fail lx.error(w, mut t, T_SYNTAX_ERROR,
+            "f-string: expressions nested too deeply",
+            Span.new(lx.lineno, col, lx.lineno, col))
     }
     lx.fstr_stack[fi].exprs.push(LexFstrExpr {
         paren_base: lx.paren_stack.len() + 1,
@@ -2185,6 +2381,21 @@ priv fn Lexer.step_fstr_text(mut lx: Lexer, w: World, mut t: Thread)
     let start = lx.pos
     let start_line = lx.lineno
     let start_col = lx.col()
+
+    // TokenizerIter exposes a zero-width middle for an empty spec
+    // and before a doubled opening brace starting a nested field.
+    if lx.retain_empty_specs && in_spec && !lx.tokens.is_empty() {
+        let prev = lx.tokens[lx.tokens.len() - 1].kind
+        let empty = (lx.peek() == '}' && (prev == .Colon || prev == .RBrace))
+            || (lx.iterator && quote_size == 1 && lx.peek() == '\n'
+                && prev == .Colon)
+        let nested = lx.peek() == '{' && lx.peek_at(1) == '{'
+            && (prev == .Colon || prev == .RBrace)
+        if empty || nested {
+            let sp = Span.new(start_line, start_col, start_line, start_col)
+            lx.tokens.push(tok_new(.FStringMiddle, "", sp))
+        }
+    }
 
     // Immediate '{' expression start (not '{{' in outer text)
     if !lx.at_end() && lx.peek() == '{' {
@@ -2228,6 +2439,10 @@ priv fn Lexer.step_fstr_text(mut lx: Lexer, w: World, mut t: Thread)
         for _ in 0..quote_size { let _ = lx.advance() }
         let span = Span.new(start_line, start_col, lx.lineno, lx.col())
         let text = "${lx.src[start..lx.pos]}"
+        if !lx.fstr_stack[fi].decode_error.is_empty() {
+            fail lx.error(w, mut t, T_SYNTAX_ERROR,
+                lx.fstr_stack[fi].decode_error, span)
+        }
         let tok = tok_new(.FStringEnd, text, span)
         tok.fstr_raw = is_raw
         lx.tokens.push(move tok)
@@ -2250,7 +2465,11 @@ priv fn Lexer.step_fstr_text(mut lx: Lexer, w: World, mut t: Thread)
                 }
                 return
             }
-            if in_spec && !lx.at_end() && lx.peek() == '\n' {
+            // After a nested field the tokenizer has resumed literal
+            // text. A newline there ends a single-quoted f-string.
+            let after_field = lx.pos == start && !lx.tokens.is_empty()
+                && lx.tokens[lx.tokens.len() - 1].kind == .RBrace
+            if in_spec && !after_field && !lx.at_end() && lx.peek() == '\n' {
                 if lx.pos > start {
                     lx.emit_fstr_middle(w, mut t, start, lx.pos,
                         start_line, start_col, lx.lineno, lx.col(),
@@ -2318,6 +2537,13 @@ priv fn Lexer.step_fstr_text(mut lx: Lexer, w: World, mut t: Thread)
                     let _ = lx.advance() // second '}' consumed
                     lx.emit_fstr_middle(w, mut t, start, body_end,
                         start_line, start_col, end_line, end_col, mid_raw)?
+                    return
+                }
+                if lx.iterator && (start == lx.pos
+                    && lx.tokens[lx.tokens.len() - 1].kind == .FStringStart
+                    || start < lx.pos) {
+                    lx.emit_fstr_middle(w, mut t, start, lx.pos,
+                        start_line, start_col, lx.lineno, lx.col(), mid_raw)?
                     return
                 }
                 fail lx.error_here(w, mut t, T_SYNTAX_ERROR,
@@ -2476,7 +2702,8 @@ priv fn Lexer.ident(mut lx: Lexer) {
             }
         } else {
             let (cp, next) = utf8_next(raw, lx.pos)
-            if uni_is_xid_continue(cp) {
+            if (lx.iterator && lx.allow_error_tokens)
+                || uni_is_xid_continue(cp) {
                 non_ascii = true
                 lx.pos = next
             } else {
@@ -2505,7 +2732,8 @@ priv fn Lexer.ident(mut lx: Lexer) {
 
 priv fn Lexer.open_paren(mut lx: Lexer, w: World, mut t: Thread, ch: u8,
     kind: TokKind, start: u64, start_col: u32) needs { Sys } fails { PyErr } {
-    if lx.paren_stack.len() >= LEX_MAX_LEVEL {
+    let max_depth = if lx.iterator { 200 } else { LEX_MAX_LEVEL }
+    if lx.paren_stack.len() >= max_depth {
         let span = Span.new(lx.lineno, start_col, lx.lineno, start_col + 1)
         fail lx.error(w, mut t, T_SYNTAX_ERROR,
             "too many nested parentheses", span)
@@ -2541,12 +2769,14 @@ priv fn Lexer.close_paren(mut lx: Lexer, w: World, mut t: Thread, ch: u8,
             return
         }
         fail lx.error(w, mut t, T_SYNTAX_ERROR,
-            "unmatched '$close_s'", span)
+            "unmatched '$close_s'",
+            Span.new(span.lineno, span.col, span.lineno, span.col))
     }
     let top = lx.paren_stack[lx.paren_stack.len() - 1]
     // In an f-string expression, `}` closes the field even when
     // brackets are open inside it.
-    if ch == '}' && lx.fstr_stack.len() > 0
+    if ch == '}' && !(lx.iterator && lx.allow_error_tokens)
+        && lx.fstr_stack.len() > 0
         && lx.fstr_stack[lx.fstr_stack.len() - 1].exprs.len() > 0
         && !lx.fstr_stack[lx.fstr_stack.len() - 1].exprs[
             lx.fstr_stack[lx.fstr_stack.len() - 1].exprs.len() - 1]
@@ -2596,7 +2826,12 @@ priv fn Lexer.close_paren(mut lx: Lexer, w: World, mut t: Thread, ch: u8,
     if !matches {
         if lx.allow_error_tokens {
             let _ = lx.advance()
-            if !lx.in_fstr_expr_top() {
+            if lx.iterator && lx.in_fstr_expr_top() {
+                let fi = lx.fstr_stack.len() - 1
+                let n = lx.fstr_stack[fi].exprs.len()
+                lx.fstr_stack[fi].exprs.truncate(n - 1)
+                lx.paren_stack.truncate(lx.paren_stack.len() - 1)
+            } else if !lx.in_fstr_expr_top() {
                 lx.paren_stack.truncate(lx.paren_stack.len() - 1)
             }
             let text = "${lx.src[start..lx.pos]}"
@@ -2608,6 +2843,7 @@ priv fn Lexer.close_paren(mut lx: Lexer, w: World, mut t: Thread, ch: u8,
             fail lx.error(w, mut t, T_SYNTAX_ERROR,
                 "f-string: unmatched '$close_s'", span)
         }
+        let span = Span.new(span.lineno, span.col, span.lineno, span.col)
         let open_s = if top.ch == '(' { "(" }
             else if top.ch == '[' { "[" } else { "{" }
         if top.lineno != lx.lineno {
@@ -2802,7 +3038,7 @@ priv fn Lexer.step_normal(mut lx: Lexer, w: World, mut t: Thread)
     if c >= 0x80 {
         let raw: [u8] = lx.src
         let (cp, next) = utf8_next(raw, lx.pos)
-        if lex_is_ident_start_cp(cp) {
+        if (lx.iterator && lx.allow_error_tokens) || lex_is_ident_start_cp(cp) {
             lx.ident()
             return
         }
@@ -2904,7 +3140,7 @@ priv fn Lexer.step_normal(mut lx: Lexer, w: World, mut t: Thread)
     let c2 = lx.peek_at(1)
     let c3 = lx.peek_at(2)
     if c == '<' && c2 == '>' {
-        if lx.barry_as_bdfl {
+        if lx.barry_as_bdfl || lx.iterator {
             let _ = lx.advance()
             let _ = lx.advance()
             let span = Span.new(start_line, start_col, lx.lineno, lx.col())
@@ -2989,7 +3225,8 @@ priv fn Lexer.step_normal(mut lx: Lexer, w: World, mut t: Thread)
     }
 
     // Invalid ASCII character
-    if !lx.allow_error_tokens && c < 32 && c != '\t' {
+    if (!lx.allow_error_tokens || lx.iterator) && c < 32 && c != '\t'
+        || (lx.iterator && c == 127) {
         fail lx.bad_char_err(w, mut t, c.to_u32(), start_line,
             start_col, start_col + 1)
     }
@@ -3069,7 +3306,7 @@ priv fn Lexer.check_future_stmt(mut lx: Lexer) {
 /// `# type: ignore` entries.
 pub fn lex_tokenize(w: World, mut t: Thread, src: str, filename: str)
     -> LexResult needs { Sys } fails { PyErr } {
-    lex_tokenize_mode(w, mut t, src, filename, false, 0, 12, false)?
+    lex_tokenize_mode(w, mut t, src, filename, .Compile, 0, 12, PARSE_EXEC)?
 }
 
 /// Like `lex_tokenize`, but in `mode` (PARSE_EVAL makes EOF after a
@@ -3077,21 +3314,22 @@ pub fn lex_tokenize(w: World, mut t: Thread, src: str, filename: str)
 pub fn lex_tokenize_mode_eval(w: World, mut t: Thread, src: str,
     filename: str, mode: u8, flags: u64, feature_version: i32)
     -> LexResult needs { Sys } fails { PyErr } {
-    lex_tokenize_mode(w, mut t, src, filename, false, flags,
-        feature_version, mode == 1)?
+    lex_tokenize_mode(w, mut t, src, filename, .Compile, flags,
+        feature_version, mode)?
 }
 
 /// Tokenizes Python 3.12 source text with compiler future `flags`.
 pub fn lex_tokenize_flags(w: World, mut t: Thread, src: str, filename: str,
     flags: u64) -> LexResult needs { Sys } fails { PyErr } {
-    lex_tokenize_mode(w, mut t, src, filename, false, flags, 12, false)?
+    lex_tokenize_mode(w, mut t, src, filename, .Compile, flags, 12, PARSE_EXEC)?
 }
 
 /// Tokenizes Python source text with compiler future `flags` and
 /// Python 3.`feature_version` grammar compatibility.
 pub fn lex_tokenize_flags_fv(w: World, mut t: Thread, src: str, filename: str,
     flags: u64, feature_version: i32) -> LexResult needs { Sys } fails { PyErr } {
-    lex_tokenize_mode(w, mut t, src, filename, false, flags, feature_version, false)?
+    lex_tokenize_mode(w, mut t, src, filename, .Compile, flags,
+        feature_version, PARSE_EXEC)?
 }
 
 /// Tokenizes Python source for `_tokenize.TokenizerIter`, emitting
@@ -3099,20 +3337,33 @@ pub fn lex_tokenize_flags_fv(w: World, mut t: Thread, src: str, filename: str,
 /// signatures) instead of raising `SyntaxError`.
 pub fn lex_tokenize_raw(w: World, mut t: Thread, src: str, filename: str)
     -> LexResult needs { Sys } fails { PyErr } {
-    lex_tokenize_mode(w, mut t, src, filename, true, 0, 12, false)?
+    lex_tokenize_mode(w, mut t, src, filename, .Extra, 0, 12, PARSE_EXEC)?
 }
 
+@derive(Copy, std.Eq)
+priv enum LexMode { Compile, Tokenize, Extra, TokenizeExtra }
+
 priv fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
-    allow_error_tokens: bool, flags: u64, feature_version: i32,
-    eval_mode: bool) -> LexResult
+    mode: LexMode, flags: u64, feature_version: i32,
+    parse_mode: u8) -> LexResult
+    needs { Sys } fails { PyErr } {
+    lex_tokenize_from(w, mut t, src, filename, mode, flags, feature_version,
+        parse_mode, 0)?
+}
+
+priv fn lex_tokenize_from(w: World, mut t: Thread, src: str, filename: str,
+    mode: LexMode, flags: u64, feature_version: i32,
+    parse_mode: u8, cursor: u64) -> LexResult
     needs { Sys } fails { PyErr } {
     if std.bytes.find_byte_opt(src, 0).is_some() {
         fail comp_null_bytes_error(w, mut t)
     }
+    let iterator = mode == .Tokenize || mode == .TokenizeExtra
+    let allow_error_tokens = mode == .Extra || mode == .TokenizeExtra
     let (norm, lines, ends) = lex_normalize_and_split(src)
     let lx = Lexer {
         src: move norm,
-        pos: 0,
+        pos: cursor,
         lineno: 1,
         line_start: 0,
         filename: filename.clone(),
@@ -3122,14 +3373,16 @@ priv fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
         type_ignores: [],
         indstack: [0],
         altindstack: [0],
-        atbol: true,
-        has_logical_tokens: false,
+        atbol: cursor == 0,
+        has_logical_tokens: cursor != 0,
         suite_expected: false,
         seen_line: false,
-        eval_mode,
+        parse_mode,
         paren_stack: [],
         fstr_stack: [],
         fstr_owed: 0,
+        retain_empty_specs: mode != .Compile,
+        iterator,
         allow_error_tokens,
         flags,
         barry_as_bdfl: (flags & CO_FUTURE_BARRY_AS_BDFL) != 0,
@@ -3142,7 +3395,33 @@ priv fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
     let deferred_exc: Val = NULL
     while !lx.at_end() {
         let tok_before = lx.tokens.len()
-        if lx.in_fstr_text() {
+        if iterator {
+            let ok = try {
+                if lx.in_fstr_text() {
+                    lx.step_fstr_text(w, mut t)?
+                } else {
+                    lx.step_normal(w, mut t)?
+                }
+                true
+            } catch { PyErr { .. } => false }
+            if !ok {
+                if !err_is(w, t, T_SYNTAX_ERROR) { fail PyErr {} }
+                lx.tokens.truncate(tok_before)
+                // Identifier validation in strict mode covers the entire
+                // candidate, including an invalid non-ASCII suffix.
+                if !lx.allow_error_tokens && tok_before > 0
+                    && !lx.at_end() && lx.peek() >= 128 {
+                    let prev = lx.tokens[tok_before - 1].span
+                    if prev.end_lineno == lx.lineno && prev.end_col == lx.col()
+                        && tok_kind_to_py(lx.tokens[tok_before - 1].kind,
+                            true) == 1 {
+                        lx.tokens.truncate(tok_before - 1)
+                    }
+                }
+                deferred_exc = err_take(mut t)
+                break
+            }
+        } else if lx.in_fstr_text() {
             lx.step_fstr_text(w, mut t)?
         } else if lx.allow_error_tokens {
             let ok = try {
@@ -3166,6 +3445,16 @@ priv fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
                 PyErr { .. } => false
             }
             if !ok {
+                // An initial INDENT is already a parser error. Do not
+                // let a later lexical error hide it.
+                if !lx.tokens.is_empty()
+                    && (lx.tokens[0].kind == .Indent
+                        || (lx.parse_mode == PARSE_EVAL
+                            && !TokKind.is_expr_start(lx.tokens[0].kind)))
+                    && err_is(w, t, T_SYNTAX_ERROR) {
+                    deferred_exc = err_take(mut t)
+                    break
+                }
                 if lx.fstr_stack.len() > 0
                     && lx.fstr_stack[lx.fstr_stack.len() - 1].quote_size == 3
                     && lx.at_end()
@@ -3220,6 +3509,15 @@ priv fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
                 }
             }
         }
+    }
+    if iterator && deferred_exc.is_null() && !lx.paren_stack.is_empty() {
+        let implicit = !lx.src.ends_with("\n")
+        if allow_error_tokens && implicit {
+            let sp = Span.new(lx.lineno, lx.col(), lx.lineno, lx.col() + 1)
+            lx.tokens.push(tok_new(.Nl, "", sp))
+        }
+        let offset = if lx.in_fstr_expr_top() { lx.col() + 1 } else { 0 }
+        deferred_exc = tok_eof_error(w, mut t, lx.lines.len(), offset)
     }
     if !deferred_exc.is_null() {
         return LexResult {
@@ -3308,7 +3606,20 @@ priv fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
         } else {
             "'$open_s' was never closed"
         }
-        if lx.fstr_stack.len() > 1 || (lx.flags & 0x4000) != 0 {
+        // In an expression, async must introduce a comprehension.
+        // If another token already disproves that production, let
+        // the parser diagnose it before reporting the unmatched opener.
+        let malformed_async = for i in 1..lx.tokens.len() {
+            let prev = lx.tokens[i - 1].span
+            if lx.tokens[i - 1].kind == .KwAsync
+                && lx.tokens[i].kind != .KwFor
+                && (prev.lineno > top.lineno
+                    || (prev.lineno == top.lineno && prev.col > top.col)) {
+                break true
+            }
+        } else { false }
+        if malformed_async || lx.fstr_stack.len() > 1
+            || (lx.flags & 0x4000) != 0 {
             let _ = lx.error(w, mut t, T_SYNTAX_ERROR, msg, span)
             let exc = err_take(mut t)
             let eof_col = lx.col()

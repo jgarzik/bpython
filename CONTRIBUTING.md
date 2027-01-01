@@ -122,6 +122,22 @@ lists the tests that may fail, and any other failure fails the run.
 `run_cpython_tests.py --update` rewrites it. Use that to drop tests that
 pass now, or for a failure that the commit explains.
 
+To refresh the README, run
+`python3.12 tools/run_cpython_tests.py --coverage --jobs 6`. This groups
+the offline selection by the vendored CPython suite's `--list-tests`
+output. For example, CPython lists the children of `test_future_stmt`
+separately and groups `test_lib2to3` as one module. Keep every listed
+module in the denominator, including platform-specific and unselected
+ones. Report successful modules with skips separately. A failure, error,
+crash or timeout takes precedence over skips and known-failure filters.
+Use module outcomes for the headline. Unselected modules have no case
+totals, and `unittest` can report multiple skipped subtests for a single
+test method. The skip column includes those subtests.
+
+Run `python3.12 tools/run_cpython_tests.py --network` for live network
+tests or use `--bigmem` for multi-gigabyte memory and file tests. Both
+tiers are opt-in and run outside CI.
+
 Never modify `stdlib/` to work around an interpreter bug; fix the
 interpreter instead.
 
@@ -211,6 +227,17 @@ pub fn list_m_append(w: World, mut t: Thread, slf: Val, x: Val) -> Val
     list_append(w, mut t, slf.bits, x)
     NONE
 }
+```
+
+For a fallible unary, binary or ternary slot that delegates to a shared
+helper, replace the wrapper function with `@forward`. Keep the original
+native name for its ID. The generator supplies `w, mut t` and propagates
+errors. Use the dispatch parameters `a`, `b`, `c` and `id` in the call.
+Long calls can go on the next comment line, indented four spaces.
+
+```blood
+// @native unary
+// @forward slot_neg slot_unary(a, SD_NEG)
 ```
 
 | Annotation | Signature after `(w: World, mut t: Thread, ` |

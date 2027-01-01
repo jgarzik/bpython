@@ -45,26 +45,37 @@ See [doc/user-guide.md](doc/user-guide.md) for the command line,
 
 ## Conformance
 
-[Linux CI at `f61b663`][ci] used Blood `0.0.29`. Both architectures
-passed lint and reported zero regressions against the differential
-test floor.
+**239 of 492 CPython test modules passed without reported skips.** The
+denominator includes every module in CPython 3.12.16's `--list-tests`
+output, including platform-specific and opt-in tests. Each module counts
+once regardless of size, so these results cannot quantify the fraction
+of Python features that work.
 
-[ci]: https://github.com/jgarzik/bpython/actions/runs/53157718519
+| CPython module outcome | Modules |
+|------------------------|--------:|
+| Passed without skips | 239 |
+| Completed with skips and no failures | 169 |
+| Failed or errored | 5 |
+| Outside the offline selection | 79 |
+| **Total** | **492** |
 
-| Check | x86-64 | AArch64 |
-|-------|-------:|--------:|
-| Blood unit tests | 467 / 467 | 467 / 467 |
-| Stdlib modules compiled | 755 / 755 | 755 / 755 |
-| Differential, default | 1,454 / 1,500 | 1,453 / 1,499 |
-| Differential, `--no-pyc` | 1,454 / 1,500 | 1,452 / 1,498 |
+The [offline survey](CONTRIBUTING.md#differential-tests-and-benchmarks)
+ran 413 modules on Ubuntu 26.04 x86-64 with bpython `b049592`. The
+five modules with failures or errors were `test_csv`, `test_marshal`,
+`test_sqlite3`, `test_ssl` and `test_threading`. The table includes
+[known issues](tests/cpython_known_failures.txt) and counts a module with
+every test skipped in the second row.
+See the [roadmap](doc/roadmap.md#1-conformance-burn-down) for remaining gaps.
 
-At `f61b663`, a local Ubuntu 26.04 x86-64 run of
-`python3.12 tools/run_cpython_tests.py --jobs 6` covered 414 suites.
-It recorded 36,735 passes, 2,232 skips, three failures and eight errors.
-Two process pool tests passed on retry. The TLS 1.3 certificate test
-again received a connection reset before it could read the alert.
-See the [roadmap](doc/roadmap.md#1-conformance-burn-down) for remaining
-differences and host dependencies.
+### Project regression checks
+
+[Linux CI at `b049592`][ci] compared bpython with CPython on 1,513 project
+test files. Depending on architecture and bytecode mode, 1,505 or 1,506
+matched, six or seven failed on CPython and one differed on bpython
+(`test_memory_exhausted`). Both architectures passed all 468 Blood unit
+tests and compiled all 755 selected stdlib files.
+
+[ci]: https://github.com/jgarzik/bpython/actions/runs/53191648469
 
 ## Performance
 
@@ -101,7 +112,7 @@ compilation and threading. See the [measurement protocol][protocol].
 | [doc/user-guide.md](doc/user-guide.md) | Running bpython: flags, REPL, `.pyc`, env vars |
 | [DESIGN.md](DESIGN.md) | Architecture, invariants, trade-offs |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Build, test, code style, PR guide |
-| [doc/roadmap.md](doc/roadmap.md) | Remaining work and platform limits |
+| [doc/roadmap.md](doc/roadmap.md) | Remaining work |
 | [doc/experiments.md](doc/experiments.md) | Measurements behind design choices |
 | [doc/blood-notes.md](doc/blood-notes.md) | Blood idioms and limits |
 | [.github/SECURITY.md](.github/SECURITY.md) | Security reporting policy |

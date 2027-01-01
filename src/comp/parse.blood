@@ -22,11 +22,16 @@ priv struct Parser {
     pub deferred_exc: Val
     pub feature_version: i32
     pub async_fn_depth: u32
-    // Deferred duplicate-keyword-argument error: reported only
-    // after the whole simple statement so later syntax errors win.
+    pub ast_only: bool
+    // AST-only parsing preserves duplicate keywords. For compilation,
+    // defer the error until later syntax errors have been ruled out.
     pub dup_kw: str
     pub dup_kw_sp: Span
     pub eval_mode: bool
+    pub single_mode: bool
+    pub add_newline: bool
+    pub stream: bool
+    pub stdin: bool
 }
 
 priv fn Parser.set_async(mut p: Parser, v: u32) { p.async_fn_depth = v }
@@ -48,7 +53,7 @@ priv fn Parser.at_await(p: Parser) -> bool {
             && p.is_soft("await"))
 }
 
-priv fn Parser.is_expr_start(tk: TokKind) -> bool {
+pub fn TokKind.is_expr_start(tk: TokKind) -> bool {
     tk == .Name || tk == .Int
         || tk == .Float || tk == .Imag
         || tk == .Str || tk == .Bytes
@@ -117,21 +122,52 @@ priv fn Parser.bump(mut p: Parser) -> u64 {
 
 priv fn Parser.error(p: Parser, w: World, mut t: Thread, tp: u64, msg: str,
     span: Span) -> PyErr needs { Sys } {
-    let line = ast_source_line(p.arena.lines, span.lineno)
-    let line = if p.eval_mode {
-        let n = line.len()
-        let mut_n = n
-        while mut_n > 0 && (line.byte(mut_n - 1) == '\n'
-            || line.byte(mut_n - 1) == '\r') {
-            mut_n -= 1
+    let sp = span
+    let count = p.arena.lines.len()
+    if p.at(.EndMarker) && count > 0 && (tp == T_INDENTATION_ERROR
+        || msg == "expected 'except' or 'finally' block") {
+        let ln = count.to_u32()
+        let col = if p.stream { 0xFFFF_FFFFu32 }
+            else { p.arena.lines[count - 1].len().to_u32() }
+        sp = Span.new(ln, col, ln, 0xFFFF_FFFD)
+    }
+    let last = sp.lineno.to_u64() == count
+    let line = ast_source_line(p.arena.lines, sp.lineno)
+    if (p.stdin || (!p.add_newline && last)) && !line.is_empty() {
+        line = line[..line.len() - 1].clone()
+        // stdin diagnostics are bounded by the line without its newline.
+        if p.stdin && sp.end_col == line.len().to_u32() + 1 {
+            sp.end_col -= 1
         }
-        line[..mut_n].clone()
-    } else { line }
-    comp_syntax_error(w, mut t, tp, msg, p.arena.filename, span, line)
+    }
+    comp_syntax_error_ex(w, mut t, tp, msg, p.arena.filename, sp, line,
+        false, p.stdin)
+}
+
+priv fn Parser.error_after_literal(p: Parser, w: World, mut t: Thread,
+    msg: str) -> PyErr needs { Sys } {
+    let sp = p.span()
+    if !p.add_newline && p.at(.Newline) && p.peek_kind(1) == .EndMarker {
+        if sp.col > 0 { sp.col -= 1 }
+        sp.end_col = 0xFFFF_FFFD
+    }
+    p.error(w, mut t, T_SYNTAX_ERROR, msg, sp)
 }
 
 priv fn Parser.error_here(p: Parser, w: World, mut t: Thread, msg: str) -> PyErr
     needs { Sys } {
+    if (p.single_mode || p.eval_mode) && !p.add_newline && p.at(.Newline)
+        && p.peek_kind(1) == .EndMarker && msg == "invalid syntax" {
+        let ln = p.span().lineno
+        return p.error(w, mut t, T_SYNTAX_ERROR, msg,
+            Span.new(ln, 0xFFFF_FFFF, ln, 0xFFFF_FFFF))
+    }
+    if p.eval_mode && p.at(.Indent) {
+        let sp = p.span()
+        let col = if sp.end_col > 0 { sp.end_col - 1 } else { 0 }
+        return p.error(w, mut t, T_INDENTATION_ERROR, "unexpected indent",
+            Span.new(sp.lineno, col, sp.lineno, 0xFFFF_FFFD))
+    }
     p.error(w, mut t, T_SYNTAX_ERROR, msg, p.span())
 }
 
@@ -162,13 +198,21 @@ priv fn Parser.cond_assign_check(mut p: Parser, w: World, mut t: Thread,
         .Subscript { .. } => true,
         _ => false,
     }
+    let lhs = p.expr_span(cond)
     if is_target {
         let ename = p.expr_name(cond)
-        fail p.error_here(w, mut t,
-            "cannot assign to $ename here. Maybe you meant '==' instead of '='?")
+        fail p.error(w, mut t, T_SYNTAX_ERROR,
+            "cannot assign to $ename here. Maybe you meant '==' instead of '='?",
+            lhs)
     }
-    fail p.error_here(w, mut t,
-        "invalid syntax. Maybe you meant '==' or ':=' instead of '='?")
+    let eq = p.span()
+    let _ = p.bump()
+    if !p.starts_annotation() {
+        fail p.error(w, mut t, T_SYNTAX_ERROR, "invalid syntax", eq)
+    }
+    let _ = p.parse_expression(w, mut t)?
+    let msg = "invalid syntax. Maybe you meant '==' or ':=' instead of '='?"
+    fail p.error(w, mut t, T_SYNTAX_ERROR, msg, lhs.merge(p.prev_span()))
 }
 
 // A missing suite colon reports "expected ':'" only at a line
@@ -326,8 +370,7 @@ priv fn Parser.is_single_target(p: Parser, id: ExprId) -> bool {
 }
 
 /// Rewrites `expr_id` (and nested tuple/list/starred targets) to `ctx`
-/// (`Store` or `Del`), rejecting invalid assignment/delete targets and
-/// multiple starred expressions in a single unpacking target.
+/// (`Store` or `Del`), rejecting invalid assignment/delete targets.
 priv fn Parser.set_target_ctx(mut p: Parser, w: World, mut t: Thread,
     id: ExprId,
     ctx: ExprCtx, here: bool) needs { Sys } fails { PyErr } {
@@ -360,18 +403,14 @@ priv fn Parser.set_target_ctx(mut p: Parser, w: World, mut t: Thread,
                 p.set_target_ctx(w, mut t, value, ctx, false)?
             },
             .List { elts, .. } | .Tuple { elts, .. } => {
-                let seen_star = false
-                for e in elts {
-                    if ctx == .Store && p.is_starred(e) {
-                        if seen_star {
-                            let msg =
-                                "multiple starred expressions in assignment"
-                            fail p.error(w, mut t, T_SYNTAX_ERROR, msg,
-                                p.expr_span(e))
-                        }
-                        seen_star = true
-                    }
-                    p.set_target_ctx(w, mut t, e, ctx, false)?
+                // Only ungrouped tuples have a final item immediately
+                // before the equals sign.
+                let bare = here && !elts.is_empty()
+                    && p.expr_span(elts[0]).lineno == span.lineno
+                    && p.expr_span(elts[0]).col == span.col
+                for i in 0..elts.len() {
+                    let last = bare && i + 1 == elts.len()
+                    p.set_target_ctx(w, mut t, elts[i], ctx, last)?
                 }
             },
             _ => {},
@@ -384,11 +423,13 @@ priv fn Parser.set_target_ctx(mut p: Parser, w: World, mut t: Thread,
         fail p.error(w, mut t, T_SYNTAX_ERROR, "cannot delete $ename", span)
     }
     // A bare expression followed by `=` suggests a mistyped `==`.
-    let suggest = here && match p.arena.exprs.at_view(id).kind {
+    let suggest = match p.arena.exprs.at_view(id).kind {
+        _ if !here => false,
+        .Await { .. } | .Yield { .. } | .YieldFrom { .. } => true,
+        .ListComp { .. } | .SetComp { .. } | .DictComp { .. } => true,
         .Call { .. } => true,
         .BinOp { .. } => true,
-        .BoolOp { .. } => true,
-        .UnaryOp { .. } => true,
+        .UnaryOp { op, .. } => op != .Not,
         .Set { .. } => true,
         .Dict { .. } => true,
         .JoinedStr { .. } => true,
@@ -453,7 +494,7 @@ priv fn Parser.parse_fstr_field(mut p: Parser, w: World, mut t: Thread,
         fail p.error_here(w, mut t,
             "f-string: valid expression required before '}'")
     }
-    if !Parser.is_expr_start(p.kind()) && !p.at(.FStringEnd)
+    if !TokKind.is_expr_start(p.kind()) && !p.at(.FStringEnd)
         && !p.at(.EndMarker) {
         fail p.error_here(w, mut t,
             "f-string: expecting a valid expression after '{'")
@@ -481,14 +522,16 @@ priv fn Parser.parse_fstr_field(mut p: Parser, w: World, mut t: Thread,
                     fail raise_obj(w, mut t, e)
                 }
                 if err_is(w, t, T_SYNTAX_ERROR)
-                    && (p.pos == p_before || p.at(.Semi)) {
+                    && (p.pos == p_before || p.at(.Semi)
+                        || p.at(.KwNot)) {
                     err_clear(w, mut t)
                     if p.at(.FStringEnd) {
                         fail p.error_here(w, mut t,
                             "f-string: expecting '}'")
                     }
-                    fail p.error_here(w, mut t,
-                        "f-string: expecting a valid expression after '{'")
+                    fail p.error(w, mut t, T_SYNTAX_ERROR,
+                        "f-string: expecting a valid expression after '{'",
+                        p.tokens[p_before].span)
                 }
                 fail PyErr {}
             }
@@ -598,7 +641,7 @@ priv fn Parser.parse_fstr_field(mut p: Parser, w: World, mut t: Thread,
             fail raise_obj(w, mut t, e)
         }
         if !has_debug && !has_conv && format_spec.is_none()
-            && Parser.is_expr_start(p.kind()) {
+            && TokKind.is_expr_start(p.kind()) {
             fail p.error(w, mut t, T_SYNTAX_ERROR,
                 "invalid syntax. Perhaps you forgot a comma?",
                 p.expr_span(expr).merge(p.span()))
@@ -607,6 +650,8 @@ priv fn Parser.parse_fstr_field(mut p: Parser, w: World, mut t: Thread,
             "f-string: expecting '}'"
         } else if has_conv && format_spec.is_none() {
             "f-string: expecting ':' or '}'"
+        } else if has_debug && !has_conv && format_spec.is_none() {
+            "f-string: expecting '!', or ':', or '}'"
         } else if !has_conv && format_spec.is_none()
             && !p.at(.EndMarker) {
             "f-string: expecting '=', or '!', or ':', or '}'"
@@ -645,14 +690,14 @@ priv fn Parser.fold_joined_parts(mut p: Parser,
     let i: u64 = 0
     while i < parts.len() {
         let id = parts[i]
-        let is_str = match p.arena.exprs.at_view(id).kind {
-            .Constant { val: .StrVal { .. }, .. } => true,
-            _ => false,
-        }
-        if !is_str {
-            out.push(id)
-            i += 1
-            continue
+        // The first literal determines the kind even when it is empty.
+        let first_kind = match p.arena.exprs.at_view(id).kind {
+            .Constant { val: .StrVal { .. }, kind } => kind.clone(),
+            _ => {
+                out.push(id)
+                i += 1
+                continue
+            },
         }
         let acc: Vec<u32> = []
         let first_sp = p.arena.exprs.at_view(id).span
@@ -672,8 +717,10 @@ priv fn Parser.fold_joined_parts(mut p: Parser,
             i += 1
         }
         if acc.len() > 0 {
-            let merged = p.str_const(move acc, false, "",
-                first_sp.merge(last_sp))
+            let merged = p.add_expr(.Constant {
+                val: .StrVal { chars: move acc },
+                kind: move first_kind,
+            }, first_sp.merge(last_sp))
             out.push(merged)
         }
     }
@@ -732,8 +779,8 @@ priv fn Parser.parse_strings(mut p: Parser, w: World, mut t: Thread) -> ExprId
             has_bytes = true
             last_sp = p.tokens[idx].span
             if has_str || has_fstr {
-                fail p.error(w, mut t, T_SYNTAX_ERROR,
-                    "cannot mix bytes and nonbytes literals", last_sp)
+                fail p.error_after_literal(w, mut t,
+                    "cannot mix bytes and nonbytes literals")
             }
             Parser.append_bytes(mut bytes_acc, p.tokens[idx].bytes_data)
             first_seen = true
@@ -742,8 +789,8 @@ priv fn Parser.parse_strings(mut p: Parser, w: World, mut t: Thread) -> ExprId
             has_str = true
             last_sp = p.tokens[idx].span
             if has_bytes {
-                fail p.error(w, mut t, T_SYNTAX_ERROR,
-                    "cannot mix bytes and nonbytes literals", last_sp)
+                fail p.error_after_literal(w, mut t,
+                    "cannot mix bytes and nonbytes literals")
             }
             if !first_seen {
                 first_is_u = p.tokens[idx].str_is_u
@@ -867,9 +914,29 @@ priv fn Parser.parse_star_named_expression(mut p: Parser, w: World,
     mut t: Thread) -> ExprId
     needs { Sys } fails { PyErr } {
     if p.at(.Star) {
+        let grouped = p.pos > 0 && p.tokens[p.pos - 1].kind == .LParen
         let sp = p.span()
         let _ = p.bump()
+        if p.at(.Star) {
+            fail p.error_here(w, mut t, "Invalid star expression")
+        }
         let v = p.parse_bitwise_or(w, mut t)?
+        if p.at(.KwOr) || p.at(.KwAnd) {
+            let op = p.span()
+            let _ = p.bump()
+            let _ = p.parse_disjunction(w, mut t)?
+            let full = sp.merge(p.prev_span())
+            if p.at_comp_for() {
+                fail p.error(w, mut t, T_SYNTAX_ERROR,
+                    "iterable unpacking cannot be used in comprehension",
+                    full)
+            }
+            if grouped && p.at(.RParen) {
+                fail p.error(w, mut t, T_SYNTAX_ERROR,
+                    "cannot use starred expression here", full)
+            }
+            fail p.error(w, mut t, T_SYNTAX_ERROR, "invalid syntax", op)
+        }
         let esp = p.expr_span(v)
         return p.add_expr(
             .Starred { value: v, ctx: .Load },
@@ -882,6 +949,12 @@ priv fn Parser.parse_named_expression(mut p: Parser, w: World,
     mut t: Thread) -> ExprId
     needs { Sys } fails { PyErr } {
     let e = p.parse_expression(w, mut t)?
+    if p.at(.Assign) && p.tokens[p.pos - 1].kind == .Name {
+        match p.arena.exprs.at_view(e).kind {
+            .Name { .. } => p.cond_assign_check(w, mut t, e)?,
+            _ => {},
+        }
+    }
     if !p.at(.ColonEqual) { return e }
     if p.feature_version < 8 {
         fail p.error_here(w, mut t,
@@ -906,6 +979,23 @@ priv fn Parser.parse_named_expression(mut p: Parser, w: World,
         esp.merge(vsp))
 }
 
+// CPython bounds recursive grammar productions independently of AST
+// depth. Keep that limit even when parsing a chain iteratively.
+priv fn check_grammar_depth(w: World, mut t: Thread, count: u64)
+    needs { Sys } fails { PyErr } {
+    if count >= 6000 {
+        fail raise_msg(w, mut t, T_MEMORY_ERROR,
+            "Parser stack overflowed - Python source too complex to parse")
+    }
+}
+
+priv fn Parser.is_legacy_call(p: Parser, id: ExprId) -> bool {
+    match p.arena.exprs.at_view(id).kind {
+        .Name { id: name, .. } => name == "print" || name == "exec",
+        _ => false,
+    }
+}
+
 priv fn Parser.parse_expression(mut p: Parser, w: World,
     mut t: Thread) -> ExprId
     needs { Sys } fails { PyErr } {
@@ -915,21 +1005,56 @@ priv fn Parser.parse_expression(mut p: Parser, w: World,
         return p.parse_lambda(w, mut t)?
     }
     let body = p.parse_disjunction(w, mut t)?
-    if !p.at(.KwIf) { return body }
-    let _ = p.bump()
-    let cond = p.parse_disjunction(w, mut t)?
-    if !p.at(.KwElse) {
-        if p.at(.Colon) {
-            fail p.error_here(w, mut t, "invalid syntax")
+    if p.starts_annotation() && p.is_legacy_call(body) {
+        let name = match p.arena.exprs.at_view(body).kind {
+            .Name { id, .. } => id.clone(),
+            _ => "",
         }
+        let _ = p.parse_star_expressions(w, mut t)?
+        let hint = "Missing parentheses in call to '$name'. "
         fail p.error(w, mut t, T_SYNTAX_ERROR,
-            "expected 'else' after 'if' expression",
-            p.expr_span(body).merge(p.expr_span(cond)))
+            "${hint}Did you mean $name(...)?",
+            p.expr_span(body).merge(p.prev_span()))
     }
-    let _ = p.bump()
-    let orelse = p.parse_expression(w, mut t)?
-    let sp = p.expr_span(body).merge(p.expr_span(orelse))
-    p.add_expr(.IfExp { cond, body, orelse }, sp)
+    if !p.at(.KwIf) { return body }
+    p.parse_conditional_tail(w, mut t, body)?
+}
+
+priv fn Parser.parse_conditional_tail(mut p: Parser, w: World,
+    mut t: Thread, first: ExprId) -> ExprId
+    needs { Sys } fails { PyErr } {
+    let body = first
+    let tests: Vec<ExprId> = []
+    let bodies: Vec<ExprId> = []
+    while p.eat(.KwIf) {
+        check_grammar_depth(w, mut t, tests.len())?
+        let cond = p.parse_disjunction(w, mut t)?
+        if !p.at(.KwElse) {
+            if p.at(.Colon) {
+                fail p.error_here(w, mut t, "invalid syntax")
+            }
+            fail p.error(w, mut t, T_SYNTAX_ERROR,
+                "expected 'else' after 'if' expression",
+                p.expr_span(body).merge(p.expr_span(cond)))
+        }
+        let _ = p.bump()
+        tests.push(cond)
+        bodies.push(body)
+        if p.at(.KwLambda) {
+            body = p.parse_lambda(w, mut t)?
+            break
+        }
+        body = p.parse_disjunction(w, mut t)?
+    }
+    let i = tests.len()
+    while i > 0 {
+        i -= 1
+        let sp = p.expr_span(bodies[i]).merge(p.expr_span(body))
+        body = p.add_expr(.IfExp {
+            cond: tests[i], body: bodies[i], orelse: body,
+        }, sp)
+    }
+    body
 }
 
 priv fn Parser.parse_yield_expr(mut p: Parser, w: World,
@@ -939,14 +1064,14 @@ priv fn Parser.parse_yield_expr(mut p: Parser, w: World,
         "invalid syntax")?
     if p.eat(.KwFrom) {
         let val = p.parse_expression(w, mut t)?
-        let sp = start_sp.merge(p.expr_span(val))
+        let sp = start_sp.merge(p.prev_span())
         return p.add_expr(.YieldFrom { value: val }, sp)
     }
-    if p.at_expr_end() || p.at(.Comma) {
+    if p.at_expr_end() || p.at(.Comma) || p.at(.Bang) {
         return p.add_expr(.Yield { value: .None }, start_sp)
     }
     let val = p.parse_star_expressions(w, mut t)?
-    let sp = start_sp.merge(p.expr_span(val))
+    let sp = start_sp.merge(p.prev_span())
     p.add_expr(.Yield { value: .Some(val) }, sp)
 }
 
@@ -1071,6 +1196,11 @@ priv fn Parser.parse_comparison(mut p: Parser, w: World,
     let ops: Vec<CmpOpKind> = []
     let comps: Vec<ExprId> = []
     loop {
+        if p.at(.KwNot) && p.peek_kind(1) != .KwIn {
+            if p.is_legacy_call(left) { break }
+            let _ = p.bump()
+            fail p.error_here(w, mut t, "invalid syntax")
+        }
         let (ok, op) = p.try_cmp_op()
         if !ok { break }
         let rhs = p.parse_bitwise_or(w, mut t)?
@@ -1223,26 +1353,25 @@ priv fn Parser.parse_term(mut p: Parser, w: World, mut t: Thread) -> ExprId
 
 priv fn Parser.parse_factor(mut p: Parser, w: World, mut t: Thread) -> ExprId
     needs { Sys } fails { PyErr } {
-    let k = p.kind()
-    if k == .Plus || k == .Minus || k == .Tilde {
-        p.enter(w, mut t)?
-        defer p.leave()
-        let sp = p.span()
+    let start = p.pos
+    while p.at(.Plus) || p.at(.Minus) || p.at(.Tilde) {
+        check_grammar_depth(w, mut t, p.pos - start)?
         let _ = p.bump()
         p.fstr_field_start = false
-        let op = if k == .Plus {
-            UnaryOpKind.UAdd
-        } else if k == .Minus {
-            UnaryOpKind.USub
-        } else {
-            UnaryOpKind.Invert
-        }
-        let operand = p.parse_factor(w, mut t)?
-        let esp = p.expr_span(operand)
-        return p.add_expr(.UnaryOp { op, operand },
-            sp.merge(esp))
     }
-    p.parse_power(w, mut t)?
+    let i = p.pos
+    let operand = p.parse_power(w, mut t)?
+    while i > start {
+        i -= 1
+        let op = match p.tokens[i].kind {
+            .Plus => UnaryOpKind.UAdd,
+            .Minus => UnaryOpKind.USub,
+            _ => UnaryOpKind.Invert,
+        }
+        let sp = p.tokens[i].span.merge(p.expr_span(operand))
+        operand = p.add_expr(.UnaryOp { op, operand }, sp)
+    }
+    operand
 }
 
 priv fn Parser.parse_power(mut p: Parser, w: World, mut t: Thread) -> ExprId
@@ -1250,6 +1379,8 @@ priv fn Parser.parse_power(mut p: Parser, w: World, mut t: Thread) -> ExprId
     let lhs_sp = p.span()
     let left = p.parse_await_primary(w, mut t)?
     if !p.eat(.DoubleStar) { return left }
+    p.enter(w, mut t)?
+    defer p.leave()
     let right = p.parse_factor(w, mut t)?
     let sp = p.binop_span(lhs_sp, true, left, right)
     p.add_expr(.BinOp { left, op: .Pow, right }, sp)
@@ -1262,7 +1393,7 @@ priv fn Parser.parse_await_primary(mut p: Parser, w: World,
         let sp = p.span()
         let _ = p.bump()
         let val = p.parse_primary(w, mut t)?
-        let esp = p.expr_span(val)
+        let esp = p.prev_span()
         if p.feature_version < 5 {
             fail p.error(w, mut t, T_SYNTAX_ERROR,
                 "Await expressions are only supported in Python 3.5 and greater",
@@ -1346,10 +1477,11 @@ priv fn Parser.parse_call_args(mut p: Parser, w: World, mut t: Thread,
             let ds_sp = p.span()
             let _ = p.bump()
             let val = p.parse_expression(w, mut t)?
-            if p.at(.Assign) {
+            if p.eat(.Assign) {
+                let _ = p.parse_expression(w, mut t)?
                 fail p.error(w, mut t, T_SYNTAX_ERROR,
                     "cannot assign to keyword argument unpacking",
-                    ds_sp.merge(p.expr_span(val)))
+                    ds_sp.merge(p.prev_span()))
             }
             let kw_sp = ds_sp.merge(p.expr_span(val))
             keywords.push(AstKeyword {
@@ -1364,9 +1496,24 @@ priv fn Parser.parse_call_args(mut p: Parser, w: World, mut t: Thread,
             if p.at(.Comma) || p.at(.RParen)
                 || p.at(.Colon) {
                 fail p.error(w, mut t, T_SYNTAX_ERROR,
-                    "Invalid star expression", st_sp)
+                    "Invalid star expression", p.span())
             }
-            let val = p.parse_expression(w, mut t)?
+            let grouped_star = p.at(.LParen) && p.peek_kind(1) == .Star
+            let val = try { p.parse_expression(w, mut t)? } catch {
+                PyErr { .. } => {
+                    if err_is(w, t, T_SYNTAX_ERROR)
+                        && (p.at(.Star) || p.at(.KwYield) || p.at(.KwNot)
+                            || (grouped_star && p.pos > 0
+                            && p.tokens[p.pos - 1].kind == .RParen)) {
+                        let at = if grouped_star { p.prev_span() }
+                            else { p.span() }
+                        err_clear(w, mut t)
+                        fail p.error(w, mut t, T_SYNTAX_ERROR,
+                            "Invalid star expression", at)
+                    }
+                    fail PyErr {}
+                }
+            }
             if p.at(.Assign) {
                 let _ = p.bump()
                 let rhs = p.parse_expression(w, mut t)?
@@ -1413,7 +1560,7 @@ priv fn Parser.parse_call_args(mut p: Parser, w: World, mut t: Thread,
                     nsp.merge(eq_sp))
             }
             let kw_sp = nsp.merge(p.expr_span(val))
-            if dup_name == "" {
+            if !p.ast_only && dup_name == "" {
                 for prev in keywords {
                     if prev.arg is .Some(key) && key == name {
                         dup_name = name.clone()
@@ -1463,6 +1610,12 @@ priv fn Parser.parse_call_args(mut p: Parser, w: World, mut t: Thread,
                 }, gsp)
                 args.push(gid)
                 return (args, keywords, gsp)
+            }
+            if TokKind.is_expr_start(p.kind()) {
+                let next = p.parse_expression(w, mut t)?
+                fail p.error(w, mut t, T_SYNTAX_ERROR,
+                    "invalid syntax. Perhaps you forgot a comma?",
+                    p.expr_span(arg_expr).merge(p.expr_span(next)))
             }
             if (seen_kw || seen_dstar) && bad_pos_msg == "" {
                 bad_pos_msg = if seen_dstar {
@@ -1545,8 +1698,7 @@ priv fn Parser.parse_slice_item(mut p: Parser, w: World,
         lower = .Some(id)
         if !p.at(.Colon) { return (id, false) }
         if start_tok != .LParen && p.is_named_expr(id) {
-            fail p.error(w, mut t, T_SYNTAX_ERROR, "invalid syntax",
-                p.expr_span(id))
+            fail p.error_here(w, mut t, "invalid syntax")
         }
         start_sp = p.expr_span(id)
     }
@@ -1578,6 +1730,10 @@ priv fn Parser.parse_slices(mut p: Parser, w: World, mut t: Thread) -> ExprId
         if p.at(.RBrack) { break }
         let (it, _) = p.parse_slice_item(w, mut t)?
         elts.push(it)
+    }
+    match p.arena.exprs.at_view(first).kind {
+        .Slice { .. } => {},
+        _ => p.check_comp_target(w, mut t, start_sp)?,
     }
     let end_sp = p.prev_span()
     p.add_expr(.Tuple { elts: move elts, ctx: .Load },
@@ -1686,6 +1842,11 @@ priv fn Parser.parse_atom(mut p: Parser, w: World, mut t: Thread) -> ExprId
     if k == .LParen { return p.parse_paren_expr(w, mut t)? }
     if k == .LBrack { return p.parse_list_or_comp(w, mut t)? }
     if k == .LBrace { return p.parse_dict_or_set(w, mut t)? }
+    if p.eval_mode && p.at(.Newline) {
+        let ln = p.span().lineno
+        fail p.error(w, mut t, T_SYNTAX_ERROR, "invalid syntax",
+            Span.new(ln, 0xFFFF_FFFF, ln, COMP_ZERO_END_OFFSET))
+    }
     fail p.error_here(w, mut t, "invalid syntax")
 }
 
@@ -1706,9 +1867,13 @@ priv fn Parser.parse_paren_expr(mut p: Parser, w: World,
         return y
     }
     if p.at(.DoubleStar) {
-        let sp = p.span()
-        fail p.error(w, mut t, T_SYNTAX_ERROR,
-            "cannot use double starred expression here", sp)
+        let star = p.span()
+        let _ = p.bump()
+        let _ = p.parse_bitwise_or(w, mut t)?
+        let msg = if p.at(.RParen) {
+            "cannot use double starred expression here"
+        } else { "invalid syntax" }
+        fail p.error(w, mut t, T_SYNTAX_ERROR, msg, star)
     }
     let first = p.parse_star_named_expression(w, mut t)?
     if p.at_comp_for() {
@@ -1733,7 +1898,7 @@ priv fn Parser.parse_paren_expr(mut p: Parser, w: World,
                     "invalid syntax. Maybe you meant '==' or ':=' instead of '='?")
             }
             if !p.eat(.Comma) {
-                if Parser.is_expr_start(p.kind()) {
+                if TokKind.is_expr_start(p.kind()) {
                     let last_sp = p.expr_span(elts[elts.len() - 1])
                     fail p.error(w, mut t, T_SYNTAX_ERROR,
                         "invalid syntax. Perhaps you forgot a comma?",
@@ -1747,7 +1912,7 @@ priv fn Parser.parse_paren_expr(mut p: Parser, w: World,
             .Tuple { elts: move elts, ctx: .Load },
             lp_sp.merge(rp))
     }
-    if Parser.is_expr_start(p.kind()) {
+    if TokKind.is_expr_start(p.kind()) {
         fail p.error(w, mut t, T_SYNTAX_ERROR,
             "invalid syntax. Perhaps you forgot a comma?",
             p.expr_span(first).merge(p.span()))
@@ -1798,11 +1963,8 @@ priv fn Parser.parse_list_or_comp(mut p: Parser, w: World,
         }
         elts.push(e)
     }
-    if p.at_comp_for() {
-        let m = "did you forget parentheses around the comprehension target?"
-        fail p.error(w, mut t, T_SYNTAX_ERROR, m, p.expr_span(first))
-    }
-    if !p.at(.RBrack) && Parser.is_expr_start(p.kind()) {
+    p.check_comp_target(w, mut t, p.expr_span(first))?
+    if !p.at(.RBrack) && TokKind.is_expr_start(p.kind()) {
         let last_sp = p.expr_span(elts[elts.len() - 1])
         fail p.error(w, mut t, T_SYNTAX_ERROR,
             "invalid syntax. Perhaps you forgot a comma?",
@@ -1825,15 +1987,24 @@ priv fn Parser.parse_dict_rest(mut p: Parser, w: World, mut t: Thread,
             values.push(v)
         } else {
             let k = p.parse_expression(w, mut t)?
-            let col_sp = p.expect(w, mut t, .Colon,
-                "':' expected after dictionary key")?
+            if !p.at(.Colon) && !p.at(.EndMarker) {
+                let key = p.expr_span(k)
+                let col = if key.end_col > 0 { key.end_col - 1 } else { 0 }
+                fail p.error(w, mut t, T_SYNTAX_ERROR,
+                    "':' expected after dictionary key",
+                    Span.new(key.end_lineno, col, key.end_lineno,
+                        COMP_ZERO_END_OFFSET))
+            }
+            let col_sp = p.expect(w, mut t, .Colon, "invalid syntax")?
             if p.at(.Star) {
                 let st_sp = p.span()
                 let _ = p.bump()
-                let sv = p.parse_expression(w, mut t)?
+                let _ = p.parse_bitwise_or(w, mut t)?
+                let end = p.span()
+                if end.end_col > 0 { end.end_col -= 1 }
                 let m = "cannot use a starred expression in a dictionary value"
                 fail p.error(w, mut t, T_SYNTAX_ERROR, m,
-                    st_sp.merge(p.expr_span(sv)))
+                    st_sp.merge(end))
             }
             if p.at(.RBrace) || p.at(.Comma) {
                 let m = "expression expected after dictionary key and ':'"
@@ -1844,7 +2015,7 @@ priv fn Parser.parse_dict_rest(mut p: Parser, w: World, mut t: Thread,
             values.push(v)
         }
     }
-    if !p.at(.RBrace) && Parser.is_expr_start(p.kind())
+    if !p.at(.RBrace) && TokKind.is_expr_start(p.kind())
         && values.len() > 0 {
         let last_sp = p.expr_span(values[values.len() - 1])
         fail p.error(w, mut t, T_SYNTAX_ERROR,
@@ -1896,7 +2067,8 @@ priv fn Parser.parse_dict_or_set(mut p: Parser, w: World,
             }
             elts.push(e)
         }
-        if !p.at(.RBrace) && Parser.is_expr_start(p.kind()) {
+        p.check_comp_target(w, mut t, p.expr_span(first))?
+        if !p.at(.RBrace) && TokKind.is_expr_start(p.kind()) {
             let last_sp = p.expr_span(elts[elts.len() - 1])
             fail p.error(w, mut t, T_SYNTAX_ERROR,
                 "invalid syntax. Perhaps you forgot a comma?",
@@ -1931,18 +2103,19 @@ priv fn Parser.parse_dict_or_set(mut p: Parser, w: World,
     }
     if p.at(.Colon) {
         if first_tok != .LParen && p.is_named_expr(first) {
-            fail p.error(w, mut t, T_SYNTAX_ERROR, "invalid syntax",
-                p.expr_span(first))
+            fail p.error_here(w, mut t, "invalid syntax")
         }
         let col_sp = p.span()
         let _ = p.bump()
         if p.at(.Star) {
             let st_sp = p.span()
             let _ = p.bump()
-            let sv = p.parse_expression(w, mut t)?
+            let _ = p.parse_bitwise_or(w, mut t)?
+            let end = p.span()
+            if end.end_col > 0 { end.end_col -= 1 }
             let m = "cannot use a starred expression in a dictionary value"
             fail p.error(w, mut t, T_SYNTAX_ERROR, m,
-                st_sp.merge(p.expr_span(sv)))
+                st_sp.merge(end))
         }
         if p.at(.RBrace) || p.at(.Comma) {
             let m = "expression expected after dictionary key and ':'"
@@ -1980,7 +2153,8 @@ priv fn Parser.parse_dict_or_set(mut p: Parser, w: World,
         }
         elts.push(e)
     }
-    if !p.at(.RBrace) && Parser.is_expr_start(p.kind()) {
+    p.check_comp_target(w, mut t, p.expr_span(first))?
+    if !p.at(.RBrace) && TokKind.is_expr_start(p.kind()) {
         let last_sp = p.expr_span(elts[elts.len() - 1])
         fail p.error(w, mut t, T_SYNTAX_ERROR,
             "invalid syntax. Perhaps you forgot a comma?",
@@ -1992,6 +2166,14 @@ priv fn Parser.parse_dict_or_set(mut p: Parser, w: World,
     }
     let rb = p.expect(w, mut t, .RBrace, "invalid syntax")?
     p.add_expr(.Set { elts: move elts }, lb_sp.merge(rb))
+}
+
+priv fn Parser.check_comp_target(p: Parser, w: World, mut t: Thread,
+    start: Span) needs { Sys } fails { PyErr } {
+    if p.at_comp_for() {
+        let m = "did you forget parentheses around the comprehension target?"
+        fail p.error(w, mut t, T_SYNTAX_ERROR, m, start.merge(p.prev_span()))
+    }
 }
 
 priv fn Parser.parse_for_if_clauses(mut p: Parser, w: World,
@@ -2011,7 +2193,7 @@ priv fn Parser.parse_for_if_clauses(mut p: Parser, w: World,
         }
         let _ = p.expect(w, mut t, .KwFor, "expected 'for'")?
         let target = p.parse_star_targets(w, mut t)?
-        let _ = p.expect(w, mut t, .KwIn, "expected 'in'")?
+        let _ = p.expect(w, mut t, .KwIn, "invalid syntax")?
         let iter = p.parse_disjunction(w, mut t)?
         let ifs: Vec<ExprId> = []
         while p.eat(.KwIf) {
@@ -2040,13 +2222,36 @@ priv fn Parser.parse_star_target_item(mut p: Parser, w: World,
             .Starred { value: inner, ctx: .Load },
             sp.merge(esp))
     }
-    p.parse_bitwise_or(w, mut t)?
+    // Invalid targets still need the full expression for diagnostics.
+    if p.at(.KwNot) || p.at(.KwLambda) {
+        return p.parse_expression(w, mut t)?
+    }
+    if p.at(.Tilde) && p.peek_kind(1) == .KwNot {
+        fail p.error_here(w, mut t, "invalid syntax")
+    }
+    let body = p.parse_bitwise_or(w, mut t)?
+    if p.at(.KwIf) {
+        return p.parse_conditional_tail(w, mut t, body)?
+    }
+    body
 }
 
 priv fn Parser.parse_star_target(mut p: Parser, w: World,
     mut t: Thread) -> ExprId
     needs { Sys } fails { PyErr } {
-    let e = p.parse_star_target_item(w, mut t)?
+    let e = if p.at(.Star) {
+        let start = p.span()
+        let _ = p.bump()
+        let inner = p.parse_primary(w, mut t)?
+        if !p.at(.Comma) && !p.at(.Colon) && !p.at(.RParen) {
+            fail p.error_here(w, mut t, "invalid syntax")
+        }
+        p.add_expr(.Starred { value: inner, ctx: .Load },
+            start.merge(p.prev_span()))
+    } else { p.parse_star_target_item(w, mut t)? }
+    if p.at(.Newline) && !p.is_single_target(e) {
+        fail p.error_here(w, mut t, "invalid syntax")
+    }
     p.set_target_ctx(w, mut t, e, .Store, false)?
     e
 }
@@ -2095,6 +2300,7 @@ priv fn Parser.parse_params(mut p: Parser, w: World, mut t: Thread,
     let seen_slash = false
     let seen_star = false
     let bare_star = false
+    let star_span = p.span()
     let seen_kwarg = false
     let seen_default = false
 
@@ -2113,7 +2319,10 @@ priv fn Parser.parse_params(mut p: Parser, w: World, mut t: Thread,
             } else {
                 "Function parameters cannot be parenthesized"
             }
-            fail p.error_here(w, mut t, m)
+            let start = p.span()
+            let _ = p.parse_paren_expr(w, mut t)?
+            fail p.error(w, mut t, T_SYNTAX_ERROR, m,
+                start.merge(p.prev_span()))
         }
         if p.at(.Slash) {
             let sl_sp = p.span()
@@ -2143,11 +2352,12 @@ priv fn Parser.parse_params(mut p: Parser, w: World, mut t: Thread,
                     "expected comma between / and *")
             }
         } else if p.at(.DoubleStar) {
-            let _ = p.bump()
             if bare_star && kwonly.len() == 0 {
-                fail p.error_here(w, mut t,
-                    "named arguments must follow bare *")
+                let at = if is_lambda { p.span() } else { star_span }
+                fail p.error(w, mut t, T_SYNTAX_ERROR,
+                    "named arguments must follow bare *", at)
             }
+            let _ = p.bump()
             let (name, nsp) = p.expect_name(w, mut t)?
             let ann: Option<ExprId> = .None
             let asp = nsp
@@ -2191,9 +2401,11 @@ priv fn Parser.parse_params(mut p: Parser, w: World, mut t: Thread,
             }
             if p.at(.Comma) || p.at(end_tok) {
                 bare_star = true
+                star_span = st_sp
                 if p.at(end_tok) {
+                    let at = if is_lambda { p.span() } else { st_sp }
                     fail p.error(w, mut t, T_SYNTAX_ERROR,
-                        "named arguments must follow bare *", st_sp)
+                        "named arguments must follow bare *", at)
                 }
             } else {
                 let (name, nsp) = p.expect_name(w, mut t)?
@@ -2246,7 +2458,7 @@ priv fn Parser.parse_params(mut p: Parser, w: World, mut t: Thread,
             if p.at(.Assign) {
                 let eq_sp = p.span()
                 let _ = p.bump()
-                if p.at(.Comma) || p.at(end_tok) {
+                if p.at(.Comma) || (!is_lambda && p.at(end_tok)) {
                     fail p.error(w, mut t, T_SYNTAX_ERROR,
                         "expected default value expression", eq_sp)
                 }
@@ -2285,7 +2497,9 @@ priv fn Parser.parse_params(mut p: Parser, w: World, mut t: Thread,
         if !p.eat(.Comma) { break }
     }
     if bare_star && kwonly.len() == 0 {
-        fail p.error_here(w, mut t, "named arguments must follow bare *")
+        let at = if is_lambda { p.span() } else { star_span }
+        fail p.error(w, mut t, T_SYNTAX_ERROR,
+            "named arguments must follow bare *", at)
     }
     AstArguments {
         posonlyargs: move posonly,
@@ -2300,16 +2514,24 @@ priv fn Parser.parse_params(mut p: Parser, w: World, mut t: Thread,
 
 // ---- PEP 695 type_params & type_alias ----------------------------------
 
+priv fn Parser.starts_annotation(p: Parser) -> bool {
+    TokKind.is_expr_start(p.kind()) && !p.at(.Star) && !p.at(.KwYield)
+        && !(p.at(.Tilde) && p.peek_kind(1) == .KwNot)
+}
+
 priv fn Parser.parse_type_params(mut p: Parser, w: World,
-    mut t: Thread) -> Vec<TypeParamId>
+    mut t: Thread, function_def: bool) -> Vec<TypeParamId>
     needs { Sys } fails { PyErr } {
     if p.feature_version < 12 {
         fail p.error_here(w, mut t,
             "Type parameter lists are only supported in Python 3.12 and greater")
     }
-    let _ = p.expect(w, mut t, .LBrack, "expected '['")?
+    let open = p.expect(w, mut t, .LBrack, "expected '['")?
     let tparams: Vec<TypeParamId> = []
     if p.at(.RBrack) {
+        if function_def {
+            fail p.error(w, mut t, T_SYNTAX_ERROR, "expected '('", open)
+        }
         fail p.error_here(w, mut t, "invalid syntax")
     }
     loop {
@@ -2331,7 +2553,8 @@ priv fn Parser.parse_type_params(mut p: Parser, w: World,
                 } else {
                     "cannot use bound with ParamSpec"
                 }
-                fail p.error(w, mut t, T_SYNTAX_ERROR, m, csp)
+                fail p.error(w, mut t, T_SYNTAX_ERROR, m,
+                    csp.merge(p.prev_span()))
             }
             let tid = p.add_tparam(.ParamSpec { name },
                 st_sp.merge(nsp))
@@ -2353,7 +2576,8 @@ priv fn Parser.parse_type_params(mut p: Parser, w: World,
                 } else {
                     "cannot use bound with TypeVarTuple"
                 }
-                fail p.error(w, mut t, T_SYNTAX_ERROR, m, csp)
+                fail p.error(w, mut t, T_SYNTAX_ERROR, m,
+                    csp.merge(p.prev_span()))
             }
             let tid = p.add_tparam(.TypeVarTuple { name },
                 st_sp.merge(nsp))
@@ -2363,6 +2587,11 @@ priv fn Parser.parse_type_params(mut p: Parser, w: World,
             let bound: Option<ExprId> = .None
             let end_sp = nsp
             if p.eat(.Colon) {
+                // A malformed bound cannot start the optional type
+                // parameter list before a function's parameter list.
+                if function_def && !p.starts_annotation() {
+                    fail p.error(w, mut t, T_SYNTAX_ERROR, "expected '('", open)
+                }
                 let id = p.parse_expression(w, mut t)?
                 bound = .Some(id)
                 end_sp = p.expr_span(id)
@@ -2374,10 +2603,13 @@ priv fn Parser.parse_type_params(mut p: Parser, w: World,
         }
         if !p.eat(.Comma) { break }
     }
-    if p.at(.Assign) {
+    if !p.at(.RBrack) {
+        if function_def {
+            fail p.error(w, mut t, T_SYNTAX_ERROR, "expected '('", open)
+        }
         fail p.error_here(w, mut t, "invalid syntax")
     }
-    let _ = p.expect(w, mut t, .RBrack, "expected ']'")?
+    let _ = p.bump()
     tparams
 }
 
@@ -2419,7 +2651,7 @@ priv fn Parser.parse_type_alias(mut p: Parser, w: World,
     let name_id = p.add_expr(
         .Name { id: name_s, ctx: .Store }, nsp)
     let tparams: Vec<TypeParamId> = if p.at(.LBrack) {
-        p.parse_type_params(w, mut t)?
+        p.parse_type_params(w, mut t, false)?
     } else {
         []
     }
@@ -2438,6 +2670,7 @@ priv fn Parser.parse_type_alias(mut p: Parser, w: World,
 priv fn Parser.looks_like_match_stmt(p: Parser) -> bool {
     if !p.is_soft("match") { return false }
     let k1 = p.peek_kind(1)
+    if k1 == .DoubleStar { return false }
     if k1 == .Colon || k1 == .Assign || k1 == .Dot
         || k1 == .Comma || k1 == .Semi || k1 == .Newline
         || k1 == .EndMarker || Parser.is_augassign(k1) {
@@ -2460,6 +2693,8 @@ priv fn Parser.looks_like_match_stmt(p: Parser) -> bool {
             if depth > 0 { depth -= 1 }
             if depth == 0 { last_top = tk }
         } else if depth == 0 {
+            if k1 == .Star && top_count > 1
+                && (tk == .KwOr || tk == .KwAnd) { return false }
             last_top = tk
             top_count += 1
         }
@@ -2483,8 +2718,7 @@ priv fn Parser.parse_subject_expr(mut p: Parser, w: World,
     let first = p.parse_star_named_expression(w, mut t)?
     if !p.at(.Comma) {
         if p.is_starred(first) {
-            fail p.error(w, mut t, T_SYNTAX_ERROR,
-                "cannot use starred expression here", p.expr_span(first))
+            fail p.error_here(w, mut t, "invalid syntax")
         }
         return first
     }
@@ -2674,7 +2908,7 @@ priv fn Parser.parse_pat_num_or_complex(mut p: Parser, w: World,
         if left_imag {
             fail p.error(w, mut t, T_SYNTAX_ERROR,
                 "real number required in complex literal",
-                p.expr_span(left))
+                p.prev_span())
         }
         let op = if p.eat(.Plus) {
             BinOpKind.Add
@@ -2727,17 +2961,8 @@ priv fn Parser.parse_pat_mapping_key(mut p: Parser, w: World,
         || k == .Imag {
         return p.parse_pat_num_or_complex(w, mut t)?
     }
-    if k == .Str || k == .Bytes {
-        let e = p.parse_strings(w, mut t)?
-        match p.arena.exprs.at_view(e).kind {
-            .JoinedStr { .. } => {
-                fail p.error(w, mut t, T_SYNTAX_ERROR,
-                    "patterns may only match literals and attribute lookups",
-                    p.expr_span(e))
-            },
-            _ => {},
-        }
-        return e
+    if k == .Str || k == .Bytes || k == .FStringStart {
+        return p.parse_strings(w, mut t)?
     }
     if k == .KwNone || k == .KwTrue || k == .KwFalse {
         return p.parse_atom(w, mut t)?
@@ -2745,8 +2970,7 @@ priv fn Parser.parse_pat_mapping_key(mut p: Parser, w: World,
     if k == .Name {
         let (expr, has_dot) = p.parse_pat_attr(w, mut t)?
         if !has_dot {
-            fail p.error(w, mut t, T_SYNTAX_ERROR, "invalid syntax",
-                p.expr_span(expr))
+            fail p.error_here(w, mut t, "invalid syntax")
         }
         return expr
     }
@@ -2854,17 +3078,9 @@ priv fn Parser.parse_closed_pattern(mut p: Parser, w: World,
         let sp = p.expr_span(val)
         return p.add_pat(.MatchValue { value: val }, sp)
     }
-    if k == .Str || k == .Bytes {
+    if k == .Str || k == .Bytes || k == .FStringStart {
         let val = p.parse_strings(w, mut t)?
         let sp = p.expr_span(val)
-        match p.arena.exprs.at_view(val).kind {
-            .JoinedStr { .. } => {
-                fail p.error(w, mut t, T_SYNTAX_ERROR,
-                    "patterns may only match literals and attribute lookups",
-                    sp)
-            },
-            _ => {},
-        }
         return p.add_pat(.MatchValue { value: val }, sp)
     }
     if k == .LBrack {
@@ -3033,9 +3249,14 @@ priv fn Parser.parse_import_stmt(mut p: Parser, w: World,
             })
             if !p.eat(.Comma) { break }
         }
-        if p.at(.KwFrom) {
+        if p.eat(.KwFrom) {
             let m = "Did you mean to use 'from ... import ...' instead?"
-            fail p.error(w, mut t, T_SYNTAX_ERROR, m, start_sp)
+            let (_, last_sp) = p.parse_dotted_name(w, mut t)?
+            let last = last_sp
+            if !p.add_newline && p.at(.Newline) && last.end_col > 0 {
+                last.end_col -= 1
+            }
+            fail p.error(w, mut t, T_SYNTAX_ERROR, m, start_sp.merge(last))
         }
         return p.add_stmt(.Import { names: move names },
             start_sp.merge(end_sp))
@@ -3114,7 +3335,7 @@ priv fn Parser.parse_import_stmt(mut p: Parser, w: World,
             if p.at(.Newline) || p.at(.Semi)
                 || p.at(.EndMarker) {
                 let m = "trailing comma not allowed without surrounding "
-                fail p.error_here(w, mut t, "${m}parentheses")
+                fail p.error_after_literal(w, mut t, "${m}parentheses")
             }
         }
     }
@@ -3153,7 +3374,7 @@ priv fn Parser.parse_simple_stmt(mut p: Parser, w: World,
         }
         let val = p.parse_star_expressions(w, mut t)?
         return p.add_stmt(.Return { value: .Some(val) },
-            sp.merge(p.expr_span(val)))
+            sp.merge(p.prev_span()))
     }
     if k == .KwRaise {
         let sp = p.span()
@@ -3199,6 +3420,9 @@ priv fn Parser.parse_simple_stmt(mut p: Parser, w: World,
         let targets: Vec<ExprId> = []
         let end_sp = sp
         loop {
+            if p.at(.Tilde) && p.peek_kind(1) == .KwNot {
+                fail p.error_here(w, mut t, "invalid syntax")
+            }
             let tgt = p.parse_star_expression(w, mut t)?
             p.set_target_ctx(w, mut t, tgt, .Del, false)?
             end_sp = p.expr_span(tgt)
@@ -3251,43 +3475,25 @@ priv fn Parser.parse_simple_stmt(mut p: Parser, w: World,
         && p.pos == start_pos + 1
 
     if p.eat(.Colon) {
+        if p.is_starred(first)
+            || (!p.is_single_target(first) && p.at(.Newline)) {
+            fail p.error(w, mut t, T_SYNTAX_ERROR, "invalid syntax",
+                p.prev_span())
+        }
         if !p.is_single_target(first) {
             let ename = p.expr_name(first)
+            let at = match p.arena.exprs.at_view(first).kind {
+                .Tuple { elts, .. } if !elts.is_empty()
+                    && p.tokens[start_pos].kind != .LParen =>
+                        p.expr_span(elts[0]),
+                _ => first_sp,
+            }
             if ename == "tuple" || ename == "list" {
                 fail p.error(w, mut t, T_SYNTAX_ERROR,
-                    "only single target (not $ename) can be annotated",
-                    first_sp)
+                    "only single target (not $ename) can be annotated", at)
             }
             fail p.error(w, mut t, T_SYNTAX_ERROR,
                 "illegal target for annotation", first_sp)
-        }
-        match p.arena.exprs.at_view(first).kind {
-            .Subscript { slice, .. } => {
-                let se = p.arena.exprs.at_view(slice)
-                let bad_star: Option<ExprId> = match se.kind {
-                    .Starred { .. } => .Some(slice),
-                    .Tuple { elts, .. } => {
-                        let hit: Option<ExprId> = .None
-                        for e in elts {
-                            match p.arena.exprs.at_view(e).kind {
-                                .Starred { .. } => {
-                                    hit = .Some(e)
-                                    break
-                                },
-                                _ => {},
-                            }
-                        }
-                        hit
-                    },
-                    _ => .None,
-                }
-                if bad_star is .Some(star) {
-                    fail p.error(w, mut t, T_SYNTAX_ERROR,
-                        "can't use starred expression here",
-                        p.expr_span(star))
-                }
-            },
-            _ => {},
         }
         p.set_target_ctx(w, mut t, first, .Store, false)?
         let ann = p.parse_expression(w, mut t)?
@@ -3301,6 +3507,36 @@ priv fn Parser.parse_simple_stmt(mut p: Parser, w: World,
             }
             val = .Some(id)
             end_sp = p.expr_span(id)
+        }
+        if val.is_none() {
+            match p.arena.exprs.at_view(first).kind {
+                .Subscript { slice, .. } => {
+                    let se = p.arena.exprs.at_view(slice)
+                    let bad_star: Option<ExprId> = match se.kind {
+                        .Starred { .. } => .Some(slice),
+                        .Tuple { elts, .. } => {
+                            let hit: Option<ExprId> = .None
+                            for e in elts {
+                                match p.arena.exprs.at_view(e).kind {
+                                    .Starred { .. } => {
+                                        hit = .Some(e)
+                                        break
+                                    },
+                                    _ => {},
+                                }
+                            }
+                            hit
+                        },
+                        _ => .None,
+                    }
+                    if bad_star is .Some(star) {
+                        fail p.error(w, mut t, T_SYNTAX_ERROR,
+                            "can't use starred expression here",
+                            p.expr_span(star))
+                    }
+                },
+                _ => {},
+            }
         }
         if p.feature_version < 6 {
             fail p.error(w, mut t, T_SYNTAX_ERROR,
@@ -3336,7 +3572,7 @@ priv fn Parser.parse_simple_stmt(mut p: Parser, w: World,
         }
         return p.add_stmt(
             .AugAssign { target: first, op, value: val },
-            first_sp.merge(p.expr_span(val)))
+            p.tokens[start_pos].span.merge(p.prev_span()))
     }
 
     if p.at(.Assign) {
@@ -3396,7 +3632,10 @@ priv fn Parser.parse_simple_stmt(mut p: Parser, w: World,
     }
 
     if p.at(.ColonEqual) {
-        if bare_name {
+        let bare_tuple = p.expr_name(first) == "tuple"
+            && (p.tokens[start_pos].kind != .LParen
+                || p.tokens[p.pos - 1].kind != .RParen)
+        if bare_name || p.is_starred(first) || bare_tuple {
             fail p.error_here(w, mut t, "invalid syntax")
         }
         let ename = p.expr_name(first)
@@ -3421,54 +3660,13 @@ priv fn Parser.parse_simple_stmts(mut p: Parser, w: World,
         if p.at(.Newline) || p.at(.EndMarker) { break }
     }
     if !p.eat(.Newline) && !p.at(.EndMarker) {
-        if stmts.len() > 0 {
-            let last_s = stmts[stmts.len() - 1]
-            let py2_kw = match p.arena.stmts.at_view(last_s).kind {
-                .ExprStmt { value } => {
-                    match p.arena.exprs.at_view(value).kind {
-                        .Name { id, .. } => if id == "print" {
-                            "print"
-                        } else if id == "exec" {
-                            "exec"
-                        } else { "" },
-                        _ => "",
-                    }
-                },
-                _ => "",
-            }
-            if py2_kw.len() > 0 {
-                // Only emit the Python 2 migration hint when the trailing
-                // arguments actually form valid expression syntax.
-                let err_sp = p.span()
-                let saved_pos = p.pos
-                let saved_def = p.deferred_exc
-                p.deferred_exc = NULL
-                let probe_ok = try {
-                    let _ = p.parse_star_expressions(w, mut t)?
-                    p.at(.Semi) || p.at(.Newline)
-                        || p.at(.EndMarker)
-                } catch {
-                    PyErr { .. } => { err_clear(w, mut t); false }
-                }
-                if !p.deferred_exc.is_null() {
-                    decref(w, mut t, p.deferred_exc)
-                }
-                p.pos = saved_pos
-                p.deferred_exc = saved_def
-                if probe_ok {
-                    fail p.error(w, mut t, T_SYNTAX_ERROR,
-                        "Missing parentheses in call to '$py2_kw'. Did you mean $py2_kw(...)?",
-                        err_sp)
-                }
-            }
-        }
         fail p.error_here(w, mut t, "invalid syntax")
     }
     if p.dup_kw != "" {
         let n = p.dup_kw.clone()
         let sp = p.dup_kw_sp
         p.dup_kw = ""
-        fail p.error(w, mut t, T_SYNTAX_ERROR,
+        fail p.arena.syntax_error(w, mut t,
             "keyword argument repeated: $n", sp)
     }
     stmts
@@ -3522,7 +3720,7 @@ priv fn Parser.parse_else_block(mut p: Parser, w: World,
     if !p.at(.KwElse) { return [] }
     let sp = p.span()
     let _ = p.bump()
-    let _ = p.expect_colon(w, mut t)?
+    let _ = p.expect(w, mut t, .Colon, "expected ':'")?
     p.parse_block(w, mut t, "else", sp.lineno)?
 }
 
@@ -3551,6 +3749,7 @@ priv fn Parser.parse_if_or_elif(mut p: Parser, w: World, mut t: Thread,
         body: move first_body,
     })
     while p.at(.KwElif) {
+        check_grammar_depth(w, mut t, branches.len())?
         let esp = p.span()
         let _ = p.bump() // 'elif'
         let econd = p.parse_named_expression(w, mut t)?
@@ -3673,6 +3872,12 @@ priv fn Parser.paren_with_has_as(p: Parser) -> bool {
         } else if tk == .RParen || tk == .RBrack
             || tk == .RBrace {
             depth -= 1
+        } else if depth == 1 && (tk == .KwYield || tk == .KwFor
+            || tk == .Assign || tk == .ColonEqual
+            || (tk == .Star && i == p.pos + 1)) {
+            // Try the ordinary parenthesized expression for diagnostics
+            // when a context manager cannot consume the expression.
+            return false
         } else if tk == .KwAs && depth == 1 {
             return true
         } else if tk == .EndMarker {
@@ -3813,9 +4018,16 @@ priv fn Parser.parse_try_stmt(mut p: Parser, w: World, mut t: Thread) -> StmtId
                 let expr = p.parse_expression(w, mut t)?
                 typ = .Some(expr)
                 if p.at(.Comma) {
+                    if p.peek_kind(1) == .Star {
+                        fail p.error_here(w, mut t, "invalid syntax")
+                    }
+                    let start = p.expr_span(expr)
+                    while p.eat(.Comma) && !p.at(.Colon) {
+                        let _ = p.parse_expression(w, mut t)?
+                    }
                     fail p.error(w, mut t, T_SYNTAX_ERROR,
                         "multiple exception types must be parenthesized",
-                        p.expr_span(expr))
+                        start.merge(p.prev_span()))
                 }
                 if p.eat(.KwAs) {
                     let (nm, _) = p.expect_name(w, mut t)?
@@ -3868,7 +4080,7 @@ priv fn Parser.parse_func_def(mut p: Parser, w: World, mut t: Thread,
     let _ = p.expect(w, mut t, .KwDef, "expected 'def'")?
     let (name, _) = p.expect_name(w, mut t)?
     let tparams: Vec<TypeParamId> = if p.at(.LBrack) {
-        p.parse_type_params(w, mut t)?
+        p.parse_type_params(w, mut t, true)?
     } else {
         []
     }
@@ -3878,15 +4090,16 @@ priv fn Parser.parse_func_def(mut p: Parser, w: World, mut t: Thread,
     } else {
         p.parse_params(w, mut t, false)?
     }
-    if p.at(.ColonEqual) {
-        fail p.error_here(w, mut t, "invalid syntax")
-    }
-    let _ = p.expect(w, mut t, .RParen, "expected ')'")?
+    let _ = p.expect(w, mut t, .RParen, "invalid syntax")?
     let returns: Option<ExprId> = .None
     if p.eat(.Arrow) {
+        if !p.starts_annotation() {
+            fail p.error(w, mut t, T_SYNTAX_ERROR, "expected ':'",
+                p.prev_span())
+        }
         returns = .Some(p.parse_expression(w, mut t)?)
     }
-    let _ = p.expect_colon(w, mut t)?
+    let _ = p.expect(w, mut t, .Colon, "expected ':'")?
     let tc: Option<str> = .None
     if p.at(.TypeComment) {
         tc = .Some(p.tokens[p.pos].text.clone())
@@ -3957,7 +4170,7 @@ priv fn Parser.parse_class_def(mut p: Parser, w: World, mut t: Thread,
         "expected 'class'")?
     let (name, _) = p.expect_name(w, mut t)?
     let tparams: Vec<TypeParamId> = if p.at(.LBrack) {
-        p.parse_type_params(w, mut t)?
+        p.parse_type_params(w, mut t, false)?
     } else {
         []
     }
@@ -4026,6 +4239,11 @@ priv fn Parser.parse_decorated(mut p: Parser, w: World, mut t: Thread) -> StmtId
     if p.allow_incomplete && p.at(.EndMarker) {
         fail p.error_here(w, mut t, "incomplete input")
     }
+    if p.at(.EndMarker) {
+        let ln = p.arena.lines.len().to_u32()
+        fail p.error(w, mut t, T_SYNTAX_ERROR, "invalid syntax",
+            Span.new(ln, 0xFFFF_FFFF, ln, 0xFFFF_FFFF))
+    }
     fail p.error_here(w, mut t, "invalid syntax")
 }
 
@@ -4035,8 +4253,10 @@ priv fn Parser.parse_statement(mut p: Parser, w: World, mut t: Thread,
     defer p.leave()
     let k = p.kind()
     if k == .Indent {
+        let sp = p.span()
+        let col = if sp.end_col > 0 { sp.end_col - 1 } else { 0 }
         fail p.error(w, mut t, T_INDENTATION_ERROR, "unexpected indent",
-            p.span())
+            Span.new(sp.lineno, col, sp.lineno, 0xFFFF_FFFD))
     }
     if k == .At {
         let s = p.parse_decorated(w, mut t)?
@@ -4103,6 +4323,7 @@ priv fn Parser.parse_statement(mut p: Parser, w: World, mut t: Thread,
             return
         }
         if k == .KwAsync {
+            let _ = p.bump()
             fail p.error_here(w, mut t, "invalid syntax")
         }
     }
@@ -4183,7 +4404,7 @@ pub fn parse_source_flags(w: World, mut t: Thread, src: str, filename: str,
 pub fn parse_source_flags_fv(w: World, mut t: Thread, src: str, filename: str,
     mode: u8, flags: u64, feature_version: i32) -> AstArena
     needs { Sys } fails { PyErr } {
-    let lex = if mode == PARSE_EVAL {
+    let lex = if mode == PARSE_EVAL || mode == PARSE_SINGLE {
         lex_tokenize_mode_eval(w, mut t, src, filename, mode, flags,
             feature_version)?
     } else if feature_version >= 12 {
@@ -4209,9 +4430,16 @@ pub fn parse_source_flags_fv(w: World, mut t: Thread, src: str, filename: str,
         deferred_exc: lex.deferred_exc,
         feature_version,
         async_fn_depth: 0,
+        ast_only: (flags & PYCF_ONLY_AST.to_u64()) != 0,
         dup_kw: "",
         dup_kw_sp: Span.empty(),
         eval_mode: mode == PARSE_EVAL,
+        single_mode: mode == PARSE_SINGLE,
+        stream: (flags & CLI_STREAM) != 0,
+        stdin: (flags & CLI_STDIN) != 0,
+        add_newline: (mode == PARSE_EXEC && (flags & CLI_STREAM) == 0)
+            || src.ends_with("\n")
+            || src.ends_with("\r"),
     }
     defer decref(w, mut t, p.deferred_exc)
     if mode == PARSE_EXEC {
@@ -4238,7 +4466,7 @@ pub fn parse_source_flags_fv(w: World, mut t: Thread, src: str, filename: str,
             let n = p.dup_kw.clone()
             let sp = p.dup_kw_sp
             p.dup_kw = ""
-            fail p.error(w, mut t, T_SYNTAX_ERROR,
+            fail p.arena.syntax_error(w, mut t,
                 "keyword argument repeated: $n", sp)
         }
         let _ = p.expect(w, mut t, .EndMarker,
@@ -4250,10 +4478,31 @@ pub fn parse_source_flags_fv(w: World, mut t: Thread, src: str, filename: str,
         }
         let body: Vec<StmtId> = []
         p.parse_statement(w, mut t, mut body)?
+        let compound = match p.arena.stmts.at_view(body[0]).kind {
+            .FunctionDef { .. } | .ClassDef { .. } | .For { .. }
+            | .While { .. } | .If { .. } | .Try { .. } | .With { .. }
+            | .Match { .. } => true,
+            _ => false,
+        }
+        let end = p.prev_span()
+        let inline_suite = p.tokens[p.pos - 1].kind == .Newline
         while p.eat(.Newline) {}
         if !p.at(.EndMarker) {
+            if compound { fail p.error_here(w, mut t, "invalid syntax") }
             let m = "multiple statements found while compiling a single "
-            fail p.error_here(w, mut t, "${m}statement")
+            fail p.error(w, mut t, T_SYNTAX_ERROR, "${m}statement", end)
+        }
+        // Single-input compound statements require a physical newline
+        // after an inline suite. An indented suite ends with DEDENT.
+        if compound && inline_suite && !p.add_newline {
+            let ln = end.lineno
+            if p.allow_incomplete {
+                let col = if end.col > 0 { end.col - 1 } else { 0 }
+                fail p.error(w, mut t, T_SYNTAX_ERROR, "incomplete input",
+                    Span.new(ln, col, ln, 0xFFFF_FFFD))
+            }
+            fail p.error(w, mut t, T_SYNTAX_ERROR, "invalid syntax",
+                Span.new(ln, 0xFFFF_FFFF, ln, 0xFFFF_FFFF))
         }
         p.arena.root = .Interactive { body: move body }
     } else if mode == PARSE_FUNC_TYPE {

@@ -1000,22 +1000,27 @@ pub fn sys_activate_stack_trampoline(w: World, mut t: Thread, slf: Val,
     backend: Val) -> Val needs { Sys } fails { PyErr } {
     if !is_str(w, backend) {
         fail type_error(w, mut t,
-            "activate_stack_trampoline() argument 1 must be str, not ${tname(w, backend)}")
+            "activate_stack_trampoline() argument must be str, not ${tname(w, backend)}")
     }
     let s = str_text(w, backend.bits)
+    if s == "perf" && PerfRaw.enable() == 0 {
+        w.perf_enabled.store(1, .Release)
+        return NONE
+    }
     fail value_error(w, mut t, "invalid backend: $s")
 }
 
 // @func0 sys.deactivate_stack_trampoline
 pub fn sys_deactivate_stack_trampoline(w: World, mut t: Thread, slf: Val)
     -> Val needs { Sys } {
+    w.perf_enabled.store(0, .Release)
     NONE
 }
 
 // @func0 sys.is_stack_trampoline_active
 pub fn sys_is_stack_trampoline_active(w: World, mut t: Thread, slf: Val)
     -> Val needs { Sys } {
-    FALSE
+    bool_val(perf_active(w))
 }
 
 // @func0 sys._debugmallocstats
@@ -1209,7 +1214,6 @@ pub fn sys_excepthook(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         return NONE
     }
     decref(w, mut t, err_stream)
-    let etype = arg(w, args, 0)
     let exc = arg(w, args, 1)
     let tb = arg(w, args, 2)
     if is_exc_instance(w, exc) {
@@ -1222,36 +1226,17 @@ pub fn sys_excepthook(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         decref(w, mut t, tblim)
         let use_native = has_tblim || exc_chain_is_deep(w, exc)
             || syntax_err_needs_native(w, mut t, exc)
-        let use_tb = ldv(w, exc.bits + EXC_TB)
-        let tb_arg = if use_tb.is_null() { NONE } else { use_tb }
-        let printed = false
         if !use_native {
-            let tbm = try { import_module(w, mut t, "traceback")? } catch {
-                PyErr { .. } => { err_clear(w, mut t); NULL }
-            }
+            let tbm = import_module(w, mut t, "traceback") ?? NULL
             if !tbm.is_null() {
                 defer decref(w, mut t, tbm)
-                let pk = str_new(w, mut t, "print_exception")
-                let pfn = try { obj_getattr(w, mut t, tbm, pk)? } catch {
-                    PyErr { .. } => { err_clear(w, mut t); NULL }
-                }
-                decref(w, mut t, pk)
-                if !pfn.is_null() {
-                    defer decref(w, mut t, pfn)
-                    let ok = try {
-                        let r = call3(w, mut t, pfn, etype, exc, tb_arg)?
-                        decref(w, mut t, r)
-                        true
-                    } catch {
-                        PyErr { .. } => { err_clear(w, mut t); false }
-                    }
-                    printed = ok
-                }
+                let text = excprint_display(w, mut t, exc, tbm)
+                write_to_stderr(w, mut t, text.view_of())
+                return NONE
             }
+            err_clear(w, mut t)
         }
-        if !printed {
-            print_exception(w, mut t, exc)
-        }
+        print_exception(w, mut t, exc)
     } else {
         let msg = "TypeError: print_exception(): Exception expected for value, ${tname(w, exc)} found\n"
         write_to_stderr(w, mut t, std.bytes.of_str(msg).view_of())
@@ -1440,6 +1425,7 @@ pub fn sys_settrace(w: World, mut t: Thread, slf: Val, func: Val) -> Val
         }
     } else {
         t.trace_func = newref(w, t, func)
+        t.trace_opcodes_enabled = t.trace_opcodes_requested
         // Initialize current frame's traced line so the first 'line' event
         // fires on the next line, matching CPython.
         let cur = t.frame
@@ -1571,14 +1557,15 @@ pub fn sys_call_tracing(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 // @func sys.getsizeof
 pub fn sys_getsizeof(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
-    no_kwargs(w, mut t, args, "getsizeof")?
-    check_args(w, mut t, args, "getsizeof", 1, 2)?
-    let obj = arg(w, args, 0)
-    let has_def = args.n == 2
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "getsizeof", [S_OBJECT, S_DEFAULT],
+        0, 2, 1, mut out)?
+    let obj = out[0]
+    let has_def = !out[1].is_null()
     let tp = type_of(w, obj)
     let raw_meth = type_lookup_id(w, t, tp, SD_SIZEOF)
     if raw_meth.is_null() {
-        if has_def { return newref(w, t, arg(w, args, 1)) }
+        if has_def { return newref(w, t, out[1]) }
         fail type_error(w, mut t,
             "Type ${tname(w, obj)} doesn't define __sizeof__")
     }
@@ -1591,7 +1578,7 @@ pub fn sys_getsizeof(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 decref(w, mut t, raw_meth)
                 if has_def && err_is(w, t, T_TYPE_ERROR) {
                     err_clear(w, mut t)
-                    return newref(w, t, arg(w, args, 1))
+                    return newref(w, t, out[1])
                 }
                 fail PyErr {}
             }
@@ -1606,14 +1593,14 @@ pub fn sys_getsizeof(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         PyErr { .. } => {
             if has_def && err_is(w, t, T_TYPE_ERROR) {
                 err_clear(w, mut t)
-                return newref(w, t, arg(w, args, 1))
+                return newref(w, t, out[1])
             }
             fail PyErr {}
         }
     }
     defer decref(w, mut t, res)
     if !is_int(w, res) {
-        if has_def { return newref(w, t, arg(w, args, 1)) }
+        if has_def { return newref(w, t, out[1]) }
         fail type_error(w, mut t, "an integer is required")
     }
     let (sz, fits) = int_as_i64(w, res)

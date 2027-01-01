@@ -7,19 +7,20 @@ namespace bpython
 priv const TM_EMPTY: u64 = 0
 priv const TM_TOMB: u64 = 1
 
-// Open-addressed bucket layout (5 words):
-// [0] obj_addr (0=empty, 1=tombstone, >=2=live block address)
+// Open-addressed bucket layout (6 words):
+// [0] address (all uintptr_t values are valid keys)
 // [1] size_bytes
 // [2] total_nframe
 // [3] nframes
 // [4] frames_blk (raw block of nframes * 2 words: [filename_str, lineno])
-priv const TM_BUCKET_WORDS: u64 = 5
+// [5] domain + 2, reserving 0 and 1 for empty and deleted buckets
+priv const TM_BUCKET_WORDS: u64 = 6
 // Table header (2 words): [0] cap (power of 2), [1] count (live entries)
 priv const TM_HDR_WORDS: u64 = 2
 
 @inline
-priv fn tm_hash(addr: u64, mask: u64) -> u64 {
-    let h = addr.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+priv fn tm_hash(addr: u64, domain: u64, mask: u64) -> u64 {
+    let h = (addr ^ domain).wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
     (h ^ (h >> 28)) & mask
 }
 
@@ -31,17 +32,17 @@ priv fn tm_alloc_table(w: World, mut t: Thread, cap: u64) -> u64 needs { Sys } {
     blk
 }
 
-priv fn tm_insert_locked(w: World, tbl: u64, addr: u64, size: u64,
-    total_nf: u64, nf: u64, fblk: u64) -> (u64, u64, u64) {
+priv fn tm_insert_locked(w: World, tbl: u64, domain: u64, addr: u64,
+    size: u64, total_nf: u64, nf: u64, fblk: u64) -> (u64, u64, u64) {
     let cap = ld(w, tbl)
     let mask = cap - 1
-    let idx = tm_hash(addr, mask)
+    let idx = tm_hash(addr, domain, mask)
     let first_tomb: i64 = -1
     let steps: u64 = 0
     while steps < cap {
         let b = tbl + TM_HDR_WORDS + idx * TM_BUCKET_WORDS
-        let k = ld(w, b)
-        if k == addr {
+        let tag = ld(w, b + 5)
+        if tag == domain + 2 && ld(w, b) == addr {
             let old_sz = ld(w, b + 1)
             let old_nf = ld(w, b + 3)
             let old_fb = ld(w, b + 4)
@@ -51,10 +52,10 @@ priv fn tm_insert_locked(w: World, tbl: u64, addr: u64, size: u64,
             st(w, b + 4, fblk)
             return (old_sz, old_nf, old_fb)
         }
-        if k == TM_TOMB && first_tomb < 0 {
+        if tag == TM_TOMB && first_tomb < 0 {
             first_tomb = idx.to_i64()
         }
-        if k == TM_EMPTY {
+        if tag == TM_EMPTY {
             let dst_idx = if first_tomb >= 0 {
                 let ts = ld(w, G_TM_TOMBSTONES)
                 if ts > 0 { st(w, G_TM_TOMBSTONES, ts - 1) }
@@ -64,6 +65,7 @@ priv fn tm_insert_locked(w: World, tbl: u64, addr: u64, size: u64,
             }
             let db = tbl + TM_HDR_WORDS + dst_idx * TM_BUCKET_WORDS
             st(w, db, addr)
+            st(w, db + 5, domain + 2)
             st(w, db + 1, size)
             st(w, db + 2, total_nf)
             st(w, db + 3, nf)
@@ -86,10 +88,10 @@ priv fn tm_grow_locked(w: World, mut t: Thread) needs { Sys } {
     if old != 0 {
         for i in 0..old_cap {
             let b = old + TM_HDR_WORDS + i * TM_BUCKET_WORDS
-            let k = ld(w, b)
-            if k > TM_TOMB {
-                let _ = tm_insert_locked(w, ntbl, k, ld(w, b + 1),
-                    ld(w, b + 2), ld(w, b + 3), ld(w, b + 4))
+            let tag = ld(w, b + 5)
+            if tag > TM_TOMB {
+                let _ = tm_insert_locked(w, ntbl, tag - 2, ld(w, b),
+                    ld(w, b + 1), ld(w, b + 2), ld(w, b + 3), ld(w, b + 4))
             }
         }
         let old_bytes = (TM_HDR_WORDS + old_cap * TM_BUCKET_WORDS) * 8
@@ -117,7 +119,13 @@ priv fn tm_free_frames_blk(w: World, mut t: Thread, nf: u64, fblk: u64)
 @cold
 pub fn tm_record_alloc(w: World, mut t: Thread, addr: u64, size: u64)
     needs { Sys } {
-    if t.tm_reenter || addr <= TM_TOMB { return }
+    let _ = tm_track(w, mut t, 0, addr, size)
+}
+
+// @capi int PyTraceMalloc_Track(uint, size, size)
+pub fn tm_track(w: World, mut t: Thread, domain: u64, addr: u64, size: u64)
+    -> i64 needs { Sys } {
+    if t.tm_reenter || ld(w, G_TM_ACTIVE) == 0 { return -2 }
     t.tm_reenter = true
     let limit = ld(w, G_TM_NFRAME)
     if limit == 0 { limit = 1 }
@@ -160,7 +168,7 @@ pub fn tm_record_alloc(w: World, mut t: Thread, addr: u64, size: u64)
         SpinGuard.release(move tm_guard, w)
         tm_free_frames_blk(w, mut t, nf, fblk)
         t.tm_reenter = false
-        return
+        return -2
     }
     let tbl = ld(w, G_TM_TABLE)
     if tbl == 0 {
@@ -174,8 +182,8 @@ pub fn tm_record_alloc(w: World, mut t: Thread, addr: u64, size: u64)
             tbl = ld(w, G_TM_TABLE)
         }
     }
-    let (old_sz, old_nf, old_fb) = tm_insert_locked(w, tbl, addr, size,
-        total_nf, nf, fblk)
+    let (old_sz, old_nf, old_fb) = tm_insert_locked(w, tbl, domain, addr,
+        size, total_nf, nf, fblk)
     let cur_b = ld(w, G_TM_CUR_BYTES)
     if old_sz > 0 && cur_b >= old_sz { cur_b -= old_sz }
     cur_b += size
@@ -188,25 +196,27 @@ pub fn tm_record_alloc(w: World, mut t: Thread, addr: u64, size: u64)
 
     if old_fb != 0 { tm_free_frames_blk(w, mut t, old_nf, old_fb) }
     t.tm_reenter = false
+    0
 }
 
 /// Removes `addr` from the trace table on deallocation.
 @cold
 pub fn tm_adjust_size(w: World, mut t: Thread, addr: u64, new_size: u64)
     needs { Sys } {
-    if t.tm_reenter || addr <= TM_TOMB { return }
+    if t.tm_reenter { return }
+    let domain: u64 = 0
     let tm_guard = spin_lock(w, G_TM_LOCK)
     let tbl = ld(w, G_TM_TABLE)
     if tbl != 0 {
         let cap = ld(w, tbl)
         let mask = cap - 1
-        let idx = tm_hash(addr, mask)
+        let idx = tm_hash(addr, domain, mask)
         let steps: u64 = 0
         while steps < cap {
             let b = tbl + TM_HDR_WORDS + idx * TM_BUCKET_WORDS
-            let k = ld(w, b)
-            if k == TM_EMPTY { break }
-            if k == addr {
+            let tag = ld(w, b + 5)
+            if tag == TM_EMPTY { break }
+            if tag == domain + 2 && ld(w, b) == addr {
                 let old_sz = ld(w, b + 1)
                 st(w, b + 1, new_size)
                 let cur_b = ld(w, G_TM_CUR_BYTES)
@@ -227,26 +237,37 @@ pub fn tm_adjust_size(w: World, mut t: Thread, addr: u64, new_size: u64)
 
 @cold
 pub fn tm_record_free(w: World, mut t: Thread, addr: u64) needs { Sys } {
-    if t.tm_reenter || addr <= TM_TOMB { return }
+    let _ = tm_untrack(w, mut t, 0, addr)
+}
+
+// @capi int PyTraceMalloc_Untrack(uint, size)
+pub fn tm_untrack(w: World, mut t: Thread, domain: u64, addr: u64)
+    -> i64 needs { Sys } {
+    if t.tm_reenter { return -2 }
     t.tm_reenter = true
     let old_nf: u64 = 0
     let old_fb: u64 = 0
     let tm_guard = spin_lock(w, G_TM_LOCK)
+    if ld(w, G_TM_ACTIVE) == 0 {
+        SpinGuard.release(move tm_guard, w)
+        t.tm_reenter = false
+        return -2
+    }
     let tbl = ld(w, G_TM_TABLE)
     if tbl != 0 {
         let cap = ld(w, tbl)
         let mask = cap - 1
-        let idx = tm_hash(addr, mask)
+        let idx = tm_hash(addr, domain, mask)
         let steps: u64 = 0
         while steps < cap {
             let b = tbl + TM_HDR_WORDS + idx * TM_BUCKET_WORDS
-            let k = ld(w, b)
-            if k == TM_EMPTY { break }
-            if k == addr {
+            let tag = ld(w, b + 5)
+            if tag == TM_EMPTY { break }
+            if tag == domain + 2 && ld(w, b) == addr {
                 let sz = ld(w, b + 1)
                 old_nf = ld(w, b + 3)
                 old_fb = ld(w, b + 4)
-                st(w, b, TM_TOMB)
+                st(w, b + 5, TM_TOMB)
                 st(w, b + 1, 0)
                 st(w, b + 2, 0)
                 st(w, b + 3, 0)
@@ -269,6 +290,7 @@ pub fn tm_record_free(w: World, mut t: Thread, addr: u64) needs { Sys } {
     SpinGuard.release(move tm_guard, w)
     if old_fb != 0 { tm_free_frames_blk(w, mut t, old_nf, old_fb) }
     t.tm_reenter = false
+    0
 }
 
 priv fn tm_clear_internal(w: World, mut t: Thread, stop: bool) needs { Sys } {
@@ -287,7 +309,7 @@ priv fn tm_clear_internal(w: World, mut t: Thread, stop: bool) needs { Sys } {
         let cap = ld(w, old_tbl)
         for i in 0..cap {
             let b = old_tbl + TM_HDR_WORDS + i * TM_BUCKET_WORDS
-            if ld(w, b) > TM_TOMB {
+            if ld(w, b + 5) > TM_TOMB {
                 tm_free_frames_blk(w, mut t, ld(w, b + 3), ld(w, b + 4))
             }
         }
@@ -406,7 +428,12 @@ priv fn tm_build_frames_tuple(w: World, mut t: Thread, fns: [Val], lns: [i64])
 pub fn tm_get_object_traceback(w: World, mut t: Thread, slf: Val, obj: Val)
     -> Val needs { Sys } {
     if ld(w, G_TM_ACTIVE) == 0 || !obj.is_ptr() { return NONE }
-    let addr = obj.bits
+    tm_lookup(w, mut t, 0, obj.bits)
+}
+
+// @capi object _PyTraceMalloc_GetTraceback(uint, size)
+pub fn tm_lookup(w: World, mut t: Thread, domain: u64, addr: u64)
+    -> Val needs { Sys } {
     let fns: Vec<Val> = []
     let lns: Vec<i64> = []
     let found = false
@@ -415,13 +442,13 @@ pub fn tm_get_object_traceback(w: World, mut t: Thread, slf: Val, obj: Val)
     if tbl != 0 {
         let cap = ld(w, tbl)
         let mask = cap - 1
-        let idx = tm_hash(addr, mask)
+        let idx = tm_hash(addr, domain, mask)
         let steps: u64 = 0
         while steps < cap {
             let b = tbl + TM_HDR_WORDS + idx * TM_BUCKET_WORDS
-            let k = ld(w, b)
-            if k == TM_EMPTY { break }
-            if k == addr {
+            let tag = ld(w, b + 5)
+            if tag == TM_EMPTY { break }
+            if tag == domain + 2 && ld(w, b) == addr {
                 let nf = ld(w, b + 3)
                 let fblk = ld(w, b + 4)
                 for i in 0..nf {
@@ -446,6 +473,7 @@ pub fn tm_get_traces(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
     let out = list_new(w, mut t)
     if ld(w, G_TM_ACTIVE) == 0 { return out }
     t.tm_reenter = true
+    let domains: Vec<u64> = []
     let sizes: Vec<u64> = []
     let totals: Vec<u64> = []
     let counts: Vec<u64> = []
@@ -457,10 +485,11 @@ pub fn tm_get_traces(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
         let cap = ld(w, tbl)
         for i in 0..cap {
             let b = tbl + TM_HDR_WORDS + i * TM_BUCKET_WORDS
-            if ld(w, b) > TM_TOMB {
+            if ld(w, b + 5) > TM_TOMB {
                 let nf = ld(w, b + 3)
                 if nf == 0 { continue }
                 let fblk = ld(w, b + 4)
+                domains.push(ld(w, b + 5) - 2)
                 sizes.push(ld(w, b + 1))
                 totals.push(ld(w, b + 2))
                 counts.push(nf)
@@ -485,7 +514,7 @@ pub fn tm_get_traces(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
         }
         off += nf
         let row = tuple_alloc(w, mut t, 4)
-        tuple_put(w, row, 0, imm(0))
+        tuple_put(w, row, 0, imm(domains[i].to_i64()))
         let sz_v = int_from_u64(w, mut t, sizes[i])
         tuple_put(w, row, 1, sz_v)
         tuple_put(w, row, 2, ptr(ft))

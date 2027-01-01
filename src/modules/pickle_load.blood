@@ -11,6 +11,7 @@ priv struct PickleInput {
     priv is_mem: bool,        // true for loads(); false for file-backed load()
     priv read_fn: Val,
     priv readline_fn: Val,
+    priv readinto_fn: Val,
 }
 
 priv fn PickleInput.from_bytes(move data: Vec<u8>) -> PickleInput {
@@ -21,10 +22,12 @@ priv fn PickleInput.from_bytes(move data: Vec<u8>) -> PickleInput {
         is_mem: true,
         read_fn: NULL,
         readline_fn: NULL,
+        readinto_fn: NULL,
     }
 }
 
-priv fn PickleInput.from_file(read_fn: Val, readline_fn: Val) -> PickleInput {
+priv fn PickleInput.from_file(read_fn: Val, readline_fn: Val,
+    readinto_fn: Val) -> PickleInput {
     PickleInput {
         data: [],
         pos: 0,
@@ -32,10 +35,50 @@ priv fn PickleInput.from_file(read_fn: Val, readline_fn: Val) -> PickleInput {
         is_mem: false,
         read_fn: read_fn,
         readline_fn: readline_fn,
+        readinto_fn: readinto_fn,
     }
 }
 
 priv const UPK_MAX_SSIZE: u64 = 0x7fff_ffff_ffff_ffff
+
+priv fn PickleInput.read_bytes(mut inp: PickleInput, w: World,
+    mut t: Thread, n: u64) -> Vec<u8> needs { Sys } fails { PyErr } {
+    if n > UPK_MAX_SSIZE {
+        fail overflow_error(w, mut t,
+            "BINBYTES exceeds system's maximum size of $UPK_MAX_SSIZE bytes")
+    }
+    // CPython reserves the bytes header and a trailing NUL.
+    if n > UPK_MAX_SSIZE - 33 {
+        fail overflow_error(w, mut t, "byte string is too large")
+    }
+    inp.read_payload(w, mut t, n)?
+}
+
+priv fn PickleInput.read_payload(mut inp: PickleInput, w: World,
+    mut t: Thread, n: u64) -> Vec<u8> needs { Sys } fails { PyErr } {
+    bytes_check_room(w, mut t, n)?
+    if inp.readinto_fn.is_null() || inp.pos < inp.data.len() {
+        return inp.read_exact(w, mut t, n)?
+    }
+    let buf = ptr(bytearray_alloc(w, mut t, n))
+    defer decref(w, mut t, buf)
+    let buffer = buffer_get(w, mut t, buf, PYBUF_FULL)?
+    let mv = memoryview_from_buffer(w, mut t, buffer)
+    defer decref(w, mut t, mv)
+    let count = call1(w, mut t, inp.readinto_fn, mv)?
+    defer decref(w, mut t, count)
+    if !is_int(w, count) { fail type_error(w, mut t, "an integer is required") }
+    let (got, ok) = int_as_i64(w, count)
+    if !ok {
+        fail overflow_error(w, mut t,
+            "Python int too large to convert to C ssize_t")
+    }
+    if got < 0 {
+        fail value_error(w, mut t, "readinto() returned negative size")
+    }
+    if got.to_u64() != n { fail upk_err(w, mut t, "pickle data was truncated") }
+    buf_to_bytes_simple(w, mut t, buf)?
+}
 
 priv fn PickleInput.read_exact(mut inp: PickleInput, w: World, mut t: Thread,
     n: u64) -> Vec<u8>
@@ -80,7 +123,12 @@ priv fn PickleInput.read_exact(mut inp: PickleInput, w: World, mut t: Thread,
             fail upk_err(w, mut t, "pickle data was truncated")
         }
         if bs.len() > rem {
-            fail upk_err(w, mut t, "pickle data was truncated")
+            // A file-like object can return more than requested. Keep
+            // the excess available to the following pickle opcodes.
+            for i in 0..rem { out.push(bs[i]) }
+            inp.data = bs
+            inp.pos = rem
+            return out
         }
         for b in bs { out.push(b) }
         rem -= bs.len()
@@ -207,7 +255,8 @@ priv fn PickleInput.load_frame(mut inp: PickleInput, w: World, mut t: Thread,
     flen: u64)
     needs { Sys } fails { PyErr } {
     if flen > UPK_MAX_SSIZE {
-        fail upk_err(w, mut t, "frame size > sys.maxsize")
+        let msg = "FRAME length exceeds system's maximum"
+        fail overflow_error(w, mut t, "$msg of $UPK_MAX_SSIZE bytes")
     }
     if inp.is_mem {
         if inp.frame_end > inp.pos {
@@ -216,7 +265,7 @@ priv fn PickleInput.load_frame(mut inp: PickleInput, w: World, mut t: Thread,
         }
         let avail = inp.data.len() - inp.pos
         if flen > avail {
-            fail upk_err(w, mut t, "pickle exhausted before end of frame")
+            fail upk_err(w, mut t, "pickle data was truncated")
         }
         inp.frame_end = inp.pos + flen
         return
@@ -238,6 +287,7 @@ pub fn upk_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
     needs { Sys } {
     let a = type_alloc(w, mut t, tp.bits, 0)
     stv(w, a + UPK_READ, NULL)
+    stv(w, a + UPK_READINTO, NULL)
     stv(w, a + UPK_READLINE, NULL)
     st(w, a + UPK_FIX_IMPORTS, 1)
     stv(w, a + UPK_ENCODING, str_new(w, mut t, "ASCII"))
@@ -329,7 +379,9 @@ pub fn upk_init(w: World, mut t: Thread, slf: Val, args: Args)
     } else { NULL }
     errdefer decref(w, mut t, bufs_it)
 
+    let readinto = lookup_attr_id(w, mut t, file_v, S_READINTO)?
     let a = slf.bits
+    set_slot(w, mut t, a + UPK_READINTO, readinto)
     set_slot(w, mut t, a + UPK_READ, read_fn)
     set_slot(w, mut t, a + UPK_READLINE, rl_fn)
     st(w, a + UPK_FIX_IMPORTS, if fix { 1 } else { 0 })
@@ -348,6 +400,7 @@ pub fn upk_traverse(w: World, a: u64, mut out: Vec<u64>) {
         if md != 0 { out.push(md) }
     }
     zlib_gc_push(w, ldv(w, a + UPK_READ), mut out)
+    zlib_gc_push(w, ldv(w, a + UPK_READINTO), mut out)
     zlib_gc_push(w, ldv(w, a + UPK_READLINE), mut out)
     zlib_gc_push(w, ldv(w, a + UPK_ENCODING), mut out)
     zlib_gc_push(w, ldv(w, a + UPK_ERRORS), mut out)
@@ -361,6 +414,7 @@ pub fn upk_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
     st(w, a + UPK_INITED, 0)
     clear_slot(w, mut t, a - PRE_DICT)
     clear_slot(w, mut t, a + UPK_READ)
+    clear_slot(w, mut t, a + UPK_READINTO)
     clear_slot(w, mut t, a + UPK_READLINE)
     clear_slot(w, mut t, a + UPK_ENCODING)
     clear_slot(w, mut t, a + UPK_ERRORS)
@@ -462,8 +516,7 @@ pub fn upk_pload_g(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let p = ldv(w, slf.bits + UPK_PERSISTENT_LOAD)
     if p.is_null() {
-        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR,
-            "'Unpickler' object has no attribute 'persistent_load'")
+        fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR, "persistent_load")
     }
     newref(w, t, p)
 }
@@ -487,10 +540,14 @@ pub fn upk_find_class_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     check_args(w, mut t, args, "find_class", 2, 2)?
     let mod_v = arg(w, args, 0)
     let name_v = arg(w, args, 1)
-    if !is_str(w, mod_v) || !is_str(w, name_v) {
-        fail type_error(w, mut t, "find_class() arguments must be str")
-    }
     audit2(w, mut t, "pickle.find_class", mod_v, name_v)?
+    if !is_str(w, mod_v) {
+        fail type_error(w, mut t, "module name must be a string")
+    }
+    if !is_str(w, name_v) {
+        fail type_error(w, mut t,
+            "attribute name must be string, not '${tname(w, name_v)}'")
+    }
     let mod_s = str_text(w, mod_v.bits)
     let name_s = str_text(w, name_v.bits)
     let proto = ld(w, slf.bits + UPK_PROTO).to_i64()
@@ -547,20 +604,28 @@ pub fn upk_find_class_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             }
         }
     }
-    // Dotted qualnames are only valid for protocol >= 4.
-    if proto < 4 && name_s.contains(".") {
-        fail attribute_error(w, mut t, "dotted qualname in protocol < 4",
-            NULL, NULL)
-    }
     let m = import_module(w, mut t, mod_s)?
     defer decref(w, mut t, m)
     let cur = newref(w, t, m)
-    let parts = pk_split_dots(name_s)
+    // Earlier protocols look up the whole name on the module.
+    let parts: Vec<str> = []
+    if proto < 4 {
+        parts.push(name_s.clone())
+    } else {
+        parts = pk_split_dots(name_s)
+    }
     for part in parts {
         let pk_s = str_new(w, mut t, part)
         defer decref(w, mut t, pk_s)
         let nxt = try { obj_getattr(w, mut t, cur, pk_s)? } catch {
-            PyErr { .. } => { decref(w, mut t, cur); fail PyErr {} }
+            PyErr { .. } => {
+                decref(w, mut t, cur)
+                if !err_is(w, t, T_ATTRIBUTE_ERROR) { fail PyErr {} }
+                err_clear(w, mut t)
+                let shown = repr_text(w, mut t, m)?
+                fail attribute_error(w, mut t,
+                    "Can't get attribute '$name_s' on $shown", m, name_v)
+            }
         }
         decref(w, mut t, cur)
         cur = nxt
@@ -578,6 +643,7 @@ priv fn upk_pop(w: World, mut t: Thread, mut stack: Vec<Val>,
     marks: Vec<u64>) -> Val
     needs { Sys } fails { PyErr } {
     if stack.len() <= upk_floor(marks) {
+        if marks.len() > 0 { fail upk_err(w, mut t, "unexpected MARK found") }
         fail upk_err(w, mut t, "unpickling stack underflow")
     }
     try { stack.pop()? } catch {
@@ -589,6 +655,7 @@ priv fn upk_peek(w: World, mut t: Thread, stack: Vec<Val>,
     marks: Vec<u64>) -> Val
     needs { Sys } fails { PyErr } {
     if stack.len() <= upk_floor(marks) {
+        if marks.len() > 0 { fail upk_err(w, mut t, "unexpected MARK found") }
         fail upk_err(w, mut t, "unpickling stack underflow")
     }
     stack[stack.len() - 1]
@@ -597,7 +664,7 @@ priv fn upk_peek(w: World, mut t: Thread, stack: Vec<Val>,
 priv fn upk_pop_mark(w: World, mut t: Thread, mut stack: Vec<Val>,
     mut marks: Vec<u64>) -> Vec<Val> needs { Sys } fails { PyErr } {
     let mark = try { marks.pop()? } catch {
-        std.NotFound { .. } => fail upk_err(w, mut t, "unpickling stack underflow"),
+        std.NotFound { .. } => fail upk_err(w, mut t, "could not find MARK"),
     }
     if stack.len() < mark {
         fail upk_err(w, mut t, "unpickling stack underflow")
@@ -678,7 +745,7 @@ priv fn upk_decode_utf8_surrogatepass(w: World, mut t: Thread, bs: [u8]) -> Val
 
 priv fn upk_decode_utf8_strict(w: World, mut t: Thread, bs: [u8]) -> str
     needs { Sys } fails { PyErr } {
-    let sv = upk_decode_utf8_surrogatepass(w, mut t, bs)?
+    let sv = codec_decode_id(w, mut t, CODEC_UTF8, bs, NULL)?
     defer decref(w, mut t, sv)
     str_text(w, sv.bits)
 }
@@ -775,7 +842,7 @@ priv fn upk_memo_get(w: World, mut t: Thread, upk: u64, idx: u64) -> Val
     defer decref(w, mut t, kv)
     let hit = dict_get(w, mut t, memo.bits, kv)?
     if hit.is_null() {
-        fail upk_err(w, mut t, "memo key $idx not found")
+        fail upk_err(w, mut t, "Memo value not found at index $idx")
     }
     hit
 }
@@ -792,15 +859,10 @@ priv fn upk_call_kw(w: World, mut t: Thread, func: Val, args_tup: Val,
 
 priv fn upk_parse_long_line(w: World, mut t: Thread, raw: [u8]) -> Val
     needs { Sys } fails { PyErr } {
-    // Strip trailing 'L' if present (CPython protocol 0 LONG)
-    let n = raw.len()
-    let has_l = n > 0 && raw[n - 1] == 'L'
-    let slice = if has_l { raw[0..(n - 1)] } else { raw }
-    // Determine base (10 unless 0x/0o/0b prefix; match CPython base error messages)
-    let s = std.text.from_utf8_lossy(slice)
-    let sv = if has_l { str_new(w, mut t, s) }
-        else { str_new(w, mut t, "$s\n") }
-    defer decref(w, mut t, sv)
+    if raw.len() == 0 { fail upk_err(w, mut t, "pickle data was truncated") }
+    let slice = if raw[raw.len() - 1] == 'L' {
+        raw[0..(raw.len() - 1)]
+    } else { raw }
     // Trim leading whitespace to detect explicit radix prefix
     let i: u64 = 0
     while i < slice.len() && (slice[i] == ' ' || slice[i] == '\t') { i += 1 }
@@ -813,7 +875,45 @@ priv fn upk_parse_long_line(w: World, mut t: Thread, raw: [u8]) -> Val
         else if c1 == 'b' || c1 == 'B' { base = 2 }
         else if c1 >= '0' && c1 <= '9' { base = 0 }
     }
-    int_from_str(w, mut t, sv, base)?
+    upk_number(w, mut t, slice, base, raw.len() == slice.len())?
+}
+
+// Protocol 0 uses NUL-terminated numbers. Parse the full byte string,
+// decoding only the bounded diagnostic prefix if the conversion fails.
+priv fn upk_number(w: World, mut t: Thread, raw: [u8], base: u64,
+    newline: bool) -> Val needs { Sys } fails { PyErr } {
+    let n: u64 = 0
+    while n < raw.len() && raw[n] != 0 { n += 1 }
+    let v = int_try_literal(w, mut t, raw[0..n], base)?
+    if !v.is_null() { return v }
+    let prefix = raw[0..std.num.min(n, 200)].to_vec()
+    if newline && n == raw.len() && n < 200 { prefix.push('\n') }
+    let shown = codec_decode(w, mut t, prefix, NULL, NULL)?
+    defer decref(w, mut t, shown)
+    fail int_bad_literal(w, mut t, base, shown)
+}
+
+priv fn upk_float(w: World, mut t: Thread, mut line: Vec<u8>) -> Val
+    needs { Sys } fails { PyErr } {
+    if line.len() == 0 { fail upk_err(w, mut t, "pickle data was truncated") }
+    let overflow = false
+    let (v, end) = float_scan(line, 0)
+    if end == line.len() {
+        if !v.is_infinite() || line.contains('i') || line.contains('I') {
+            return float_new(w, mut t, v)
+        }
+        overflow = true
+    } else if end > 0 {
+        fail value_error(w, mut t, "could not convert string to float")
+    }
+    line.push('\n')
+    let n = std.num.min(line.len(), 200)
+    let text = std.text.from_utf8_lossy(line[0..n])
+    if overflow {
+        fail overflow_error(w, mut t,
+            "value too large to convert to float: '$text'")
+    }
+    fail value_error(w, mut t, "could not convert string to float: '$text'")
 }
 
 priv fn upk_build_state(w: World, mut t: Thread, inst: Val, state: Val)
@@ -834,7 +934,7 @@ priv fn upk_build_state(w: World, mut t: Thread, inst: Val, state: Val)
         decref(w, mut t, r)
         return
     }
-    let slotstate = NONE
+    let slotstate = NULL
     let dict_state = state
     if has_flag(w, state, TPF_TUPLE) && tuple_len(w, state.bits) == 2 {
         dict_state = tuple_get(w, state.bits, 0)
@@ -881,9 +981,9 @@ priv fn upk_build_state(w: World, mut t: Thread, inst: Val, state: Val)
             if key.bits != k.bits { decref(w, mut t, key) }
         }
     }
-    if slotstate.bits != NONE.bits {
+    if !slotstate.is_null() {
         if !has_flag(w, slotstate, TPF_DICT) {
-            fail upk_err(w, mut t, "slotstate is not a dictionary")
+            fail upk_err(w, mut t, "slot state is not a dictionary")
         }
         let pairs: Vec<(Val, Val)> = []
         let lk = obj_lock(w, mut t, slotstate.bits)
@@ -1004,13 +1104,22 @@ priv fn unpickle_int(w: World, mut t: Thread, mut inp: PickleInput,
     needs { Sys } fails { PyErr } {
     // INT (text)
     let line = inp.readline(w, mut t)?
-    let s = std.text.from_utf8_lossy(line.view_of())
-    if s == "00" { stack.push(FALSE) }
-    else if s == "01" { stack.push(TRUE) }
-    else {
-        let sv = str_new(w, mut t, s)
-        defer decref(w, mut t, sv)
-        stack.push(int_from_str(w, mut t, sv, 10)?)
+    if line.len() == 0 { fail upk_err(w, mut t, "pickle data was truncated") }
+    // INT accepts traditional C octal literals, including the 00 and
+    // 01 encodings for bool that predate dedicated bool opcodes.
+    let i: u64 = 0
+    while i < line.len() && bytes_is_space(line[i]) { i += 1 }
+    if i < line.len() && (line[i] == '+' || line[i] == '-') { i += 1 }
+    let octal = i + 1 < line.len() && line[i] == '0'
+        && line[i + 1] >= '0' && line[i + 1] <= '9'
+    let v = int_try_literal(w, mut t, line, if octal { 8 } else { 0 })?
+    if v.is_null() {
+        fail value_error(w, mut t, "could not convert string to int")
+    }
+    if line.len() == 2 && (v.bits == imm(0).bits || v.bits == imm(1).bits) {
+        stack.push(if v.bits == imm(0).bits { FALSE } else { TRUE })
+    } else {
+        stack.push(v)
     }
 }
 
@@ -1018,11 +1127,8 @@ priv fn unpickle_binstring(w: World, mut t: Thread, mut inp: PickleInput,
     mut stack: Vec<Val>, upk: u64)
     needs { Sys } fails { PyErr } {
     // BINSTRING (proto 1)
-    let n = inp.read_i32_le(w, mut t)?
-    if n < 0 {
-        fail upk_err(w, mut t, "BINSTRING pickle has negative byte count")
-    }
-    let bs = inp.read_exact(w, mut t, n.to_u64())?
+    let n = inp.read_u32_le(w, mut t)?
+    let bs = inp.read_exact(w, mut t, n)?
     stack.push(upk_decode_p2_bytes(w, mut t, upk, bs.view_of())?)
 }
 
@@ -1148,7 +1254,7 @@ priv fn unpickle_dict(w: World, mut t: Thread, mut stack: Vec<Val>,
     let items = upk_pop_mark(w, mut t, mut stack, mut marks)?
     if (items.len() & 1) != 0 {
         upk_decref_vec(w, mut t, mut items)
-        fail upk_err(w, mut t, "DICT requires an even number of items")
+        fail upk_err(w, mut t, "odd number of items for DICT")
     }
     let dct = dict_new(w, mut t)
     errdefer {
@@ -1187,7 +1293,7 @@ priv fn unpickle_setitems(w: World, mut t: Thread, mut stack: Vec<Val>,
     let items = upk_pop_mark(w, mut t, mut stack, mut marks)?
     errdefer upk_decref_vec(w, mut t, mut items)
     if (items.len() & 1) != 0 {
-        fail upk_err(w, mut t, "SETITEMS requires an even number of items")
+        fail upk_err(w, mut t, "odd number of items for SETITEMS")
     }
     let dct = upk_peek(w, mut t, stack, marks)?
     let i: u64 = 0
@@ -1219,7 +1325,7 @@ priv fn unpickle_pop(w: World, mut t: Thread, mut stack: Vec<Val>,
     mut marks: Vec<u64>)
     needs { Sys } fails { PyErr } {
     let mark_top = upk_floor(marks)
-    if stack.len() > mark_top {
+    if marks.is_empty() || stack.len() > mark_top {
         let v = upk_pop(w, mut t, mut stack, marks)?
         decref(w, mut t, v)
     } else {
@@ -1265,7 +1371,7 @@ priv fn unpickle_reduce(w: World, mut t: Thread, mut stack: Vec<Val>,
     let func = upk_pop(w, mut t, mut stack, marks)?
     defer decref(w, mut t, func)
     if !has_flag(w, args, TPF_TUPLE) {
-        fail type_error(w, mut t, "REDUCE args must be a tuple")
+        fail type_error(w, mut t, "argument list must be a tuple")
     }
     stack.push(upk_call_tuple(w, mut t, func, args)?)
 }
@@ -1277,8 +1383,13 @@ priv fn unpickle_newobj(w: World, mut t: Thread, mut stack: Vec<Val>,
     defer decref(w, mut t, args)
     let cls = upk_pop(w, mut t, mut stack, marks)?
     defer decref(w, mut t, cls)
+    if !is_type(w, cls) {
+        fail upk_err(w, mut t,
+            "NEWOBJ class argument must be a type, not ${tname(w, cls)}")
+    }
     if !has_flag(w, args, TPF_TUPLE) {
-        fail upk_err(w, mut t, "NEWOBJ args must be a tuple")
+        fail upk_err(w, mut t,
+            "NEWOBJ args argument must be a tuple, not ${tname(w, args)}")
     }
     let new_fn = getattr_id(w, mut t, cls, SD_NEW)?
     defer decref(w, mut t, new_fn)
@@ -1301,11 +1412,17 @@ priv fn unpickle_newobj_ex(w: World, mut t: Thread, mut stack: Vec<Val>,
     defer decref(w, mut t, args)
     let cls = upk_pop(w, mut t, mut stack, marks)?
     defer decref(w, mut t, cls)
+    if !is_type(w, cls) {
+        fail upk_err(w, mut t,
+            "NEWOBJ_EX class argument must be a type, not ${tname(w, cls)}")
+    }
     if !has_flag(w, args, TPF_TUPLE) {
-        fail upk_err(w, mut t, "NEWOBJ_EX args must be a tuple")
+        fail upk_err(w, mut t,
+            "NEWOBJ_EX args argument must be a tuple, not ${tname(w, args)}")
     }
     if !has_flag(w, kwargs, TPF_DICT) {
-        fail upk_err(w, mut t, "NEWOBJ_EX kwargs must be a dict")
+        fail upk_err(w, mut t,
+            "NEWOBJ_EX kwargs argument must be a dict, not ${tname(w, kwargs)}")
     }
     let new_fn = getattr_id(w, mut t, cls, SD_NEW)?
     defer decref(w, mut t, new_fn)
@@ -1343,7 +1460,7 @@ priv fn unpickle_obj(w: World, mut t: Thread, mut stack: Vec<Val>,
     needs { Sys } fails { PyErr } {
     let items = upk_pop_mark(w, mut t, mut stack, mut marks)?
     if items.len() == 0 {
-        fail upk_err(w, mut t, "OBJ requires class on stack")
+        fail upk_err(w, mut t, "unpickling stack underflow")
     }
     let cls = items[0]
     let tup = tuple_alloc(w, mut t, items.len() - 1)
@@ -1357,13 +1474,12 @@ priv fn unpickle_put(w: World, mut t: Thread, mut inp: PickleInput,
     mut stack: Vec<Val>, marks: Vec<u64>, upk: u64)
     needs { Sys } fails { PyErr } {
     let line = inp.readline(w, mut t)?
-    let sv = str_new(w, mut t, std.text.from_utf8_lossy(line.view_of()))
-    defer decref(w, mut t, sv)
-    let iv = int_from_str(w, mut t, sv, 10)?
+    if line.len() == 0 { fail upk_err(w, mut t, "pickle data was truncated") }
+    let top = upk_peek(w, mut t, stack, marks)?
+    let iv = upk_number(w, mut t, line, 10, true)?
     defer decref(w, mut t, iv)
     let (idx, ok) = int_as_i64(w, iv)
     if !ok || idx < 0 { fail value_error(w, mut t, "negative PUT argument") }
-    let top = upk_peek(w, mut t, stack, marks)?
     upk_memo_put(w, mut t, upk, idx.to_u64(), top)?
 }
 
@@ -1371,9 +1487,8 @@ priv fn unpickle_get(w: World, mut t: Thread, mut inp: PickleInput,
     mut stack: Vec<Val>, upk: u64)
     needs { Sys } fails { PyErr } {
     let line = inp.readline(w, mut t)?
-    let sv = str_new(w, mut t, std.text.from_utf8_lossy(line.view_of()))
-    defer decref(w, mut t, sv)
-    let iv = int_from_str(w, mut t, sv, 10)?
+    if line.len() == 0 { fail upk_err(w, mut t, "pickle data was truncated") }
+    let iv = upk_number(w, mut t, line, 10, true)?
     defer decref(w, mut t, iv)
     let (idx, ok) = int_as_i64(w, iv)
     if !ok || idx < 0 { fail value_error(w, mut t, "negative GET argument") }
@@ -1381,9 +1496,16 @@ priv fn unpickle_get(w: World, mut t: Thread, mut inp: PickleInput,
 }
 
 priv fn unpickle_persistent(w: World, mut t: Thread, mut inp: PickleInput,
-    mut stack: Vec<Val>, marks: Vec<u64>, upk_v: Val, upk: u64, op: u8)
+    mut stack: Vec<Val>, marks: Vec<u64>, upk_v: Val, op: u8)
     needs { Sys } fails { PyErr } {
-    // PERSID / BINPERSID
+    // Resolve the hook before consuming an ID or popping an operand.
+    let pl = lookup_attr_id(w, mut t, upk_v, S_PERSISTENT_LOAD)?
+    if pl.is_null() {
+        let msg = "A load persistent id instruction was encountered,"
+        fail upk_err(w, mut t,
+            "$msg but no persistent_load function was specified.")
+    }
+    defer decref(w, mut t, pl)
     let pid = if op == PICKLE_BINPERSID {
         upk_pop(w, mut t, mut stack, marks)?
     } else {
@@ -1397,24 +1519,7 @@ priv fn unpickle_persistent(w: World, mut t: Thread, mut inp: PickleInput,
         upk_decode_utf8_surrogatepass(w, mut t, line.view_of())?
     }
     defer decref(w, mut t, pid)
-    let pl = ldv(w, upk + UPK_PERSISTENT_LOAD)
-    if !pl.is_null() {
-        stack.push(call1(w, mut t, pl, pid)?)
-    } else if !is_exact(w, upk_v, T_UNPICKLER) {
-        let plm = try {
-            getattr_id(w, mut t, upk_v, S_PERSISTENT_LOAD)?
-        } catch {
-            PyErr { .. } => {
-                err_clear(w, mut t)
-                fail upk_err(w, mut t,
-                    "unsupported persistent id encountered")
-            }
-        }
-        defer decref(w, mut t, plm)
-        stack.push(call1(w, mut t, plm, pid)?)
-    } else {
-        fail upk_err(w, mut t, "unsupported persistent id encountered")
-    }
+    stack.push(call1(w, mut t, pl, pid)?)
 }
 
 priv fn unpickle_extension(w: World, mut t: Thread, mut inp: PickleInput,
@@ -1558,32 +1663,32 @@ priv fn PickleInput.load(mut inp: PickleInput, w: World, mut t: Thread,
             PICKLE_FLOAT => {
                 // FLOAT (text)
                 let line = inp.readline(w, mut t)?
-                let sv = str_new(w, mut t,
-                    std.text.from_utf8_lossy(line.view_of()))
-                defer decref(w, mut t, sv)
-                stack.push(call1(w, mut t, ptr(T_FLOAT), sv)?)
+                stack.push(upk_float(w, mut t, mut line)?)
             },
             PICKLE_SHORT_BINBYTES => {
                 let n = inp.read_u8(w, mut t)?.to_u64()
-                let bs = inp.read_exact(w, mut t, n)?
+                let bs = inp.read_bytes(w, mut t, n)?
                 stack.push(bytes_new(w, mut t, bs.view_of()))
             },
             PICKLE_BINBYTES => {
                 let n = inp.read_u32_le(w, mut t)?
-                let bs = inp.read_exact(w, mut t, n)?
+                let bs = inp.read_bytes(w, mut t, n)?
                 stack.push(bytes_new(w, mut t, bs.view_of()))
             },
             PICKLE_BINBYTES8 => {
                 let n = inp.read_u64_le(w, mut t)?
-                let bs = inp.read_exact(w, mut t, n)?
+                let bs = inp.read_bytes(w, mut t, n)?
                 stack.push(bytes_new(w, mut t, bs.view_of()))
             },
             PICKLE_BYTEARRAY8 => {
                 let n = inp.read_u64_le(w, mut t)?
-                let bs = inp.read_exact(w, mut t, n)?
-                let bv = bytes_new(w, mut t, bs.view_of())
-                defer decref(w, mut t, bv)
-                stack.push(call1(w, mut t, ptr(T_BYTEARRAY), bv)?)
+                if n > UPK_MAX_SSIZE {
+                    let msg = "BYTEARRAY8 exceeds system's maximum size"
+                    fail overflow_error(w, mut t,
+                        "$msg of $UPK_MAX_SSIZE bytes")
+                }
+                let bs = inp.read_payload(w, mut t, n)?
+                stack.push(bytearray_new(w, mut t, bs.view_of()))
             },
             PICKLE_SHORT_BINUNICODE => {
                 let n = inp.read_u8(w, mut t)?.to_u64()
@@ -1599,6 +1704,11 @@ priv fn PickleInput.load(mut inp: PickleInput, w: World, mut t: Thread,
             },
             PICKLE_BINUNICODE8 => {
                 let n = inp.read_u64_le(w, mut t)?
+                if n > UPK_MAX_SSIZE {
+                    let msg = "BINUNICODE exceeds system's maximum size"
+                    fail overflow_error(w, mut t,
+                        "$msg of $UPK_MAX_SSIZE bytes")
+                }
                 let bs = inp.read_exact(w, mut t, n)?
                 stack.push(upk_decode_utf8_surrogatepass(w, mut t,
                     bs.view_of())?)
@@ -1710,7 +1820,7 @@ priv fn PickleInput.load(mut inp: PickleInput, w: World, mut t: Thread,
             },
             PICKLE_GET => unpickle_get(w, mut t, mut inp, mut stack, upk)?,
             PICKLE_PERSID | PICKLE_BINPERSID => unpickle_persistent(w, mut t,
-                mut inp, mut stack, marks, upk_v, upk, op)?,
+                mut inp, mut stack, marks, upk_v, op)?,
             PICKLE_EXT1 | PICKLE_EXT2 | PICKLE_EXT4 => unpickle_extension(w,
                 mut t, mut inp, mut stack, upk_v, op)?,
             PICKLE_NEXT_BUFFER => unpickle_next_buffer(w, mut t, mut stack,
@@ -1741,7 +1851,9 @@ pub fn upk_load_m(w: World, mut t: Thread, slf: Val) -> Val
     defer OwnedRef.release(move read, w, mut t)
     let line = OwnedRef.retain(w, t, ldv(w, slf.bits + UPK_READLINE))
     defer OwnedRef.release(move line, w, mut t)
-    let inp = PickleInput.from_file(read.borrow(), line.borrow())
+    let into = newref(w, t, ldv(w, slf.bits + UPK_READINTO))
+    defer decref(w, mut t, into)
+    let inp = PickleInput.from_file(read.borrow(), line.borrow(), into)
     inp.load(w, mut t, slf)?
 }
 
@@ -1810,6 +1922,7 @@ pub fn pickle_loads_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 
     let a = type_alloc(w, mut t, T_UNPICKLER, 0)
     stv(w, a + UPK_READ, NULL)
+    stv(w, a + UPK_READINTO, NULL)
     stv(w, a + UPK_READLINE, NULL)
     st(w, a + UPK_FIX_IMPORTS, if fix { 1 } else { 0 })
     stv(w, a + UPK_ENCODING, newref(w, t, enc))
