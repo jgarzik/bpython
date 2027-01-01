@@ -6,6 +6,7 @@ service, so every native function gets a number and a `match` arm that
 calls it. The numbers, the arms, the static type addresses and the static
 name strings all come from here, so each is stated once:
 
+    tools/globals.txt runtime globals, in word order
     tools/types.txt   static built-in types, in address order
     tools/type_layout.txt the size, offsets and flags of their C structs
     tools/names.txt   static names whose text is not derivable
@@ -692,6 +693,42 @@ def gen_frozen():
     return "\n".join(out)
 
 
+def gen_globals():
+    """Derive word offsets from a single ordered list of global slots."""
+    variants = []
+    addresses = []
+    for line in (ROOT / "tools/globals.txt").read_text().splitlines():
+        name = line.partition("#")[0].strip()
+        if not name:
+            continue
+        if name == "-":
+            variants.append(f"Reserved{len(variants)}")
+            continue
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
+            die(f"invalid global name {name!r}")
+        variant = "".join(part.capitalize() for part in name.split("_"))
+        if variant in variants:
+            die(f"duplicate global slot {variant}")
+        variants.append(variant)
+        addresses.append(
+            f"pub const G_{name}: u64 =\n"
+            f"    std.arena.Ordinal.index(GlobalSlot.{variant})"
+        )
+    return "\n".join([
+        HEADER,
+        "@derive(Copy, Eq, std.arena.Ordinal)",
+        "priv enum GlobalSlot {",
+        *(f"    {variant}," for variant in variants),
+        "    Limit,",
+        "}",
+        "",
+        *addresses,
+        "",
+        "pub const GLOBAL_LIMIT: u64 = std.arena.Ordinal.index(GlobalSlot.Limit)",
+        "",
+    ])
+
+
 def main():
     check = "--check" in sys.argv[1:]
     GEN.mkdir(exist_ok=True)
@@ -706,6 +743,7 @@ def main():
             die(f"{owner}.{name} is both a member and a getter")
     scan_name_tokens(names)
     changed = [
+        emit(GEN / "globals.blood", gen_globals(), check),
         emit(GEN / "types.blood", gen_types(read_types()), check),
         emit(GEN / "names.blood", gen_names(names), check),
         emit(GEN / "natives.blood", gen_natives(nat, names), check),
