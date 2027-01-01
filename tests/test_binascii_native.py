@@ -85,3 +85,12 @@ for n in (0, 1, 2, 3, 44, 45):
         assert binascii.a2b_uu(u) == sample
 
 print("OK")
+
+# Padding, SIMD boundaries, binary inputs and the optional trailing newline.
+for size in [*range(68), 127, 128, 129, 255, 256, 257, 8193]:
+    payload = (bytes(range(256)) * 33)[:size]
+    encoded = binascii.b2a_base64(payload, newline=False)
+    assert len(encoded) == 4 * ((size + 2) // 3)
+    assert binascii.b2a_base64(payload) == encoded + b"\n"
+    assert binascii.a2b_base64(encoded, strict_mode=True) == payload
+    assert binascii.hexlify(payload) == payload.hex().encode("ascii")
