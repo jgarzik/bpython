@@ -21,3 +21,24 @@ for mode in (d.ROUND_DOWN, d.ROUND_UP, d.ROUND_FLOOR, d.ROUND_CEILING):
         c.clear_flags()
         print(mode, x, y, c.power(d.Decimal(x), d.Decimal(y)),
               sorted(k.__name__ for k, v in c.flags.items() if v))
+
+# Digits beyond the working precision can decide which side of a tie wins.
+c = d.Context(prec=3, traps=[])
+for base, exponent in (("1.24500000000000001", 1),
+                       ("0.799999999999999999", -1),
+                       ("1.500000000000000001", 2)):
+    c.prec = 3 if exponent == 1 else 2
+    c.clear_flags()
+    print(c.power(d.Decimal(base), exponent),
+          sorted(k.__name__ for k, v in c.flags.items() if v))
+
+for mode in (d.ROUND_DOWN, d.ROUND_UP, d.ROUND_FLOOR):
+    for prec in (1, 3, 9):
+        c = d.Context(prec=prec, Emin=-9, Emax=9, rounding=mode, traps=[])
+        for base, exponent in (("1.000000001", -3), ("1.000000001", 30),
+                               ("10", -30), ("-0.2", 30), ("1.23456789", -1),
+                               ("0.25", d.Decimal("0.5")), ("0.5", 999999999)):
+            c.clear_flags()
+            result = c.power(d.Decimal(base), exponent)
+            print(mode, prec, base, exponent, result,
+                  sorted(k.__name__ for k, v in c.flags.items() if v))

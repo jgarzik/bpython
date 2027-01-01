@@ -1548,6 +1548,67 @@ priv fn DecCtx.power_limit(ctx: DecCtx, sign: u8, large: bool,
     DecVal.finite(sign, big_from_u64(1), exp).finalize(ctx, mut sigs)
 }
 
+// Bound the decimal order of |log10(base)| from below. Far outside
+// the exponent range, only the caller's rounding mode should apply.
+priv fn DecVal.log_order_bound(a: DecVal) -> i64 {
+    let adj = a.adjusted()
+    if adj > 0 { return DecVal.from_i64(adj).adjusted() }
+    if adj < -1 { return DecVal.from_i64(adj + 1).adjusted() }
+    let abs = DecVal.finite(0, a.coeff, a.exp)
+    let dummy: u32 = 0
+    let wc = dec_work_ctx(dec_ndigits(a.coeff) + 1)
+    let delta = abs.sub(DecVal.from_i64(1), wc, mut dummy)
+    if delta.is_zero() { return -DEC_MAX_EMAX }
+    delta.adjusted() - adj - 2
+}
+
+priv fn DecVal.integer_power(a: DecVal, ei: i64, order: i64, ctx: DecCtx,
+    mut sigs: u32) -> DecVal {
+    if ei == 1 { return a.finalize(ctx, mut sigs) }
+    let neg_e = ei < 0
+    let abse = (if neg_e { -ei } else { ei }).to_u64()
+    let sign: u8 = if (abse & 1) != 0 { a.sign } else { 0 }
+
+    // A small exact normal result needs no intermediate rounding.
+    if !neg_e && a.exp >= ctx.emin / ei && a.exp <= ctx.emax / ei
+        && dec_ndigits(a.coeff) <= ctx.prec / ei {
+        let coeff = big_pow(a.coeff, abse)
+        return DecVal.finite(sign, coeff, a.exp * ei).finalize(ctx, mut sigs)
+    }
+
+    let large = (a.adjusted() < 0) == neg_e
+    let limit = if large { ctx.emax } else { ctx.etiny() }
+    let digits = DecVal.from_i64(limit).adjusted() + 1
+    if order + a.log_order_bound() > digits {
+        return ctx.power_limit(sign, large, mut sigs)
+    }
+    // Match libmpdec's guard digits and operation order.
+    // Rounding the denominator before taking a reciprocal
+    // can change the last digit under directed rounding.
+    let extra = if neg_e { 4 } else { 3 }
+    let wc = dec_work_ctx(ctx.prec + order + extra)
+    wc.emax = ctx.emax
+    wc.emin = ctx.emin
+    let base = if neg_e {
+        DecVal.from_i64(1).div(a, wc, mut sigs)
+    } else { a.clone() }
+    let acc = base.clone()
+    let bit = 1u64 << (63 - abse.leading_zeros())
+    while bit > 1 {
+        bit >>= 1
+        acc = acc.mul(acc, wc, mut sigs)
+        if (abse & bit) != 0 {
+            acc = acc.mul(base, wc, mut sigs)
+        }
+        if acc.kind == DK_INF || acc.is_zero() { break }
+    }
+    acc.sign = sign
+    if acc.kind == DK_INF {
+        return ctx.power_limit(acc.sign, true, mut sigs)
+    }
+    acc.finalize(ctx, mut sigs)
+}
+
 pub fn DecVal.power(a: DecVal, b: DecVal, ctx: DecCtx, mut sigs: u32)
     -> DecVal {
     if a.check_nans(b, ctx, mut sigs) is .Some(r) { return r }
@@ -1594,63 +1655,23 @@ pub fn DecVal.power(a: DecVal, b: DecVal, ctx: DecCtx, mut sigs: u32)
             DecVal.zero(0, 0)
         }
     }
-    // Fast exact integer power for moderate integer exponents
     if b_is_int && b_mat {
-        match big_to_i64(b_int) {
-            .Some(ei) => {
-                let neg_e = ei < 0
-                if ei >= -999_999_999 && ei <= 999_999_999 {
-                    let abse = (if neg_e { -ei } else { ei }).to_u64()
-                    let wprec = ctx.prec + 12
-                    let wc = dec_work_ctx(wprec)
-                    wc.emax = DEC_MAX_EMAX
-                    wc.emin = DEC_MIN_EMIN
-                    let dummy: u32 = 0
-                    let base = a.clone()
-                    let acc = DecVal.finite(0, big_from_u64(1), 0)
-                    let n = abse
-                    let nd_a = dec_ndigits(a.coeff)
-                    let limit = DEC_MAX_EMAX / abse.to_i64()
-                    if !neg_e && a.exp >= -limit && a.exp <= limit
-                        && nd_a.to_u64() <= (ctx.prec.to_u64() + 4) / abse {
-                        let rsign: u8 = if b_odd { a.sign } else { 0 }
-                        let rc = big_pow(a.coeff, abse)
-                        let rexp = a.exp * abse.to_i64()
-                        return DecVal.finite(rsign,
-                            rc, rexp).finalize(ctx, mut sigs)
-                    }
-                    while n > 0 {
-                        if (n & 1) != 0 { acc = acc.mul(base, wc, mut dummy) }
-                        n >>= 1
-                        if n > 0 { base = base.mul(base, wc, mut dummy) }
-                    }
-                    if acc.kind == DK_INF || acc.is_zero() {
-                        let large = (acc.kind == DK_INF) != neg_e
-                        return ctx.power_limit(acc.sign, large, mut sigs)
-                    }
-                    if neg_e {
-                        // Exact zero trimming in the denominator says
-                        // nothing about the reciprocal's precision.
-                        if (dummy & SIG_INEXACT) == 0 { dummy = 0 }
-                        acc = DecVal.finite(0,
-                            big_from_u64(1), 0).div(acc, wc, mut dummy)
-                    }
-                    // Removing trailing zeros can be exact.
-                    sigs |= dummy & (SIG_INEXACT | SIG_ROUNDED)
-                    return acc.finalize(ctx, mut sigs)
-                }
+        if big_to_i64(b_int) is .Some(ei) {
+            if ei >= -999_999_999 && ei <= 999_999_999 {
+                return a.integer_power(ei, b.adjusted(), ctx, mut sigs)
             }
-            .None => (),
         }
     }
 
     // General x**y = exp(y * ln(|x|))
-    let wprec = ctx.prec + 16
+    // libmpdec reserves 19 exponent digits and four guard digits.
+    let nd = dec_ndigits(a.coeff)
+    let wprec = (if nd > ctx.prec { nd } else { ctx.prec }) + 23
     let wc = dec_work_ctx(wprec)
     let dummy: u32 = 0
     let abs_a = DecVal.finite(0, a.coeff, a.exp)
     let rsign: u8 = if a.sign != 0 && b_odd { 1 } else { 0 }
-    let lna = abs_a.ln_work(wprec)
+    let lna = abs_a.ln(wc, mut dummy)
     if lna.is_zero() {
         return DecVal.finite(rsign, big_from_u64(1), 0).finalize(ctx, mut sigs)
     }
@@ -1686,7 +1707,7 @@ pub fn DecVal.power(a: DecVal, b: DecVal, ctx: DecCtx, mut sigs: u32)
             return ctx.power_limit(rsign, false, mut sigs)
         }
     }
-    let res = prod.exp_work(wprec)
+    let res = prod.exp(wc, mut dummy)
     res.sign = rsign
     if res.kind == DK_INF {
         return ctx.power_limit(rsign, true, mut sigs)
