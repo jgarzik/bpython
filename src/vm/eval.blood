@@ -723,6 +723,58 @@ priv fn Eval.set_update(mut ev: Eval, w: World, mut t: Thread, arg: u64)
     set_update(w, mut t, ev.peek(w, arg).bits, v)?
 }
 
+/// Specialize a read-modify-write of the same instance attribute.
+/// COPY 1 precedes LOAD_ATTR, a local or constant, BINARY_OP, SWAP 2
+/// and STORE_ATTR. Both caches must still authorize the access.
+/// No stack mutation or Python callbacks are allowed until commit.
+@inline(never)
+priv fn Eval.update_attr_int(mut ev: Eval, w: World, mut t: Thread,
+    owner: Val) -> bool needs { Sys } {
+    let pc = ev.instr + ev.pc
+    let load = ld(w, pc)
+    if (load & 0x1FF) != OP_LOAD_ATTR || ld(w, pc + 1) != 1
+        || ev.pc + 19 > ld(w, ld(w, ev.f + F_CODE) + CODE_NINSTR)
+        || (t.tracing | ld(w, G_MON_ACTIVE) | ld(w, G_THREADED)) != 0 {
+        return false
+    }
+    // LOAD_ATTR has nine cache words, BINARY_OP one and STORE_ATTR four.
+    let operand = ld(w, pc + 10)
+    let binary = ld(w, pc + 11)
+    if (binary & 255) != OP_BINARY_OP || ld(w, pc + 13) != (OP_SWAP | (2 << 8))
+        || ld(w, pc + 14) != (OP_STORE_ATTR | ((load >> 9) << 8)) {
+        return false
+    }
+    let tp = obj_type(w, owner.bits)
+    let ver = ld(w, tp + TP_VERSION)
+    if ver == 0 || ld(w, pc + 2) != ver || ld(w, pc + 15) != ver
+        || (type_flags(w, tp) & TPF_MANAGED_DICT) == 0 { return false }
+    let d = ld(w, owner.bits - PRE_DICT)
+    if d == 0 { return false }
+    let dv = ld(w, d + DICT_VERSION)
+    if dv == 0 || dv != ld(w, pc + 16) { return false }
+    let addr = ld(w, d + DICT_KEYS) + ld(w, pc + 17)
+    let lhs = ldv(w, addr)
+    if !lhs.is_int() { return false }
+    let rhs = match operand & 255 {
+        OP_LOAD_FAST => ldv(w, ev.lp + (operand >> 8)),
+        OP_LOAD_CONST => ev.const_at(w, operand >> 8),
+        _ => { return false },
+    }
+    if !rhs.is_int() { return false }
+    let result = imm_binop(lhs, rhs, binary >> 8)
+    if result.is_null() { return false }
+
+    // Only immediate integers change hands. A temporary owner may
+    // finalize, so expose STORE_ATTR as the current instruction first.
+    ev.ipc = ev.pc + 14
+    ev.pc += 19
+    st(w, ev.f + F_LASTI, ev.ipc + 1)
+    stv(w, addr, result)
+    ev.sp -= 1
+    decref(w, mut t, owner)
+    true
+}
+
 priv fn Eval.run(mut ev: Eval, w: World, mut t: Thread) -> Val
     needs { Sys } fails { PyErr } {
     loop {
@@ -788,6 +840,9 @@ priv fn Eval.run(mut ev: Eval, w: World, mut t: Thread) -> Val
             },
             OP_COPY => {
                 let v = ev.peek(w, arg)
+                if arg == 1 && v.is_ptr() && ev.update_attr_int(w, mut t, v) {
+                    continue
+                }
                 incref(w, t, v)
                 ev.push(w, v)
             },
