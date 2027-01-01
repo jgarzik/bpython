@@ -472,3 +472,9 @@ double capi_PyOS_string_to_double(const char *s, char **end, PyObject *exc) {
     }
     return value;
 }
+
+void capi__Py_FatalErrorFunc(const char *func, const char *message) {
+    fprintf(stderr, "Fatal Python error: %s: %s\n",
+            func ? func : "<unknown>", message ? message : "<no message>");
+    abort();
+}

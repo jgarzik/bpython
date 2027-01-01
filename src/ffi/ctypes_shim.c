@@ -248,10 +248,22 @@ static void *first_frame(char *top, void (*fn)(void *), void *arg) {
 
 /* CPython 3.12 exposes the interpreter pointer at byte 16. Preserve
  * the identity of the thread state across nested and successive calls. */
+struct exception_item {
+    void *value;
+    struct exception_item *previous;
+};
+
 struct thread_handle {
     void *prev, *next, *interpreter;
+    uint64_t reserved[9];
+    void *raised;
+    struct exception_item *handled;
+    struct exception_item root;
     struct thread_handle *other;
 };
+
+_Static_assert(offsetof(struct thread_handle, raised) == 96, "raised");
+_Static_assert(offsetof(struct thread_handle, handled) == 104, "handled");
 
 /* Stacks of finished calls, kept for the next ones. */
 struct stack_pool {
@@ -348,6 +360,7 @@ struct call {
     uint32_t flags;
     int done;
     int attached;
+    int reports_state;
     void *thread_state;
     int transition;
     void *stack, *c_side, *python_side;
@@ -360,7 +373,7 @@ struct call {
 /* The innermost call of this thread that runs C code on a second stack. */
 static _Thread_local struct call *t_call;
 
-void *c_stack_state(void *interpreter) {
+static struct thread_handle *state_handle(void *interpreter) {
     struct stack_pool *pool = thread_pool();
     if (!pool) abort();
     for (struct thread_handle *h = pool->states; h; h = h->other) {
@@ -369,9 +382,21 @@ void *c_stack_state(void *interpreter) {
     struct thread_handle *h = calloc(1, sizeof(*h));
     if (!h) abort();
     h->interpreter = interpreter;
+    h->handled = &h->root;
     h->other = pool->states;
     pool->states = h;
     return h;
+}
+
+void *c_stack_state(void *interpreter) {
+    struct call *c = t_call;
+    if (!c->thread_state) {
+        c->thread_state = state_handle(interpreter);
+        /* Expose owned references only while the extension is running. */
+        c->transition = 4;
+        bp_ct_switch(&c->c_side, c->python_side);
+    }
+    return c->thread_state;
 }
 
 int c_stack_attached(void) {
@@ -456,6 +481,7 @@ static int32_t enter_c(struct call *c, uint64_t *out) {
     t_call = c;
     bp_ct_switch(&c->python_side, c->c_side);
     t_call = c->outer;
+    if (c->reports_state) out[4] = address_of(c->thread_state);
     if (c->done) {
         out[0] = c->word;
         give_stack(c->stack);
@@ -475,7 +501,9 @@ static int32_t enter_c(struct call *c, uint64_t *out) {
 }
 
 int32_t bp_ct_resume(uint64_t call, uint64_t *out, size_t out_len) {
-    return out_len < 4 ? -2 : enter_c(ptr_of(call), out);
+    struct call *c = ptr_of(call);
+    return out_len < 4 || (c->reports_state && out_len < 5)
+        ? -2 : enter_c(c, out);
 }
 
 static struct call *new_call(const uint64_t *types, size_t n,
@@ -533,6 +561,7 @@ int32_t bp_ct_call(uint64_t fn, uint64_t result_type, uint64_t result,
         free(c);
         return 0;
     }
+    c->reports_state = out_len >= 5;
     return start_call(c, out);
 }
 
@@ -546,6 +575,7 @@ int32_t bp_ct_call_words(uint64_t fn, const uint64_t *args, size_t n,
     c->fn = (void (*)(void))(uintptr_t)fn;
     c->of_words = 1;
     c->count = (unsigned)n;
+    c->reports_state = out_len >= 5;
     return start_call(c, out);
 }
 

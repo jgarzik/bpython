@@ -531,9 +531,10 @@ PyObject *capi__Py_BuildValue_SizeT(const char *format, ...) {
 
 /* ---- calls ------------------------------------------------------------- */
 
-static PyObject *call_format(PyObject *fn, const char *format, va_list *ap) {
+static PyObject *call_format(PyObject *fn, const char *format, va_list *ap,
+    int sized) {
     if (!format || !*format) return capi_PyObject_CallNoArgs(fn);
-    struct builder b = {format, 1};
+    struct builder b = {format, sized};
     PyObject *args = build_group(&b, ap, 0, 0);
     if (!args) return NULL;
     /* A single tuple supplies all arguments to these legacy call APIs. */
@@ -548,28 +549,43 @@ PyObject *capi__PyObject_CallFunction_SizeT(PyObject *fn,
     const char *format, ...) {
     va_list ap;
     va_start(ap, format);
-    PyObject *v = call_format(fn, format, &ap);
+    PyObject *v = call_format(fn, format, &ap, 1);
     va_end(ap);
     return v;
 }
 
-PyObject *capi__PyObject_CallMethod_SizeT(PyObject *v, const char *name,
-    const char *format, ...) {
+static PyObject *call_method(PyObject *v, const char *name,
+    const char *format, va_list *ap, int sized) {
     PyObject *fn = capi_PyObject_GetAttrString(v, name);
     if (!fn) return NULL;
-    va_list ap;
-    va_start(ap, format);
-    PyObject *result = call_format(fn, format, &ap);
-    va_end(ap);
+    PyObject *result = call_format(fn, format, ap, sized);
     capi_Py_DecRef(fn);
     return result;
 }
 
-PyObject *capi_PyObject_CallFunctionObjArgs(PyObject *fn, ...) {
+PyObject *capi__PyObject_CallMethod_SizeT(PyObject *v, const char *name,
+    const char *format, ...) {
+    va_list ap;
+    va_start(ap, format);
+    PyObject *result = call_method(v, name, format, &ap, 1);
+    va_end(ap);
+    return result;
+}
+
+PyObject *capi_PyObject_CallMethod(PyObject *v, const char *name,
+    const char *format, ...) {
+    va_list ap;
+    va_start(ap, format);
+    PyObject *result = call_method(v, name, format, &ap, 0);
+    va_end(ap);
+    return result;
+}
+
+static PyObject *call_objects(PyObject *fn, va_list values) {
     PyObject *local[8];
     size_t n = 0;
     va_list ap;
-    va_start(ap, fn);
+    va_copy(ap, values);
     while (va_arg(ap, PyObject *)) n++;
     va_end(ap);
     PyObject **args = n <= 8 ? local : capi_PyMem_Calloc(n, sizeof(*args));
@@ -577,10 +593,29 @@ PyObject *capi_PyObject_CallFunctionObjArgs(PyObject *fn, ...) {
         capi__PyBp_SystemError("cannot allocate argument storage");
         return NULL;
     }
-    va_start(ap, fn);
+    va_copy(ap, values);
     for (size_t i = 0; i < n; i++) args[i] = va_arg(ap, PyObject *);
     va_end(ap);
     PyObject *result = capi_PyObject_Vectorcall(fn, args, n, NULL);
     if (args != local) capi_PyMem_Free(args);
+    return result;
+}
+
+PyObject *capi_PyObject_CallFunctionObjArgs(PyObject *fn, ...) {
+    va_list ap;
+    va_start(ap, fn);
+    PyObject *result = call_objects(fn, ap);
+    va_end(ap);
+    return result;
+}
+
+PyObject *capi_PyObject_CallMethodObjArgs(PyObject *v, PyObject *name, ...) {
+    PyObject *fn = capi_PyObject_GetAttr(v, name);
+    if (!fn) return NULL;
+    va_list ap;
+    va_start(ap, name);
+    PyObject *result = call_objects(fn, ap);
+    va_end(ap);
+    capi_Py_DecRef(fn);
     return result;
 }

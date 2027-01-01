@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <semaphore.h>
 #include <stdlib.h>
+#include <string.h>
 
 int capi_PyGILState_Check(void) {
     return c_stack_attached();
@@ -43,4 +44,40 @@ int capi_PyThread_acquire_lock(void *lock, int wait) {
 
 void capi_PyThread_release_lock(void *lock) {
     sem_post(lock);
+}
+
+void *capi__PyThreadState_UncheckedGet(void) {
+    return c_stack_attached() ? capi_PyThreadState_Get() : NULL;
+}
+
+int64_t capi_PyInterpreterState_GetID(void *interpreter) {
+    if (interpreter == capi_PyInterpreterState_Main()) return 0;
+    void *current;
+    memcpy(&current, (char *)capi_PyThreadState_Get() + 16, sizeof(current));
+    if (interpreter && interpreter == current)
+        return capi__PyBp_CurrentInterpreterID();
+    capi__PyBp_SystemError("interpreter is not active on this thread");
+    return -1;
+}
+
+PyObject *capi_PyThreadState_GetFrame(void *state) {
+    if (state != capi_PyThreadState_Get()) return NULL;
+    return capi__PyBp_CurrentFrame();
+}
+
+/* The Python code constructor takes free and cell variables at the end.
+ * Keep the differing C signature and integer widths in this shim. */
+PyObject *capi_PyUnstable_Code_NewWithPosOnlyArgs(
+    int argc, int posonly, int kwonly, int locals, int stack, int flags,
+    PyObject *code, PyObject *consts, PyObject *names, PyObject *varnames,
+    PyObject *freevars, PyObject *cellvars, PyObject *filename, PyObject *name,
+    PyObject *qualname, int line, PyObject *lines, PyObject *exceptions) {
+    const int64_t numbers[] = {
+        argc, posonly, kwonly, locals, stack, flags, line
+    };
+    PyObject *values[] = {
+        code, consts, names, varnames, filename, name, qualname,
+        lines, exceptions, freevars, cellvars
+    };
+    return capi__PyBp_NewCode(numbers, values);
 }

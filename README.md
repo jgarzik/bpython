@@ -15,8 +15,9 @@ Run `.py` source and CPython 3.12 `.pyc` bytecode directly, use a
 native REPL, and run CPython's unmodified `stdlib/` on several OS
 threads with no GIL.
 
-The native C API is incomplete.
-[NumPy 2.6.0](doc/experiments.md#numpy-extension-loading) fails to import.
+[NumPy 2.6.0](doc/experiments.md#numpy-extension-loading) imports from
+the stock Linux x86-64 wheel and passes a basic array smoke test.
+Full NumPy compatibility and the native C API remain incomplete.
 
 ## Goals
 

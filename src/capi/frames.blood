@@ -1,0 +1,140 @@
+/// Native extension frames and traceback construction.
+namespace bpython
+
+// @capi bool PyGC_Enable()
+pub fn capi_gc_enable(w: World, mut t: Thread) -> bool {
+    mem_or(w, G_GC_ENABLED, 1) != 0
+}
+
+// @capi bool PyGC_Disable()
+pub fn capi_gc_disable(w: World, mut t: Thread) -> bool {
+    mem_and(w, G_GC_ENABLED, 0) != 0
+}
+
+// @capi long _PyBp_CurrentInterpreterID()
+pub fn capi_current_interp_id(w: World, mut t: Thread) -> i64 {
+    ld(w, G_INTERP_ID).to_i64()
+}
+
+// @capi object _PyBp_CurrentFrame()
+pub fn capi_current_frame(w: World, mut t: Thread) -> Val {
+    if t.frame == 0 { return NULL }
+    newref(w, t, ptr(t.frame))
+}
+
+// @capi object PyException_GetTraceback(object)
+pub fn capi_exception_tb(w: World, mut t: Thread, exc: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if exc.is_null() || !is_exc_instance(w, exc) {
+        fail bad_internal_call(w, mut t)
+    }
+    newref(w, t, ldv(w, exc.bits + EXC_TB))
+}
+
+// @capi int PyTraceBack_Here(object)
+pub fn capi_traceback_here(w: World, mut t: Thread, frame: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    if frame.is_null() || !is_exact(w, frame, T_FRAME) {
+        fail bad_internal_call(w, mut t)
+    }
+    traceback_here(w, mut t, frame.bits, frame_lasti(w, frame.bits).to_u64())
+    0
+}
+
+// @capi object PyFrame_New(pointer, object, object, object)
+pub fn capi_frame_new(w: World, mut t: Thread, state: u64, code: Val,
+    globals: Val, locals: Val) -> Val needs { Sys } fails { PyErr } {
+    if state == 0 || code.is_null() || !is_exact(w, code, T_CODE)
+        || globals.is_null() || !has_flag(w, globals, TPF_DICT) {
+        fail bad_internal_call(w, mut t)
+    }
+    let func = func_new(w, mut t, code, globals)
+    defer decref(w, mut t, func)
+    let frame = frame_new(w, mut t, func, locals)
+    // A synthetic frame represents a call just past the first RESUME.
+    let instr = ld(w, code.bits + CODE_INSTR)
+    let count = ld(w, code.bits + CODE_NINSTR)
+    let pc = 0u64
+    while pc < count && (ld(w, instr + pc) & 255) != OP_RESUME { pc += 1 }
+    st(w, frame + F_LASTI, pc + 1)
+    st(w, frame + F_PC, pc + 1)
+    st(w, frame + F_STATE, FS_DONE)
+    gc_track(w, frame)
+    ptr(frame)
+}
+
+// @capi object PyCode_NewEmpty(pointer, pointer, int)
+pub fn capi_code_empty(w: World, mut t: Thread, file: u64, function: u64,
+    line: i64) -> Val needs { Sys } fails { PyErr } {
+    if file == 0 || function == 0 { fail bad_internal_call(w, mut t) }
+    let filename = posix_decode_fs(w, mut t,
+        ct_read(file, CtypesHost.strlen(file)))?
+    defer decref(w, mut t, filename)
+    let name = c_str(w, mut t, function)?
+    defer decref(w, mut t, name)
+
+    // CPython 3.12 uses an assertion failure with a single no-column
+    // location covering all three instructions at the requested line.
+    let code = bytes_new(w, mut t, [OP_RESUME.to_u8(), 0,
+        OP_LOAD_ASSERTION_ERROR.to_u8(), 0, OP_RAISE_VARARGS.to_u8(), 1])
+    defer decref(w, mut t, code)
+    let lines = bytes_new(w, mut t, [0xea, 0])
+    defer decref(w, mut t, lines)
+    let empty = tuple_empty(w)
+    code_new(w, mut t, CodeInit {
+        argcount: 0, posonly: 0, kwonly: 0, stacksize: 1, flags: 0,
+        firstlineno: line.to_u64(), code, consts: empty, names: empty,
+        lpnames: empty, lpkinds: bytes_empty(w), filename, name,
+        qualname: name, linetable: lines, exctable: bytes_empty(w),
+    })
+}
+
+// @capi object _PyBp_NewCode(pointer, pointer)
+pub fn capi_new_code(w: World, mut t: Thread, numbers: u64, values: u64)
+    -> Val needs { Sys } fails { PyErr } {
+    let base = args_push(w, mut t, 18)?
+    defer args_pop(w, mut t, base)
+    for i in 0..7 {
+        let index = if i == 6 { 13 } else { i }
+        stv(w, base + index, imm(ct_load_ptr(numbers + i * 8).to_i64()))
+    }
+    for i in 0..11 {
+        let address = ct_load_ptr(values + i * 8)
+        if address == 0 { fail bad_internal_call(w, mut t) }
+        let index = if i < 7 { 6 + i } else { 7 + i }
+        stv(w, base + index, c_val(w, mut t, address))
+    }
+    code_tp_new(w, mut t, ptr(T_CODE), Args { base, n: 18, kw: NULL })?
+}
+
+/// CPython 3.12 offsets, verified against the native handle in ctypes_shim.c.
+priv const STATE_RAISED: u64 = 96
+priv const STATE_HANDLED: u64 = 104
+
+/// Cython may replace these references directly. Give C an independent
+/// reference for each slot so a macro can consume it before calling back.
+pub fn capi_export_exceptions(w: World, mut t: Thread, state: u64)
+    needs { Sys } {
+    let top = ct_load_ptr(state + STATE_HANDLED)
+    let raised = newref(w, t, t.exc)
+    let handled = capi_get_handled(w, mut t)
+    ct_store_ptr(state + STATE_RAISED, c_new(w, mut t, raised))
+    ct_store_ptr(top, c_new(w, mut t, handled))
+}
+
+/// Clear the native slots before any decref can reenter the interpreter.
+pub fn capi_import_exceptions(w: World, mut t: Thread, state: u64)
+    needs { Sys } {
+    let top = ct_load_ptr(state + STATE_HANDLED)
+    let raised = ct_load_ptr(state + STATE_RAISED)
+    let handled = ct_load_ptr(top)
+    ct_store_ptr(state + STATE_RAISED, 0)
+    ct_store_ptr(top, 0)
+    let exc = c_take(w, mut t, raised)
+    let active = c_take(w, mut t, handled)
+    let _ = err_restore(w, mut t, exc)
+    if active.bits != handled_top(t).bits {
+        capi_set_handled(w, mut t, active)
+    }
+    decref(w, mut t, active)
+}

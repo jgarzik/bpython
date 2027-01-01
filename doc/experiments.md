@@ -28,11 +28,17 @@ reduction. An import failure exits with a nonzero status.
 | bpython `5ee06bf` | 110/325 | import fails |
 | bpython `a27004a` | 273/325 | import fails |
 | bpython `ab41f89` | 283/325 | import fails |
+| bpython `bd7c1d2` | 325/325 | pass |
 
-At `ab41f89` the loader reports `PyObject_Init` first. The
-same error prevents pytest from collecting `test_multiarray.py` under
-bpython. Symbol resolution alone cannot verify object layouts, ownership
-or extension initialization.
+The checks exercise an integer array, a reshape, a negative stride,
+addition, conversion to nested lists and a reduction. The symbol count
+covers only `_multiarray_umath`. Other extensions, including those used
+by `numpy.random`, have different requirements. Run the upstream tests
+separately with pytest and Hypothesis installed in the same environment.
+
+```sh
+./bpython -m pytest -q "$PYTHONPATH/numpy/_core/tests/test_multiarray.py"
+```
 
 ## Marshal numeric identity
 

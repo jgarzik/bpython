@@ -205,6 +205,8 @@ int32_t bp_capi_add_frozen(uint32_t group, const uint8_t *name, size_t len,
 static void make_small_numbers(uint64_t type);
 
 /* Py_UNICODE_ISSPACE uses this table directly for ASCII. */
+static const unsigned long python_version = 0x030C0CF0UL;
+static char bytearray_empty[1];
 static const unsigned char ascii_space[128] = {
     [9] = 1, [10] = 1, [11] = 1, [12] = 1, [13] = 1,
     [28] = 1, [29] = 1, [30] = 1, [31] = 1, [32] = 1,
@@ -214,6 +216,10 @@ static const unsigned char ascii_space[128] = {
  * that are loaded from now on. */
 int32_t bp_capi_publish(uint64_t int_type) {
     make_small_numbers(int_type);
+    if (!add_symbol("Py_Version", address_of(&python_version), 1) ||
+        !add_symbol("_PyByteArray_empty_string", address_of(bytearray_empty), 1)) {
+        return 0;
+    }
     if (!add_symbol("_Py_ascii_whitespace", address_of(ascii_space), 1)) {
         return 0;
     }

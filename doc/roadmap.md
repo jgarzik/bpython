@@ -66,17 +66,16 @@ Every one of these is part of Python 3.12 and wanted. In order:
 
 1. The rest of the C API ([design](c-api.md)). Extension modules load with
    both kinds of initialization and can define types from a spec.
-   [NumPy 2.6.0](experiments.md#numpy-extension-loading) still fails to
-   import. Remaining work includes
-   - native object initialization, argument parsing, value building,
-     thread state and locks used by NumPy
+   Remaining work includes
+   - the full [NumPy suite](experiments.md#numpy-extension-loading),
+     including Cython modules and native dtype subclasses
+   - direct access to private thread state and frame fields
    - a single-phase module with state size -1 in two interpreters at a time;
-   - `tp_alloc`, `tp_vectorcall_offset`, `am_send` and `bf_getbuffer` of a type
+   - `tp_alloc`, `am_send` and `bf_getbuffer` of a type
      from C, which the interpreter does not call;
-   - the formats of `PyArg_ParseTuple` other than `s`, `z`, `i`, `l`, `O`, `S`
-     and `U`, which fail with `SystemError`;
+   - remaining argument formats such as `s*` and `es`;
    - direct access to buffer slots of built-in types from C;
-   - lists that C code changes through macros;
+   - macro writes to populated lists and direct dictionary replacement;
    - references from C in the shortcuts for frames and `tee` objects that
      have only one reference;
    - many functions and variables that `_testcapi`,

@@ -89,8 +89,8 @@ Content follows the type:
 |------|------------|
 | `str`, `bytes`, `float`, `int`, `complex` | a copy, made with the twin |
 | `tuple` | twins of its items; C fills a new one |
-| `list` | length at twin creation, without an item array |
-| `dict`, `set` and others | the header and the length |
+| `list` | length and a separate array of item pointers |
+| `dict` | item count and version tag for native lookup caches |
 | type | a `PyTypeObject`, whose slots lead back into the interpreter |
 | instance of an extension type | the only copy of its C fields |
 
@@ -98,10 +98,17 @@ C code fills a new `tuple` or `bytes` through macros, and the object copies the
 content when C passes it on. C may also keep a tuple to itself, in a field of a
 struct. The collector then reads the items from the twin.
 
-Use the list functions to read or change items. Direct access through list
-macros remains unsupported. `PyTuple_SetItem` takes ownership of its item,
+C can read the list item array and fill empty slots in a new list with
+`PyList_SET_ITEM`. Use the API functions to replace existing items.
+`PyTuple_SetItem` takes ownership of its item,
 including on failure. A capsule borrows its name until destruction, so the
 caller must keep that string alive.
+
+Extension-owned objects can live outside the mapped address ranges.
+Each interpreter indexes these instances by their native address. The
+word object keeps that address and a link in two extra words. Native
+code and Python see one identity even when the extension allocates the
+storage before calling `PyObject_Init`.
 
 ## Buffer consumers
 
