@@ -56,8 +56,9 @@ compatibility; only `-x` and `-i` change behavior.
 
 ## Bytecode
 
-bpython compiles `.py` files on the fly and also loads CPython 3.12
-`.pyc` files from `__pycache__/*.cpython-312.pyc`.
+bpython compiles the main script from source even when a cached copy
+exists. Pass a CPython 3.12 `.pyc` path directly to run bytecode. Imports
+use cached bytecode when available.
 Pass `-B` to keep `__pycache__` untouched. Hash-based `.pyc` files
 follow `--check-hash-based-pycs`.
 
