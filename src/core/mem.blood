@@ -26,12 +26,28 @@ pub linear struct SigPumpState {
     pub orphaned: Vec<std.sys.Thread<()>>
 }
 
+/// A lock that threads hold while they run Python code.
+pub struct Gil {
+    pub free: std.sync.Semaphore
+    pub waiters: std.sync.Atomic<u64>
+    /// How often a thread had to ask for it.
+    pub takes: std.sync.Atomic<u64>
+}
+
+pub fn Gil.new() -> Gil {
+    Gil {
+        free: std.sync.Semaphore.new(1),
+        waiters: std.sync.Atomic.new(0u64),
+        takes: std.sync.Atomic.new(0u64),
+    }
+}
+
 pub struct World {
     pub mem: Vec<std.sync.Atomic<u64>>
     pub stw_park: std.sync.Semaphore
     pub stw_ack: std.sync.Semaphore
     pub yield_sem: std.sync.Semaphore
-    pub gil: std.sync.Semaphore
+    pub gil: Gil
     pub reap_sem: std.sync.Semaphore
     pub reap_done_sem: std.sync.Semaphore
     pub py_locks: Vec<std.sync.Semaphore>
@@ -48,6 +64,8 @@ pub linear struct WorldOwner {
 /// What all interpreters of the process share.
 pub struct ProcState {
     pub config: StartConfig
+    /// The lock of the interpreters that are not isolated from each other.
+    pub gil: Gil
     pub table: std.sync.Mutex<ProcTable>
 }
 
@@ -62,6 +80,22 @@ pub linear struct ProcTable {
     pub next_channel: u64
     /// In the order of their creation.
     pub channels: Vec<Channel>
+    /// Extension modules with single-phase initialization that were loaded:
+    /// path, NUL and full name -> address of the definition in C memory.
+    pub single_phase: Map<str, u64>
+    /// Whether the C API is ready, apart from what each interpreter needs.
+    pub capi_ready: bool
+    /// The interpreters whose threads take `ProcState.gil`.
+    pub gil_users: Vec<GilUser>
+    /// The ranges of object ids that are in use, and those of them that belong
+    /// to interpreters that have ended.
+    pub id_ranges: Vec<u64>
+    pub ended_ranges: Vec<u64>
+}
+
+pub linear struct GilUser {
+    pub id: u64
+    pub world: std.sync.Shared<World>
 }
 
 pub linear struct Interp {
@@ -81,21 +115,31 @@ fn ProcState.new(move config: StartConfig) -> ProcState {
     interps.push_linear(
         Interp { id: 0, refs: 0, owned: false, running: true, idle: [] })
     let table = ProcTable { next_id: 1, interps: move interps, lost: [],
-        next_channel: 0, channels: [] }
+        next_channel: 0, channels: [], single_phase: Map.new(),
+        capi_ready: false, gil_users: [], id_ranges: [ID_RANGE_FIRST],
+        ended_ranges: [] }
     ProcState {
         config: move config,
+        gil: Gil.new(),
         table: std.sync.Mutex.new(move table),
     }
 }
 
-fn ProcState.release(move p: ProcState) {
+pub fn ProcState.release(move p: ProcState) {
     let ProcState { table, .. } = move p
-    let ProcTable { interps, lost, .. } = std.sync.Mutex.into_inner(move table)
+    let ProcTable { interps, lost, gil_users, .. } =
+        std.sync.Mutex.into_inner(move table)
+    for u in move gil_users { GilUser.release(move u) }
     for i in move interps {
         let Interp { idle, .. } = move i
         for t in move idle { Thread.release(move t) }
     }
     for t in move lost { Thread.release(move t) }
+}
+
+pub fn GilUser.release(move u: GilUser) {
+    let GilUser { world, .. } = move u
+    std.sync.Shared.release(move world)
 }
 
 pub fn World.new_with_env(heap_words: u64, move env: std.sys.EnvMap) -> World {
@@ -108,7 +152,7 @@ pub fn World.new_with_env(heap_words: u64, move env: std.sys.EnvMap) -> World {
         stw_park: std.sync.Semaphore.new(0),
         stw_ack: std.sync.Semaphore.new(0),
         yield_sem: std.sync.Semaphore.new(0),
-        gil: std.sync.Semaphore.new(1),
+        gil: Gil.new(),
         reap_sem: std.sync.Semaphore.new(0),
         reap_done_sem: std.sync.Semaphore.new(0),
         py_locks: move locks,
@@ -205,15 +249,6 @@ pub fn world_env_entries_bytes(w: World) -> Vec<std.sys.EnvEntryBytes> {
 pub fn world_yield_wait(w: World, ns: i64) {
     let _ = w.yield_sem.acquire_timeout(1, std.time.Duration { ns: ns })
 }
-
-/// Waits up to `ns` nanoseconds for the GIL.
-pub fn world_gil_acquire(w: World, ns: i64) -> bool {
-    w.gil.acquire_timeout(1, std.time.Duration { ns: ns })
-}
-
-pub fn world_gil_release(w: World) { w.gil.release(1) }
-
-pub fn world_gil_drain(w: World) { while w.gil.try_acquire(1) {} }
 
 pub fn world_stw_ack_release(w: World, n: u64) {
     w.stw_ack.release(n)

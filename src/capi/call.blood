@@ -14,25 +14,75 @@ const ML_NOARGS: u64 = 0x4
 const ML_O: u64 = 0x8
 const ML_CLASS: u64 = 0x10
 const ML_STATIC: u64 = 0x20
+const ML_COEXIST: u64 = 0x40
 const ML_FASTCALL: u64 = 0x80
+const ML_METHOD: u64 = 0x200
 
 // ---- starting ----------------------------------------------------------
 
-/// Makes the C API ready for the first extension module, or fails with
-/// ImportError.
+/// Makes the C API ready for the first extension module of an interpreter, or
+/// fails with ImportError.
 pub fn capi_start(w: World, mut t: Thread) needs { Sys } fails { PyErr } {
     if ld_acq(w, G_CAPI) != 0 { return }
     gil_enable(w, mut t)
     if ld_acq(w, G_CAPI) != 0 { return }
-    if CapiHost.map(object_id(0), ld(w, G_HEAP_END) * 8) == 0 {
-        fail raise_msg(w, mut t, T_IMPORT_ERROR,
-            "no address range is free for the objects that C code sees")
-    }
-    if !capi_add_data(w, mut t) || CapiHost.publish() == 0 {
+    if !capi_ready(w, mut t) {
         fail ct_linker_error(w, mut t, T_IMPORT_ERROR,
             "cannot set up the C API")
     }
-    st_rel(w, G_CAPI, 1)
+    let range = ld(w, G_ID_RANGE)
+    if !is_id_of_any(range)
+        || CapiHost.map(range, ld(w, G_HEAP_END) * 8) == 0 {
+        fail raise_msg(w, mut t, T_IMPORT_ERROR,
+            "no address range is free for the objects that C code sees")
+    }
+    for a in static_objects() { let _ = mem_or(w, a + OB_SHARED, OBF_TWIN) }
+    st_rel(w, G_CAPI, CAPI_READY)
+}
+
+/// Whether the shared part of the C API is there. The first interpreter that
+/// asks makes it, while the others wait.
+fn capi_ready(w: World, mut t: Thread) -> bool needs { Sys } {
+    let proc = std.sync.Shared.share(t.world_owner[0].proc)
+    let ready = std.sync.Shared.with(proc, { p =>
+        p.table.with { mut tb =>
+            if !tb.capi_ready { tb.capi_ready = capi_start_process(w, mut t) }
+            tb.capi_ready
+        }
+    })
+    std.sync.Shared.release_with(move proc, { move p =>
+        ProcState.release(move p)
+    })
+    ready
+}
+
+/// Prepares what all interpreters share: the twins of static objects, which
+/// nobody writes to later, and the symbols for extensions.
+fn capi_start_process(w: World, mut t: Thread) -> bool needs { Sys } {
+    CapiHost.set_ranges(ID_RANGES_START)
+    if CapiHost.map(ID_RANGES_START, HEAP_BASE * 8) == 0 { return false }
+    for a in static_objects() { let _ = twin_of(w, mut t, a) }
+    capi_add_data(w, mut t) && CapiHost.publish(static_id(T_INT)) != 0
+}
+
+/// The addresses of the objects that are the same in all heaps.
+fn static_objects() -> Vec<u64> {
+    let out = [NONE_ADDR, NOTIMPL_ADDR, ELLIPSIS_ADDR, FALSE_ADDR, TRUE_ADDR]
+    for i in 0..N_STATIC_TYPES {
+        out.push(STATIC_TYPES + i * TYPE_STRIDE + TYPE_PRE)
+    }
+    out
+}
+
+/// Gives back the memory for the twins of an interpreter that has ended. If
+/// extensions may still have references to twins, those stay and the result is
+/// false.
+pub fn capi_end(w: World) -> bool needs { Sys } {
+    let state = ld_acq(w, G_CAPI)
+    if state == 0 { return true }
+    let keep = if state == CAPI_LEAKS { ld_acq(w, G_HEAP_TOP) * 8 } else { 0 }
+    CapiHost.unmap(ld(w, G_ID_RANGE), ld(w, G_HEAP_END) * 8, keep)
+    state != CAPI_LEAKS
 }
 
 /// Offers one object of the interpreter as a data symbol.
@@ -86,10 +136,12 @@ pub fn c_numbers_drop(w: World, mut t: Thread, kept: u64) needs { Sys } {
     }
 }
 
-/// Serves a call of API function `id`.
+/// Serves a call of API function `id`, or of a slot.
 pub fn capi_serve(w: World, mut t: Thread, id: u64, result: u64, args: u64)
     needs { Sys } {
-    ct_store_ptr(result, capi_dispatch(w, mut t, id, args))
+    let r = if (id & C_SLOT_CALL) != 0 { c_serve_slot(w, mut t, id, args) }
+        else { capi_dispatch(w, mut t, id, args) }
+    ct_store_ptr(result, r)
 }
 
 // ---- errors ------------------------------------------------------------
@@ -106,8 +158,16 @@ pub fn c_error_from_cause(w: World, mut t: Thread, text: str) -> PyErr
     PyErr {}
 }
 
-/// Turns the result of a C function into a Python one, and checks that it is
-/// NULL exactly if an exception is set.
+/// The repr of a callable for a message about its result.
+fn c_callable_text(w: World, mut t: Thread, f: Val) -> str needs { Sys } {
+    let raised = err_take(mut t)
+    let text = try { repr_text(w, mut t, f)? } catch { PyErr { .. } => "?" }
+    let _ = err_restore(w, mut t, raised)
+    text
+}
+
+/// Turns the result of the C function behind `f` into a Python one, and checks
+/// that it is NULL exactly if an exception is set.
 fn c_result(w: World, mut t: Thread, f: Val, address: u64) -> Val
     needs { Sys } fails { PyErr } {
     let r = c_take(w, mut t, address)
@@ -116,12 +176,13 @@ fn c_result(w: World, mut t: Thread, f: Val, address: u64) -> Val
     if address == 0 && raised { fail PyErr {} }
     decref(w, mut t, r)
     if raised {
-        let shown = builtin_repr_text(w, f)
+        let shown = c_callable_text(w, mut t, f)
         fail c_error_from_cause(w, mut t,
             "$shown returned a result with an exception set")
     }
+    let shown = c_callable_text(w, mut t, f)
     fail raise_msg(w, mut t, T_SYSTEM_ERROR,
-        "${builtin_repr_text(w, f)} returned NULL without setting an exception")
+        "$shown returned NULL without setting an exception")
 }
 
 // ---- C functions as Python functions -----------------------------------
@@ -133,15 +194,18 @@ pub fn c_function_new(w: World, mut t: Thread, def: u64, slf: Val,
     let name = intern_new(w, mut t, text)
     defer decref(w, mut t, name)
     let f = builtin_new(w, mut t, def, MK_C, slf, name, module)
-    let doc = c_text(ct_load_ptr(def + ML_DOC))
-    let end = doc_signature_end(doc, text)
-    if end == doc.len() {
-        builtin_set_doc_sig(w, mut t, f, doc, "")
-    } else {
-        builtin_set_doc_sig(w, mut t, f, doc[end + 5..],
-            doc[text.len()..end])
-    }
+    let (doc, signature) = c_doc_split(c_word(def + ML_DOC), text)
+    builtin_set_doc_sig(w, mut t, f, doc, signature)
     f
+}
+
+/// The doc and the signature in the C string `doc` for something that is
+/// called `name`.
+fn c_doc_split(doc: u64, name: str) -> (str, str) needs { Sys } {
+    let text = c_text(doc)
+    let end = doc_signature_end(text, name)
+    if end == text.len() { return (text, "") }
+    (text[end + 5..].clone(), text[name.len()..end].clone())
 }
 
 fn c_function_refuse(w: World, mut t: Thread, f: Val, why: str) -> PyErr
@@ -152,86 +216,149 @@ fn c_function_refuse(w: World, mut t: Thread, f: Val, why: str) -> PyErr
     type_error(w, mut t, "$name $why")
 }
 
-/// Calls the function `f`, which c_function_new made.
+/// The C function that a call runs, and what it gets apart from the arguments.
+@derive(Copy)
+struct CTarget {
+    /// The Python callable, for messages.
+    pub f: Val
+    /// The address of the `PyMethodDef`.
+    pub def: u64
+    pub flags: u64
+    pub slf: Val
+    /// The class that has the method, or NULL.
+    pub cls: Val
+}
+
+fn c_target(w: World, f: Val, def: u64, slf: Val, cls: Val) -> CTarget
+    needs { Sys } {
+    let flags = CtypesHost.load(def + ML_FLAGS, 4)
+    // The descriptor has a `self`, but the C function does not see it.
+    let seen = if (flags & ML_STATIC) != 0 { NULL } else { slf }
+    CTarget { f, def, flags, slf: seen, cls }
+}
+
+/// Whether the function of a `PyMethodDef` gets the class of the method.
+pub fn c_method_takes_class(def: u64) -> bool needs { Sys } {
+    (CtypesHost.load(def + ML_FLAGS, 4) & ML_METHOD) != 0
+}
+
+/// Calls the built-in function `f`, which has a `PyMethodDef`.
 pub fn c_function_call(w: World, mut t: Thread, f: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
-    let def = ld(w, f.bits + BF_NATIVE)
-    let flags = CtypesHost.load(def + ML_FLAGS, 4)
-    let function = ct_load_ptr(def + ML_FUNCTION)
+    let cls = if is_exact(w, f, T_CMETHOD) { ldv(w, f.bits + BF_CLASS) }
+        else { NULL }
+    let target = c_target(w, f, ld(w, f.bits + BF_NATIVE),
+        ldv(w, f.bits + BF_SELF), cls)
+    c_target_call(w, mut t, target, args)?
+}
+
+/// Calls the method behind a descriptor on `slf`.
+@cold
+pub fn c_method_call(w: World, mut t: Thread, d: u64, slf: Val, args: Args)
+    -> Val needs { Sys } fails { PyErr } {
+    let target = c_target(w, ptr(d), ld(w, d + MD_NATIVE), slf,
+        ldv(w, d + MD_TYPE))
+    c_target_call(w, mut t, target, args)?
+}
+
+fn c_target_call(w: World, mut t: Thread, target: CTarget, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
     let numbers = t.c_numbers.len()
     defer c_numbers_drop(w, mut t, numbers)
-    let slf = c_borrow(w, mut t, ldv(w, f.bits + BF_SELF))
-    let nkw = if args.kw.bits == 0 { 0 } else { tuple_len(w, args.kw.bits) }
-    if nkw != 0 && (flags & (ML_KEYWORDS | ML_FASTCALL | ML_NOARGS | ML_O)) == 0 {
-        fail type_error2(w, mut t, "${str_text(w, ld(w, f.bits + BF_NAME))}() ",
-            "takes no keyword arguments")
-    }
-    if nkw != 0 && (flags & ML_KEYWORDS) == 0 {
-        fail c_function_refuse(w, mut t, f, "takes no keyword arguments")
-    }
+    c_target_check(w, mut t, target, args)?
     enter(w, mut t, " while calling a Python object")?
     defer leave(mut t)
 
-    if (flags & ML_NOARGS) != 0 {
-        if args.n != 0 {
-            fail c_function_refuse(w, mut t, f,
-                "takes no arguments (${args.n} given)")
+    let words: Vec<u64> = [c_borrow(w, mut t, target.slf)]
+    if (target.flags & ML_NOARGS) != 0 {
+        words.push(0)
+    } else if (target.flags & ML_O) != 0 {
+        words.push(c_borrow(w, mut t, arg(w, args, 0)))
+    } else if (target.flags & ML_FASTCALL) != 0 {
+        return c_target_call_fast(w, mut t, target, move words, args)?
+    } else {
+        return c_target_call_tuple(w, mut t, target, move words, args)?
+    }
+    c_target_run(w, mut t, target, words)?
+}
+
+/// Runs the function with all its arguments.
+fn c_target_run(w: World, mut t: Thread, target: CTarget, words: [u64]) -> Val
+    needs { Sys } fails { PyErr } {
+    let r = c_call(w, mut t, c_word(target.def + ML_FUNCTION), words)
+    c_result(w, mut t, target.f, r)?
+}
+
+/// Fails if the function does not take that many arguments or no keywords.
+fn c_target_check(w: World, mut t: Thread, target: CTarget, args: Args)
+    needs { Sys } fails { PyErr } {
+    let flags = target.flags
+    let by_tuple = (flags & (ML_FASTCALL | ML_NOARGS | ML_O)) == 0
+    if args_nkw(w, args) != 0 && (flags & ML_KEYWORDS) == 0 {
+        if by_tuple && !is_exact(w, target.f, T_METHOD_DESCR) {
+            let name = c_text(c_word(target.def + ML_NAME))
+            fail type_error(w, mut t, "$name() takes no keyword arguments")
         }
-        let r = c_call(w, mut t, function, [slf, 0])
-        return c_result(w, mut t, f, r)?
+        fail c_function_refuse(w, mut t, target.f,
+            "takes no keyword arguments")
     }
-    if (flags & ML_O) != 0 {
-        if args.n != 1 {
-            fail c_function_refuse(w, mut t, f,
-                "takes exactly one argument (${args.n} given)")
-        }
-        let item = c_borrow(w, mut t, arg(w, args, 0))
-        let r = c_call(w, mut t, function, [slf, item])
-        return c_result(w, mut t, f, r)?
+    if (flags & ML_NOARGS) != 0 && args.n != 0 {
+        fail c_function_refuse(w, mut t, target.f,
+            "takes no arguments (${args.n} given)")
     }
-    if (flags & ML_FASTCALL) != 0 {
-        return c_function_call_fast(w, mut t, f, function, slf, args, flags)?
+    if (flags & ML_O) != 0 && args.n != 1 {
+        fail c_function_refuse(w, mut t, target.f,
+            "takes exactly one argument (${args.n} given)")
     }
-    c_function_call_tuple(w, mut t, f, function, slf, args, flags)?
 }
 
 /// A call with the arguments in an array.
-fn c_function_call_fast(w: World, mut t: Thread, f: Val, function: u64,
-    slf: u64, args: Args, flags: u64) -> Val needs { Sys } fails { PyErr } {
-    let nkw = if args.kw.bits == 0 { 0 } else { tuple_len(w, args.kw.bits) }
+fn c_target_call_fast(w: World, mut t: Thread, target: CTarget,
+    move words: Vec<u64>, args: Args) -> Val needs { Sys } fails { PyErr } {
+    let nkw = args_nkw(w, args)
     let items = CtypesHost.alloc((args.n + nkw) * 8)
     defer CtypesHost.free(items)
     for i in 0..args.n + nkw {
         ct_store_ptr(items + i * 8, c_borrow(w, mut t, ldv(w, args.base + i)))
     }
-    let words: Vec<u64> = [slf, items, args.n]
-    if (flags & ML_KEYWORDS) != 0 {
+    if (target.flags & ML_METHOD) != 0 {
+        words.push(c_borrow(w, mut t, target.cls))
+    }
+    words.push(items)
+    words.push(args.n)
+    if (target.flags & ML_KEYWORDS) != 0 {
         words.push(if nkw == 0 { 0 } else { c_borrow(w, mut t, args.kw) })
     }
-    let r = c_call(w, mut t, function, words)
-    c_result(w, mut t, f, r)?
+    c_target_run(w, mut t, target, words)?
 }
 
 /// A call with the arguments in a tuple and, if it takes keywords, a dict.
-fn c_function_call_tuple(w: World, mut t: Thread, f: Val, function: u64,
-    slf: u64, args: Args, flags: u64) -> Val needs { Sys } fails { PyErr } {
+fn c_target_call_tuple(w: World, mut t: Thread, target: CTarget,
+    move words: Vec<u64>, args: Args) -> Val needs { Sys } fails { PyErr } {
     let items = args_tuple(w, mut t, args)
     defer decref(w, mut t, items)
-    let words: Vec<u64> = [slf, c_borrow(w, mut t, items)]
-    let keywords = NULL
-    defer decref(w, mut t, keywords)
-    if (flags & ML_KEYWORDS) != 0 {
-        if args.kw.bits != 0 && tuple_len(w, args.kw.bits) != 0 {
-            keywords = dict_new(w, mut t)
-            for i in 0..tuple_len(w, args.kw.bits) {
-                dict_set(w, mut t, keywords.bits, tuple_get(w, args.kw.bits, i),
-                    ldv(w, args.base + args.n + i))?
-            }
-        }
-        words.push(c_borrow(w, mut t, keywords))
+    words.push(c_borrow(w, mut t, items))
+    if (target.flags & ML_KEYWORDS) == 0 {
+        return c_target_run(w, mut t, target, words)?
     }
-    let r = c_call(w, mut t, function, words)
-    c_result(w, mut t, f, r)?
+    let keywords = c_keywords(w, mut t, args)?
+    defer decref(w, mut t, keywords)
+    words.push(c_borrow(w, mut t, keywords))
+    c_target_run(w, mut t, target, words)?
+}
+
+/// The keyword arguments of a call as a new dict, or NULL if there are none.
+fn c_keywords(w: World, mut t: Thread, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let n = args_nkw(w, args)
+    if n == 0 { return NULL }
+    let keywords = dict_new(w, mut t)
+    errdefer decref(w, mut t, keywords)
+    for i in 0..n {
+        dict_set(w, mut t, keywords.bits, tuple_get(w, args.kw.bits, i),
+            ldv(w, args.base + args.n + i))?
+    }
+    keywords
 }
 
 // ---- functions for the shims -------------------------------------------

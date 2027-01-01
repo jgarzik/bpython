@@ -6,7 +6,7 @@ import sys
 import threading
 import weakref
 from ctypes import (CFUNCTYPE, PYFUNCTYPE, PyDLL, c_char_p, c_int, c_long,
-                    c_size_t, c_void_p, py_object, pythonapi)
+                    c_size_t, c_ssize_t, c_void_p, py_object, pythonapi)
 
 [PATH] = glob.glob("/usr/lib/python3.12/lib-dynload/_ctypes_test.*.so")
 lib = PyDLL(PATH)
@@ -133,10 +133,68 @@ first, second = ctypes.byref(text), ctypes.byref(number)
 print(parsed(("new", 5), b"si:name", first, second), text.value, number)
 print(parsed((), b"|s", first), text.value)
 print(parsed((5,), b"?", first), parsed(("new",), b"s%", first))
+found = c_void_p()
+print(parsed(("abc",), b"U", ctypes.byref(found)), found.value == id("abc"),
+      parsed((b"abc",), b"U", ctypes.byref(found)))
+print(parsed((b"xy",), b"S", ctypes.byref(found)), found.value == id(b"xy"),
+      parsed(("xy",), b"S", ctypes.byref(found)))
 # The size is a Py_ssize_t only for modules that say so, and these do not.
 print(parsed(("new",), b"s#", first, second), number)
 # The place in front of an object is the type that it must have.
 print(parsed((5,), b"O!", py_object(str), first), str)
+
+print("attributes by name")
+get = pythonapi.PyObject_GetAttr
+get.argtypes, get.restype = [py_object, py_object], py_object
+print(get(3 + 4j, "imag"))
+for name in "none", 5:
+    try:
+        get(3 + 4j, name)
+    except (AttributeError, TypeError) as e:
+        print(type(e).__name__, e)
+
+print("tuples that C code fills")
+new, size = pythonapi.PyTuple_New, pythonapi.PyTuple_Size
+new.argtypes, new.restype = [c_ssize_t], c_void_p
+size.argtypes, size.restype = [py_object], c_ssize_t
+
+
+def filled(*values):
+    at = new(len(values))
+    for i, v in enumerate(values):
+        pythonapi.Py_IncRef(py_object(v))
+        c_void_p.from_address(at + 24 + i * 8).value = id(v)
+    return at
+
+
+def owned(at):
+    v = ctypes.cast(at, py_object).value
+    pythonapi.Py_DecRef(c_void_p(at))
+    return v
+
+
+item = Thing("item")
+gone = weakref.ref(item)
+v = owned(filled("a", item, None, [1]))
+print(v[0], v[1] is item, v[2:], len(v), size(v), hash(v[:1]) == hash(("a",)))
+del item
+gc.collect()
+print(gone() is v[1])
+del v
+gc.collect()
+print(gone())
+item = Thing("dropped")
+gone = weakref.ref(item)
+at = filled(item, "b")
+del item
+pythonapi.Py_DecRef(c_void_p(at))
+gc.collect()
+print(gone(), owned(new(0)) == ())
+for wrong in lambda: new(-1), lambda: size([]):
+    try:
+        wrong()
+    except SystemError as e:
+        print("SystemError", str(e).rpartition(":")[2].strip())
 
 print("callbacks")
 callback = PYFUNCTYPE(py_object, py_object)(lambda v: [v, v])

@@ -28,22 +28,25 @@ Twin and object stay together until both die, so a borrowed reference is
 valid exactly as long as in CPython.
 
 The twin of an object is at the address that `id()` gives for it. The first
-use of the C API maps memory for the whole heap at the base of those
-addresses, and the system commits only the pages that twins touch. So
+use of the C API in an interpreter maps memory for its whole heap at the base
+of those addresses, and the system commits only the pages that twins touch. So
 `PyObject *` and object convert into each other by arithmetic, without a
 table, and `id(x)` is the pointer, as in CPython.
 
 - **Room.** A twin may use as many bytes as the object has in word memory,
   and the word in front of the next object. That is enough for all structs
-  that macros read, except for large ints, whose blocks have some words to
-  spare for this, and heap types, which need larger blocks. What has no fixed
-  size, like the item array of a `list`, is allocated separately.
-- **Address range.** The base is far below the 16 TiB in which Linux places
-  libraries, stacks and mapped memory at random, so the range is free in
-  practice. If it is not, the first import of an extension fails with
+  that macros read, except for large ints and types, whose blocks have some
+  words to spare for this. What has no fixed size, like the item array of a
+  `list`, is allocated separately.
+- **Address range.** The bases are far below the 16 TiB in which Linux places
+  libraries, stacks and mapped memory at random, so the ranges are free in
+  practice. If one is not, the first import of an extension fails with
   `ImportError`. Only addresses within the heap's size count as objects; any
   other is C memory, such as the struct of a number.
-- **Subinterpreters.** Each heap has a base of its own.
+- **Subinterpreters.** Each heap has a range of 4 GiB of its own. Static
+  objects, such as `None` and the built-in types, are at the same place in all
+  heaps. They have a range in common, and all interpreters see the same twins,
+  as in CPython. The first interpreter that uses the C API makes them all.
 
 An object has two counts. References from word memory count in the object,
 and those from C in the twin's `ob_refcnt`, because `Py_INCREF` is a macro. One
@@ -70,11 +73,15 @@ Content follows the type:
 | Type | Twin holds |
 |------|------------|
 | `str`, `bytes`, `float`, `int`, `complex` | a copy, made with the twin |
-| `tuple` | twins of its items |
+| `tuple` | twins of its items; C fills a new one |
 | `list` | twins of its items, compared again on the way into C |
 | `dict`, `set` and others | the header and the length |
 | type | a `PyTypeObject`, whose slots lead back into the interpreter |
 | instance of an extension type | the only copy of its C fields |
+
+C code fills a new `tuple` or `bytes` through macros, and the object copies the
+content when C passes it on. C may also keep a tuple to itself, in a field of a
+struct. The collector then reads the items from the twin.
 
 ## Calls
 
@@ -85,35 +92,92 @@ Content follows the type:
   C. So do those with variable arguments, which take their arguments apart in
   C and call simpler functions.
 
+## Modules
+
+An init function returns either a definition or a module.
+
+- **A definition** means multi-phase initialization. The interpreter makes the
+  module, and may make any number of them.
+- **A module** means single-phase initialization
+  (`src/capi/single_phase.blood`). The process remembers the definition
+  under the file and the full name, and uses it when the module is imported
+  again. If the size of its state is -1, a new module gets a copy of the
+  attributes that the first one had after its start. Otherwise the init
+  function runs again.
+
+The init function knows its module by the last part of the name only. So the
+thread keeps the full name while the function runs, and `PyModule_Create2`
+takes it from there.
+
+`PyState_FindModule` finds the module that was last made from a definition.
+That table belongs to the interpreter. The copy of the attributes is in
+`m_copy` of the definition, as in CPython.
+
+### More than one interpreter
+
+An extension that supports a GIL per interpreter keeps nothing in static
+variables. Others may, and an address from one interpreter means nothing in
+another. So:
+
+- Such an extension loads only in interpreters that share the GIL, unless
+  their import check is off.
+- The twins of an interpreter that loaded one stay mapped when it ends, so C
+  code can still drop the references that it kept.
+- A module with state size -1 whose `m_copy` belongs to a live interpreter
+  fails to load in another with `ImportError`. CPython copies the attributes
+  across.
+- C code that passes an object of another interpreter to the API stops the
+  process with a fatal error.
+
 ## Extension types
 
 A type that C defines is a type object in word memory, plus the `PyTypeObject`
 that C code reads and writes.
 
-- **Types from a spec** have the struct as their twin. The method tables that
-  it points to are blocks of their own, so it fits.
-- **Static types** lie in the data of the extension, not at the address of a
-  twin. The type object keeps their address, and the struct keeps the type
-  object in `tp_subclasses`, which only CPython itself may read. They are
+- **Types from a spec** (`src/capi/types.blood`) have a `PyHeapTypeObject` as
+  their twin, with the method tables inside it. The twin owns copies of the
+  doc and the members.
+- **Static types** (`src/capi/static_types.blood`) lie in the data of the
+  extension, not at the address of a twin. The type object keeps their address,
+  which is also their `id()`. All interpreters share the struct, but each has a
+  type object of its own for it. They make that from a copy of the struct as
+  the extension wrote it, because the first one fills in inherited slots. Its
+  `tp_dict`, `tp_bases` and `tp_mro` are those of the interpreter that called
+  `PyType_Ready` last, and its twins stay mapped when it ends. Static types are
   immortal.
-- **Instances** get as many words as their C struct has, or as the built-in
-  base needs, whichever is more. The base has its fields in word memory and
-  the extension has its own in the twin, so the two layouts never meet. Such a
-  twin is made with the object and stays until the object is freed.
+- **Instances** (`src/capi/instances.blood`) get as many words as their C
+  struct has, or as the built-in base needs, whichever is more. The base has
+  its fields in word memory and the extension has its own in the twin, so the
+  two layouts never meet. The C fields stay until the object is freed, even
+  while the twin has no valid head.
+- **`__dict__` and weak references** are where all objects have them. The
+  fields that a struct has for them stay NULL.
 - **The end of an instance** is up to C: the interpreter calls `tp_dealloc`,
-  and the memory goes when that calls `tp_free`.
+  and the memory goes when that calls `tp_free`. Both counts are 1 meanwhile,
+  so references that come and go do not end the object again.
 
 Slots connect both sides:
 
-- **From the interpreter to C.** For each slot that the struct defines, the
-  type object gets a native function that calls the C function in the struct
-  of the nearest base that has one.
-- **From C to the interpreter.** The struct of a built-in type has C functions
-  that run the slot of the nearest built-in base, for calls like
-  `PyList_Type.tp_init(self, ...)` in an override. The struct of a Python
-  class has others, which run the slot of the object's own type.
+- **From the interpreter to C** (`src/capi/slots.blood`). The slot of a type
+  object has the number of a native function or the address of a C function.
+  Inheritance and slot wrappers treat both alike. The generated dispatch calls
+  C for a number that is no native's, so natives pay nothing for it.
+- **From C to the interpreter** (`src/capi/native_slots.blood`). There is one
+  generated C function for each native function that a slot can have. So
+  `PyList_Type.tp_init(self, ...)` in an override runs exactly the function of
+  `list`, and equal slots have equal addresses. Extensions copy such addresses
+  into their own types. There they turn back into natives.
+- **`tp_traverse`** runs while the world stands still. It gets a visitor in C
+  that notes the addresses, and the collector reads them afterwards. It never
+  calls Python code. If C passes the visitor on to a native `tp_traverse`, no
+  twins are made, since each would add a reference.
 
-`tools/gen_capi.py` makes both sets from the slot table of `tools/gen.py`.
+The structs of built-in types do not show everything: `tp_methods`,
+`tp_members`, `tp_getset`, `tp_doc` and the buffer slots are NULL. More types
+than in CPython have a `tp_clear`.
+
+Method, member and getset descriptors keep the address of their C definition.
+The type of the descriptor stays alive with it, and so does the definition.
 
 ## Threads
 
@@ -123,6 +187,11 @@ can do without. A thread holds it exactly as long as it is attached. So it
 gives the lock up in `Py_BEGIN_ALLOW_THREADS`, wherever the interpreter detaches
 a thread that may block, and at the eval breaker when another thread waits.
 Programs that never use the C API never take it.
+
+An isolated interpreter has a GIL of its own. All others share one, since their
+extensions may use the same static variables. A thread that waits for the
+shared lock asks all of these interpreters for it, as it cannot tell which one
+has it.
 
 Turning it on for one module would not be enough: any thread may drop the last
 reference to an object that C code also refers to, and must read the twin's

@@ -1,0 +1,235 @@
+/// Instances of types from C.
+///
+/// Such an object has its C fields in the twin and nowhere else. They are
+/// there from the time that `type_alloc` makes the object until C code gives
+/// the memory back, even while there is no twin with a head.
+namespace bpython
+
+// ---- making them -------------------------------------------------------
+
+/// Clears the C fields of the new object `a`, which has `words` words.
+@cold
+pub fn c_fields_clear(w: World, a: u64, words: u64) needs { Sys } {
+    CapiHost.clear(object_id(w, a), words * 8)
+}
+
+// @capi object PyType_GenericAlloc(object, ssize)
+pub fn c_type_alloc(w: World, mut t: Thread, tp: Val, items: i64) -> Val
+    needs { Sys } {
+    let item_size = ld(w, tp.bits + TP_C_ITEMSIZE)
+    if item_size == 0 { return ptr(type_alloc(w, mut t, tp.bits, 0)) }
+    // One more than asked for, as CPython has it.
+    let size = ld(w, tp.bits + TP_C_SIZE) + (items.to_u64() + 1) * item_size
+    let words = (size + 7) / 8
+    let least = ld(w, tp.bits + TP_BASICSIZE)
+    let extra = if words > least { words - least } else { 0 }
+    let a = type_alloc(w, mut t, tp.bits, extra)
+    ct_store_ptr(twin_of(w, mut t, a) + CO_SIZE, items.to_u64())
+    ptr(a)
+}
+
+// @capi object _PyObject_New(object)
+pub fn c_object_new(w: World, mut t: Thread, tp: Val) -> Val needs { Sys } {
+    c_type_alloc(w, mut t, tp, 0)
+}
+
+/// The collector ignores the object until C code has filled its fields and
+/// asks to track it.
+// @capi object _PyObject_GC_New(object)
+pub fn c_object_new_untracked(w: World, mut t: Thread, tp: Val) -> Val
+    needs { Sys } {
+    let v = c_type_alloc(w, mut t, tp, 0)
+    c_gc_untrack(w, mut t, v)
+    v
+}
+
+// ---- the end -----------------------------------------------------------
+
+/// Lets the `tp_dealloc` of C end the object `a`, to which nothing refers.
+///
+/// Meanwhile both counts of the object are 1. So references that come and go
+/// while C cleans up do not end it a second time.
+@cold
+pub fn c_slot_dealloc(w: World, mut t: Thread, id: u64, a: u64)
+    needs { Sys } {
+    if !is_c_slot(id) { return native_bug(id) }
+    gc_untrack(w, a)
+    // C looks for weak references in its own struct, where there are none. An
+    // object that its finalizer may keep has them until that has run.
+    if ld(w, obj_type(w, a) + TP_FINALIZE) == 0 { weakrefs_clear(w, mut t, a) }
+    st_rel(w, a + OB_REF, 1)
+    let at = twin_of(w, mut t, a)
+    if c_dealloc_drops_type(w, a) {
+        let _ = c_new(w, mut t, ptr(obj_type(w, a)))
+    }
+    c_slot_run_quietly(w, mut t, id, at)
+}
+
+/// Whether the `tp_dealloc` of C drops the object's reference to its type. The
+/// function of a static type leaves that to the subclass, if there is one.
+fn c_dealloc_drops_type(w: World, a: u64) -> bool {
+    type_is_heap(w, slot_base(w, obj_type(w, a), TP_DEALLOC))
+}
+
+/// Runs a function that must not fail, and keeps the exception in flight.
+fn c_slot_run_quietly(w: World, mut t: Thread, id: u64, at: u64)
+    needs { Sys } {
+    let raised = err_take(mut t)
+    let _ = c_call(w, mut t, id & C_ADDRESS, [at])
+    let _ = err_restore(w, mut t, raised)
+}
+
+/// Frees an object from within its `tp_dealloc`.
+// @capi void _PyBp_Free(pointer)
+pub fn c_object_free(w: World, mut t: Thread, address: u64) needs { Sys } {
+    let a = twin_given_up(w, t, address)
+    if a == 0 { return }
+    c_object_detach(w, mut t, a, address)
+    obj_free(w, mut t, a)
+}
+
+/// Clears what surrounds the content of an object that is about to go: its
+/// weak references, its twin, its dict and its place in the collector.
+fn c_object_detach(w: World, mut t: Thread, a: u64, address: u64)
+    needs { Sys } {
+    weakrefs_clear(w, mut t, a)
+    let flags = type_flags(w, obj_type(w, a))
+    if (flags & TPF_HAVE_GC) != 0 { gc_untrack(w, a) }
+    if (ld(w, a + OB_SHARED) & OBF_TWIN) != 0 {
+        let _ = mem_and(w, a + OB_SHARED, ~(OBF_TWIN | OBF_C_OWNED))
+        twin_empty(w, mut t, a, address)
+    }
+    if (flags & TPF_MANAGED_DICT) != 0 { clear_slot(w, mut t, a - PRE_DICT) }
+}
+
+/// `tp_clear` and `tp_finalize`.
+@cold
+pub fn c_slot_clear(w: World, mut t: Thread, id: u64, a: u64) needs { Sys } {
+    if !is_c_slot(id) { return native_bug(id) }
+    let at = twin_of(w, mut t, a)
+    c_slot_run_quietly(w, mut t, id, at)
+}
+
+// @capi void PyObject_CallFinalizer(object)
+pub fn c_object_finalize(w: World, mut t: Thread, v: Val) needs { Sys } {
+    let a = v.bits
+    let f = ld(w, obj_type(w, a) + TP_FINALIZE)
+    if f == 0 || !finalize_starts(w, a) { return }
+    call_clear(w, mut t, f, a)
+}
+
+/// Runs the finalizer from within a `tp_dealloc`. Returns -1 if the object
+/// lives on, since the finalizer made a reference to it.
+// @capi int PyObject_CallFinalizerFromDealloc(object)
+pub fn c_object_finalize_last(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } {
+    c_object_finalize(w, mut t, v)
+    let a = v.bits
+    let at = object_id(w, a)
+    let in_words = ld(w, a + OB_REF)
+    let in_c = ct_load_ptr(at + CO_REFS)
+    if in_words == 1 && in_c == 1 {
+        weakrefs_clear(w, mut t, a)
+        return 0
+    }
+    // Take back the counts that c_slot_dealloc lent to the object.
+    if in_words > 1 {
+        st(w, a + OB_REF, in_words - 1)
+    } else {
+        ct_store_ptr(at + CO_REFS, in_c - 1)
+        let _ = mem_or(w, a + OB_SHARED, OBF_C_OWNED)
+    }
+    let tp = ptr(obj_type(w, a))
+    if c_dealloc_drops_type(w, a) {
+        incref(w, t, tp)
+        c_drop(w, mut t, object_id(w, tp.bits))
+    }
+    if (type_flags(w, tp.bits) & TPF_HAVE_GC) != 0 { gc_track(w, a) }
+    -1
+}
+
+// @capi void PyObject_ClearWeakRefs(object)
+pub fn c_object_clear_weakrefs(w: World, mut t: Thread, v: Val)
+    needs { Sys } {
+    weakrefs_clear(w, mut t, v.bits)
+}
+
+// ---- the cycle collector -----------------------------------------------
+
+/// Appends what the `tp_traverse` of C visits. The collector ignores the
+/// structs of numbers, which are no objects.
+@cold
+pub fn c_slot_traverse(w: World, mut t: Thread, id: u64, a: u64,
+    mut out: Vec<u64>) needs { Sys } {
+    if !is_c_slot(id) { return }
+    let at = twin_of(w, mut t, a)
+    let visitor = CapiHost.visitor()
+    let visit = c_word(visitor)
+    let _ = c_call(w, mut t, id & C_ADDRESS, [at, visit, visitor])
+    let items = c_word(visitor + 16)
+    for i in 0..c_word(visitor + 8) {
+        let item = c_word(items + i * 8)
+        if is_object_id(w, item) { out.push(object_with_id(item)) }
+    }
+    CapiHost.visited()
+}
+
+fn is_collectable(w: World, v: Val) -> bool {
+    v.is_ptr() && v.bits != 0
+        && (type_flags(w, obj_type(w, v.bits)) & TPF_HAVE_GC) != 0
+}
+
+// @capi void PyObject_GC_Track(object)
+pub fn c_gc_track(w: World, mut t: Thread, v: Val) {
+    if is_collectable(w, v) { gc_track(w, v.bits) }
+}
+
+// @capi void PyObject_GC_UnTrack(object)
+pub fn c_gc_untrack(w: World, mut t: Thread, v: Val) {
+    if is_collectable(w, v) { gc_untrack(w, v.bits) }
+}
+
+// @capi bool PyObject_GC_IsTracked(object)
+pub fn c_gc_is_tracked(w: World, mut t: Thread, v: Val) -> bool {
+    is_collectable(w, v) && gc_is_tracked(w, v.bits)
+}
+
+// @capi bool PyObject_GC_IsFinalized(object)
+pub fn c_gc_is_finalized(w: World, mut t: Thread, v: Val) -> bool {
+    is_collectable(w, v) && (ld(w, v.bits + OB_SHARED) & OBF_FINALIZED) != 0
+}
+
+// ---- slots -------------------------------------------------------------
+
+/// As a slot this never runs: a type notes the native function instead.
+// @capi ssize PyObject_HashNotImplemented(object)
+pub fn c_hash_not_implemented(w: World, mut t: Thread, v: Val) -> i64
+    needs { Sys } fails { PyErr } {
+    hash_not_implemented(w, mut t, v)?
+}
+
+// ---- __dict__ ----------------------------------------------------------
+
+/// The instance dict lies in front of the object. The field for it in the C
+/// struct stays NULL.
+// @capi object PyObject_GenericGetDict(object, pointer)
+pub fn c_object_get_dict(w: World, mut t: Thread, v: Val, closure: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    instance_get_dict(w, mut t, v)?
+}
+
+// @capi int PyObject_GenericSetDict(object, object, pointer)
+pub fn c_object_set_dict(w: World, mut t: Thread, v: Val, value: Val,
+    closure: u64) -> i64 needs { Sys } fails { PyErr } {
+    if value.bits == 0 {
+        fail type_error(w, mut t, "cannot delete __dict__")
+    }
+    instance_set_dict(w, mut t, v, value)?
+    0
+}
+
+// @capi void _PyObject_ClearManagedDict(object)
+pub fn c_object_clear_dict(w: World, mut t: Thread, v: Val) needs { Sys } {
+    let slot = dict_slot(w, v)
+    if slot != 0 { clear_slot(w, mut t, slot) }
+}

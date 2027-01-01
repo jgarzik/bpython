@@ -1,0 +1,177 @@
+/// The slots of built-in types and Python classes, as C code calls them.
+///
+/// The struct of such a type has a C function for each native function in its
+/// slots (`src/ffi/capi_slots_shim.c`, generated). It calls the interpreter
+/// with the number and the class of the native, and arrives here.
+namespace bpython
+
+const MINUS_ONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Runs the native function of a slot. The number of the call has the native
+/// in its lower half and the class of the slot above. Returns the word that C
+/// makes the result from.
+pub fn c_serve_slot(w: World, mut t: Thread, call: u64, args: u64) -> u64
+    needs { Sys } {
+    let native = call & 0xFFFF
+    let kind = (call & ~C_SLOT_CALL) >> 16
+    try {
+        match kind {
+            SLOTC_UNARY | SLOTC_BINARY | SLOTC_TERNARY | SLOTC_RICHCMP
+                | SLOTC_SSIZEARG | SLOTC_CALL =>
+                c_serve_object(w, mut t, kind, native, args)?,
+            SLOTC_DEALLOC | SLOTC_CLEAR | SLOTC_TRAVERSE =>
+                c_serve_memory(w, mut t, kind, native, args),
+            _ => c_serve_number(w, mut t, kind, native, args)?,
+        }
+    } catch { PyErr { .. } => match kind {
+        SLOTC_UNARY | SLOTC_BINARY | SLOTC_TERNARY | SLOTC_RICHCMP
+            | SLOTC_SSIZEARG | SLOTC_CALL => 0,
+        _ => MINUS_ONE,
+    } }
+}
+
+/// The object that C passed as argument `i`.
+fn c_arg(w: World, mut t: Thread, args: u64, i: u64) -> Val needs { Sys } {
+    c_val(w, mut t, c_word(args + i * 8))
+}
+
+/// Slots that return an object.
+fn c_serve_object(w: World, mut t: Thread, kind: u64, native: u64, args: u64)
+    -> u64 needs { Sys } fails { PyErr } {
+    let a = c_arg(w, mut t, args, 0)
+    let second = c_word(args + 8)
+    if kind == SLOTC_UNARY {
+        let r = call_unary(w, mut t, native, a)?
+        return c_new(w, mut t, r)
+    }
+    if kind == SLOTC_SSIZEARG {
+        let r = call_ssizearg(w, mut t, native, a, second.to_i64())?
+        return c_new(w, mut t, r)
+    }
+    let b = c_val(w, mut t, second)
+    let r = match kind {
+        SLOTC_BINARY => call_binary(w, mut t, native, a, b)?,
+        SLOTC_RICHCMP => call_richcmp(w, mut t, native, a, b,
+            c_word(args + 16))?,
+        SLOTC_TERNARY => {
+            let c = c_arg(w, mut t, args, 2)
+            call_ternary(w, mut t, native, a, b, c)?
+        },
+        _ => {
+            let keywords = c_arg(w, mut t, args, 2)
+            call_slot_tuple_dict(w, mut t, .Call(native), a, b, keywords)?
+        },
+    }
+    c_new(w, mut t, r)
+}
+
+/// Slots that return a number, or whether something is so.
+fn c_serve_number(w: World, mut t: Thread, kind: u64, native: u64, args: u64)
+    -> u64 needs { Sys } fails { PyErr } {
+    let a = c_arg(w, mut t, args, 0)
+    match kind {
+        SLOTC_HASH => call_hash(w, mut t, native, a)?.to_u64(),
+        SLOTC_LEN => call_len(w, mut t, native, a)?.to_u64(),
+        SLOTC_BOOL => if call_bool(w, mut t, native, a)? { 1 } else { 0 },
+        SLOTC_CONTAINS => {
+            let b = c_arg(w, mut t, args, 1)
+            if call_contains(w, mut t, native, a, b)? { 1 } else { 0 }
+        },
+        SLOTC_SSIZEOBJARG => {
+            let c = c_arg(w, mut t, args, 2)
+            let i = c_word(args + 8).to_i64()
+            call_ssizeobjarg(w, mut t, native, a, i, c)?
+            0
+        },
+        _ => {
+            let b = c_arg(w, mut t, args, 1)
+            let c = c_arg(w, mut t, args, 2)
+            if kind == SLOTC_SETATTR {
+                call_setattr(w, mut t, native, a, b, c)?
+            } else {
+                let _ = call_slot_tuple_dict(w, mut t, .Init(native), a, b, c)?
+            }
+            0
+        },
+    }
+}
+
+// ---- memory ------------------------------------------------------------
+
+fn c_serve_memory(w: World, mut t: Thread, kind: u64, native: u64, args: u64)
+    -> u64 needs { Sys } {
+    let address = c_word(args)
+    if kind == SLOTC_DEALLOC {
+        c_serve_dealloc(w, mut t, native, address)
+        return 0
+    }
+    let a = c_val(w, mut t, address).bits
+    if kind == SLOTC_TRAVERSE {
+        return c_serve_traverse(w, mut t, native, a, c_word(args + 8),
+            c_word(args + 16))
+    }
+    let clear = c_base_native(w, a, native, N_SUBTYPE_CLEAR, TP_CLEAR)
+    if clear != 0 { call_clear(w, mut t, clear, a) }
+    0
+}
+
+/// The native to run for a type of an extension that calls the slot of its
+/// base. If that is `generic`, which starts over from the type of the object
+/// `a`, it is the one of the nearest built-in base.
+fn c_base_native(w: World, a: u64, native: u64, generic: u64, off: u64)
+    -> u64 {
+    if native != generic { return native }
+    ld(w, static_base(w, obj_type(w, a)) + off)
+}
+
+/// Ends an object from within the `tp_dealloc` of an extension.
+fn c_serve_dealloc(w: World, mut t: Thread, native: u64, address: u64)
+    needs { Sys } {
+    let a = twin_given_up(w, t, address)
+    if a == 0 { return }
+    let dealloc = c_base_native(w, a, native, N_SUBTYPE_DEALLOC, TP_DEALLOC)
+    c_object_detach(w, mut t, a, address)
+    call_dealloc(w, mut t, dealloc, a)
+}
+
+/// Shows the objects that `a` refers to to a C function, until it returns
+/// something else than 0.
+fn c_serve_traverse(w: World, mut t: Thread, native: u64, a: u64, visit: u64,
+    arg: u64) -> u64 needs { Sys } {
+    let traverse = c_base_native(w, a, native, N_SUBTYPE_TRAVERSE,
+        TP_TRAVERSE)
+    if traverse == 0 { return 0 }
+    let found: Vec<u64> = []
+    call_traverse(w, mut t, traverse, a, mut found)
+    // The collector wants addresses only, and during its work no twin may be
+    // made: that would be one more reference.
+    let is_collecting = CapiHost.is_visitor(visit)
+    for item in found {
+        if item == 0 || !ptr(item).is_ptr() { continue }
+        if is_collecting {
+            CapiHost.visit(arg, object_id(w, item))
+            continue
+        }
+        let at = twin_of(w, mut t, item)
+        let r = c_call(w, mut t, visit, [at, arg]) & 0xFFFF_FFFF
+        if r != 0 { return r }
+    }
+    0
+}
+
+// ---- PyType_GetSlot ----------------------------------------------------
+
+// @capi pointer PyType_GetSlot(object, int)
+pub fn capi_type_get_slot(w: World, mut t: Thread, tp: Val, number: i64) -> u64
+    needs { Sys } fails { PyErr } {
+    if number <= 0 || number > TSLOT_LAST {
+        fail bad_internal_call(w, mut t)
+    }
+    c_slot_field(twin_of(w, mut t, tp.bits), number.to_u64())
+}
+
+/// What the struct of a type has in the field for slot `number`.
+pub fn c_slot_field(at: u64, number: u64) -> u64 needs { Sys } {
+    let field = CapiHost.type_field(at, C_TYPE_SLOTS[number * 2 + 1])
+    if field == 0 { 0 } else { c_word(field) }
+}

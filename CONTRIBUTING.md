@@ -18,7 +18,8 @@ idioms and limits relevant to this code base.
 ```sh
 sudo apt-get install -y \
   zlib1g-dev libssl-dev libsqlite3-dev libbz2-dev liblzma-dev \
-  libexpat1-dev libffi-dev libncurses-dev libpython3.12-testsuite
+  libexpat1-dev libffi-dev libncurses-dev libpython3.12-testsuite \
+  libpython3.12-dev
 ```
 
 ## Build and test
@@ -210,8 +211,10 @@ pub fn list_m_append(w: World, mut t: Thread, slf: Val, x: Val) -> Val
 
 Add `class` or `static` after a `@meth` name for classmethods or
 staticmethods. Append new static types to `tools/types.txt` and declare
-their layout with `type_spec` in a `// @setup` function. Parse arguments
-with `check_args`, `no_kwargs`, and `unpack_args` from `src/pyo/args.blood`.
+their layout with `type_spec` in a `// @setup` function. Then run
+`python3.12 -S tools/gen_type_layout.py`, which notes the size, offsets and
+flags that the type has in CPython. Parse arguments with `check_args`,
+`no_kwargs`, and `unpack_args` from `src/pyo/args.blood`.
 
 ## Tests
 

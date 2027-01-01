@@ -52,16 +52,14 @@ Run `python3.12 tools/run_cpython_tests.py` and
 | Check | Result |
 |-------|--------|
 | `blood lint` | clean (exit 0, gated in CI) |
-| `blood test` | 455 / 455 |
+| `blood test` | 456 / 456 |
 | Stdlib compile (`tools/check_stdlib_compile.py`) | 755 / 755 modules |
-| Differential (`tools/difftest.py`, `.pyc` and `--no-pyc`) | 1,395 / 1,443 and 1,394 / 1,442, 0 regressions |
-| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | 35,937 passing cases, 413 suites |
+| Differential (`tools/difftest.py`, `.pyc` and `--no-pyc`) | 1,413 / 1,461 and 1,412 / 1,460, 0 regressions |
+| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | 36,006 passing cases, 413 suites |
 
-The CPython run has 11 failures and 74 errors in seven suites; 66 of them
-are tests in `test_importlib` that load extension modules, for which the C
-API is not complete enough. `test_ioctl` crashes where there is no
-`/dev/tty`. The runner skips 13 audited `_testcapi` methods. See
-[doc/roadmap.md](doc/roadmap.md) for what is left, and
+The CPython run has 12 failures and 8 errors in seven suites. `test_ioctl`
+crashes where there is no `/dev/tty`. The runner skips 13 audited `_testcapi`
+methods. See [doc/roadmap.md](doc/roadmap.md) for what is left, and
 `tests/cpython_known_failures.txt` for the tests.
 
 ## Performance

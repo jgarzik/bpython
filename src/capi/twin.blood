@@ -48,14 +48,35 @@ const CSS_ASCII: u64 = 1 << 6
 
 // PyTypeObject
 const CTP_NAME: u64 = 24
+const CTP_SIZE: u64 = 32
+const CTP_ITEMSIZE: u64 = 40
+const CTP_VECTORCALL_OFFSET: u64 = 56
 const CTP_FLAGS: u64 = 168
+const CTP_DOC: u64 = 176
+const CTP_WEAK_OFFSET: u64 = 208
+const CTP_METHODS: u64 = 232
+const CTP_MEMBERS: u64 = 240
+const CTP_GETSET: u64 = 248
+const CTP_BASE: u64 = 256
+const CTP_DICT: u64 = 264
+const CTP_DICT_OFFSET: u64 = 288
+const CTP_ALLOC: u64 = 304
+const CTP_FREE: u64 = 320
+const CTP_IS_GC: u64 = 328
+const CTP_BASES: u64 = 336
+const CTP_MRO: u64 = 344
+const CTP_BYTES: u64 = TYPE_WORDS * 8
 
 // ---- making twins ------------------------------------------------------
 
-/// The twin of the heap object `a`, made if there is none yet.
+/// The twin of the heap object `a`, made if there is none yet. For a static
+/// type of an extension it is the struct that the extension has.
 fn twin_of(w: World, mut t: Thread, a: u64) -> u64 needs { Sys } {
-    let at = object_id(a)
+    let at = object_id(w, a)
     if (ld(w, a + OB_SHARED) & OBF_TWIN) != 0 { return at }
+    if (ld(w, a + OB_SHARED) & OBF_C_STATIC) != 0 {
+        return ld(w, a + TP_C_STRUCT)
+    }
     // Set first, since a type is its own type.
     let _ = mem_or(w, a + OB_SHARED, OBF_TWIN)
     ct_store_ptr(at + CO_REFS, if is_immortal(w, a) { C_IMMORTAL } else { 1 })
@@ -160,15 +181,127 @@ fn twin_fill_tuple(w: World, mut t: Thread, a: u64, at: u64)
 /// What the twin of a container has for the item `v`. The object keeps heap
 /// objects alive, but the twin owns the struct of a number.
 fn twin_item(w: World, mut t: Thread, v: Val) -> u64 needs { Sys } {
+    if v.bits == 0 { return 0 }
     if v.is_ptr() { twin_of(w, mut t, v.bits) } else { c_number(w, mut t, v) }
 }
 
 fn twin_fill_type(w: World, mut t: Thread, a: u64, at: u64) needs { Sys } {
-    let text = c_string(type_name(w, a))
-    let block = CtypesHost.alloc(text.len())
-    ct_write(block, text)
-    ct_store_ptr(at + CTP_NAME, block)
+    CapiHost.clear(at + CO_SIZE, CTP_BYTES - CO_SIZE)
+    CapiHost.type_start(at)
+    ct_store_ptr(at + CTP_NAME, c_block(type_name(w, a)))
+    ct_store_ptr(at + CTP_SIZE, ld(w, a + TP_C_SIZE))
+    ct_store_ptr(at + CTP_ITEMSIZE, ld(w, a + TP_C_ITEMSIZE))
+    ct_store_ptr(at + CTP_WEAK_OFFSET, ld(w, a + TP_C_WEAK))
+    ct_store_ptr(at + CTP_DICT_OFFSET, ld(w, a + TP_C_DICT))
+    let base = ld(w, a + TP_BASE)
+    if base != 0 {
+        let base_at = twin_of(w, mut t, base)
+        ct_store_ptr(at + CTP_BASE, base_at)
+        for off in [CTP_ALLOC, CTP_FREE, CTP_IS_GC] {
+            ct_store_ptr(at + off, ct_load_ptr(base_at + off))
+        }
+    }
+    twin_fill_slots(w, a, at)
+    if a < HEAP_BASE { CapiHost.type_trim(at) }
+    else { twin_fill_links(w, mut t, a, at) }
+}
+
+/// Shows C the dict, the bases and the resolution order of a type. Those of a
+/// static type of the interpreter are not shared like the type itself.
+fn twin_fill_links(w: World, mut t: Thread, a: u64, at: u64)
+    needs { Sys } {
+    for (off, field) in [(TP_DICT, CTP_DICT), (TP_BASES, CTP_BASES),
+        (TP_MRO, CTP_MRO)] {
+        let v = ld(w, a + off)
+        if v != 0 { ct_store_ptr(at + field, twin_of(w, mut t, v)) }
+    }
+}
+
+/// Copies the text into a new block of C memory.
+fn c_block(text: str) -> u64 needs { Sys } {
+    let bytes = c_string(text)
+    let block = CtypesHost.alloc(bytes.len())
+    ct_write(block, bytes)
+    block
+}
+
+/// Shows C the flags of a type and its slots. A static type may lack some of
+/// the tables of slots.
+fn twin_fill_slots(w: World, a: u64, at: u64) needs { Sys } {
     ct_store_ptr(at + CTP_FLAGS, type_c_flags(w, a))
+    for i in 1..C_TYPE_SLOTS.len() / 2 {
+        let word = C_TYPE_SLOTS[i * 2]
+        if word == 0 { continue }
+        let id = ld(w, a + word)
+        let field = at + C_TYPE_SLOTS[i * 2 + 1]
+        if (ld(w, a + OB_SHARED) & OBF_C_STATIC) != 0 {
+            field = CapiHost.type_field(at, C_TYPE_SLOTS[i * 2 + 1])
+            if field == 0 { continue }
+        }
+        ct_store_ptr(field, twin_slot(w, a, i.to_i64(), id))
+    }
+}
+
+/// What the type `a` from C shows for `id`. Where it runs what a Python class
+/// does, C code sees the function of the base, as in CPython. Only a type
+/// from a spec has a `tp_dealloc` like that of a Python class.
+fn twin_inherited(w: World, a: u64, id: u64) -> u64 {
+    let off = match id {
+        N_SUBTYPE_TRAVERSE => TP_TRAVERSE,
+        N_SUBTYPE_CLEAR => TP_CLEAR,
+        N_SUBTYPE_DEALLOC => TP_DEALLOC,
+        _ => return id,
+    }
+    if id == N_SUBTYPE_DEALLOC && type_is_heap(w, a) { return id }
+    let base = ld(w, a + TP_BASE)
+    while (type_flags(w, base) & TPF_C_DEFINED) != 0
+        && ld(w, base + off) == id {
+        base = ld(w, base + TP_BASE)
+    }
+    ld(w, base + off)
+}
+
+/// The C function for a slot of the type `a` that has `id`, or 0.
+fn twin_slot(w: World, a: u64, number: i64, id: u64) -> u64 needs { Sys } {
+    let takes_text = number == TSLOT_GETATTR || number == TSLOT_SETATTR
+    if ((id & C_TEXT) != 0) != takes_text { return 0 }
+    let shown = if (type_flags(w, a) & TPF_C_DEFINED) == 0 { id }
+        else { twin_inherited(w, a, id) }
+    if is_c_slot(shown) { return shown & C_ADDRESS }
+    if shown != 0 { return CapiHost.slot_function(shown) }
+    let is_python_class = (type_flags(w, a) & (TPF_HEAPTYPE | TPF_C_DEFINED))
+        == TPF_HEAPTYPE
+    if number == TSLOT_ITERNEXT && is_python_class {
+        return CapiHost.slot_no_next()
+    }
+    0
+}
+
+/// Called when slots or the base of the type `a` have changed.
+pub fn twin_update_type(w: World, mut t: Thread, a: u64) needs { Sys } {
+    // Interpreters share the twins of static types, which do not change.
+    if a < HEAP_BASE { return }
+    if (ld(w, a + OB_SHARED) & OBF_TWIN) == 0 { return }
+    let at = object_id(w, a)
+    let base = ld(w, a + TP_BASE)
+    if base != 0 { ct_store_ptr(at + CTP_BASE, twin_of(w, mut t, base)) }
+    twin_fill_slots(w, a, at)
+    twin_fill_links(w, mut t, a, at)
+}
+
+/// Called when the type `a` has got another name.
+pub fn twin_update_name(w: World, a: u64) needs { Sys } {
+    if (ld(w, a + OB_SHARED) & OBF_TWIN) == 0 { return }
+    let at = object_id(w, a) + CTP_NAME
+    let old = ct_load_ptr(at)
+    ct_store_ptr(at, c_block(type_name(w, a)))
+    CtypesHost.free(old)
+}
+
+/// Called when the object `a` has got another class.
+pub fn twin_update_class(w: World, mut t: Thread, a: u64) needs { Sys } {
+    if (ld(w, a + OB_SHARED) & OBF_TWIN) == 0 { return }
+    ct_store_ptr(object_id(w, a) + CO_TYPE, twin_of(w, mut t, obj_type(w, a)))
 }
 
 /// The address and length of a str's UTF-8 text, made on first use.
@@ -202,10 +335,52 @@ pub fn twin_let_c_fill(w: World, mut t: Thread, a: u64) needs { Sys } {
 
 /// Copies what C wrote into the twin of `a`.
 @cold
-fn twin_finish(w: World, a: u64) needs { Sys } {
+fn twin_finish(w: World, mut t: Thread, a: u64) needs { Sys } {
     let _ = mem_and(w, a + OB_SHARED, ~OBF_C_FILLS)
+    if (type_flags(w, obj_type(w, a)) & TPF_TUPLE) != 0 {
+        twin_finish_tuple(w, mut t, a)
+        return
+    }
     let n = bytes_len(w, a)
-    bytes_in(w, a + BYTES_DATA, 0, ct_read(object_id(a) + CB_DATA, n))
+    bytes_in(w, a + BYTES_DATA, 0, ct_read(object_id(w, a) + CB_DATA, n))
+}
+
+/// Takes over the references that C put into the twin of a tuple. The twin
+/// keeps the structs of numbers.
+fn twin_finish_tuple(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let items = object_id(w, a) + CT_ITEMS
+    for i in 0..tuple_len(w, a) {
+        let item = ct_load_ptr(items + i * 8)
+        let v = c_val(w, mut t, item)
+        tuple_put(w, a, i, newref(w, t, v))
+        if v.is_ptr() { c_drop(w, mut t, item) }
+    }
+}
+
+/// What a tuple refers to that C code has not passed on. It may be full, and
+/// be kept in a field of a struct, or C may still be at it.
+@cold
+pub fn twin_traverse_unfinished(w: World, a: u64, mut out: Vec<u64>)
+    needs { Sys } {
+    let items = object_id(w, a) + CT_ITEMS
+    for i in 0..tuple_len(w, a) {
+        let item = ct_load_ptr(items + i * 8)
+        if is_object_id(w, item) { out.push(object_with_id(item)) }
+    }
+}
+
+/// Prepares an object that Python code gets to see without C passing it on.
+/// False if that is a tuple which C has not filled.
+pub fn twin_settle(w: World, mut t: Thread, a: u64) -> bool needs { Sys } {
+    if (ld(w, a + OB_SHARED) & OBF_C_FILLS) == 0 { return true }
+    if (type_flags(w, obj_type(w, a)) & TPF_TUPLE) != 0 {
+        let items = object_id(w, a) + CT_ITEMS
+        for i in 0..tuple_len(w, a) {
+            if ct_load_ptr(items + i * 8) == 0 { return false }
+        }
+    }
+    twin_finish(w, mut t, a)
+    true
 }
 
 // ---- the end of twins --------------------------------------------------
@@ -215,7 +390,7 @@ fn twin_finish(w: World, a: u64) needs { Sys } {
 @cold
 pub fn twin_release(w: World, mut t: Thread, a: u64) -> bool
     needs { Sys } {
-    let at = object_id(a)
+    let at = object_id(w, a)
     let refs = ct_load_ptr(at + CO_REFS)
     if refs > 1 {
         ct_store_ptr(at + CO_REFS, refs - 1)
@@ -241,19 +416,35 @@ fn twin_empty(w: World, mut t: Thread, a: u64, at: u64) needs { Sys } {
             CtypesHost.free(ct_load_ptr(at + CS_DATA))
         }
     } else if (flags & TPF_TUPLE) != 0 {
+        // Until the tuple is finished, all references are those of C.
+        let unfinished = (ld(w, a + OB_SHARED) & OBF_C_FILLS) != 0
         for i in 0..tuple_len(w, a) {
             let item = ct_load_ptr(at + CT_ITEMS + i * 8)
-            if !is_object_id(w, item) { c_drop(w, mut t, item) }
+            if unfinished || !tuple_get(w, a, i).is_ptr() {
+                c_drop(w, mut t, item)
+            }
         }
     } else if (flags & TPF_TYPE) != 0 {
         CtypesHost.free(ct_load_ptr(at + CTP_NAME))
+        CtypesHost.free(ct_load_ptr(at + CTP_DOC))
+        CtypesHost.free(ct_load_ptr(at + CTP_MEMBERS))
     }
+}
+
+/// The object whose twin C code gives up, or 0 if it belonged to an
+/// interpreter that has ended, so that nothing else is left of it.
+pub fn twin_given_up(w: World, t: Thread, address: u64) -> u64
+    needs { Sys } {
+    if !is_object_id(w, address) && id_has_ended(t, address) { return 0 }
+    twin_check_owner(w, address)
+    object_with_id(address)
 }
 
 /// Called when C has dropped its last reference to a twin.
 // @capi void _PyBp_Dealloc(pointer)
 pub fn twin_dropped(w: World, mut t: Thread, address: u64) needs { Sys } {
-    let a = object_with_id(address)
+    let a = twin_given_up(w, t, address)
+    if a == 0 { return }
     if (ld(w, a + OB_SHARED) & OBF_C_OWNED) == 0 {
         fatal("C code dropped a reference that it did not own")
     }
@@ -262,11 +453,27 @@ pub fn twin_dropped(w: World, mut t: Thread, address: u64) needs { Sys } {
     decref(w, mut t, ptr(a))
 }
 
+/// Whether a twin of any interpreter can be at `address`. The ranges for them
+/// also have room for other memory.
+@inline
+fn is_twin_place(address: u64) -> bool needs { Sys } {
+    is_id_of_any(address) && CapiHost.in_heap(address) != 0
+}
+
+/// Stops the process if `address` is that of an object of another interpreter.
+/// An extension must have kept it in a static variable. Here it means nothing.
+@inline
+fn twin_check_owner(w: World, address: u64) needs { Sys } {
+    if is_twin_place(address) && !is_object_id(w, address) {
+        fatal("C code used an object of another interpreter")
+    }
+}
+
 /// How many references C has to `a` that the object's own count leaves out.
 @inline
 pub fn twin_refs(w: World, a: u64) -> u64 needs { Sys } {
     if (ld(w, a + OB_SHARED) & OBF_TWIN) == 0 { return 0 }
-    let refs = ct_load_ptr(object_id(a) + CO_REFS)
+    let refs = ct_load_ptr(object_id(w, a) + CO_REFS)
     if refs == C_IMMORTAL { 0 } else { refs - 1 }
 }
 
@@ -306,13 +513,18 @@ pub fn c_val(w: World, mut t: Thread, address: u64) -> Val needs { Sys } {
     if address == 0 { return NULL }
     if is_object_id(w, address) {
         let a = object_with_id(address)
-        if (ld(w, a + OB_SHARED) & OBF_C_FILLS) != 0 { twin_finish(w, a) }
+        if (ld(w, a + OB_SHARED) & OBF_C_FILLS) != 0 {
+            twin_finish(w, mut t, a)
+        }
         return ptr(a)
     }
-    if ct_load_ptr(address + CO_TYPE) == object_id(T_FLOAT) {
+    twin_check_owner(w, address)
+    let tp = ct_load_ptr(address + CO_TYPE)
+    if tp == static_id(T_INT) { return imm(CapiHost.number_value(address)) }
+    if tp == static_id(T_FLOAT) {
         return fimm(std.f64.from_bits(ct_load_ptr(address + CF_VALUE)))
     }
-    imm(CapiHost.number_value(address))
+    c_static_val(w, mut t, address)
 }
 
 /// Takes over a reference from C.
@@ -329,8 +541,15 @@ pub fn c_drop(w: World, mut t: Thread, address: u64) needs { Sys } {
     if refs == C_IMMORTAL { return }
     ct_store_ptr(address + CO_REFS, refs - 1)
     if refs != 1 { return }
-    if is_object_id(w, address) { twin_dropped(w, mut t, address) }
+    if is_twin_place(address) { twin_dropped(w, mut t, address) }
     else { CtypesHost.free(address) }
+}
+
+/// A new str from the C string at `address`, which must be UTF-8.
+pub fn c_str(w: World, mut t: Thread, address: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let text = ct_read(address, CtypesHost.strlen(address))
+    codec_decode_id(w, mut t, CODEC_UTF8, text, NULL)?
 }
 
 /// The UTF-8 text at `address`; none for NULL.

@@ -142,7 +142,7 @@ pub fn type_full_name(w: World, mut t: Thread, tp: u64) -> str
 pub fn object_repr(w: World, mut t: Thread, v: Val) -> Val
     needs { Sys } {
     let name = type_full_name(w, mut t, type_of(w, v))
-    str_new(w, mut t, "<$name object at ${addr_text(v.bits)}>")
+    str_new(w, mut t, "<$name object at ${addr_text(w, v.bits)}>")
 }
 
 // @slot T_OBJECT.tp_str
@@ -162,6 +162,7 @@ pub fn object_hash(w: World, mut t: Thread, v: Val) -> i64
 }
 
 // @slot T_OBJECT.tp_richcompare
+// @slot T_NONE.tp_richcompare
 pub fn object_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64)
     -> Val needs { Sys } fails { PyErr } {
     if op == CMP_EQ {
@@ -197,16 +198,27 @@ fn str_less_raw(w: World, a: u64, b: u64) -> bool {
     la < lb
 }
 
+/// Whether two classes with the same base add the same slots to it, and
+/// nothing else, such as the fields of a C struct.
 fn same_slots_added(w: World, a: u64, b: u64) -> bool {
-    let na = ld(w, a + TP_NMEMBERS)
-    let nb = ld(w, b + TP_NMEMBERS)
-    if na != nb { return false }
-    if na == 0 { return true }
+    if !type_is_heap(w, a) || !type_is_heap(w, b) { return false }
+    let size = ld(w, ld(w, a + TP_BASE) + TP_C_SIZE)
+    for off in [TP_C_DICT, TP_C_WEAK] {
+        if ld(w, a + off) == size && ld(w, b + off) == size { size += 8 }
+    }
+    let n = ld(w, a + TP_NMEMBERS)
+    if n != ld(w, b + TP_NMEMBERS) { return false }
+    if n != 0 && !same_slot_names(w, a, b, n) { return false }
+    size += n * 8
+    size == ld(w, a + TP_C_SIZE) && size == ld(w, b + TP_C_SIZE)
+}
+
+fn same_slot_names(w: World, a: u64, b: u64, n: u64) -> bool {
     let sa = ld(w, a + TP_SLOTS_OBJ)
     let sb = ld(w, b + TP_SLOTS_OBJ)
     if sa == 0 || sb == 0 { return false }
-    if tuple_len(w, sa) != na || tuple_len(w, sb) != nb { return false }
-    for i in 0..na {
+    if tuple_len(w, sa) != n || tuple_len(w, sb) != n { return false }
+    for i in 0..n {
         let ka = tuple_get(w, sa, i).bits
         let kb = tuple_get(w, sb, i).bits
         if ka != kb && !str_eq(w, ka, kb) { return false }
@@ -214,25 +226,57 @@ fn same_slots_added(w: World, a: u64, b: u64) -> bool {
     true
 }
 
-fn compatible_for_assignment(w: World, old: u64, new: u64) -> bool {
-    if ld(w, old + TP_BASICSIZE) != ld(w, new + TP_BASICSIZE)
-        || ld(w, old + TP_PRE) != ld(w, new + TP_PRE)
-        || static_base(w, old) != static_base(w, new) {
-        return false
+fn c_struct_collected(w: World, tp: u64) -> bool {
+    (type_c_flags(w, tp) & PYF_HAVE_GC) != 0
+}
+
+/// Whether `tp` adds nothing to the C struct of its base.
+fn has_struct_of_base(w: World, tp: u64) -> bool {
+    let base = ld(w, tp + TP_BASE)
+    if base == 0 { return false }
+    for off in TP_C_SIZE..=TP_C_WEAK {
+        if ld(w, tp + off) != ld(w, base + off) { return false }
     }
+    let gc = c_struct_collected(w, tp)
+    gc == c_struct_collected(w, base)
+        && (!gc || ld(w, tp + TP_CLEAR) == N_SUBTYPE_CLEAR)
+}
+
+/// The highest type along the base chain with the same C struct as `tp`.
+fn struct_owner(w: World, tp: u64) -> u64 {
+    let cur = tp
+    while has_struct_of_base(w, cur) { cur = ld(w, cur + TP_BASE) }
+    cur
+}
+
+fn same_word_layout(w: World, a: u64, b: u64) -> bool {
     let mask = TPF_MANAGED_DICT | TPF_WEAKREFABLE
-    if (type_flags(w, old) & mask) != (type_flags(w, new) & mask) {
-        return false
+    ld(w, a + TP_BASICSIZE) == ld(w, b + TP_BASICSIZE)
+        && ld(w, a + TP_PRE) == ld(w, b + TP_PRE)
+        && (type_flags(w, a) & mask) == (type_flags(w, b) & mask)
+}
+
+/// What keeps an instance of `old` from becoming one of `new`, or "". Equal
+/// sizes do not tell that two structs have the same fields. So both types
+/// need a common ancestor to which they add the same slots or nothing.
+fn assignment_obstacle(w: World, old: u64, new: u64) -> str {
+    if c_struct_collected(w, old) != c_struct_collected(w, new) {
+        return "deallocator"
     }
-    let ob = solid_base(w, old)
-    let nb = solid_base(w, new)
-    if ob == nb { return true }
-    if !type_is_heap(w, ob) || !type_is_heap(w, nb) { return false }
-    let oba = ld(w, ob + TP_BASE)
-    let nba = ld(w, nb + TP_BASE)
-    if oba == 0 || nba == 0 { return false }
-    if solid_base(w, oba) != solid_base(w, nba) { return false }
-    same_slots_added(w, ob, nb)
+    let a = struct_owner(w, old)
+    let b = struct_owner(w, new)
+    let same = a == b || (ld(w, a + TP_BASE) == ld(w, b + TP_BASE)
+        && same_slots_added(w, a, b))
+    if same && same_word_layout(w, old, new) { "" } else { "object layout" }
+}
+
+fn check_assignment(w: World, mut t: Thread, old: u64, new: u64, attr: str)
+    needs { Sys } fails { PyErr } {
+    let what = assignment_obstacle(w, old, new)
+    if what.is_empty() { return }
+    fail type_error3(w, mut t, "$attr assignment: ",
+        "'${type_name(w, new)}' $what differs from ",
+        "'${type_name(w, old)}'")
 }
 
 /// `obj.__class__ = cls`, allowed between heap classes whose instances
@@ -259,11 +303,7 @@ pub fn object_set_class(w: World, mut t: Thread, v: Val, cls: Val)
         fail type_error2(w, mut t, "__class__ assignment only supported ",
             "for mutable types or ModuleType subclasses")
     }
-    if !compatible_for_assignment(w, old, new) {
-        fail type_error3(w, mut t, "__class__ assignment: ",
-            "'${type_name(w, new)}' object layout differs from ",
-            "'${type_name(w, old)}'")
-    }
+    check_assignment(w, mut t, old, new, "__class__")?
     audit_obj_setattr(w, mut t, v, "__class__", cls)?
     let lk = obj_lock_leaf(w, v.bits)
     let cur = ld(w, v.bits + OB_TYPE)
@@ -273,7 +313,7 @@ pub fn object_set_class(w: World, mut t: Thread, v: Val, cls: Val)
         let cur_mut = type_is_heap(w, cur)
             && (type_flags(w, cur) & TPF_IMMUTABLE) == 0
         if (!cur_both_mod && !cur_mut)
-            || !compatible_for_assignment(w, cur, new) {
+            || !assignment_obstacle(w, cur, new).is_empty() {
             obj_unlock_leaf(w, v.bits, lk)
             fail type_error3(w, mut t, "__class__ assignment: ",
                 "'${type_name(w, new)}' object layout differs from ",
@@ -283,6 +323,7 @@ pub fn object_set_class(w: World, mut t: Thread, v: Val, cls: Val)
     incref(w, t, cls)
     st(w, v.bits + OB_TYPE, new)
     obj_unlock_leaf(w, v.bits, lk)
+    twin_update_class(w, mut t, v.bits)
     decref(w, mut t, ptr(cur))
 }
 
@@ -894,6 +935,7 @@ fn type_new_fill(w: World, mut t: Thread, tp: u64, meta: u64, base: u64,
         pre = PRE_GC
     }
     st(w, tp + TP_PRE, pre)
+    type_new_c_layout(w, tp, base, plan.names.len())
     let tp_dict = if is_exact(w, ns, T_DICT) {
         dict_copy(w, mut t, ns.bits)
     } else {
@@ -906,16 +948,7 @@ fn type_new_fill(w: World, mut t: Thread, tp: u64, meta: u64, base: u64,
     type_new_classcell(w, mut t, tp)?
 
     type_new_mro(w, mut t, tp, meta)?
-    let mro_v = ld(w, tp + TP_MRO)
-    let coll: u64 = 0
-    for i in 1..tuple_len(w, mro_v) {
-        let cf = type_flags(w, ld(w, mro_v + TUPLE_ITEMS + i))
-            & (TPF_SEQUENCE | TPF_MAPPING)
-        if cf != 0 {
-            coll = cf
-            break
-        }
-    }
+    let coll = type_collection_flag(w, tp)
     st(w, tp + TP_FLAGS,
         (ld(w, tp + TP_FLAGS) & ~(TPF_SEQUENCE | TPF_MAPPING)) | coll)
     type_new_dict(w, mut t, tp, plan)?
@@ -933,6 +966,32 @@ fn type_new_fill(w: World, mut t: Thread, tp: u64, meta: u64, base: u64,
     st(w, tp + TP_CLEAR, N_SUBTYPE_CLEAR)
     if ld(w, tp + TP_FINALIZE) != 0 {
         st(w, tp + TP_FLAGS, ld(w, tp + TP_FLAGS) | TPF_HAS_FINALIZE)
+    }
+}
+
+/// The kind of collection that patterns take instances for, which is that of
+/// the first base with one.
+fn type_collection_flag(w: World, tp: u64) -> u64 {
+    let mro = ld(w, tp + TP_MRO)
+    for i in 1..tuple_len(w, mro) {
+        let kind = type_flags(w, tuple_get(w, mro, i).bits)
+            & (TPF_SEQUENCE | TPF_MAPPING)
+        if kind != 0 { return kind }
+    }
+    0
+}
+
+/// Notes the size and offsets that instances of a class have in CPython, where
+/// a new dict or list of weak references lies in front of the object.
+pub fn type_new_c_layout(w: World, tp: u64, base: u64, members: u64) {
+    type_inherit_c_layout(w, tp, base)
+    let flags = type_flags(w, tp)
+    st(w, tp + TP_C_SIZE, ld(w, tp + TP_C_SIZE) + members * 8)
+    if (flags & TPF_MANAGED_DICT) != 0 && ld(w, tp + TP_C_DICT) == 0 {
+        sti(w, tp + TP_C_DICT, C_MANAGED_DICT)
+    }
+    if (flags & TPF_WEAKREFABLE) != 0 && ld(w, tp + TP_C_WEAK) == 0 {
+        sti(w, tp + TP_C_WEAK, C_MANAGED_WEAKREF)
     }
 }
 
@@ -961,20 +1020,40 @@ pub fn type_init(w: World, mut t: Thread, tv: Val, args: Args)
 
 // ---- heap-type instances -----------------------------------------------
 
-/// The first static type along the base chain, whose natives own the
-/// part of the layout a heap type inherits.
-fn static_base(w: World, tp: u64) -> u64 {
+/// The first static type of the interpreter along the base chain, whose
+/// natives own the part of the layout that other types inherit.
+pub fn static_base(w: World, tp: u64) -> u64 {
     let cur = tp
-    while type_is_heap(w, cur) { cur = ld(w, cur + TP_BASE) }
+    while (type_flags(w, cur) & (TPF_HEAPTYPE | TPF_C_DEFINED)) != 0 {
+        cur = ld(w, cur + TP_BASE)
+    }
     cur
 }
 
-/// Runs `__del__` once. Returns false when it stored a new reference to
-/// the object, which then lives on.
+/// The nearest base that ends, traverses or clears its part of an instance
+/// itself, with the slot `off`: a static type, or one with a C function.
+fn slot_base(w: World, tp: u64, off: u64) -> u64 {
+    let cur = tp
+    while (type_flags(w, cur) & (TPF_HEAPTYPE | TPF_C_DEFINED)) != 0
+        && !is_c_slot(ld(w, cur + off)) {
+        cur = ld(w, cur + TP_BASE)
+    }
+    cur
+}
+
+/// Notes that the finalizer of `a` runs. Returns false if it has already.
+/// Only types that take part in collection remember that.
+pub fn finalize_starts(w: World, a: u64) -> bool {
+    if (type_flags(w, obj_type(w, a)) & TPF_HAVE_GC) == 0 { return true }
+    let before = mem_or(w, a + OB_SHARED, OBF_FINALIZED)
+    (before & OBF_FINALIZED) == 0
+}
+
+/// Runs the finalizer. Returns true when it stored a new reference to the
+/// object, which then lives on.
 pub fn finalize_survives(w: World, mut t: Thread, a: u64, tp: u64) -> bool
     needs { Sys } {
-    if (ld(w, a + OB_SHARED) & OBF_FINALIZED) != 0 { return false }
-    let _ = mem_or(w, a + OB_SHARED, OBF_FINALIZED)
+    if !finalize_starts(w, a) { return false }
     st_rel(w, a + OB_REF, 1)
     call_clear(w, mut t, ld(w, tp + TP_FINALIZE), a)
     let survived = if ld(w, G_THREADED) == 0 {
@@ -984,6 +1063,10 @@ pub fn finalize_survives(w: World, mut t: Thread, a: u64, tp: u64) -> bool
     } else {
         let before = mem_add(w, a + OB_REF, 0xFFFF_FFFF_FFFF_FFFF)
         before > 1
+    }
+    // C code may have kept a reference, too.
+    if !survived && (ld(w, a + OB_SHARED) & OBF_TWIN) != 0 {
+        survived = !twin_release(w, mut t, a)
     }
     if survived && (type_flags(w, tp) & TPF_HAVE_GC) != 0 {
         gc_track_uncounted(w, a)
@@ -995,11 +1078,26 @@ fn subtype_slot_range(w: World, a: u64, tp: u64, base: u64) -> (u64, u64) {
     let base_sz = ld(w, base + TP_BASICSIZE)
     let tp_sz = ld(w, tp + TP_BASICSIZE)
     let n = if tp_sz > base_sz { tp_sz - base_sz } else { 0 }
-    if base == T_STR {
+    if (type_flags(w, base) & TPF_STR) != 0 {
         let start = STR_DATA + str_data_words(str_len(w, a), str_kind(w, a))
+            + (base_sz - ld(w, T_STR + TP_BASICSIZE))
         return (start, start + n)
     }
     (base_sz, tp_sz)
+}
+
+/// Clears the dict and the slots that `tp` and the types up to `base` add.
+fn subtype_clear_slots(w: World, mut t: Thread, a: u64, tp: u64, base: u64)
+    needs { Sys } {
+    let (s0, s1) = subtype_slot_range(w, a, tp, base)
+    let at = s1
+    while at > s0 {
+        at -= 1
+        clear_slot(w, mut t, a + at)
+    }
+    let flags = type_flags(w, tp)
+    if (flags & TPF_C_FIELDS) != 0 { c_fields_drop(w, mut t, a, tp, base) }
+    if (flags & TPF_MANAGED_DICT) != 0 { clear_slot(w, mut t, a - PRE_DICT) }
 }
 
 // @native dealloc
@@ -1012,55 +1110,50 @@ pub fn subtype_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
     tp = obj_type(w, a)
     gc_untrack(w, a)
     weakrefs_clear(w, mut t, a)
-    let base = static_base(w, tp)
-    let (s0, s1) = subtype_slot_range(w, a, tp, base)
-    let at = s1
-    while at > s0 {
-        at -= 1
-        clear_slot(w, mut t, a + at)
+    let base = slot_base(w, tp, TP_DEALLOC)
+    subtype_clear_slots(w, mut t, a, tp, base)
+    let dealloc = ld(w, base + TP_DEALLOC)
+    call_dealloc(w, mut t, dealloc, a)
+    // The C function of a heap type has dropped the reference to `tp`.
+    if !is_c_slot(dealloc) || !type_is_heap(w, base) {
+        decref(w, mut t, ptr(tp))
     }
-    if (type_flags(w, tp) & TPF_MANAGED_DICT) != 0 {
-        clear_slot(w, mut t, a - PRE_DICT)
-    }
-    call_dealloc(w, mut t, ld(w, base + TP_DEALLOC), a)
-    decref(w, mut t, ptr(tp))
+}
+
+/// Visits the dict of the instance `a`, or what is in it as long as only the
+/// instance knows the dict.
+pub fn instance_dict_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let d = ld(w, a - PRE_DICT)
+    if d == 0 { return }
+    if gc_is_tracked(w, d) { out.push(d) } else { dict_traverse(w, d, mut out) }
 }
 
 // @native traverse
-pub fn subtype_traverse(w: World, a: u64, mut out: Vec<u64>) {
+pub fn subtype_traverse(w: World, mut t: Thread, a: u64, mut out: Vec<u64>)
+    needs { Sys } {
     let tp = obj_type(w, a)
-    let base = static_base(w, tp)
+    let base = slot_base(w, tp, TP_TRAVERSE)
     let (s0, s1) = subtype_slot_range(w, a, tp, base)
     for at in s0..s1 {
         out.push(ld(w, a + at))
     }
     if (type_flags(w, tp) & TPF_MANAGED_DICT) != 0 {
-        let d = ld(w, a - PRE_DICT)
-        if d != 0 {
-            if gc_is_tracked(w, d) {
-                out.push(d)
-            } else {
-                dict_traverse(w, d, mut out)
-            }
-        }
+        instance_dict_traverse(w, a, mut out)
     }
-    out.push(tp)
-    call_traverse(w, ld(w, base + TP_TRAVERSE), a, mut out)
+    if (type_flags(w, tp) & TPF_C_FIELDS) != 0 {
+        c_fields_traverse(w, a, tp, base, mut out)
+    }
+    let traverse = ld(w, base + TP_TRAVERSE)
+    // The C function of a heap type visits the type itself.
+    if !is_c_slot(traverse) || !type_is_heap(w, base) { out.push(tp) }
+    call_traverse(w, mut t, traverse, a, mut out)
 }
 
 // @native clear
 pub fn subtype_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
     let tp = obj_type(w, a)
-    let base = static_base(w, tp)
-    let (s0, s1) = subtype_slot_range(w, a, tp, base)
-    let at = s1
-    while at > s0 {
-        at -= 1
-        clear_slot(w, mut t, a + at)
-    }
-    if (type_flags(w, tp) & TPF_MANAGED_DICT) != 0 {
-        clear_slot(w, mut t, a - PRE_DICT)
-    }
+    let base = slot_base(w, tp, TP_CLEAR)
+    subtype_clear_slots(w, mut t, a, tp, base)
     let f = ld(w, base + TP_CLEAR)
     if f != 0 { call_clear(w, mut t, f, a) }
 }
@@ -1140,6 +1233,8 @@ pub fn type_dealloc(w: World, mut t: Thread, tp: u64) needs { Sys } {
     clear_slot(w, mut t, tp + TP_QUALNAME)
     clear_slot(w, mut t, tp + TP_SLOTS_OBJ)
     clear_slot(w, mut t, tp + TP_STG)
+    clear_slot(w, mut t, tp + TP_MODULE)
+    clear_slot(w, mut t, tp + TP_C_MODULE)
     obj_free(w, mut t, tp)
 }
 
@@ -1150,6 +1245,7 @@ pub fn type_traverse(w: World, tp: u64, mut out: Vec<u64>) {
     out.push(ld(w, tp + TP_BASES))
     out.push(ld(w, tp + TP_SLOTS_OBJ))
     out.push(ld(w, tp + TP_STG))
+    out.push(ld(w, tp + TP_C_MODULE))
 }
 
 /// Breaks the cycles a class forms through its own dict and order.
@@ -1162,6 +1258,7 @@ pub fn type_clear(w: World, mut t: Thread, tp: u64) needs { Sys } {
     st(w, tp + TP_MRO, 0)
     decref(w, mut t, ptr(mro))
     clear_slot(w, mut t, tp + TP_STG)
+    clear_slot(w, mut t, tp + TP_C_MODULE)
 }
 
 // @slot T_TYPE.tp_repr
@@ -1218,6 +1315,10 @@ pub fn type_set_name(w: World, mut t: Thread, tv: Val, v: Val)
     type_check_name_str(w, mut t, v)?
     audit_obj_setattr(w, mut t, tv, "__name__", v)?
     set_slot(w, mut t, tv.bits + TP_NAME, newref(w, t, v))
+    if type_is_heap(w, tv.bits) {
+        st(w, tv.bits + TP_FLAGS, ld(w, tv.bits + TP_FLAGS) & ~TPF_DOTTED)
+        twin_update_name(w, tv.bits)
+    }
     // Only dotted (ast node) types keep a dict __name__ that
     // type_get_name reads; drop it so the new TP_NAME wins.
     // Ordinary class-body __name__ entries stay for instances.
@@ -1308,20 +1409,13 @@ pub fn type_get_bases(w: World, mut t: Thread, tv: Val) -> Val
 }
 
 fn type_resync_slots(w: World, mut t: Thread, tp: u64) needs { Sys } {
+    defer twin_update_type(w, mut t, tp)
     let base = ld(w, tp + TP_BASE)
-    let mro_v = ld(w, tp + TP_MRO)
-    let coll: u64 = 0
-    for i in 1..tuple_len(w, mro_v) {
-        let cf = type_flags(w, ld(w, mro_v + TUPLE_ITEMS + i))
-            & (TPF_SEQUENCE | TPF_MAPPING)
-        if cf != 0 {
-            coll = cf
-            break
-        }
-    }
+    let coll = type_collection_flag(w, tp)
     let fl = (ld(w, tp + TP_FLAGS)
         & ~(TPF_SEQUENCE | TPF_MAPPING | TPF_HAS_FINALIZE)) | coll
     st(w, tp + TP_FLAGS, fl)
+    if (fl & TPF_C_DEFINED) != 0 { return fixup_slots(w, mut t, tp) }
     for off in TP_DEALLOC..TP_SLOTS_END {
         st(w, tp + off, ld(w, base + off))
     }
@@ -1332,27 +1426,6 @@ fn type_resync_slots(w: World, mut t: Thread, tp: u64) needs { Sys } {
     if ld(w, tp + TP_FINALIZE) != 0 {
         st(w, tp + TP_FLAGS, ld(w, tp + TP_FLAGS) | TPF_HAS_FINALIZE)
     }
-}
-
-fn type_bases_compatible(w: World, old_base: u64, new_base: u64) -> bool {
-    if old_base == new_base { return true }
-    if type_is_heap(w, old_base) != type_is_heap(w, new_base) { return false }
-    if ld(w, old_base + TP_BASICSIZE) != ld(w, new_base + TP_BASICSIZE)
-        || ld(w, old_base + TP_PRE) != ld(w, new_base + TP_PRE)
-        || (type_flags(w, old_base) & (TPF_MANAGED_DICT | TPF_WEAKREFABLE))
-            != (type_flags(w, new_base) & (TPF_MANAGED_DICT | TPF_WEAKREFABLE)) {
-        return false
-    }
-    let os = solid_base(w, old_base)
-    let ns = solid_base(w, new_base)
-    if os == ns { return true }
-    static_base(w, os) == static_base(w, ns)
-        && ld(w, os + TP_BASICSIZE) == ld(w, ns + TP_BASICSIZE)
-        && ld(w, os + TP_PRE) == ld(w, ns + TP_PRE)
-        && (type_flags(w, os) & (TPF_MANAGED_DICT | TPF_WEAKREFABLE))
-            == (type_flags(w, ns) & (TPF_MANAGED_DICT | TPF_WEAKREFABLE))
-        && ld(w, os + TP_NMEMBERS) == 0
-        && ld(w, ns + TP_NMEMBERS) == 0
 }
 
 /// Topologically orders `raw` (a set of live descendants of `tp`) so every
@@ -1488,10 +1561,7 @@ pub fn type_set_bases(w: World, mut t: Thread, tv: Val, v: Val)
     }
     let new_base = best_base(w, mut t, v.bits)?
     let old_base = ld(w, tp + TP_BASE)
-    if !type_bases_compatible(w, old_base, new_base) {
-        fail type_error(w, mut t,
-            "__bases__ assignment: '${type_name(w, new_base)}' object layout differs from '${type_name(w, old_base)}'")
-    }
+    check_assignment(w, mut t, old_base, new_base, "__bases__")?
     audit_obj_setattr(w, mut t, tv, "__bases__", v)?
 
     // Collect all live descendants and topologically sort so parents always
@@ -1650,23 +1720,13 @@ pub fn type_get_dict(w: World, mut t: Thread, tv: Val) -> Val
 // @getter T_TYPE.__dictoffset__
 pub fn type_get_dictoffset(w: World, mut t: Thread, tv: Val) -> Val
     needs { Sys } {
-    let tp = tv.bits
-    if ld(w, tp + TP_PRE) >= PRE_GC_DICT {
-        imm(-(PRE_DICT.to_i64() * 8))
-    } else {
-        imm(0)
-    }
+    imm(ldi(w, tv.bits + TP_C_DICT))
 }
 
 // @getter T_TYPE.__weakrefoffset__
 pub fn type_get_weakrefoffset(w: World, mut t: Thread, tv: Val) -> Val
     needs { Sys } {
-    let tp = tv.bits
-    if (type_flags(w, tp) & TPF_WEAKREFABLE) != 0 {
-        imm(8)
-    } else {
-        imm(0)
-    }
+    imm(ldi(w, tv.bits + TP_C_WEAK))
 }
 
 // @getter T_TYPE.__annotations__
@@ -1708,27 +1768,13 @@ pub fn type_set_annotations(w: World, mut t: Thread, tv: Val, v: Val)
 // @getter T_TYPE.__basicsize__
 pub fn type_get_basicsize(w: World, mut t: Thread, tv: Val) -> Val
     needs { Sys } {
-    let tp = tv.bits
-    let sz = ld(w, tp + TP_BASICSIZE) * 8
-    // Report CPython's public 24-byte `int` header (plus any subclass slots)
-    // so `int.__basicsize__` and `int.__sizeof__` match CPython 3.12.
-    if type_is_subtype(w, tp, T_INT) && sz >= 32 {
-        return imm((sz - 8).to_i64())
-    }
-    imm(sz.to_i64())
+    imm(ldi(w, tv.bits + TP_C_SIZE))
 }
 
 // @getter T_TYPE.__itemsize__
 pub fn type_get_itemsize(w: World, mut t: Thread, tv: Val) -> Val
     needs { Sys } {
-    let tp = tv.bits
-    if type_is_subtype(w, tp, T_BYTES) { return imm(1) }
-    if type_is_subtype(w, tp, T_INT) { return imm(4) }
-    if type_is_subtype(w, tp, T_TUPLE) || type_is_subtype(w, tp, T_MEMORYVIEW)
-        || type_is_subtype(w, tp, T_TYPE) {
-        return imm(8)
-    }
-    imm(0)
+    imm(ldi(w, tv.bits + TP_C_ITEMSIZE))
 }
 
 // @getter T_TYPE.__flags__
@@ -1737,26 +1783,37 @@ pub fn type_get_flags(w: World, mut t: Thread, tv: Val) -> Val
     int_from_u64(w, mut t, type_c_flags(w, tv.bits))
 }
 
+// Values of tp_dictoffset and tp_weaklistoffset for words in front of the
+// object
+const C_MANAGED_DICT: i64 = -1
+const C_MANAGED_WEAKREF: i64 = -32
+
+pub const PYF_HAVE_GC: u64 = 1 << 14
+const PYF_VECTORCALL: u64 = 1 << 11
+const PYF_READY: u64 = 1 << 12
+const PYF_MATCH_SELF: u64 = 1 << 22
+const PYF_ITEMS_AT_END: u64 = 1 << 23
+pub const C_FLAGS_INHERITED: u64 = PYF_VECTORCALL | PYF_MATCH_SELF
+    | PYF_ITEMS_AT_END
+
 /// The flags of a type as CPython numbers them (`Py_TPFLAGS_*`).
 pub fn type_c_flags(w: World, tp: u64) -> u64 {
     let f = type_flags(w, tp)
-    let py: u64 = 0
-    if (f & TPF_MANAGED_DICT) != 0 { py |= 1 << 4 }
+    let py = ld(w, tp + TP_C_FLAGS)
+    let is_known = (py & PYF_READY) != 0
+    if is_known && (f & (TPF_HEAPTYPE | TPF_C_DEFINED)) == 0 { return py }
+    if ldi(w, tp + TP_C_WEAK) == C_MANAGED_WEAKREF { py |= 1 << 3 }
+    if ldi(w, tp + TP_C_DICT) == C_MANAGED_DICT { py |= 1 << 4 }
     if (f & TPF_SEQUENCE) != 0 { py |= 1 << 5 }
     if (f & TPF_MAPPING) != 0 { py |= 1 << 6 }
     if ld(w, tp + TP_NEW) == 0 { py |= 1 << 7 }
     if (f & TPF_IMMUTABLE) != 0 { py |= 1 << 8 }
-    if type_seems_heap(w, tp) { py |= 1 << 9 }
+    if (f & TPF_HEAPTYPE) != 0 { py |= 1 << 9 }
     if (f & TPF_BASETYPE) != 0 { py |= 1 << 10 }
-    if (f & TPF_READY) != 0 { py |= 1 << 12 }
-    if (f & TPF_HAVE_GC) != 0 { py |= 1 << 14 }
+    if (f & TPF_READY) != 0 { py |= PYF_READY }
+    if (f & TPF_HAVE_GC) != 0 { py |= PYF_HAVE_GC }
     if (f & TPF_METHOD_DESCR) != 0 { py |= 1 << 17 }
     if (f & TPF_ABSTRACT) != 0 { py |= 1 << 20 }
-    if tp == T_BOOL || tp == T_BYTEARRAY || tp == T_BYTES || tp == T_DICT
-        || tp == T_FLOAT || tp == T_FROZENSET || tp == T_INT || tp == T_LIST
-        || tp == T_SET || tp == T_STR || tp == T_TUPLE {
-        py |= 1 << 22
-    }
     if (f & TPF_INT) != 0 { py |= 1 << 24 }
     if (f & TPF_LIST) != 0 { py |= 1 << 25 }
     if (f & TPF_TUPLE) != 0 { py |= 1 << 26 }
@@ -1875,6 +1932,9 @@ pub fn type_get_text_signature(w: World, mut t: Thread, tv: Val) -> Val
             return NONE
         }
     }
+    if (type_flags(w, tv.bits) & TPF_C_DEFINED) != 0 {
+        return c_type_text_signature(w, mut t, tv.bits)
+    }
     let d = dict_get_str(w, t, ld(w, tv.bits + TP_DICT), nm(w, SD_DOC))
     if d.bits == 0 { return NONE }
     defer decref(w, mut t, d)
@@ -1985,6 +2045,30 @@ pub fn type_sizeof(w: World, mut t: Thread, tv: Val) -> Val
 // @meth0 T_OBJECT.__getstate__
 pub fn object_getstate(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
+    object_state(w, mut t, slf, false)?
+}
+
+fn cannot_pickle(w: World, mut t: Thread, v: Val) -> PyErr needs { Sys } {
+    type_error(w, mut t, "cannot pickle '${tname(w, v)}' object")
+}
+
+/// Whether the C struct of an instance of `tp` has more fields than those
+/// for its dict, its weak references and `n_slots` slots.
+fn has_hidden_fields(w: World, tp: u64, n_slots: u64) -> bool {
+    let known = ld(w, T_OBJECT + TP_C_SIZE) + n_slots * 8
+    let dict_off = ldi(w, tp + TP_C_DICT)
+    if dict_off != 0 && dict_off != C_MANAGED_DICT { known += 8 }
+    if ldi(w, tp + TP_C_WEAK) > 0 { known += 8 }
+    ld(w, tp + TP_C_SIZE) > known
+}
+
+/// The dict and the slots of an object. With `complete`, an object that has
+/// more than these is refused, since a copy would lack the rest.
+fn object_state(w: World, mut t: Thread, slf: Val, complete: bool) -> Val
+    needs { Sys } fails { PyErr } {
+    if complete && ld(w, type_of(w, slf) + TP_C_ITEMSIZE) != 0 {
+        fail type_error(w, mut t, "cannot pickle ${tname(w, slf)} objects")
+    }
     let state: Val = NONE
     let slot = dict_slot(w, slf)
     if slot != 0 {
@@ -2011,6 +2095,12 @@ pub fn object_getstate(w: World, mut t: Thread, slf: Val) -> Val
         slotnames = call1(w, mut t, sn_fn, ptr(tp))?
     }
     defer decref(w, mut t, slotnames)
+    if complete {
+        let n = if has_flag(w, slotnames, TPF_LIST) {
+            list_len(w, slotnames.bits)
+        } else { 0 }
+        if has_hidden_fields(w, tp, n) { fail cannot_pickle(w, mut t, slf) }
+    }
     if slotnames.bits != 0 && slotnames.bits != NONE.bits {
         if !has_flag(w, slotnames, TPF_LIST) {
             fail type_error(w, mut t,
@@ -2046,25 +2136,36 @@ pub fn object_getstate(w: World, mut t: Thread, slf: Val) -> Val
     state
 }
 
+/// Whether `f` is the `__getstate__` that `v` has from `object`.
+fn is_default_getstate(w: World, f: Val, v: Val) -> bool {
+    is_exact(w, f, T_BUILTIN) && ld(w, f.bits + BF_NATIVE) == N_OBJECT_GETSTATE
+        && ldv(w, f.bits + BF_SELF).bits == v.bits
+}
+
+fn reduce_state(w: World, mut t: Thread, slf: Val, complete: bool) -> Val
+    needs { Sys } fails { PyErr } {
+    let f = lookup_attr_id(w, mut t, slf, SD_GETSTATE)?
+    if f.bits == 0 { return NONE }
+    defer decref(w, mut t, f)
+    if is_default_getstate(w, f, slf) {
+        return object_state(w, mut t, slf, complete)?
+    }
+    call0(w, mut t, f)?
+}
+
 fn object_reduce_2(w: World, mut t: Thread, slf: Val, proto: i64) -> Val
     needs { Sys } fails { PyErr } {
     let tp = type_of(w, slf)
+    if ld(w, tp + TP_NEW) == 0 { fail cannot_pickle(w, mut t, slf) }
     let gna_ex = lookup_special(w, mut t, slf, SD_GETNEWARGS_EX)?
     defer decref(w, mut t, gna_ex)
     let gna = if gna_ex.bits == 0 {
         lookup_special(w, mut t, slf, SD_GETNEWARGS)?
     } else { NULL }
     defer decref(w, mut t, gna)
-    let base = static_base(w, tp)
     let is_l = type_is_subtype(w, tp, T_LIST)
     let is_d = type_is_subtype(w, tp, T_DICT)
-    if gna_ex.bits == 0 && gna.bits == 0 && !is_l && !is_d
-        && base != T_OBJECT && base != T_GENERIC && base != T_NONE
-        && base != T_STRING_IO && base != T_BYTES_IO
-        && (ld(w, base + TP_NEW) != N_OBJECT_NEW
-            || ld(w, base + TP_BASICSIZE) > OB_HEAD) {
-        fail type_error(w, mut t, "cannot pickle '${tname(w, slf)}' object")
-    }
+    let complete = gna_ex.bits == 0 && gna.bits == 0 && !is_l && !is_d
     let copyreg = import_module(w, mut t, "copyreg")?
     defer decref(w, mut t, copyreg)
     let fn_v: Val = NULL
@@ -2132,12 +2233,7 @@ fn object_reduce_2(w: World, mut t: Thread, slf: Val, proto: i64) -> Val
             args = tuple1(w, mut t, ptr(tp))
         }
     }
-    let getstate = lookup_attr_id(w, mut t, slf, SD_GETSTATE)?
-    let state: Val = NONE
-    if getstate.bits != 0 {
-        defer decref(w, mut t, getstate)
-        state = call0(w, mut t, getstate)?
-    }
+    let state = reduce_state(w, mut t, slf, complete)?
     errdefer decref(w, mut t, state)
     let listitems: Val = if is_l { obj_iter(w, mut t, slf)? } else { NONE }
     errdefer decref(w, mut t, listitems)

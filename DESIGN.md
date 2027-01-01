@@ -67,7 +67,9 @@ thread entry, so hot-path `ld`/`st` operate directly on `w.mem`.
 
 An interpreter is a `World` of its own (`src/vm/interp.blood`). Isolation
 follows from the word memory: an address means nothing in another heap, so no
-object can leak, and interpreters share no lock while they run.
+object can leak, and interpreters share no lock while they run. The exception
+is a GIL for those that load extension modules without being isolated
+([doc/c-api.md](doc/c-api.md)).
 
 What belongs to the process is in `ProcState`: the start configuration, and
 behind one mutex the table of interpreters and the channels
@@ -84,7 +86,9 @@ border. A second caller finds the table entry marked as running and gets
 "interpreter already running".
 
 An interpreter that ends joins its threads first. If daemon threads remain,
-its heap stays mapped, since they may still use it. Signals and the limits of
+its heap stays mapped, since they may still use it. The ids of objects come
+from a range of addresses per interpreter, so no two live objects have the same
+one. Signals and the limits of
 fork, exec and imports are tied to the interpreter id (`G_INTERP_ID`) and to
 flags (`G_INTERP_LIMITS`) in each heap.
 
@@ -222,7 +226,7 @@ isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 | `nis_shim.c` | `NisHost` | Yellow Pages lookups from a `dlopen`ed libnsl |
 | `socket_shim.c` | `SocketHost` | `_socket`: name lookups of the C library, and calls with `sockaddr` bytes of any family |
 | `ctypes_shim.c` | `CtypesHost` | `libffi` calls and closures, `dlopen`, and C memory for `_ctypes` |
-| `capi_*.c` | `CapiHost` | The C API for extension modules: symbols, stubs, and argument parsing ([design](doc/c-api.md)) |
+| `capi_*.c` | `CapiHost` | The C API for extension modules: symbols, stubs, argument parsing, and clocks ([design](doc/c-api.md)) |
 | `expat_shim.c` | `ExpatHost` | `libexpat` XML parser with pthread callback bridge |
 | `sqlite3_shim.c` | `SqlHost` | `libsqlite3` DB-API 2.0 and callback bridge |
 | `ssl_shim.c` | `SslHost` | OpenSSL 3 `libssl`/`libcrypto` TLS sockets and certs |

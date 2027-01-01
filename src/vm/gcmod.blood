@@ -26,9 +26,16 @@ fn gc_ensure_list(w: World, mut t: Thread, g_slot: u64) -> u64 needs { Sys } {
     l.bits
 }
 
-fn gc_traverse_obj(w: World, a: u64, mut out: Vec<u64>) {
-    let f = ld(w, obj_type(w, a) + TP_TRAVERSE)
-    if f != 0 { call_traverse(w, f, a, mut out) }
+fn gc_traverse_obj(w: World, mut t: Thread, a: u64, mut out: Vec<u64>)
+    needs { Sys } {
+    let tp = obj_type(w, a)
+    let f = ld(w, tp + TP_TRAVERSE)
+    if f == 0 { return }
+    call_traverse(w, mut t, f, a, mut out)
+    // C code does not see the instance dict.
+    if is_c_slot(f) && (type_flags(w, tp) & TPF_MANAGED_DICT) != 0 {
+        instance_dict_traverse(w, a, mut out)
+    }
 }
 
 /// True when `x` is a heap object currently indexed in the partition
@@ -77,6 +84,7 @@ fn gc_can_untrack(w: World, a: u64) -> bool {
         }
     }
     if tp == T_TUPLE {
+        if (ld(w, a + OB_SHARED) & OBF_C_FILLS) != 0 { return false }
         let n = tuple_len(w, a)
         for i in 0..n {
             if dict_val_needs_gc(w, tuple_get(w, a, i)) { return false }
@@ -86,8 +94,8 @@ fn gc_can_untrack(w: World, a: u64) -> bool {
     false
 }
 
-fn gc_partition(w: World, objs: [u64], live_head: u64, dead_head: u64)
-    needs { Sys } {
+fn gc_partition(w: World, mut t: Thread, objs: [u64], live_head: u64,
+    dead_head: u64) needs { Sys } {
     let n = objs.len()
     if n == 0 { return }
     let refs: Vec<i64> = []
@@ -103,7 +111,7 @@ fn gc_partition(w: World, objs: [u64], live_head: u64, dead_head: u64)
     let children: Vec<u64> = []
     for i in 0..n {
         children.truncate(0)
-        gc_traverse_obj(w, objs[i], mut children)
+        gc_traverse_obj(w, mut t, objs[i], mut children)
         for c in children {
             if gc_in_set(w, c) {
                 let j = ld(w, c - PRE_GC_PREV) - 1
@@ -124,7 +132,7 @@ fn gc_partition(w: World, objs: [u64], live_head: u64, dead_head: u64)
         let idx = work[wi]
         wi += 1
         children.truncate(0)
-        gc_traverse_obj(w, objs[idx], mut children)
+        gc_traverse_obj(w, mut t, objs[idx], mut children)
         for c in children {
             if gc_in_set(w, c) {
                 let j = ld(w, c - PRE_GC_PREV) - 1
@@ -195,8 +203,7 @@ fn gc_finalize_garbage(w: World, mut t: Thread, unreach: u64, seen: u64)
             if pass == 0 && gc_is_inner_io(w, a) { continue }
             if refcount(w, a) == 0 { continue }
             let fin = ld(w, obj_type(w, a) + TP_FINALIZE)
-            if fin != 0 && (ld(w, a + OB_SHARED) & OBF_FINALIZED) == 0 {
-                let _ = mem_or(w, a + OB_SHARED, OBF_FINALIZED)
+            if fin != 0 && finalize_starts(w, a) {
                 incref(w, t, ptr(a))
                 call_clear(w, mut t, fin, a)
                 decref(w, mut t, ptr(a))
@@ -235,7 +242,7 @@ fn gc_delete_garbage(w: World, mut t: Thread, unreach: u64, next_head: u64)
             }
             if mt { spin_unlock(w, G_GC_LOCK) }
             if empty { break }
-            list_append(w, mut t, garb, ptr(a))
+            gc_offer(w, mut t, garb, ptr(a))
         }
         return (0, n)
     }
@@ -257,6 +264,7 @@ fn gc_delete_garbage(w: World, mut t: Thread, unreach: u64, next_head: u64)
         if clr != 0 {
             incref(w, t, ptr(a))
             call_clear(w, mut t, clr, a)
+            if is_c_slot(clr) { c_object_clear_dict(w, mut t, ptr(a)) }
             decref(w, mut t, ptr(a))
         }
         let mt2 = ld(w, G_THREADED) != 0
@@ -330,7 +338,7 @@ pub fn gc_collect_gen(w: World, mut t: Thread, gen: u64) -> i64
     for g in 0..(gen + 1) {
         gc_detach_ring(w, ld(w, G_GC_GEN0 + g), mut objs)
     }
-    gc_partition(w, objs, next_head, unreach)
+    gc_partition(w, mut t, objs, next_head, unreach)
     let has_unreach = !gc_list_empty(w, unreach)
     if has_unreach {
         gc_detach_weakrefs(w, mut t, unreach, mut wrcbs)
@@ -355,7 +363,7 @@ pub fn gc_collect_gen(w: World, mut t: Thread, gen: u64) -> i64
         let stw2 = stw_enter(w, mut t)
         let post: Vec<u64> = []
         gc_detach_ring(w, unreach, mut post)
-        gc_partition(w, post, next_head, unreach)
+        gc_partition(w, mut t, post, next_head, unreach)
         stw_leave(w, stw2)
         let (c, u) = gc_delete_garbage(w, mut t, unreach, next_head)
         collected = c
@@ -551,12 +559,18 @@ pub fn gc_is_finalized_f(w: World, mut t: Thread, slf: Val, v: Val) -> Val
     bool_val((ld(w, v.bits + OB_SHARED) & OBF_FINALIZED) != 0)
 }
 
+/// Appends an object that the collector knows to a list for Python code.
+fn gc_offer(w: World, mut t: Thread, out: u64, v: Val) needs { Sys } {
+    if v.is_ptr() && !twin_settle(w, mut t, v.bits) { return }
+    list_append(w, mut t, out, v)
+}
+
 fn gc_append_ring(w: World, mut t: Thread, head: u64, out: u64)
     needs { Sys } {
     let cur = gc_next(w, head)
     while cur != head {
         if cur != out && refcount(w, cur) > 0 {
-            list_append(w, mut t, out, ptr(cur))
+            gc_offer(w, mut t, out, ptr(cur))
         }
         cur = gc_next(w, cur)
     }
@@ -658,9 +672,9 @@ pub fn gc_get_referents_f(w: World, mut t: Thread, slf: Val, args: Args)
             continue
         }
         children.truncate(0)
-        gc_traverse_obj(w, v.bits, mut children)
+        gc_traverse_obj(w, mut t, v.bits, mut children)
         for c in children {
-            if c != 0 { list_append(w, mut t, out.bits, Val { bits: c }) }
+            if c != 0 { gc_offer(w, mut t, out.bits, Val { bits: c }) }
         }
     }
     stw_leave(w, stw)
@@ -675,7 +689,7 @@ fn gc_ring_referrers(w: World, mut t: Thread, head: u64, args: Args,
             && !(obj_type(w, cur) == T_FRAME
                 && ld(w, cur + F_STATE) == FS_RUNNING) {
             children.truncate(0)
-            gc_traverse_obj(w, cur, mut children)
+            gc_traverse_obj(w, mut t, cur, mut children)
             let hit = false
             for c in children {
                 if c == 0 { continue }
@@ -687,7 +701,7 @@ fn gc_ring_referrers(w: World, mut t: Thread, head: u64, args: Args,
                 }
                 if hit { break }
             }
-            if hit { list_append(w, mut t, out, ptr(cur)) }
+            if hit { gc_offer(w, mut t, out, ptr(cur)) }
         }
         cur = gc_next(w, cur)
     }
