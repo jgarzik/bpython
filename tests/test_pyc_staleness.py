@@ -18,16 +18,15 @@ import importlib.util
 import os
 import py_compile
 import sys
+import tempfile
 
-SRC = os.path.join("stdlib", "stat.py")
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                   "..", "stdlib", "stat.py")
 
-root = "_staletree"
+fixtures = tempfile.TemporaryDirectory()
+root = fixtures.name
 cachedir = os.path.join(root, "__pycache__")
-for d in (root, cachedir):
-    try:
-        os.mkdir(d)
-    except FileExistsError:
-        pass
+os.mkdir(cachedir)
 sys.path.insert(0, root)
 
 target_src = os.path.join(root, "stalemod.py")
@@ -81,12 +80,6 @@ import stalemod as restored
 
 print(restored.S_IFDIR, hasattr(restored, "MARKER"))
 
-# Everything in the cache directory, not just the file this test wrote: an
-# import through apython leaves its own tag's entry beside it.
-for _name in sorted(os.listdir(cachedir)):
-    os.unlink(os.path.join(cachedir, _name))
-os.unlink(target_src)
-os.unlink(CACHE)
-os.rmdir(cachedir)
-os.rmdir(root)
+sys.path.remove(root)
+fixtures.cleanup()
 print("done")
