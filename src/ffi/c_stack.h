@@ -12,6 +12,10 @@ void c_stack_callback(uint64_t user, void *result, void **args);
 
 /* Enter and leave an attached interval within a detached ctypes call. */
 int c_stack_ensure_gil(void);
+int c_stack_attached(void);
+void *c_stack_state(void *interpreter);
+void *c_stack_detach(void *state);
+void c_stack_restore(void *state);
 void c_stack_release_gil(int previous);
 
 /* From now on C code may call back, so all calls use a second stack. */

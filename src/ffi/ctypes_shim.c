@@ -246,8 +246,19 @@ static void *first_frame(char *top, void (*fn)(void *), void *arg) {
 /* The most arguments of a call of words. */
 #define MAX_WORDS 5u
 
+/* CPython 3.12 exposes the interpreter pointer at byte 16. Preserve
+ * the identity of the thread state across nested and successive calls. */
+struct thread_handle {
+    void *prev, *next, *interpreter;
+    struct thread_handle *other;
+};
+
 /* Stacks of finished calls, kept for the next ones. */
-struct stack_pool { int count; void *stacks[SPARE_STACKS]; };
+struct stack_pool {
+    int count;
+    void *stacks[SPARE_STACKS];
+    struct thread_handle *states;
+};
 
 static pthread_key_t g_pool_key;
 static pthread_once_t g_pool_once = PTHREAD_ONCE_INIT;
@@ -255,6 +266,11 @@ static pthread_once_t g_pool_once = PTHREAD_ONCE_INIT;
 static void free_pool(void *arg) {
     struct stack_pool *pool = arg;
     while (pool->count > 0) { munmap(pool->stacks[--pool->count], STACK_SIZE); }
+    while (pool->states) {
+        struct thread_handle *state = pool->states;
+        pool->states = state->other;
+        free(state);
+    }
     free(pool);
 }
 
@@ -331,7 +347,8 @@ struct call {
     uint64_t word;
     uint32_t flags;
     int done;
-    int ensured;
+    int attached;
+    void *thread_state;
     int transition;
     void *stack, *c_side, *python_side;
     struct call *outer;
@@ -343,29 +360,54 @@ struct call {
 /* The innermost call of this thread that runs C code on a second stack. */
 static _Thread_local struct call *t_call;
 
-/* C extensions and PyDLL enter C already attached. A CDLL call can
- * temporarily reattach its interpreter thread. A foreign pthread has
- * no suspended interpreter stack here: it still uses queue_callback
- * independently for each callback. */
-int c_stack_ensure_gil(void) {
-    struct call *c = t_call;
-    if (c == NULL) { return 1; }
-    if (c->of_words || (c->flags & FLAG_PYTHONAPI) || c->ensured) {
-        return 0;
+void *c_stack_state(void *interpreter) {
+    struct stack_pool *pool = thread_pool();
+    if (!pool) abort();
+    for (struct thread_handle *h = pool->states; h; h = h->other) {
+        if (h->interpreter == interpreter) return h;
     }
-    c->ensured = 1;
-    c->transition = 2;
+    struct thread_handle *h = calloc(1, sizeof(*h));
+    if (!h) abort();
+    h->interpreter = interpreter;
+    h->other = pool->states;
+    pool->states = h;
+    return h;
+}
+
+int c_stack_attached(void) {
+    return t_call && t_call->attached;
+}
+
+static void change_attachment(struct call *c, int attached) {
+    c->attached = attached;
+    c->transition = attached ? 2 : 3;
     bp_ct_switch(&c->c_side, c->python_side);
+}
+
+void *c_stack_detach(void *state) {
+    if (!c_stack_attached() || !state) abort();
+    /* A nested Ensure may save and restore this same thread again. */
+    t_call->thread_state = state;
+    change_attachment(t_call, 0);
+    return state;
+}
+
+void c_stack_restore(void *state) {
+    if (!t_call || !state || t_call->thread_state != state ||
+        t_call->attached) abort();
+    change_attachment(t_call, 1);
+}
+
+/* A foreign pthread has no suspended interpreter stack here. Its
+ * callbacks still use queue_callback independently for each callback. */
+int c_stack_ensure_gil(void) {
+    if (c_stack_attached()) return 0;
+    if (t_call) change_attachment(t_call, 1);
     return 1;
 }
 
 void c_stack_release_gil(int previous) {
-    struct call *c = t_call;
-    if (previous == 1 && c != NULL && c->ensured) {
-        c->ensured = 0;
-        c->transition = 3;
-        bp_ct_switch(&c->c_side, c->python_side);
-    }
+    if (previous == 1 && c_stack_attached()) change_attachment(t_call, 0);
 }
 
 /* Set for good by the first closure. Before that C cannot call back, so
@@ -451,6 +493,7 @@ static struct call *new_call(const uint64_t *types, size_t n,
 
 /* Starts a call on a stack of its own. */
 static int32_t start_call(struct call *c, uint64_t *out) {
+    c->attached = c->of_words || (c->flags & FLAG_PYTHONAPI);
     c->stack = take_stack();
     if (c->stack == NULL) {
         free(c);

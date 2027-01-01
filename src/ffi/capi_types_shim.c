@@ -1,8 +1,13 @@
+#define _GNU_SOURCE
 /* Types and their instances: the functions behind tp_alloc, tp_new and
  * tp_free, and a visitor that notes what a tp_traverse shows it. */
 #include "capi.h"
 #include "capi_slots.h"
 
+#include <errno.h>
+#include <limits.h>
+#include <locale.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -371,4 +376,99 @@ PyObject *capi_PyTuple_Pack(Py_ssize_t n, ...) {
     }
     va_end(args);
     return result;
+}
+
+PyObject *capi_PyObject_Init(PyObject *obj, PyTypeObject *type) {
+    if (!obj) return capi_PyErr_NoMemory();
+    obj->type = type;
+    obj->refs = 1;
+    if (type->flags & (1u << 9)) capi_Py_IncRef(&type->head);
+    return obj;
+}
+
+/* Capture errno before switching stacks. */
+PyObject *capi_PyErr_SetFromErrno(PyObject *type) {
+    return capi__PyBp_FromErrno(type, errno);
+}
+
+/* Python accepts 0b and 0o, but no implicit octal or sign on unsigned
+ * input. The callers use the stop position even when a prefix is empty. */
+static const char *skip_space(const char *s) {
+    return s + strspn(s, " \t\r\n\v\f");
+}
+
+uint64_t capi_PyOS_strtoul(const char *s, char **end, int base) {
+    s = skip_space(s);
+    if (*s == '0') {
+        int marker = s[1] | 32;
+        int radix = marker == 'b' ? 2 : marker == 'o' ? 8 :
+                    marker == 'x' ? 16 : 0;
+        if (radix && (!base || base == radix)) {
+            base = radix;
+            s += 2;
+            int c = (unsigned char)*s;
+            if (!(c >= '0' && c < '0' + (base < 10 ? base : 10)) &&
+                !(base == 16 && (c | 32) >= 'a' && (c | 32) <= 'f')) {
+                if (end) *end = (char *)s - 1;
+                return 0;
+            }
+        } else if (!base) {
+            if (end) *end = (char *)skip_space(s + strspn(s, "0"));
+            return 0;
+        }
+    }
+    if (*s == '+' || *s == '-' || base == 1 || base < 0 || base > 36) {
+        if (end) *end = (char *)s;
+        return 0;
+    }
+    return strtoul(s, end, base ? base : 10);
+}
+
+int64_t capi_PyOS_strtol(const char *s, char **end, int base) {
+    s = skip_space(s);
+    int negative = *s == '-';
+    if (negative || *s == '+') s++;
+    uint64_t n = capi_PyOS_strtoul(s, end, base);
+    if (n <= INT64_MAX) return negative ? -(int64_t)n : (int64_t)n;
+    if (negative && n == (UINT64_C(1) << 63)) return INT64_MIN;
+    errno = ERANGE;
+    return INT64_MAX;
+}
+
+/* Keep the caller's locale intact, including on concurrent imports. */
+double capi_PyOS_string_to_double(const char *s, char **end, PyObject *exc) {
+    locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    if (!loc) {
+        if (end) *end = (char *)s;
+        capi_PyErr_NoMemory();
+        return -1;
+    }
+    const char *digits = s + (*s == '+' || *s == '-');
+    double value = 0;
+    char *stop = (char *)s;
+    errno = 0;
+    if (digits[0] == '0' && (digits[1] | 32) == 'x') {
+        stop = (char *)digits + 1;
+        if (*s == '-') value = -0.0;
+    } else if (skip_space(s) == s) {
+        value = strtod_l(s, &stop, loc);
+        if (isnan(value)) stop = (char *)digits + 3;
+    }
+    int overflow = errno == ERANGE && isinf(value);
+    freelocale(loc);
+    if (end) *end = stop;
+    char message[256];
+    if (stop == s || (!end && *stop)) {
+        snprintf(message, sizeof(message),
+                 "could not convert string to float: '%.200s'", s);
+        capi__PyBp_ValueError(message);
+        return -1;
+    }
+    if (overflow && exc) {
+        snprintf(message, sizeof(message),
+                 "value too large to convert to float: '%.200s'", s);
+        capi_PyErr_SetString(exc, message);
+        return -1;
+    }
+    return value;
 }
