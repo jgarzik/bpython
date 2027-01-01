@@ -63,7 +63,8 @@ priv fn r_stream_bytes(w: World, mut t: Thread, r: Reader, n: u64,
                 fail raise_msg(w, mut t, T_EOF_ERROR,
                     "EOF read where object expected")
             }
-            fail eof(w, mut t)
+            fail raise_msg(w, mut t, T_EOF_ERROR,
+                "EOF read where not expected")
         }
         let got = got_i.to_u64()
         let bv = bytearray_view(w, cur_ba.bits)
@@ -77,7 +78,8 @@ priv fn r_stream_bytes(w: World, mut t: Thread, r: Reader, n: u64,
                 fail raise_msg(w, mut t, T_EOF_ERROR,
                     "EOF read where object expected")
             }
-            fail eof(w, mut t)
+            fail raise_msg(w, mut t, T_EOF_ERROR,
+                "EOF read where not expected")
         }
         got_total += got
     }
@@ -113,7 +115,7 @@ priv fn r_byte_kind(w: World, mut t: Thread, d: [u8], mut r: Reader,
             fail raise_msg(w, mut t, T_EOF_ERROR,
                 "EOF read where object expected")
         }
-        fail eof(w, mut t)
+        fail raise_msg(w, mut t, T_EOF_ERROR, "EOF read where not expected")
     }
     let b = d[r.pos]
     r.pos += 1
@@ -192,17 +194,36 @@ priv fn r_big(w: World, mut t: Thread, d: [u8], mut r: Reader) -> Val
     needs { Sys } fails { PyErr } {
     let n = r_long(w, mut t, d, mut r)?
     let count = n.unsigned_abs()
-    let bs = r_read_vec(w, mut t, d, mut r, count * 2, false)?
+    if count > 0x7fff_ffff {
+        fail bad_marshal(w, mut t, "long size out of range")
+    }
+    // CPython reserves a 32-bit limb for each pair of digits before
+    // reading them. Preserve allocation error precedence on short data
+    // without allocating an untrusted length.
+    if count > (d.len() - r.pos) / 2 && r.file.is_null() {
+        let limit: [i64; 2] = [0, 0]
+        let _ = try { FcntlHost.getrlimit(9i32, mut limit)? } catch {
+            std.os.Errno { .. } => -1i32,
+        }
+        if limit[0] > 0 && ((count + 1) / 2) * 4 > limit[0].to_u64() {
+            fail raise_bare(w, mut t, T_MEMORY_ERROR)
+        }
+    }
+    let digits: Vec<u64> = []
+    for _ in 0..count {
+        let digit = r_uint(w, mut t, d, mut r, 2)?
+        if digit >= 0x8000 {
+            fail bad_marshal(w, mut t, "digit out of range in long")
+        }
+        digits.push(digit)
+    }
     let big = big_zero()
     let i = count
     while i > 0 {
         i -= 1
-        let digit = bs[i * 2].to_u64() | (bs[i * 2 + 1].to_u64() << 8)
-        if digit >= 0x8000 {
-            fail bad_marshal(w, mut t, "digit out of range in long")
-        }
+        let digit = digits[i]
         if i + 1 == count && digit == 0 {
-            fail bad_marshal(w, mut t, "unnormalized long")
+            fail bad_marshal(w, mut t, "unnormalized long data")
         }
         big = big_add(big_shl(big, 15), big_from_u64(digit))
     }
@@ -214,7 +235,12 @@ priv fn r_float_text(w: World, mut t: Thread, d: [u8], mut r: Reader) -> f64
     needs { Sys } fails { PyErr } {
     let n = r_byte(w, mut t, d, mut r)?.to_u64()
     let bs = r_read_vec(w, mut t, d, mut r, n, false)?
-    std.num.parse_f64_bytes(bs) ?? 0.0
+    let size: u64 = 0
+    while size < n && bs[size] != 0 { size += 1 }
+    let (value, end) = float_scan(bs[0..size], 0)
+    if end != 0 && end == size { return value }
+    let text = std.text.from_utf8_lossy(bs[0..std.num.min(size, 200)])
+    fail value_error(w, mut t, "could not convert string to float: '$text'")
 }
 
 priv fn r_float_bin(w: World, mut t: Thread, d: [u8], mut r: Reader) -> f64
@@ -223,8 +249,12 @@ priv fn r_float_bin(w: World, mut t: Thread, d: [u8], mut r: Reader) -> f64
 }
 
 priv fn r_str(w: World, mut t: Thread, d: [u8], mut r: Reader, n: u64,
-    interned: bool) -> Val needs { Sys } fails { PyErr } {
-    let s = if !r.file.is_null() {
+    interned: bool, ascii: bool) -> Val needs { Sys } fails { PyErr } {
+    let s = if ascii {
+        // The ASCII tags store one code point per byte.
+        let bs = r_read_vec(w, mut t, d, mut r, n, false)?
+        latin1_decode(w, mut t, bs)
+    } else if !r.file.is_null() {
         let bs = r_stream_bytes(w, mut t, r, n, false)?
         codec_decode_id(w, mut t, CODEC_UTF8, bs, nm(w, S_SURROGATEPASS))?
     } else {
@@ -334,7 +364,7 @@ priv fn r_field(w: World, mut t: Thread, d: [u8], mut r: Reader,
     mut keep: Vec<Val>) -> Val needs { Sys } fails { PyErr } {
     let v = r_object(w, mut t, d, mut r, false)?
     if v.is_null() {
-        fail type_error(w, mut t, "NULL object in marshal data for code")
+        fail type_error(w, mut t, "NULL object in marshal data for code object")
     }
     keep.push(v)
     v
@@ -358,6 +388,30 @@ priv fn r_code_fields(w: World, mut t: Thread, d: [u8], mut r: Reader,
     let firstlineno = r_long(w, mut t, d, mut r)?.to_u64()
     let linetable = r_field(w, mut t, d, mut r, mut keep)?
     let exctable = r_field(w, mut t, d, mut r, mut keep)?
+    // code_new reads the concrete tuple and bytes layouts directly.
+    if argcount > 0x7fff_ffff || posonly > argcount || kwonly > 0x7fff_ffff
+        || stacksize > 0x7fff_ffff || flags > 0x7fff_ffff
+        || !is_exact(w, code, T_BYTES) || !is_exact(w, consts, T_TUPLE)
+        || !is_exact(w, names, T_TUPLE) || !is_exact(w, lpnames, T_TUPLE)
+        || !is_exact(w, lpkinds, T_BYTES) || !is_str(w, filename)
+        || !is_str(w, name) || !is_str(w, qualname)
+        || !is_exact(w, linetable, T_BYTES) || !is_exact(w, exctable, T_BYTES)
+        || tuple_len(w, lpnames.bits) != bytes_len(w, lpkinds.bits) {
+        fail system_error(w, mut t, "bad argument to internal function")
+    }
+    if bytes_len(w, code.bits) % 2 != 0 {
+        fail value_error(w, mut t, "code: co_code is malformed")
+    }
+    let locals = count_kinds(w, lpkinds.bits, CO_FAST_LOCAL)
+    code_validate_counts(w, mut t, argcount, posonly, kwonly, flags, locals)?
+    let slots: Vec<Val> = [names, lpnames]
+    for slot in slots {
+        for i in 0..tuple_len(w, slot.bits) {
+            if !is_str(w, tuple_get(w, slot.bits, i)) {
+                fail system_error(w, mut t, "non-string found in code slot")
+            }
+        }
+    }
     code_new(w, mut t, CodeInit { argcount, posonly, kwonly, stacksize,
         flags, firstlineno, code, consts, names, lpnames, lpkinds,
         filename, name, qualname, linetable, exctable })
@@ -443,12 +497,13 @@ priv fn r_typed(w: World, mut t: Thread, d: [u8], mut r: Reader, kind: u8,
     }
     if kind == 'u' || kind == 't' || kind == 'a' || kind == 'A' {
         let n = r_size(w, mut t, d, mut r, "string")?
-        let s = r_str(w, mut t, d, mut r, n, kind == 't' || kind == 'A')?
+        let s = r_str(w, mut t, d, mut r, n, kind == 't' || kind == 'A',
+            kind == 'a' || kind == 'A')?
         return r_ref(mut r, flag, s)
     }
     if kind == 'z' || kind == 'Z' {
         let n = r_byte(w, mut t, d, mut r)?.to_u64()
-        let s = r_str(w, mut t, d, mut r, n, kind == 'Z')?
+        let s = r_str(w, mut t, d, mut r, n, kind == 'Z', true)?
         return r_ref(mut r, flag, s)
     }
     if kind == ')' {
