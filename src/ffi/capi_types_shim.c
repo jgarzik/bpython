@@ -357,3 +357,18 @@ void bp_capi_visit(uint64_t visitor, uint64_t item) {
 }
 
 void bp_capi_visited(void) { pthread_mutex_unlock(&g_visitor_lock); }
+
+PyObject *capi_PyTuple_Pack(Py_ssize_t n, ...) {
+    PyObject *result = capi_PyTuple_New(n);
+    if (!result) return NULL;
+    struct tuple *tuple = (struct tuple *)result;
+    va_list args;
+    va_start(args, n);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *item = va_arg(args, PyObject *);
+        capi_Py_IncRef(item);
+        tuple->items[i] = item;
+    }
+    va_end(args);
+    return result;
+}
