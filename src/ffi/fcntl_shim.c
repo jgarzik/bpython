@@ -475,6 +475,12 @@ static uint64_t bp_read_vmsize_bytes(void) {
     return pages * (uint64_t)(ps > 0 ? ps : 4096L);
 }
 
+uint64_t bp_physical_memory(void) {
+    long pages = sysconf(_SC_PHYS_PAGES);
+    if (pages <= 0) { return 0; }
+    return (uint64_t)pages * (uint64_t)bp_pagesize();
+}
+
 uint64_t bp_address_room(void) {
     struct rlimit rl;
     if (getrlimit(RLIMIT_AS, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) {

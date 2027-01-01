@@ -59,8 +59,8 @@ table, and `id(x)` is the pointer, as in CPython.
   `ImportError`. Only addresses within the heap's size count as objects; any
   other is C memory, such as the struct of a number.
 - **Heap size.** The main interpreter reserves up to 32 GiB each for word
-  memory and C objects. A finite address-space limit at startup caps each
-  reservation at one third of the remaining space. Subinterpreters start
+  memory and C objects. Each reservation is capped at two thirds of host
+  RAM and one third of the remaining address space. Subinterpreters start
   with at most 1 GiB of word memory. Large lists can still require separate
   allocations for their C item pointers and the snapshot used to reconcile
   changes made during callbacks.
