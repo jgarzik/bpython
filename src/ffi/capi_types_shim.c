@@ -34,6 +34,57 @@ void *capi_PyObject_Calloc(size_t n, size_t width) {
     return allocate(n, width, 1);
 }
 
+void *capi_PyMem_RawRealloc(void *p, size_t n) {
+    if (n > PTRDIFF_MAX) return NULL;
+    return realloc(p, n ? n : 1);
+}
+
+void *capi_PyMem_Realloc(void *p, size_t n) {
+    return capi_PyMem_RawRealloc(p, n);
+}
+
+/* Inspect the twin directly. C may still be filling the allocation made
+ * by PyBytes_FromStringAndSize(NULL, n) when it asks for the buffer. */
+struct bytes_object {
+    PyObject head;
+    Py_ssize_t size, hash;
+    char data[];
+};
+
+_Static_assert(offsetof(struct bytes_object, data) == 32, "bytes data");
+
+static struct bytes_object *as_bytes(PyObject *v) {
+    if (v && capi_is(v, CAPI_FLAG_BYTES)) return (struct bytes_object *)v;
+    char msg[256];
+    snprintf(msg, sizeof(msg), "expected bytes, %.200s found",
+             v ? v->type->name : "NULL");
+    capi__PyBp_TypeError(msg);
+    return NULL;
+}
+
+Py_ssize_t capi_PyBytes_Size(PyObject *v) {
+    struct bytes_object *b = as_bytes(v);
+    return b ? b->size : -1;
+}
+
+char *capi_PyBytes_AsString(PyObject *v) {
+    struct bytes_object *b = as_bytes(v);
+    return b ? b->data : NULL;
+}
+
+int capi_PyBytes_AsStringAndSize(PyObject *v, char **out, Py_ssize_t *size) {
+    struct bytes_object *b = as_bytes(v);
+    if (!b) return -1;
+    *out = b->data;
+    if (size) {
+        *size = b->size;
+    } else if (memchr(b->data, 0, (size_t)b->size)) {
+        capi__PyBp_ValueError("embedded null byte");
+        return -1;
+    }
+    return 0;
+}
+
 void capi_PyMem_RawFree(void *p) { free(p); }
 void capi_PyMem_Free(void *p) { free(p); }
 
