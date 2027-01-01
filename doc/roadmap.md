@@ -66,9 +66,8 @@ Every one of these is part of Python 3.12 and wanted. In order:
 
 1. The rest of the C API ([design](c-api.md)). Extension modules load with
    both kinds of initialization and can define types from a spec.
-   Remaining work includes
-   - the full [NumPy suite](experiments.md#numpy-extension-loading),
-     including Cython modules and native dtype subclasses
+   The [NumPy suite](experiments.md#numpy-extension-loading) matches
+   CPython on the tested Linux x86-64 wheel. Remaining work includes
    - direct access to private thread state and frame fields
    - a single-phase module with state size -1 in two interpreters at a time;
    - `tp_alloc` and `am_send` of a type from C

@@ -34,14 +34,49 @@ The checks exercise an integer array, a reshape, a negative stride,
 addition, conversion to nested lists and a reduction. Since `fee050d`,
 the runtime also passes the extended probe for writable reversed views,
 floating-point scalars and seeded output from both `default_rng` and
-the legacy random generator on the same wheel. The symbol count
-covers only `_multiarray_umath`. Other extensions, including those used
-by `numpy.random`, have different requirements. Run the upstream tests
-separately with pytest and Hypothesis installed in the same environment.
+the legacy random generator on the same wheel. The symbol count covers
+only `_multiarray_umath`. A separate scan found no unresolved Python
+imports across all 20 shared objects in the wheel.
+
+### NumPy test outcomes
+
+On Linux x86-64, bpython `13f91dd` and CPython 3.12.16 agreed on every
+test ID in the unmodified cp312 wheel. Each interpreter ran all 55,320
+collected tests in one pytest invocation, with no selection filters.
+The table counts pytest outcomes separately, including the two tests
+marked as expected failures that passed on both interpreters.
+
+| Interpreter | Passed | Skipped | XFAIL | XPASS | Failed or errored |
+|-------------|-------:|--------:|------:|------:|------------------:|
+| CPython 3.12.16 | 53,021 | 2,247 | 50 | 2 | 0 |
+| bpython | 53,021 | 2,247 | 50 | 2 | 0 |
+
+The comparison used pytest 9.2.0, Hypothesis 6.179.0, Meson 1.13.1,
+Ninja 1.13.2 and the same CPython 3.12 development headers and
+`_testbuffer` extension. The headers and pkg-config metadata must be
+visible to the native compiler and Meson. Run from a clean temporary
+directory with the virtual environment active and `BPYTHON` set to the
+absolute path of the release binary. Put the directory containing
+`_testbuffer` on the search path for both interpreters.
 
 ```sh
-./bpython -m pytest -q "$PYTHONPATH/numpy/_core/tests/test_multiarray.py"
+site="$VIRTUAL_ENV/lib/python3.12/site-packages"
+export PYTHONPATH="$site:$TESTBUFFER_DIR"
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+for exe in "$VIRTUAL_ENV/bin/python" "$BPYTHON"; do
+    "$exe" -m pytest -c /dev/null --rootdir=. -p no:cacheprovider \
+        --disable-warnings --tb=short -v "$site/numpy"
+done
 ```
+
+The largest iterator case builds a list with 2³¹ entries. The bpython
+process reached about 50 GiB resident memory on this host. Available
+memory, CPU features and optional packages affect which tests run.
+For example, adding Cython 3.3.2 and the C++ headers enabled 28 more
+cases across `_core/tests/test_cython.py` and `random/tests/test_extending.py`.
+Both interpreters passed all 28 in a separate run. Three cases still
+required a newer Python, CFFI or Numba.
 
 ## Marshal numeric identity
 

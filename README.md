@@ -15,9 +15,10 @@ Run `.py` source and CPython 3.12 `.pyc` bytecode directly, use a
 native REPL, and run CPython's unmodified `stdlib/` on several OS
 threads with no GIL.
 
-[NumPy 2.6.0](doc/experiments.md#numpy-extension-loading) imports from
-the stock Linux x86-64 wheel and passes a basic array smoke test.
-Full NumPy compatibility and the native C API remain incomplete.
+The Linux x86-64 [NumPy 2.6.0 wheel](doc/experiments.md#numpy-extension-loading)
+matched CPython 3.12.16 on all 55,320 collected tests. Both passed
+53,021, skipped 2,247, recorded 50 expected failures and had two
+unexpected passes. The native C API is still incomplete.
 
 ## Goals
 
