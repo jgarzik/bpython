@@ -23,8 +23,8 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
   (bpython emits `LOAD_FAST_CHECK`), jumps on `not x` and `x is None`, and
   the unreachable handler of `try: pass` with a `finally`.
 - Static type dicts: many attributes that CPython exposes as member
-  descriptors are getset descriptors here, and most built-in types lack
-  their `__doc__`. Extend `tools/members.txt` for the former.
+  descriptors are getset descriptors here. Extend `tools/members.txt`
+  to cover them.
 - Five tests in `RACY_TESTS` of the runner fail now and then. They depend on
   the GIL to order two threads, and CPython fails them too if one is delayed.
 - Six `test_sqlite3` errors, all `_testcapi` imports, and one `test_ioctl`
@@ -43,8 +43,10 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
 - `threading.active_count()` grows with every C thread that calls Python
   back. CPython reuses thread idents, so a new `_DummyThread` replaces the
   one of a finished thread; bpython idents are never reused.
+- `test_decimal` exceeded 600 seconds locally. The native format and
+  usability cases still differ on grouping, special values and NaN payloads.
 - Unrun `regrtest` candidates: `test_capi`, `test_cext`, `test_cppext`,
-  `test_embed`, `test_xxlimited`, `test_decimal`, `test_io`, `test_import`, `test_dis`, `test_marshal`,
+  `test_embed`, `test_xxlimited`, `test_io`, `test_import`, `test_dis`, `test_marshal`,
   `test_monitoring`, `test_faulthandler`, `test_gdb`, `test_idle`,
   `test_tkinter`, `test_ttk`, `test_turtle`, `test_dtrace`,
   `test_lltrace`, `test_peepholer`, `test_perfmaps`, `test_asdl_parser`,
