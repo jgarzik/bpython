@@ -56,6 +56,21 @@ def main():
         raise SystemExit("Unexpected sum")
     print("Array creation, slicing, addition and reduction passed")
 
+    with memoryview(a[:, ::-1]) as view:
+        if view.tolist() != [[2, 1, 0], [5, 4, 3]]:
+            raise SystemExit("Unexpected buffer contents")
+        view[1, 0] = 42
+    if a[1, 2] != 42 or float(np.float64(2.5)) != 2.5:
+        raise SystemExit("Unexpected scalar value")
+
+    rng = np.random.default_rng(42)
+    if rng.integers(0, 10, 5).tolist() != [0, 7, 6, 4, 4]:
+        raise SystemExit("Unexpected generator output")
+    np.random.seed(42)
+    if np.random.rand(2).tolist() != [0.3745401188473625, 0.9507143064099162]:
+        raise SystemExit("Unexpected legacy generator output")
+    print("Native buffer, scalar and random generator checks passed")
+
 
 if __name__ == "__main__":
     main()

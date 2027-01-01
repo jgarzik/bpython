@@ -31,7 +31,10 @@ reduction. An import failure exits with a nonzero status.
 | bpython `bd7c1d2` | 325/325 | pass |
 
 The checks exercise an integer array, a reshape, a negative stride,
-addition, conversion to nested lists and a reduction. The symbol count
+addition, conversion to nested lists and a reduction. Since `fee050d`,
+the runtime also passes the extended probe for writable reversed views,
+floating-point scalars and seeded output from both `default_rng` and
+the legacy random generator on the same wheel. The symbol count
 covers only `_multiarray_umath`. Other extensions, including those used
 by `numpy.random`, have different requirements. Run the upstream tests
 separately with pytest and Hypothesis installed in the same environment.
