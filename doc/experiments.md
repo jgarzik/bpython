@@ -1170,7 +1170,16 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   | 0.0.29, handlers `@inline(never)` | 2,127 | 0.99x to 1.01x |
 
   An integer loop ran 2.8% more instructions before the change and 0.7%
-  more after it. PGO builds lost about 3% as well; only the plain release
-  build was measured again after the change.
+  more after it. Re-measuring both plain `--release` and PGO
+  (`tools/pgo.sh`) on Blood 0.0.29 after the `@inline(never)` fix
+  (`bench.py --rounds 21`, commit `3b0dacd`, against CPython 3.12.3):
+
+  | Build (Blood 0.0.29) | Compute geomean | Function-level | Single-op | `mt_4threads` | `startup_py` |
+  | --- | --- | --- | --- | --- | --- |
+  | Plain `--release` | 1.00x | 0.98x | 0.84x | 1.60x | 1.14x |
+  | PGO (`tools/pgo.sh`) | 1.04x | 1.03x | 0.91x | 1.65x | 1.24x |
+
 - **Conclusion:** mark every `op_*` handler `@inline(never)`. The loop
-  was compact before only because the inliner happened to leave them out.
+  was compact before only because the inliner happened to leave them out,
+  and PGO adds 4 to 8% across compute, function-level, and single-op
+  geomeans on top of 0.0.29 plain release.

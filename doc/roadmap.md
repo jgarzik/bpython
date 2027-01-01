@@ -7,9 +7,9 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,407 / 1,455** (96.7%,
+Current state: `tools/difftest.py` passes **1,413 / 1,461** (96.7%,
 0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
-`tools/run_cpython_tests.py` passes **36,006** cases across **413**
+`tools/run_cpython_tests.py` passes **36,012** cases across **413**
 suites, with 11 failures and 8 errors. Remaining:
 
 - 48 differential failures in `tests/passing.txt`'s complement.
@@ -87,10 +87,11 @@ Every one of these is part of Python 3.12 and wanted. In order:
 
 ## 2. Performance
 
-Single-threaded compute geomean is **0.88x** (commit `9bdee13`);
-`fib_rec` (0.61x) and `oop_dispatch` (0.72x) lag. `mt_4threads` is
-1.09x. Profile with `blood profile bpython.main --release --sample
---lines` on `tools/bench.py` workloads and record results in
+Single-threaded compute geomean is **1.00x** plain release (**1.04x**
+PGO, Blood `0.0.29`, commit `3b0dacd`); `fib_rec` (0.65x) and
+`oop_dispatch` (0.85x) lag. `mt_4threads` is 1.60x. Profile with
+`blood profile bpython.main --release --sample --lines` on
+`tools/bench.py` workloads and record results in
 [doc/experiments.md](experiments.md). Evaluate `--lto thin`,
 `--opt 3`, and PGO, and reduce per-object lock contention under
 heavy multi-threaded workloads.
