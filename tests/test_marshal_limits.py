@@ -67,6 +67,8 @@ t("given a", marshal.load, Into(lambda b: print(kind(b), len(b), b.readonly) or 
 
 
 def shorten(b):
+    # The reference can still read the reported byte after release.
+    b[0] = ord("N")
     owner = b.obj
     b.release()
     if owner is not None:
