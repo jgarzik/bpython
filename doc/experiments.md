@@ -5,6 +5,76 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
 24 cores, release builds unless noted (Blood pinned at
 0.0.25 for older entries, 0.0.20 for the earliest ones).
 
+## Interpreter specialization and standard codecs
+
+Can bpython reduce the cost of recursive calls and method dispatch while
+keeping each other workload within 2% of the plain release at `18461a1`?
+The candidate is `0afc2bd`. Both builds use Blood 0.0.29 on Ubuntu 26.04,
+Intel Core Ultra 9 285K, with turbo and frequency scaling enabled.
+
+### Comparison with CPython
+
+The [README table](../README.md#performance) uses the ratio of median
+whole-process times, CPython divided by bpython. The reference is a
+launcher calling `Py_BytesMain` in Ubuntu's CPython 3.12.3 shared library.
+The following commands use a compatible Python 3.12 executable on Linux.
+
+```sh
+blood build --release -o bpython
+sh tools/pgo.sh bpython-pgo
+taskset -c 0 python3.12 tools/bench.py --rounds 21 --bpython ./bpython
+taskset -c 0 python3.12 tools/bench.py --rounds 21 --bpython ./bpython-pgo
+```
+
+PGO used LLVM 21 and the script's standard training snippet without the
+optional virtual environment. LLVM reported incomplete coverage and no
+stale functions. Other jobs ran on separate cores during these tests.
+The `mt_4threads` result measures four threads sharing one core. Changes
+in host OS, reference executable and affinity limit comparisons with
+the [historical baseline](perf-baseline.md).
+
+After the other suites finished, we repeated the call workloads on core 0.
+We discarded a warmup round, then rotated and reversed the order of the
+four interpreters over 64 rounds. Each cell is median elapsed time in ms.
+
+| Workload | `18461a1` | `0afc2bd` | `0afc2bd` PGO | CPython |
+|---|---:|---:|---:|---:|
+| `oop_dispatch` | 16.81 | 15.67 | 15.19 | 15.23 |
+| `oop_dispatch_fn` | 16.19 | 15.01 | 14.42 | 13.49 |
+| `fib_rec` | 23.71 | 17.22 | 16.38 | 15.64 |
+
+Method dispatch is close to parity at module scope. Moving the loop
+inside a function exposes a larger gap. Recursive calls still cost more
+than in CPython even when an integer guard can return without a frame.
+
+### Regression checks against the previous release build
+
+For each workload we took the median of paired candidate/base time
+ratios. Each row in the aggregate carries equal weight. Negative changes
+mean less elapsed time. The 2% target applies to each workload median.
+
+| Suite | Workloads | Geometric mean change | Largest slowdown |
+|---|---:|---:|---:|
+| Whole process | 23 | -2.75% | `gen_itertools` +0.65% |
+| pyperformance | 41 | -10.62% | `base16_small` +1.51% |
+
+- **Whole process.** Switching cores immediately before running the
+  candidate consistently charged it for cold starts. The controlled run
+  used identical executable names and stdlib copies. On each of cores
+  0, 2, 4 and 6, we discarded two warmup pairs per workload, then timed
+  24 pairs in alternating order. Across 96 pairs, `oop_dispatch` took
+  9.12% less time and `fib_rec` took 30.56% less.
+- **pyperformance.** We ran the 28 programs selected by
+  `tools/bench_perf.py` directly with pyperformance 1.14.0 and pyperf
+  2.11.0. Each variant used eight alternating worker pairs with the same
+  loop count and core per pair. Each worker supplied a median of three
+  timed values after one warmup. Separate programs ran concurrently.
+  Startup is excluded. The standard Base64 codecs cut `base64_large`
+  time by 96.62%. Excluding that variant, the other 40 averaged 3.00%
+  less time. Plain and PGO builds of `0afc2bd` matched CPython byte for
+  byte on 100 KiB inputs and three sizes around 1 MiB covering all
+  padding lengths.
+
 ## Cost of typed IDs, methods and linear guards
 
 With Blood 0.0.29, the target was at most 2% overhead for stronger
@@ -21,6 +91,22 @@ These measurements cannot establish a hard bound on individual runs.
 In isolation, linear lock guards gave a geometric mean ratio of 0.993.
 For the pickle reader, 10,000 calls to `pickle.load` on fresh `BytesIO`
 streams took 32.00 ms before and 31.56 ms after (31-run medians).
+
+### Full-suite follow-up
+
+The nine-workload check missed regressions elsewhere. Against `3a3d693`,
+the geometric mean elapsed time across 41 pyperformance variants rose
+1.44% at `1e3d3b1`, with 12 variants above the 2% budget. After changes to
+reference counting, list slice storage, tuple unpacking, hex decoding and
+positional calls, the same aggregate fell 4.46% below the base at
+`ae0617c`. The initial run used 12 worker pairs per variant. The follow-up
+used six or twelve, plus 20 more for Django and Richards. Django's pooled
+slowdown was 1.90%, with 2.12% in the extra pairs alone.
+
+Across the 23 whole-process workloads, the geometric mean fell 3.35%
+against the same base. Each workload used the ratio of the two medians
+over 51 alternating pairs. Folding short tuple construction and unpacking
+into `SWAP` helped `op_swap`, which took 39.56% less time.
 
 ## Compiler and local string growth
 

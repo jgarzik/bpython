@@ -45,43 +45,51 @@ See [doc/user-guide.md](doc/user-guide.md) for the command line,
 
 ## Conformance
 
-Measured on Linux x86-64, Blood `0.0.29`, release build, Python 3.12.3.
-Run `python3.12 tools/run_cpython_tests.py` and
-`python3.12 tools/difftest.py` to reproduce.
+[Linux CI at `0afc2bd`][ci] used Blood `0.0.29`. Both architectures
+passed lint and reported zero regressions against the differential
+test floor.
 
-| Check | Result |
-|-------|--------|
-| `blood lint` | clean (exit 0, gated in CI) |
-| `blood test` | 456 / 456 |
-| Stdlib compile (`tools/check_stdlib_compile.py`) | 755 / 755 modules |
-| Differential (`tools/difftest.py`, `.pyc` and `--no-pyc`) | 1,413 / 1,461 and 1,412 / 1,460, 0 regressions |
-| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | 36,012 passing cases, 413 suites |
+[ci]: https://github.com/jgarzik/bpython/actions/runs/53102201190
 
-The CPython run has 11 failures and 8 errors in seven suites. `test_ioctl`
-crashes where there is no `/dev/tty`. The runner skips 13 audited `_testcapi`
-methods. See [doc/roadmap.md](doc/roadmap.md) for what is left, and
-`tests/cpython_known_failures.txt` for the tests.
+| Check | x86-64 | AArch64 |
+|-------|-------:|--------:|
+| Blood unit tests | 458 / 458 | 458 / 458 |
+| Stdlib modules compiled | 755 / 755 | 755 / 755 |
+| Differential, default | 1,423 / 1,471 | 1,423 / 1,471 |
+| Differential, `--no-pyc` | 1,423 / 1,471 | 1,421 / 1,469 |
+
+The local Ubuntu 26.04 x86-64 run of `python3.12 tools/run_cpython_tests.py`
+covered 413 suites. It recorded 36,002 passes, 2,217 skips, 13 failures
+and 10 errors. See the [roadmap](doc/roadmap.md#1-conformance-burn-down)
+for outstanding cases and host dependencies.
 
 ## Performance
 
-End-to-end timings including `import site` startup, median of 21 runs
-(Blood `0.0.29` plain release, commit `3b0dacd`); `>1.0x` means bpython
-is faster. PGO builds (`tools/pgo.sh`) reach `1.04x` compute geomean.
-Full methodology in [doc/experiments.md](doc/experiments.md).
+At `0afc2bd`, the seven compute workloads averaged **1.17x CPython**
+in plain release and **1.19x** with profile-guided optimization (PGO).
+Each speedup divides CPython 3.12.3 time by bpython time. Values above
+1.00x favor bpython.
 
-| Workload | Speedup |
-|----------|---------|
-| `startup_pyc` | 1.16x |
-| `compile_100fn` | 1.13x |
-| `mt_4threads` | 1.60x |
-| `int_loop` | 1.44x |
-| `dict_list` | 1.08x |
-| `gen_itertools` | 1.04x |
-| `str_fmt` | 1.06x |
-| `float_math` | 1.09x |
-| `oop_dispatch` | 0.85x |
-| `fib_rec` | 0.65x |
-| **Compute geomean** | **1.00x** |
+| Workload | Plain release | PGO |
+|----------|--------------:|----:|
+| `startup_pyc` | 1.03x | 1.11x |
+| `compile_100fn` | 1.04x | 1.14x |
+| `mt_4threads` | 1.16x | 1.20x |
+| `int_loop` | 1.75x | 1.70x |
+| `dict_list` | 1.13x | 1.17x |
+| `gen_itertools` | 1.09x | 1.15x |
+| `str_fmt` | 1.20x | 1.30x |
+| `float_math` | 1.26x | 1.25x |
+| `oop_dispatch` | 1.00x | 0.99x |
+| `fib_rec` | 0.92x | 0.94x |
+| **Compute geometric mean** | **1.17x** | **1.19x** |
+
+`tools/bench.py --rounds 21` measures median whole-process time, including
+startup and `import site`. All processes shared one CPU core, including
+the four threads in `mt_4threads`. The compute mean excludes startup,
+compilation and threading. See the [measurement protocol][protocol].
+
+[protocol]: doc/experiments.md#interpreter-specialization-and-standard-codecs
 
 ## Documentation
 

@@ -21,6 +21,12 @@ that functions and data have in the running program. Extensions bind to them
 directly, and the scheme needs no code per architecture, no file and no linker
 on the host. It needs glibc 2.28 or later.
 
+The generated ELF object declares a read/write `PT_GNU_STACK` segment
+without execute permission. Without this header, glibc on Ubuntu 26.04
+can reject the object at `dlopen` because it assumes the object needs an
+executable stack. `tests/test_c_extension.py` checks that loading an
+extension leaves the main thread's stack permissions unchanged.
+
 ## Twins
 
 An object that C has seen has a *twin*: a C struct with CPython's layout.

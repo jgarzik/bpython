@@ -169,6 +169,10 @@ mark-and-sweep cycle collector modeled on CPython's `gc` module:
 - Managed `__dict__` slots use a `G_DICT_REASSIGNED` barrier so
   lock-free `__dict__` reads remain sound under multi-threading.
 
+Object, leaf and spin locks return linear guards. Each path consumes
+the guard once when releasing the lock. The `detached` helper pairs
+detachment with reattachment around blocking host calls.
+
 ## Native functions and code generation
 
 Blood function values cannot carry `needs` or `fails` rows, so native
@@ -202,6 +206,9 @@ bpython includes a complete Python 3.12 compiler in safe Blood:
   inlining, PEP 695 annotation/type-param scopes, and native `_symtable`.
 - **Emitter (`compile.blood`, `emit.blood`):** CPython 3.12 bytecode,
   PEP 626 location tables, exception tables, and `CodeType` objects.
+  A tuple immediately unpacked into two or three targets can become
+  one `SWAP` when the arities match and both instructions share a basic
+  block and exception region. The stores retain their original order.
 
 `compile()`, `eval()`, `exec()`, direct `.py` execution, and the native
 interactive REPL (`src/vm/repl.blood`) all drive this pipeline.
@@ -293,14 +300,33 @@ and `STORE_ATTR`. Cache entries validate monotonic `DICT_VERSION` and
 changes. Under multi-threading, inline caches are bypassed and lookups
 take per-object locks.
 
-`eval_frame` (`src/vm/eval.blood`) executes Python-to-Python calls
-without native recursion by switching frames inside the loop. Cold
-hooks (`sys.monitoring`, `sys.settrace`, `_tracemalloc`) and slow
-paths are outlined with `@cold` so the hot dispatch loop stays
-compact, with inline fast paths for immediate arithmetic, fused
-compare-jump, built-in calls, formatting, and generator `sum()` loops.
-Every opcode handler (`op_*`) is `@inline(never)`: left to the optimizer,
-handlers that only `run` calls land inside it and slow every opcode.
+The interpreter can combine adjacent local and constant loads with
+immediate integer arithmetic or a nonnegative index into an exact list.
+On overflow or a lookup miss, it leaves owned operands on the stack for
+the ordinary handler. For an integer update such as `self.n += delta`,
+both attribute caches must authorize the same name and type. The store
+cache must match the instance dictionary version. The VM checks these
+conditions before changing the stack or storing the result. The list and
+attribute shortcuts require single-threaded execution. Tracing and
+monitoring retain individual instruction boundaries.
+
+`eval_frame` switches frames inside the dispatch loop for Python calls.
+The positional binder reads eligibility from the function's current code
+object and takes missing trailing arguments from the current defaults.
+Replacing `__code__` or `__defaults__` therefore affects the next call.
+
+A function with one positional parameter can start with a comparison
+against an immediate integer. The code object caches the constant. After
+checking the recursion limit, the VM can evaluate the guard for an
+immediate integer argument and return that argument or a constant
+without allocating a frame. Otherwise it enters the selected branch
+with an empty stack. Hooks, concurrent execution or pending work require
+ordinary dispatch. The VM checks pending work again after allocation.
+
+Cold hooks and slow paths use `@cold`. Keeping opcode handlers out of
+line limits the size of the dispatch loop, as measured in the
+[interpreter experiments](doc/experiments.md).
+
 Native-to-Python callbacks start an entry frame, capped to raise
 `RecursionError` before exhausting the OS stack. On failure,
 `eval_frame` consults the frame's exception table, records traceback
