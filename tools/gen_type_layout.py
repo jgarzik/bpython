@@ -21,6 +21,15 @@ PACKAGES = ("asyncio collections ctypes curses.panel datetime dbm.gnu "
             "dbm.ndbm decimal functools io itertools re socket sqlite3 ssl "
             "typing xml.etree.ElementTree zoneinfo").split()
 
+# The names that CPython has for some of our types. It is built without nis,
+# whose exception is made like that of zlib.
+OTHER_NAMES = {
+    "_managedbuffer": "managedbuffer",
+    "nis.error": "zlib.error",
+    "SignalDict": "abc.SignalDict",
+    "symtable_entry": "symtable entry",
+}
+
 HEADER = """\
 # The structs of the static types in CPython 3.12, by tools/gen_type_layout.py:
 # CONST basicsize itemsize dictoffset weakrefoffset flags
@@ -68,6 +77,7 @@ def main():
         if not words:
             continue
         const, name, _ = words
+        name = OTHER_NAMES.get(name, name)
         if name not in found:
             print(f"CPython has no {name}", file=sys.stderr)
             continue
