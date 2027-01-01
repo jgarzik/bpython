@@ -68,7 +68,7 @@ Every one of these is part of Python 3.12 and wanted. In order:
    both kinds of initialization and can define types from a spec.
    [NumPy 2.6.0](experiments.md#numpy-extension-loading) still fails to
    import. Remaining work includes
-   - raised and handled exception state, argument parsing, value building,
+   - native object initialization, argument parsing, value building,
      thread state and locks used by NumPy
    - a single-phase module with state size -1 in two interpreters at a time;
    - `tp_alloc`, `tp_vectorcall_offset`, `am_send` and `bf_getbuffer` of a type

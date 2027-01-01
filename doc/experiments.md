@@ -27,8 +27,9 @@ reduction. An import failure exits with a nonzero status.
 | CPython 3.12.16 | 325/325 | pass |
 | bpython `5ee06bf` | 110/325 | import fails |
 | bpython `a27004a` | 273/325 | import fails |
+| bpython `ab41f89` | 283/325 | import fails |
 
-At `a27004a` the loader reports `PyErr_GetRaisedException` first. The
+At `ab41f89` the loader reports `PyObject_Init` first. The
 same error prevents pytest from collecting `test_multiarray.py` under
 bpython. Symbol resolution alone cannot verify object layouts, ownership
 or extension initialization.
