@@ -1894,7 +1894,11 @@ void bp_ssl_sess_info(uint64_t sh, int64_t *out4, size_t out4_n) {
     out4[0] = out4[1] = out4[2] = out4[3] = 0;
     if (!sh) return;
     bp_ssl_sess_t *s = (bp_ssl_sess_t *)(uintptr_t)sh;
+#if OPENSSL_VERSION_NUMBER >= 0x30400000L
+    out4[0] = (int64_t)SSL_SESSION_get_time_ex(s->sess);
+#else
     out4[0] = (int64_t)SSL_SESSION_get_time(s->sess);
+#endif
     out4[1] = (int64_t)SSL_SESSION_get_timeout(s->sess);
     out4[2] = (int64_t)SSL_SESSION_get_ticket_lifetime_hint(s->sess);
     out4[3] = SSL_SESSION_has_ticket(s->sess) ? 1 : 0;
