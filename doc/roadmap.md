@@ -7,8 +7,8 @@ run.
 
 ## 1. Conformance burn-down
 
-Current state: `tools/difftest.py` passes **1,413 / 1,461** (96.7%,
-0 regressions, both `.pyc` and `--no-pyc` modes, gated in CI) and
+CI checks 1,417 differential cases in both `.pyc` and `--no-pyc` modes.
+In the last conformance survey,
 `tools/run_cpython_tests.py` passes **36,012** cases across **413**
 suites, with 11 failures and 8 errors. Remaining:
 
@@ -108,32 +108,23 @@ and write the words of a `bytes` object directly.
 - `@forward` native and slot-table generation (`weakref.blood`,
   `typeslots.blood`) and a unified AST node table (`pyast.blood`).
 - Hoist shared module helpers into `src/modules/mod_util.blood`,
-  split oversized functions (`sre_match_inner`, `upk_load_impl`,
-  `visit_stmt`, `compile_expr`), and replace closed integer code
+  split oversized functions (`sre_match_inner`, `visit_stmt`,
+  `compile_expr_one`), and replace closed integer code
   families with enums.
 - Unify duplicated `str`/`bytes` search and method logic.
 
 ## 4. Blood idiom audit
 
-An audit of the code against Blood's style guide found bugs and places
-where the type system could do work that is now done by care. In order:
-
-- Startup: find a zipapp by its end-of-file directory, and never run the
-  main script from an unchecked `__pycache__` file.
-- Limits: calls with more than about 65,000 arguments, the 1 GiB heap, and
-  exhaustion that ends the process instead of raising `MemoryError`.
-- Quadratic time: scope and symbol lookup in `symtable.blood`, exception
-  regions in `emit.blood`, `s += x` on a local, and full collections that
-  come too often. Add a scaling check with each fix.
-- Types for closed sets and ids: `G_*` slots as an `Ordinal` enum, typed
-  AST ids, `Option` in place of flags and sentinels, handles for FFI
-  pointers.
-- `linear` lock guards and a `detached` wrapper, then a benchmarked trial
-  of `linear` owned references in one module.
-- Methods in place of name prefixes for `Parser`, `Lexer`, `AstArena` and
-  `Emitter`. This needs a change to the prefix rule in `CONTRIBUTING.md`.
-- Merge copied helpers and narrow `needs { Sys }` where code never touches
-  Python objects, as files are changed.
+- Make heap exhaustion recoverable. The 1 GiB heap still ends the
+  process when full. Raising `MemoryError` requires a fallible path
+  from `heap_grow` through callers and room to report the error.
+- Replace the reserved `AST_NONE` expression ID in optional fields
+  and sparse lists. Preserve the position of missing dictionary keys
+  and keyword defaults when converting to and from Python.
+- Extend the pickle reader's linear ownership checks to other modules
+  with error exits. Measure each change on the affected workload.
+- Continue separating opaque host handles from integer values at
+  native boundaries. Keep raw conversions in service implementations.
 
 ## Known platform and stdlib limits
 
