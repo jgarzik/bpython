@@ -8,9 +8,9 @@ run.
 ## 1. Conformance burn-down
 
 The [conformance table](../README.md#conformance) separates Linux CI
-from the local CPython survey. In each CI configuration, 47 runnable
-differential cases still differ from CPython. The runner excludes cases
-that fail under the reference interpreter. See `tests/passing.txt` for
+from the local CPython survey. At `f61b663`, 46 runnable
+cases differed from CPython in each CI configuration. The runner excludes
+cases that fail under the reference interpreter. See `tests/passing.txt` for
 the regression floor.
 
 The TLS 1.3 test `test_ssl.ThreadedTests.test_wrong_cert_tls13` can
