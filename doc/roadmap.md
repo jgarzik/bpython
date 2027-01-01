@@ -43,8 +43,9 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
 - `threading.active_count()` grows with every C thread that calls Python
   back. CPython reuses thread idents, so a new `_DummyThread` replaces the
   one of a finished thread; bpython idents are never reused.
-- `test_decimal` exceeded 600 seconds locally. The native format and
-  usability cases still differ on grouping, special values and NaN payloads.
+- `test_decimal` runs to completion. Remaining failures include context
+  validation, exact conversion limits and IBM arithmetic vectors. The
+  upstream suite samples vectors, so counts vary across runs.
 - Unrun `regrtest` candidates: `test_capi`, `test_cext`, `test_cppext`,
   `test_embed`, `test_xxlimited`, `test_io`, `test_import`, `test_dis`, `test_marshal`,
   `test_monitoring`, `test_faulthandler`, `test_gdb`, `test_idle`,
