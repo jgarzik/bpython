@@ -82,3 +82,7 @@ print()
 print("-- a comment that is not a type comment is still a comment")
 print(dump("x = 1  # ordinary\n", type_comments=True))
 print(dump("x = 1  # typeof: int\n", type_comments=True))
+
+for suffix in ("", "[name]", "_", "0", "A", "é", " "):
+    source = "x = 1  #\ttype:\tignore" + suffix + "\n"
+    print(dump(source, type_comments=True))
