@@ -19,23 +19,11 @@ thread. Lowering the address-space limit below the existing heap
 reservation leaves no room for some native allocations. The VM needs
 enough space to raise `MemoryError`, unwind and continue executing.
 
-The upstream 3.12.16 CSV suite expects an escaped leading decimal
-point to allow numeric conversion under `QUOTE_NONNUMERIC`. The local
-3.12.3 reference treats that field as a string.
-
 Run `python3.12 tools/difftest.py --gaps DIR` to collect current differences
 in a new directory. Run `python3.12 tools/difftest.py test_memory_exhausted`
 to inspect the remaining case. Local comparisons also depend on whether
 the interpreter is installed under its prefix, the zlib headers used
 at build time, the extension search path and optional socket features.
-
-The TLS 1.3 test `test_ssl.ThreadedTests.test_wrong_cert_tls13` can
-receive a connection reset before the client reads the certificate
-alert. When the peer closes before the first write, bpython and
-CPython 3.12.16 both raise `ConnectionResetError`. The upstream test
-expects an alert or EOF. Keep checking both orders with that test and
-`tests/test_ssl_reset.py`.
-See `tests/cpython_known_failures.txt` for other outstanding cases.
 
 - Bytecode differences include `LOAD_FAST_CHECK` for locals known to
   be assigned and the unreachable handler of `try: pass` with a
@@ -49,16 +37,9 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
   Holding workers at that point produces three threads on both runtimes.
 - Five tests in `RACY_TESTS` of the runner fail now and then. They depend on
   the GIL to order two threads, and CPython fails them too if one is delayed.
-- Six `test_sqlite3` suites import `_testcapi` through `test_dbapi`.
-  They need `INT_MAX` and `ULLONG_MAX` for blob boundary tests. Supplying
-  those constants in an isolated run exposed further differences in
-  transaction rollback, tracing and callbacks. Keep the cursor reentry
-  check in `test_sqlite3_reentry` independent of that extension.
 - 13 audited `_testcapi` methods skipped by the runner.
   `test__xxsubinterpreters` and `test__xxinterpchannels` import
   `_testcapi`, for `get_crossinterp_data` and `restore_crossinterp_data`.
-- `test_threading` needs `PyThreadState_SetAsyncExc` and
-  `PyGILState_Ensure` for two cases.
 - `test_io`, which the runner does not include: about 40 failures in the
   tests of the C classes, most of them in the `Buffered*` classes and
   `TextIOWrapper`. In `CSignalsTest`, an alarm of one test can arrive after
@@ -66,9 +47,6 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
 - `threading.active_count()` grows with every C thread that calls Python
   back. CPython reuses thread idents, so a new `_DummyThread` replaces the
   one of a finished thread; bpython idents are never reused.
-- In `test_marshal`, `InstancingTestCase.testInt` and `testFloat` expect
-  version 2 to decode equal numbers as distinct objects. Equal immediate
-  values share identity in bpython. See [the value layout](../DESIGN.md).
 - Unrun `regrtest` candidates: `test_capi`, `test_cext`, `test_cppext`,
   `test_embed`, `test_xxlimited`, `test_io`, `test_import`,
   `test_monitoring`, `test_faulthandler`, `test_gdb`, `test_idle`,
@@ -100,12 +78,17 @@ Every one of these is part of Python 3.12 and wanted. In order:
    - lists that C code changes through macros;
    - references from C in the shortcuts for frames and `tee` objects that
      have only one reference;
-   - 514 of the 627 functions and variables that `_testcapi`,
+   - many functions and variables that `_testcapi`,
      `_testinternalcapi`, `_testbuffer`, `_testclinic`, `_testmultiphase`,
-     `_testsinglephase`, `xxlimited` and `xxsubtype` import.
+     `_testsinglephase`, `xxlimited` and `xxsubtype` import
+   - persistent `PyGILState_Ensure` attachment across calls from a
+     foreign pthread.
 2. `_tkinter` with `tkinter` and `idlelib`.
 
 ## 2. Performance
+
+- Reduce allocation cost for independently decoded numbers while
+  preserving [marshal identity](experiments.md#marshal-numeric-identity).
 
 - Profile recursive call and return costs beyond simple integer guards.
   In the [64-round comparison][calls],

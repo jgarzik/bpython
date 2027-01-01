@@ -5,6 +5,27 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
 24 cores, release builds unless noted (Blood pinned at
 0.0.25 for older entries, 0.0.20 for the earliest ones).
 
+## Marshal numeric identity
+
+Can data loads preserve independent numeric objects without slowing code
+loading? Eight alternating pairs on one pinned core compared release
+builds before and after the decoder change. Each probe timed repeated
+`marshal.loads` calls on a fixed payload with `time.process_time()`.
+The table shows median CPU time relative to the original decoder.
+
+| Payload | Loads per run | CPU time ratio |
+|---------|--------------:|---------------:|
+| Compiled `tools/gen.py`, without the pyc header | 1,200 | 0.94 |
+| Version 4, `(257, 1.25) * 100` | 12,000 | 0.71 |
+| Version 2, `(10, 1, 4, 55) * 40` | 12,000 | 0.70 |
+| Version 2, `(257, 1.2345, -50000) * 200` | 4,000 | 2.53 |
+| Version 1, `(1.25, -400.5) * 60` | 4,000 | 1.42 |
+
+Code constants keep immediate values. The slow cases allocate a distinct
+object for each uncached number. Version 4 can share a box through a
+backreference. A stream with many independent values still pays the
+allocation cost, regardless of format version.
+
 ## Decimal arithmetic and exponent limits
 
 Can we preserve rounding signals without slowing common arithmetic by
