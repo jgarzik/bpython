@@ -923,8 +923,6 @@ INIT(0x800c052a)
 INIT(0x800c052b)
 INIT(0x800c052c)
 INIT(0x800c052d)
-DEALLOC(0x800d0ef5)
-DEALLOC(0x800d0ef6)
 DEALLOC(0x800d0ef7)
 DEALLOC(0x800d0ef8)
 DEALLOC(0x800d0ef9)
@@ -1122,8 +1120,8 @@ DEALLOC(0x800d0fb8)
 DEALLOC(0x800d0fb9)
 DEALLOC(0x800d0fba)
 DEALLOC(0x800d0fbb)
-CLEAR(0x800e0fbc)
-CLEAR(0x800e0fbd)
+DEALLOC(0x800d0fbc)
+DEALLOC(0x800d0fbd)
 CLEAR(0x800e0fbe)
 CLEAR(0x800e0fbf)
 CLEAR(0x800e0fc0)
@@ -1283,8 +1281,8 @@ CLEAR(0x800e1059)
 CLEAR(0x800e105a)
 CLEAR(0x800e105b)
 CLEAR(0x800e105c)
-TRAVERSE(0x800f105d)
-TRAVERSE(0x800f105e)
+CLEAR(0x800e105d)
+CLEAR(0x800e105e)
 TRAVERSE(0x800f105f)
 TRAVERSE(0x800f1060)
 TRAVERSE(0x800f1061)
@@ -1443,6 +1441,8 @@ TRAVERSE(0x800f10f9)
 TRAVERSE(0x800f10fa)
 TRAVERSE(0x800f10fb)
 TRAVERSE(0x800f10fc)
+TRAVERSE(0x800f10fd)
+TRAVERSE(0x800f10fe)
 
 const uint64_t capi_slot_functions[] = {
     [1] = WORD(s0x80000001),
@@ -2376,8 +2376,6 @@ const uint64_t capi_slot_functions[] = {
     [1323] = WORD(s0x800c052b),
     [1324] = WORD(s0x800c052c),
     [1325] = WORD(s0x800c052d),
-    [3829] = WORD(s0x800d0ef5),
-    [3830] = WORD(s0x800d0ef6),
     [3831] = WORD(s0x800d0ef7),
     [3832] = WORD(s0x800d0ef8),
     [3833] = WORD(s0x800d0ef9),
@@ -2575,8 +2573,8 @@ const uint64_t capi_slot_functions[] = {
     [4025] = WORD(s0x800d0fb9),
     [4026] = WORD(s0x800d0fba),
     [4027] = WORD(s0x800d0fbb),
-    [4028] = WORD(s0x800e0fbc),
-    [4029] = WORD(s0x800e0fbd),
+    [4028] = WORD(s0x800d0fbc),
+    [4029] = WORD(s0x800d0fbd),
     [4030] = WORD(s0x800e0fbe),
     [4031] = WORD(s0x800e0fbf),
     [4032] = WORD(s0x800e0fc0),
@@ -2736,8 +2734,8 @@ const uint64_t capi_slot_functions[] = {
     [4186] = WORD(s0x800e105a),
     [4187] = WORD(s0x800e105b),
     [4188] = WORD(s0x800e105c),
-    [4189] = WORD(s0x800f105d),
-    [4190] = WORD(s0x800f105e),
+    [4189] = WORD(s0x800e105d),
+    [4190] = WORD(s0x800e105e),
     [4191] = WORD(s0x800f105f),
     [4192] = WORD(s0x800f1060),
     [4193] = WORD(s0x800f1061),
@@ -2896,6 +2894,8 @@ const uint64_t capi_slot_functions[] = {
     [4346] = WORD(s0x800f10fa),
     [4347] = WORD(s0x800f10fb),
     [4348] = WORD(s0x800f10fc),
+    [4349] = WORD(s0x800f10fd),
+    [4350] = WORD(s0x800f10fe),
 };
 
 const size_t capi_slot_count =
