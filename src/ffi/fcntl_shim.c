@@ -1025,6 +1025,7 @@ double bp_pow(double x, double y) { return pow(x, y); }
 double bp_log(double x) { return log(x); }
 double bp_log2(double x) { return log2(x); }
 double bp_log10(double x) { return log10(x); }
+double bp_acosh(double x) { return acosh(x); }
 double bp_log1p(double x) { return log1p(x); }
 double bp_atan2(double y, double x) { return atan2(y, x); }
 double bp_asinh(double x) { return asinh(x); }
