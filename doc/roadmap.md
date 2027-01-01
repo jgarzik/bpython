@@ -25,8 +25,6 @@ See `tests/cpython_known_failures.txt` for other outstanding cases.
 - Static type dicts: many attributes that CPython exposes as member
   descriptors are getset descriptors here, and most built-in types lack
   their `__doc__`. Extend `tools/members.txt` for the former.
-- `test_zoneinfo`: five `test_folds_and_gaps` cases get `LMT` where `GMT`
-  is expected.
 - `test_sys_settrace`: `test_try_in_try` sees other line events, in four
   classes.
 - `test_doctest`: `test_DocTestFinder.non_Python_modules` fails.
