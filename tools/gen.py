@@ -447,7 +447,7 @@ class Natives:
         self.members = []        # (type, name, offset expr)
         self.setups = []         # functions that declare static types
         self.modinits = {}       # module -> (fn, has_fails)
-        self.capi = []           # (signature, fn, has_fails)
+        self.capi = []           # (signature, fn, effects)
 
     def collect(self, names):
         for annots, fn, effects, path in scan_annotations(
@@ -462,7 +462,7 @@ class Natives:
                 self.setups.append(fn)
                 continue
             if all(k == "capi" for k, _ in annots):
-                self.capi += [(arg, fn, has_fails) for _, arg in annots]
+                self.capi += [(arg, fn, effects) for _, arg in annots]
                 continue
             if all(k == "member" for k, _ in annots):
                 for _, arg in annots:
