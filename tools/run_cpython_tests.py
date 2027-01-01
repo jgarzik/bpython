@@ -21,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -605,6 +606,17 @@ def link_extensions(target: Path) -> None:
             (target / path.name).symlink_to(path)
 
 
+def build_sqlite_limits(target: Path) -> None:
+    """Expose C integer bounds only to the upstream sqlite3 tests."""
+    headers = sysconfig.get_paths()
+    subprocess.run([
+        "cc", "-std=c11", "-shared", "-fPIC",
+        "-I" + headers["include"], "-I" + headers["platinclude"],
+        str(ROOT / "tests/capi/limits.c"),
+        "-o", str(target / "_testcapi.so"),
+    ], check=True)
+
+
 def kill_group(proc):
     """Kills a test process and all that it started."""
     with contextlib.suppress(ProcessLookupError):
@@ -658,6 +670,8 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
     ) as extdir:
         extensions = Path(extdir) / "modules"
         link_extensions(extensions)
+        if mod == "test.test_sqlite3" or mod.startswith("test.test_sqlite3."):
+            build_sqlite_limits(extensions)
         env["PYTHONPATH"] = f"{ROOT / 'stdlib'}{os.pathsep}{extensions}"
         with subprocess.Popen(
             [str(bpython), "-B", "-c", runner, mod],
