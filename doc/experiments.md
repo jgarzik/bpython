@@ -5,6 +5,30 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
 24 cores, release builds unless noted (Blood pinned at
 0.0.25 for older entries, 0.0.20 for the earliest ones).
 
+## Compiler and native module costs
+
+Do the optional AST fields, callback guards and native conversions stay
+within the 2% elapsed time budget? We compared plain release builds of
+`a6fbacc` and `51e5deb` with Blood 0.0.29 on Ubuntu 26.04 x86-64.
+Both ran on core 0. Each process ran its workload once before timing.
+Order alternated within pairs. We discarded the first two pairs and
+report the median of the next 30 ratios. Negative values mean less time.
+
+| Work per sample | Change |
+|---|---:|
+| Compile 100 simple functions 30 times | -1.95% |
+| 5,000 Decimal additions, multiplies, divides and quantizes | -29.58% |
+| 50,000 integer dumps through one file-backed Pickler | -58.16% |
+| 5,000 SQLite queries with trace and progress callbacks | +0.49% |
+| 20 local TLS handshakes with a client message callback | -0.47% |
+| 80 pairs of BLAKE2b and BLAKE2s digests of 64 KiB | -13.96% |
+
+The Decimal loop evaluated `((a + b) * a / b).quantize(c)` with inputs
+`123.4`, `9.87` and `0.01`. Counting digits from bit length avoided many
+temporary strings. The Pickler used an in-memory file. Looking up its
+optional reducer directly avoids constructing an exception for every
+missing hook. These measurements cover only the operations listed.
+
 ## Linear callback references
 
 Does pinning callback references with a linear guard stay within the

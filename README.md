@@ -45,23 +45,25 @@ See [doc/user-guide.md](doc/user-guide.md) for the command line,
 
 ## Conformance
 
-[Linux CI at `81096c0`][ci] used Blood `0.0.29`. Both architectures
+[Linux CI at `c59f864`][ci] used Blood `0.0.29`. Both architectures
 passed lint and reported zero regressions against the differential
 test floor.
 
-[ci]: https://github.com/jgarzik/bpython/actions/runs/53107956165
+[ci]: https://github.com/jgarzik/bpython/actions/runs/53111876824
 
 | Check | x86-64 | AArch64 |
 |-------|-------:|--------:|
-| Blood unit tests | 466 / 466 | 466 / 466 |
+| Blood unit tests | 467 / 467 | 467 / 467 |
 | Stdlib modules compiled | 755 / 755 | 755 / 755 |
-| Differential, default | 1,429 / 1,476 | 1,429 / 1,476 |
-| Differential, `--no-pyc` | 1,430 / 1,477 | 1,429 / 1,476 |
+| Differential, default | 1,441 / 1,488 | 1,440 / 1,487 |
+| Differential, `--no-pyc` | 1,441 / 1,488 | 1,439 / 1,486 |
 
-The local Ubuntu 26.04 x86-64 run of `python3.12 tools/run_cpython_tests.py`
-covered 413 suites. It recorded 36,002 passes, 2,217 skips, 13 failures
-and 10 errors. See the [roadmap](doc/roadmap.md#1-conformance-burn-down)
-for outstanding cases and host dependencies.
+At `51e5deb`, a local Ubuntu 26.04 x86-64 run of
+`python3.12 tools/run_cpython_tests.py --jobs 6` covered 413 suites.
+It recorded 36,031 passes, 2,217 skips, three failures and nine errors.
+The idle-thread reuse and manager restart cases passed on isolated retry.
+See the [roadmap](doc/roadmap.md#1-conformance-burn-down) for remaining
+differences and host dependencies.
 
 ## Performance
 

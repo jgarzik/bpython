@@ -36,9 +36,9 @@ CI also fails on lint advice, which leaves the exit status of `blood lint`
 at 0. Fix the finding; a type that must not be copied goes under `affine`
 in `blood-lint.json`.
 
-The built-in docstrings come from CPython 3.12 under the
+The built-in and Decimal type docstrings come from CPython 3.12 under the
 [Python license](LICENSE.python). Run `python3.12 tools/gen_builtin_docs.py`
-after changing native registrations for built-ins.
+after changing built-in registrations or Decimal constructor signatures.
 
 Run long builds and test suites under `nice`. Verify all generated tables
 and C11 shims before committing:
