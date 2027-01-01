@@ -13,22 +13,23 @@ cases differed from CPython in each CI configuration. The runner excludes
 cases that fail under the reference interpreter. See `tests/passing.txt` for
 the regression floor.
 
-After the cursor and POSIX fixes, the local CPython 3.12.3 comparison
-has the following gaps outside the regression floor. Each file appears
-once under its primary subject. A file can exercise several defects.
+The local CPython 3.12.3 comparison has 34 gaps outside the regression
+floor. Each file appears once under its primary subject. A file can
+exercise several defects.
 
 | Area | Files | Example |
 | --- | ---: | --- |
-| Compiler and tokenization | 12 | Named expressions in loop targets |
-| Builtins and descriptors | 9 | Keyword names and type attributes |
-| Tracing and diagnostics | 6 | C call events and trace positions |
+| Compiler and tokenization | 10 | Named expressions in loop targets |
+| Builtins and descriptors | 8 | Keyword names and type attributes |
+| Tracing and diagnostics | 5 | Trace positions and exception reporting |
 | Native modules and serialization | 4 | Pickle reductions and CSV |
-| POSIX and subprocess | 3 | Spawn arguments and audit events |
+| POSIX and subprocess | 2 | Fork arguments and audit events |
 | Memory limits | 3 | Allocation failure and heap growth |
-| Startup and streams | 3 | Buffered I/O at interpreter shutdown |
-| Mixed regression tests | 2 | Earlier review cases |
+| Startup and streams | 1 | Syntax locations at startup |
+| Mixed regression tests | 1 | AST validation and filename decoding |
 
-Run a file by name with `python3.12 tools/difftest.py test_walrus_places`
+Run `python3.12 tools/difftest.py --gaps DIR` to collect current differences
+in a new directory. Run `python3.12 tools/difftest.py test_walrus_places`
 to see the first differences. The local reference also differs on
 `math.acosh` rounding, executable location and the zlib version check.
 These three remain in the regression floor for CI.
@@ -41,6 +42,12 @@ expects an alert or EOF. Keep checking both orders with that test and
 `tests/test_ssl_reset.py`.
 See `tests/cpython_known_failures.txt` for other outstanding cases.
 
+- Allocation failure still reaches the fatal heap path during container
+  growth. A recoverable failure must leave the original object usable.
+  Test recovery under address-space limits as well as large single requests.
+- Marshal can restore tuple cycles through list items and dictionary
+  values. Check nested immutable containers and streamed cycles beyond
+  the early allocation budget separately.
 - Bytecode: about 40% of stdlib functions compile to exactly CPython's
   code. The largest gaps are `LOAD_FAST` for locals known to be assigned
   (bpython emits `LOAD_FAST_CHECK`), jumps on `not x` and `x is None`, and
