@@ -22,3 +22,12 @@ for proto in (2, 3, 4, 5):
 
 for proto in (4, 5):
     print(pickle.dumps([int, str, ..., type(NotImplemented)], proto))
+
+
+def identity(value):
+    return value
+
+
+for proto in (4, 5):
+    for value in (Item, identity):
+        print(pickle.dumps([value.__qualname__, value], proto))

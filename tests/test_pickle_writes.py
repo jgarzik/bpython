@@ -20,3 +20,13 @@ for size in (65535, 65536, 70000):
             print(size, type(value).__name__, protocol,
                   [len(part) for part in stream.parts])
             assert b"".join(stream.parts) == pickle.dumps(obj, protocol)
+
+for raw in (bytes(65536), bytearray(65536)):
+    for value in (raw, pickle.PickleBuffer(raw)):
+        stream = Sink()
+        pickle.dump(value, stream, protocol=5)
+        assert stream.parts[1] is value
+        assert b"".join(stream.parts) == pickle.dumps(value, protocol=5)
+        assert len(stream.parts) == 3
+        pair = pickle.loads(pickle.dumps([value, value], protocol=5))
+        assert pair[0] is pair[1]
