@@ -819,6 +819,7 @@ def main() -> int:
     if args.bigmem:
         resources.extend(["largefile", "extralargefile"])
 
+    total = None
     if args.coverage:
         suites, total = coverage_suites()
     elif args.modules:
@@ -874,7 +875,7 @@ def main() -> int:
             f"{'TOTAL':<24} {'':<10} {tot_pass:>6} {tot_skip:>6} "
             f"{tot_fail:>6} {tot_err:>6} ({tot_ran} ran)"
         )
-    if args.coverage:
+    if total is not None:
         clean, partial, empty, failed_count, missing = coverage_counts(
             ordered, total
         )
