@@ -22,6 +22,7 @@ A function may carry several annotations, on the lines before `pub fn`:
     // @slot T_X.tp_repr        fills that slot of a static type
     // @native CLASS            a native of that signature class
     // @meth T_X.name [class|static]     also @meth0, @meth1
+    // @func1 module.name param         allow the named keyword
     // @func module.name                 also @func0, @func1
     // @getter T_X.name / @setter T_X.name
     // @setup                   a `fn(w: World)` that declares static types
@@ -411,6 +412,7 @@ class Natives:
         self.slot_consts = set() # natives that slots may have
         self.methods = []        # (type, name, const, kind, flag)
         self.funcs = {}          # module -> [(name, const, kind)]
+        self.keywords = {}       # @func1 native -> parameter name ID
         self.getters = {}        # (type, name) -> const
         self.setters = {}
         self.members = []        # (type, name, offset)
@@ -476,7 +478,15 @@ class Natives:
             self.methods.append((owner, name, const, kind, flag))
             return kind
         if kind in ("func", "func0", "func1"):
-            module, name = arg.rsplit(".", 1)
+            target, _, keyword = arg.partition(" ")
+            if keyword:
+                if kind != "func1" or not keyword.isidentifier():
+                    die(f"{path}: invalid keyword on @{kind} {arg}")
+                param = name_const(keyword, names)
+                add_name(names, param, keyword)
+                if self.keywords.setdefault(const, param) != param:
+                    die(f"{path}: conflicting keywords for {const}")
+            module, name = target.rsplit(".", 1)
             cls = "meth" + kind[4:]
             add_name(names, name_const(name, names), name)
             self.funcs.setdefault(module, []).append((name, const, cls))
@@ -643,6 +653,10 @@ def gen_natives(nat, names):
     for const, _, fn, _ in nat.ids:
         out.append(f"        {const} => {blood_str(fn)},")
     out.append('        _ => "?",\n    }\n}\n')
+    out.append("pub fn native_keyword(id: u64) -> u64 {\n    match id {")
+    for const, param in sorted(nat.keywords.items()):
+        out.append(f"        {const} => {param},")
+    out.append("        _ => 0,\n    }\n}\n")
     for cls in CLASSES:
         out.append(gen_dispatch(nat, cls))
     out.append(gen_slots(nat))
