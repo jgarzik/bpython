@@ -33,3 +33,7 @@ for method_obj, offset in ((tp.sample, 40), (tp().sample, 16)):
     print(method_obj.__doc__)
     print(method_obj.__text_signature__)
     method[3] = None
+
+signature = c.create_string_buffer(b"sample($self, /)\n--\n\nlate")
+method[3] = c.addressof(signature)
+print(tp.sample.__text_signature__, tp().sample.__text_signature__)
