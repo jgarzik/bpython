@@ -142,8 +142,9 @@ that C code reads and writes.
   which is also their `id()`. All interpreters share the struct, but each has a
   type object of its own for it. They make that from a copy of the struct as
   the extension wrote it, because the first one fills in inherited slots. Its
-  `tp_dict`, `tp_bases` and `tp_mro` stay those of the first interpreter.
-  Static types are immortal.
+  `tp_dict`, `tp_bases` and `tp_mro` are those of the interpreter that called
+  `PyType_Ready` last, and its twins stay mapped when it ends. Static types are
+  immortal.
 - **Instances** (`src/capi/instances.blood`) get as many words as their C
   struct has, or as the built-in base needs, whichever is more. The base has
   its fields in word memory and the extension has its own in the twin, so the

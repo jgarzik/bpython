@@ -152,7 +152,9 @@ for name in ("_testsinglephase", "_testsinglephase_basic_copy",
             repr(FILE), "FILE") + f"""
 m = load({name!r}, True)
 show(m.sum(1, i := {i}), m.int_const, m.str_const, m.look_up_self() is m)
-show(type(m.error("text")), load({name!r}, True).int_const)""")
+show(type(m.error("text")), load({name!r}, True).int_const)
+sys.modules.pop({name!r}, None)
+show(load({name!r}, True) is m)""")
         interpreters.destroy(one)
 
 print("memory of an object whose interpreter has ended")
