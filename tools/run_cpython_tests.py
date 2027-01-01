@@ -245,6 +245,7 @@ DEFAULT_SUITES = [
     "test.test_lzma",
     "test.test_mailbox",
     "test.test_mailcap",
+    "test.test_marshal",
     "test.test_math",
     "test.test_memoryio",
     "test.test_memoryview",
