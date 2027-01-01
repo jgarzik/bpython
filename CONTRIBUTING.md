@@ -125,8 +125,10 @@ interpreter instead.
 | `stdlib/` | Unmodified CPython 3.12 `Lib/`; never edit |
 | `tests/` | Differential tests and helper modules |
 
-Everything lives in the single namespace `bpython`. Prefix helpers by the
-type or module they belong to (`list_append`, `dict_get`, `str_len`).
+Everything lives in the single namespace `bpython`. Put operations on their
+owning type and call them through the receiver (`p.eat(kind)`). Use a
+module prefix for free functions when the receiver alone cannot name the
+operation. Preserve names required by native dispatch and FFI bindings.
 
 ## Code style
 
@@ -146,9 +148,9 @@ type or module they belong to (`list_append`, `dict_get`, `str_len`).
   underflow.
 - Use `defer decref(w, mut t, x)` and `errdefer decref(w, mut t, x)` over
   manual release-and-refail `catch` arms.
-- Use `defer obj_unlock` / `defer obj_unlock_leaf` whenever a lock spans
-  the rest of its block; never hold `obj_lock` across `decref`, Python
-  callbacks, or blocking I/O.
+- Consume the linear guard returned by each lock. Use
+  `defer ObjectGuard.release(move guard, w, mut t)` for a whole block.
+  Release the guard before `decref`, Python callbacks or blocking I/O.
 - `set_slot` replaces an owned reference slot and drops the old value;
   `clear_slot` drops it and stores `NULL`.
 

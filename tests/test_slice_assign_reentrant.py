@@ -52,6 +52,12 @@ l[1:3] = [D(50), D(51), D(52), D(53)]
 print('assign longer, len seen', log, l)
 
 l = fresh()
+log.clear()
+l[2] = D(2, lambda: log.append(list(map(repr, l))))
+l[1:4] = [D(50), D(51), D(52)]
+print('equal length, list seen', log, l)
+
+l = fresh()
 l[0] = D(0, lambda: l.clear())
 l[::2] = [D(60), D(61), D(62), D(63)]
 print('extended assign, clears', l)

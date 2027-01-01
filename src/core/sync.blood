@@ -7,12 +7,19 @@ priv const SPIN_YIELD_NS: i64 = 50_000
 
 // ---- spinlocks ---------------------------------------------------------
 
+/// A conditional acquisition still produces a guard. Word zero is
+/// reserved, so releasing a skipped acquisition needs no caller flag.
+pub linear struct SpinGuard { priv slot: u64 }
+
 /// Acquires a word-memory spinlock at `slot` using TTAS with timed park
 /// backoff so oversubscribed threads do not livelock.
-pub fn spin_lock(w: World, slot: u64) {
+pub fn spin_lock(w: World, slot: u64, active: bool = true) -> SpinGuard {
+    if !active { return SpinGuard { slot: 0 } }
     let spins: u64 = 0
     loop {
-        if ld_acq(w, slot) == 0 && mem_cas(w, slot, 0, 1) { return }
+        if ld_acq(w, slot) == 0 && mem_cas(w, slot, 0, 1) {
+            return SpinGuard { slot }
+        }
         spins += 1
         if spins > SPIN_LIMIT {
             world_yield_wait(w, SPIN_YIELD_NS)
@@ -22,25 +29,26 @@ pub fn spin_lock(w: World, slot: u64) {
 }
 
 @inline(always)
-pub fn spin_unlock(w: World, slot: u64) {
-    st_rel(w, slot, 0)
+pub fn SpinGuard.release(move g: SpinGuard, w: World) {
+    let SpinGuard { slot } = move g
+    if slot != 0 { st_rel(w, slot, 0) }
 }
 
 // ---- reentrant per-object locks ----------------------------------------
 
-/// Acquires the per-object lock in `OB_SHARED` when multi-threading is
-/// active. Returns `true` when this call acquired the lock (so the
-/// matching `obj_unlock` must release it), or `false` in single-threaded
-/// mode or on a reentrant acquisition by the same thread.
+/// Only the outermost acquisition releases a reentrant lock. The
+/// zero address denotes no acquisition, including single-threaded use.
+pub linear struct ObjectGuard { priv address: u64 }
+
 @inline
-pub fn obj_lock(w: World, mut t: Thread, a: u64) -> bool {
-    if ld(w, G_THREADED) == 0 { return false }
+pub fn obj_lock(w: World, mut t: Thread, a: u64) -> ObjectGuard {
+    if ld(w, G_THREADED) == 0 { return ObjectGuard { address: 0 } }
     for held in t.locks {
-        if held == a { return false }
+        if held == a { return ObjectGuard { address: 0 } }
     }
     obj_lock_slow(w, a)
     t.locks.push(a)
-    true
+    ObjectGuard { address: a }
 }
 
 priv fn obj_lock_slow(w: World, a: u64) {
@@ -61,8 +69,9 @@ priv fn obj_lock_slow(w: World, a: u64) {
 
 /// Releases a per-object lock previously acquired by `obj_lock`.
 @inline
-pub fn obj_unlock(w: World, mut t: Thread, a: u64, locked: bool) {
-    if !locked { return }
+pub fn ObjectGuard.release(move g: ObjectGuard, w: World, mut t: Thread) {
+    let ObjectGuard { address: a } = move g
+    if a == 0 { return }
     let n = t.locks.len()
     if n > 0 && t.locks[n - 1] == a {
         t.locks.truncate(n - 1)
@@ -80,35 +89,46 @@ pub fn obj_unlock(w: World, mut t: Thread, a: u64, locked: bool) {
     let _ = mem_and(w, a + OB_SHARED, 0xFFFF_FFFF_FFFF_FFFF ^ OBF_LOCKED)
 }
 
-/// Non-reentrant leaf lock for read-only helpers taking immutable `t`.
-/// Callers must never hold another lock on `a` or invoke Python code.
+/// Leaf locks never enter the thread's reentrant lock stack.
+pub linear struct LeafGuard { priv address: u64 }
+
 @inline
-pub fn obj_lock_leaf(w: World, a: u64) -> bool {
-    if ld(w, G_THREADED) == 0 { return false }
+pub fn obj_lock_leaf(w: World, a: u64) -> LeafGuard {
+    if ld(w, G_THREADED) == 0 { return LeafGuard { address: 0 } }
     obj_lock_slow(w, a)
-    true
+    LeafGuard { address: a }
 }
 
 @inline
-pub fn obj_unlock_leaf(w: World, a: u64, locked: bool) {
-    if !locked { return }
+pub fn LeafGuard.release(move g: LeafGuard, w: World) {
+    let LeafGuard { address: a } = move g
+    if a == 0 { return }
     let _ = mem_and(w, a + OB_SHARED, 0xFFFF_FFFF_FFFF_FFFF ^ OBF_LOCKED)
 }
 
 // ---- stop-the-world (STW) protocol -------------------------------------
+
+/// Run a blocking host operation outside the interpreter. Keep the
+/// thread out of the callback so it cannot touch Python state.
+@inline
+pub fn detached<R: ?Discard>(w: World, mut t: Thread, operation: || -> R) -> R {
+    thread_detach(w, mut t)
+    defer thread_attach(w, mut t)
+    operation()
+}
 
 /// Detaches `t` before entering a blocking operation (sleep, lock wait)
 /// or on thread exit, so STW GC never waits on a blocked thread.
 pub fn thread_detach(w: World, mut t: Thread) {
     if !t.attached { return }
     t.attached = false
-    spin_lock(w, G_STW_LOCK)
+    let stw_guard = spin_lock(w, G_STW_LOCK)
     let rem = ld(w, G_ACTIVE_THREADS) - 1
     st(w, G_ACTIVE_THREADS, rem)
     if ld(w, G_STW_ACTIVE) != 0 && rem == 1 {
         world_stw_ack_release(w, 1)
     }
-    spin_unlock(w, G_STW_LOCK)
+    SpinGuard.release(move stw_guard, w)
     thread_detach_trace_sync(w, t)
     gil_drop(w, mut t)
 }
@@ -116,28 +136,28 @@ pub fn thread_detach(w: World, mut t: Thread) {
 /// Registers a newly spawned worker and latches multi-threaded mode before
 /// spawning the OS thread.
 pub fn thread_enter_worker_spawn(w: World) {
-    spin_lock(w, G_STW_LOCK)
+    let stw_guard = spin_lock(w, G_STW_LOCK)
     st(w, G_LIVE_WORKERS, ld(w, G_LIVE_WORKERS) + 1)
     st_rel(w, G_THREADED, 1)
     let _ = mem_and(w, G_EVAL_BREAKER, 0xFFFF_FFFF_FFFF_FFFF ^ EB_UNLATCH)
-    spin_unlock(w, G_STW_LOCK)
+    SpinGuard.release(move stw_guard, w)
 }
 
 /// Rolls back `thread_enter_worker_spawn` if OS thread creation fails.
 pub fn thread_rollback_worker_spawn(w: World) {
-    spin_lock(w, G_STW_LOCK)
+    let stw_guard = spin_lock(w, G_STW_LOCK)
     let live = ld(w, G_LIVE_WORKERS) - 1
     st(w, G_LIVE_WORKERS, live)
     if live == 0 {
         let _ = mem_or(w, G_EVAL_BREAKER, EB_UNLATCH)
     }
-    spin_unlock(w, G_STW_LOCK)
+    SpinGuard.release(move stw_guard, w)
 }
 
 /// Final worker detach and unlatch trigger, called after the worker has
 /// finished all object decrefs and flushed its thread allocator cache.
 pub fn thread_exit_worker(w: World, mut t: Thread) {
-    spin_lock(w, G_STW_LOCK)
+    let stw_guard = spin_lock(w, G_STW_LOCK)
     if t.attached {
         t.attached = false
         let rem = ld(w, G_ACTIVE_THREADS) - 1
@@ -151,7 +171,7 @@ pub fn thread_exit_worker(w: World, mut t: Thread) {
     if live == 0 {
         let _ = mem_or(w, G_EVAL_BREAKER, EB_UNLATCH)
     }
-    spin_unlock(w, G_STW_LOCK)
+    SpinGuard.release(move stw_guard, w)
     gil_drop(w, mut t)
 }
 
@@ -173,24 +193,24 @@ pub fn is_signal_thread(w: World, t: Thread) -> bool {
 /// spawned worker threads have exited.
 pub fn thread_try_unlatch(w: World, t: Thread) {
     if !is_main_thread(w, t) || t.locks.len() != 0 { return }
-    spin_lock(w, G_STW_LOCK)
+    let stw_guard = spin_lock(w, G_STW_LOCK)
     let _ = mem_and(w, G_EVAL_BREAKER, 0xFFFF_FFFF_FFFF_FFFF ^ EB_UNLATCH)
     if ld(w, G_LIVE_WORKERS) == 0 && ld(w, G_STW_ACTIVE) == 0 {
         st_rel(w, G_THREADED, 0)
     }
-    spin_unlock(w, G_STW_LOCK)
+    SpinGuard.release(move stw_guard, w)
 }
 
 priv fn thread_attach_inner(w: World, mut t: Thread) {
-    spin_lock(w, G_STW_LOCK)
+    let stw_guard = spin_lock(w, G_STW_LOCK)
     if ld(w, G_STW_ACTIVE) == 0 {
         st(w, G_ACTIVE_THREADS, ld(w, G_ACTIVE_THREADS) + 1)
         t.attached = true
-        spin_unlock(w, G_STW_LOCK)
+        SpinGuard.release(move stw_guard, w)
         return
     }
     st(w, G_STW_PARKED, ld(w, G_STW_PARKED) + 1)
-    spin_unlock(w, G_STW_LOCK)
+    SpinGuard.release(move stw_guard, w)
     world_stw_park_acquire(w, 1)
     // stw_leave already transferred our G_ACTIVE_THREADS count before waking.
     t.attached = true
@@ -219,7 +239,7 @@ priv fn thread_settle(w: World, mut t: Thread) {
 
 /// Parks `t` while `G_STW_LOCK` is held, dropping `G_ACTIVE_THREADS` and
 /// waking the STW initiator if `t` was the last running thread.
-priv fn stw_park_locked(w: World, mut t: Thread) {
+priv fn stw_park_locked(w: World, mut t: Thread, move stw_guard: SpinGuard) {
     t.attached = false
     let rem = ld(w, G_ACTIVE_THREADS) - 1
     st(w, G_ACTIVE_THREADS, rem)
@@ -227,7 +247,7 @@ priv fn stw_park_locked(w: World, mut t: Thread) {
     if rem == 1 {
         world_stw_ack_release(w, 1)
     }
-    spin_unlock(w, G_STW_LOCK)
+    SpinGuard.release(move stw_guard, w)
     world_stw_park_acquire(w, 1)
     // stw_leave already transferred our G_ACTIVE_THREADS count before waking,
     // so the next stw_enter must wait for us to reach a safepoint.
@@ -238,12 +258,12 @@ priv fn stw_park_locked(w: World, mut t: Thread) {
 /// armed. Parks the thread until the STW initiator calls `stw_leave`.
 pub fn stw_poll(w: World, mut t: Thread) {
     if !t.attached { return }
-    spin_lock(w, G_STW_LOCK)
+    let stw_guard = spin_lock(w, G_STW_LOCK)
     if ld(w, G_STW_ACTIVE) == 0 {
-        spin_unlock(w, G_STW_LOCK)
+        SpinGuard.release(move stw_guard, w)
         return
     }
-    stw_park_locked(w, mut t)
+    stw_park_locked(w, mut t, move stw_guard)
     thread_settle(w, mut t)
 }
 
@@ -252,20 +272,20 @@ pub fn stw_poll(w: World, mut t: Thread) {
 pub fn stw_enter(w: World, mut t: Thread) -> bool {
     if ld_acq(w, G_THREADED) == 0 { return false }
     loop {
-        spin_lock(w, G_STW_LOCK)
+        let stw_guard = spin_lock(w, G_STW_LOCK)
         if ld(w, G_STW_ACTIVE) == 0 {
             st(w, G_STW_ACTIVE, 1)
             let others = ld(w, G_ACTIVE_THREADS) - 1
             if others > 0 {
                 let _ = mem_or(w, G_EVAL_BREAKER, EB_STOP_WORLD)
             }
-            spin_unlock(w, G_STW_LOCK)
+            SpinGuard.release(move stw_guard, w)
             if others > 0 {
                 world_stw_ack_acquire(w, 1)
             }
             return true
         }
-        stw_park_locked(w, mut t)
+        stw_park_locked(w, mut t, move stw_guard)
         thread_settle(w, mut t)
     }
 }
@@ -275,7 +295,7 @@ pub fn stw_enter(w: World, mut t: Thread) -> bool {
 /// collections cannot starve woken threads.
 pub fn stw_leave(w: World, entered: bool) {
     if !entered { return }
-    spin_lock(w, G_STW_LOCK)
+    let stw_guard = spin_lock(w, G_STW_LOCK)
     let _ = mem_and(w, G_EVAL_BREAKER, 0xFFFF_FFFF_FFFF_FFFF ^ EB_STOP_WORLD)
     let parked = ld(w, G_STW_PARKED)
     st(w, G_STW_PARKED, 0)
@@ -286,7 +306,7 @@ pub fn stw_leave(w: World, entered: bool) {
     if parked > 0 {
         world_stw_park_release(w, parked)
     }
-    spin_unlock(w, G_STW_LOCK)
+    SpinGuard.release(move stw_guard, w)
 }
 
 // ---- semaphore pool for `_thread.LockType` -----------------------------
@@ -355,7 +375,7 @@ pub fn fork_reset_child_world(w: World, mut t: Thread) needs { Sys } {
     t.attached = true
     t.child_sig_polls = 0
     t.locks.truncate(0)
-    if t.sentinel_lock.bits != 0 {
+    if !t.sentinel_lock.is_null() {
         let old = t.sentinel_lock
         t.sentinel_lock = NULL
         decref(w, mut t, old)
@@ -378,22 +398,22 @@ pub fn sync_init(w: World) needs { Sys } {
 /// Allocates a semaphore slot index (`0..PY_LOCK_POOL_SIZE`) initialized
 /// with 1 permit, or returns `PY_LOCK_POOL_SIZE` if the pool is exhausted.
 pub fn py_sem_alloc(w: World) -> u64 {
-    spin_lock(w, G_LOCK_POOL_LOCK)
+    let lock_pool_guard = spin_lock(w, G_LOCK_POOL_LOCK)
     let head = ld(w, G_LOCK_POOL_HEAD)
     if head != 0 {
         let idx = head - 1
         let link = ld(w, G_LOCK_POOL_LINK)
         st(w, G_LOCK_POOL_HEAD, ld(w, link + idx))
-        spin_unlock(w, G_LOCK_POOL_LOCK)
+        SpinGuard.release(move lock_pool_guard, w)
         return idx
     }
     let next = ld(w, G_LOCK_POOL_NEXT)
     if next >= PY_LOCK_POOL_SIZE {
-        spin_unlock(w, G_LOCK_POOL_LOCK)
+        SpinGuard.release(move lock_pool_guard, w)
         return PY_LOCK_POOL_SIZE
     }
     st(w, G_LOCK_POOL_NEXT, next + 1)
-    spin_unlock(w, G_LOCK_POOL_LOCK)
+    SpinGuard.release(move lock_pool_guard, w)
     next
 }
 
@@ -402,9 +422,9 @@ pub fn py_sem_free(w: World, idx: u64) {
     if idx >= PY_LOCK_POOL_SIZE { return }
     world_py_lock_drain(w, idx)
     world_py_lock_release(w, idx)
-    spin_lock(w, G_LOCK_POOL_LOCK)
+    let lock_pool_guard = spin_lock(w, G_LOCK_POOL_LOCK)
     let link = ld(w, G_LOCK_POOL_LINK)
     st(w, link + idx, ld(w, G_LOCK_POOL_HEAD))
     st(w, G_LOCK_POOL_HEAD, idx + 1)
-    spin_unlock(w, G_LOCK_POOL_LOCK)
+    SpinGuard.release(move lock_pool_guard, w)
 }

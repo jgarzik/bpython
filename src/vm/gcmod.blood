@@ -96,9 +96,10 @@ priv fn gc_can_untrack(w: World, a: u64) -> bool {
 }
 
 priv fn gc_partition(w: World, mut t: Thread, objs: [u64], live_head: u64,
-    dead_head: u64) needs { Sys } {
+    dead_head: u64) -> u64 needs { Sys } {
     let n = objs.len()
-    if n == 0 { return }
+    if n == 0 { return 0 }
+    let survivors: u64 = 0
     let refs: Vec<i64> = []
     let state: Vec<u8> = []
     for i in 0..n {
@@ -154,12 +155,14 @@ priv fn gc_partition(w: World, mut t: Thread, objs: [u64], live_head: u64,
             let _ = mem_and(w, a + OB_SHARED, clear_mask)
             if !gc_can_untrack(w, a) {
                 gc_link_into(w, live_head, a)
+                survivors += 1
             }
         } else {
             let _ = mem_or(w, a + OB_SHARED, OBF_GC_REACHABLE)
             gc_link_into(w, dead_head, a)
         }
     }
+    survivors
 }
 
 /// Clears weakrefs inside `unreach` and detaches weakrefs pointing into
@@ -195,11 +198,11 @@ priv fn gc_finalize_garbage(w: World, mut t: Thread, unreach: u64, seen: u64)
     for pass in 0..2u64 {
         loop {
             let mt = ld(w, G_THREADED) != 0
-            if mt { spin_lock(w, G_GC_LOCK) }
+            let gc_guard = spin_lock(w, G_GC_LOCK, mt)
             let empty = gc_list_empty(w, unreach)
             let a: u64 = if empty { 0 } else { gc_next(w, unreach) }
             if !empty { gc_move_node(w, a, seen) }
-            if mt { spin_unlock(w, G_GC_LOCK) }
+            SpinGuard.release(move gc_guard, w)
             if empty { break }
             if pass == 0 && gc_is_inner_io(w, a) { continue }
             if refcount(w, a) == 0 { continue }
@@ -211,9 +214,9 @@ priv fn gc_finalize_garbage(w: World, mut t: Thread, unreach: u64, seen: u64)
             }
         }
         let mt = ld(w, G_THREADED) != 0
-        if mt { spin_lock(w, G_GC_LOCK) }
+        let gc_guard = spin_lock(w, G_GC_LOCK, mt)
         gc_move_all(w, seen, unreach)
-        if mt { spin_unlock(w, G_GC_LOCK) }
+        SpinGuard.release(move gc_guard, w)
     }
 }
 
@@ -234,14 +237,14 @@ priv fn gc_delete_garbage(w: World, mut t: Thread, unreach: u64, next_head: u64)
         let garb = gc_ensure_list(w, mut t, G_GC_GARBAGE)
         loop {
             let mt = ld(w, G_THREADED) != 0
-            if mt { spin_lock(w, G_GC_LOCK) }
+            let gc_guard = spin_lock(w, G_GC_LOCK, mt)
             let empty = gc_list_empty(w, unreach)
             let a: u64 = if empty { 0 } else { gc_next(w, unreach) }
             if !empty {
                 let _ = mem_and(w, a + OB_SHARED, clear_mask)
                 gc_move_node(w, a, next_head)
             }
-            if mt { spin_unlock(w, G_GC_LOCK) }
+            SpinGuard.release(move gc_guard, w)
             if empty { break }
             gc_offer(w, mut t, garb, ptr(a))
         }
@@ -249,13 +252,13 @@ priv fn gc_delete_garbage(w: World, mut t: Thread, unreach: u64, next_head: u64)
     }
     loop {
         let mt = ld(w, G_THREADED) != 0
-        if mt { spin_lock(w, G_GC_LOCK) }
+        let gc_guard = spin_lock(w, G_GC_LOCK, mt)
         let empty = gc_list_empty(w, unreach)
         let a: u64 = if empty { 0 } else { gc_next(w, unreach) }
         if !empty {
             let _ = mem_and(w, a + OB_SHARED, clear_mask)
         }
-        if mt { spin_unlock(w, G_GC_LOCK) }
+        SpinGuard.release(move gc_guard, w)
         if empty { break }
         if refcount(w, a) == 0 {
             gc_untrack(w, a)
@@ -269,11 +272,11 @@ priv fn gc_delete_garbage(w: World, mut t: Thread, unreach: u64, next_head: u64)
             decref(w, mut t, ptr(a))
         }
         let mt2 = ld(w, G_THREADED) != 0
-        if mt2 { spin_lock(w, G_GC_LOCK) }
+        let gc_guard = spin_lock(w, G_GC_LOCK, mt2)
         if !gc_list_empty(w, unreach) && gc_next(w, unreach) == a {
             gc_move_node(w, a, next_head)
         }
-        if mt2 { spin_unlock(w, G_GC_LOCK) }
+        SpinGuard.release(move gc_guard, w)
     }
     (n, 0)
 }
@@ -306,7 +309,7 @@ priv fn gc_invoke_callbacks(w: World, mut t: Thread, phase: str, gen: u64,
         decref(w, mut t, r)
         decref(w, mut t, cb)
     }
-    if saved.bits != 0 {
+    if !saved.is_null() {
         let _ = err_restore(w, mut t, saved)
     }
 }
@@ -339,7 +342,7 @@ pub fn gc_collect_gen(w: World, mut t: Thread, gen: u64) -> i64
     for g in 0..(gen + 1) {
         gc_detach_ring(w, ld(w, G_GC_GEN0 + g), mut objs)
     }
-    gc_partition(w, mut t, objs, next_head, unreach)
+    let survivors = gc_partition(w, mut t, objs, next_head, unreach)
     let has_unreach = !gc_list_empty(w, unreach)
     if has_unreach {
         gc_detach_weakrefs(w, mut t, unreach, mut wrcbs)
@@ -364,11 +367,18 @@ pub fn gc_collect_gen(w: World, mut t: Thread, gen: u64) -> i64
         let stw2 = stw_enter(w, mut t)
         let post: Vec<u64> = []
         gc_detach_ring(w, unreach, mut post)
-        gc_partition(w, mut t, post, next_head, unreach)
+        survivors += gc_partition(w, mut t, post, next_head, unreach)
         stw_leave(w, stw2)
         let (c, u) = gc_delete_garbage(w, mut t, unreach, next_head)
         collected = c
         uncollectable = u
+    }
+
+    if gen == 2 {
+        st(w, G_GC_LONG_LIVED_TOTAL, survivors)
+        st(w, G_GC_LONG_LIVED_PENDING, 0)
+    } else if gen == 1 {
+        let _ = mem_add(w, G_GC_LONG_LIVED_PENDING, survivors)
     }
 
     let sb = G_GC_STATS_BASE + gen * 3
@@ -389,7 +399,10 @@ priv fn gc_collect_if_needed(w: World, mut t: Thread) needs { Sys } {
     let t0 = ld(w, G_GC_THRESH0)
     if t0 == 0 || ld(w, G_GC_COUNT0) <= t0 { return }
     let t2 = ld(w, G_GC_THRESH2)
-    if t2 > 0 && ld(w, G_GC_COUNT2) > t2 {
+    // As in CPython, amortize full scans over a quarter of the last
+    // long-lived population. Explicit gc.collect() bypasses this test.
+    if t2 > 0 && ld(w, G_GC_COUNT2) > t2
+        && ld(w, G_GC_LONG_LIVED_PENDING) >= ld(w, G_GC_LONG_LIVED_TOTAL) / 4 {
         let _ = gc_collect_gen(w, mut t, 2)
         return
     }
@@ -447,7 +460,7 @@ pub fn gc_collect_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let names: Vec<u64> = [S_GENERATION]
     unpack_args(w, mut t, args, "collect", names, 0, 1, 0, mut out)?
     let gen: i64 = 2
-    if out[0].bits != 0 {
+    if !out[0].is_null() {
         gen = as_ssize(w, mut t, out[0], T_OVERFLOW_ERROR)?
     }
     if gen < 0 || gen > 2 {
@@ -605,7 +618,7 @@ pub fn gc_flush_live_io(w: World, mut t: Thread) needs { Sys } {
             PyErr { .. } => { err_clear(w, mut t); NULL }
         }
         let is_closed = false
-        if closed_v.bits != 0 {
+        if !closed_v.is_null() {
             is_closed = try { obj_truth(w, mut t, closed_v)? } catch {
                 PyErr { .. } => { err_clear(w, mut t); true }
             }
@@ -630,7 +643,7 @@ pub fn gc_get_objects_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let names: Vec<u64> = [S_GENERATION]
     unpack_args(w, mut t, args, "get_objects", names, 0, 1, 0, mut params)?
     let gen: i64 = -1
-    if params[0].bits != 0 && params[0].bits != NONE.bits {
+    if !params[0].is_null() && params[0].bits != NONE.bits {
         gen = as_ssize(w, mut t, params[0], T_OVERFLOW_ERROR)?
     }
     if gen < -1 {
@@ -820,7 +833,7 @@ pub fn gc_report_shutdown_garbage(w: World, mut t: Thread) needs { Sys } {
     } catch {
         PyErr { .. } => {
             let exc = err_take(mut t)
-            if exc.bits != 0 {
+            if !exc.is_null() {
                 print_exception(w, mut t, exc)
                 decref(w, mut t, exc)
             }

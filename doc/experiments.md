@@ -3,7 +3,36 @@
 Measurements behind design decisions. Each entry states the hypothesis,
 what was measured, and what it showed. Host for all entries: Linux x86-64,
 24 cores, release builds unless noted (Blood pinned at
-0.0.25; earlier entries used 0.0.20).
+0.0.25 for older entries, 0.0.20 for the earliest ones).
+
+## Cost of typed IDs, methods and linear guards
+
+With Blood 0.0.29, the target was at most 2% overhead for stronger
+checks. We alternated the original and changed release binaries on the
+same six CPUs. After one warmup, we compared median elapsed times over
+21 runs of each of the seven compute workloads in `tools/bench.py`,
+`mt_4threads` and `compile_100fn`.
+
+The geometric mean of the nine time ratios was 1.000. The largest
+increase was 3.6% for `compile_100fn`. A longer check of that workload
+alone gave 6.034 ms before and 6.125 ms after over 151 runs (+1.5%).
+These measurements cannot establish a hard bound on individual runs.
+
+In isolation, linear lock guards gave a geometric mean ratio of 0.993.
+For the pickle reader, 10,000 calls to `pickle.load` on fresh `BytesIO`
+streams took 32.00 ms before and 31.56 ms after (31-run medians).
+
+## Compiler and local string growth
+
+Quadrupling the input exposed repeated scans and copies. On increasing
+the number of definitions, assignments or handlers from 2,000 to 8,000,
+`tools/check_compile_scaling.py` measured growth of 16.9×, 19.4× and
+17.1× respectively. Indexing the lookups reduced those ratios to 4.3×,
+4.1× and 5.1×. The check takes the median of three compilations.
+
+Increasing local string appends from 20,000 to 80,000 gave 15.2×
+growth in `tools/check_string_scaling.py`. Reusing spare capacity when
+the local and stack own the only references reduced growth to 3.9×.
 
 ## Dispatch by `match` is fast enough for an eval loop
 

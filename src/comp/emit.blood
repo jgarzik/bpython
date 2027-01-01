@@ -7,8 +7,13 @@
 /// final `T_CODE` construction via `code_new`.
 namespace bpython
 
-pub const NO_EXC: i32 = -1
-pub const NO_LABEL: u32 = 0xFFFF_FFFF
+/// A symbolic branch destination, resolved after laying out cold blocks.
+@derive(Copy, Eq)
+pub struct Label { priv index: u32 }
+
+/// Index into the exception regions of one code object.
+@derive(Copy, Eq)
+pub struct RegionId { priv index: u32 }
 
 pub fn span_none() -> Span {
     Span { lineno: 0, col: 0, end_lineno: 0, end_col: 0 }
@@ -18,16 +23,15 @@ pub fn span_none() -> Span {
 pub struct Ins {
     pub op: u64
     pub arg: u64
-    pub has_target: bool
-    pub target: u32
+    pub target: Option<Label>
     pub span: Span
-    pub exc_id: i32
+    pub exc_id: Option<RegionId>
     pub cold: bool
 }
 
 @derive(Copy)
 pub struct ExcRegion {
-    pub target: u32
+    pub target: Label
     pub start_ins: u64
     pub start_cold: bool
     pub depth_delta: i64
@@ -40,9 +44,11 @@ pub struct Emitter {
     pub label_cold: Vec<bool>
     pub cold_depth: u64
     pub exc_regions: Vec<ExcRegion>
-    pub exc_stack: Vec<i32>
+    pub exc_stack: Vec<RegionId>
     pub consts: Vec<Val>
     pub names: Vec<Val>
+    priv name_index: Map<str, u64>
+    priv const_index: Map<u64, Vec<u64>>
     pub firstlineno: u64
     pub argcount: u64
     pub posonly: u64
@@ -55,7 +61,7 @@ pub struct Emitter {
     pub qualname: str
 }
 
-pub fn emitter_new(filename: str, name: str, qualname: str,
+pub fn Emitter.new(filename: str, name: str, qualname: str,
     firstlineno: u64, argcount: u64, posonly: u64, kwonly: u64,
     flags: u64, lpnames: [str], lpkinds: [u8]) -> Emitter {
     let lpn: Vec<str> = Vec.with_capacity(lpnames.len())
@@ -71,6 +77,8 @@ pub fn emitter_new(filename: str, name: str, qualname: str,
         exc_stack: [],
         consts: [],
         names: [],
+        name_index: Map.new(),
+        const_index: Map.new(),
         firstlineno: if firstlineno == 0 { 1 } else { firstlineno },
         argcount,
         posonly,
@@ -85,30 +93,32 @@ pub fn emitter_new(filename: str, name: str, qualname: str,
 }
 
 /// Releases owned Python values held in `consts` and `names`.
-pub fn emitter_free(w: World, mut t: Thread, mut em: Emitter)
+pub fn Emitter.free(mut em: Emitter, w: World, mut t: Thread)
     needs { Sys } {
     for v in em.consts { decref(w, mut t, v) }
     for v in em.names { decref(w, mut t, v) }
     em.consts.truncate(0)
     em.names.truncate(0)
+    em.name_index.clear()
+    em.const_index.clear()
 }
 
 // ---- labels & exception regions ----------------------------------------
 
-pub fn emit_new_label(mut em: Emitter) -> u32 {
-    let id = em.labels.len().to_u32()
+pub fn Emitter.new_label(mut em: Emitter) -> Label {
+    let id = Label { index: em.labels.len().to_u32() }
     em.labels.push(-1)
     em.label_cold.push(false)
     id
 }
 
-pub fn emit_label(mut em: Emitter, lbl: u32) {
-    let idx = lbl.to_u64()
+pub fn Emitter.label(mut em: Emitter, lbl: Label) {
+    let idx = lbl.index.to_u64()
     em.labels[idx] = em.insns.len().to_i64()
     em.label_cold[idx] = em.cold_depth > 0
 }
 
-pub fn emit_last_span(em: Emitter) -> Span {
+pub fn Emitter.last_span(em: Emitter) -> Span {
     // Last lined instruction: trailing span_none() jumps must not hide
     // the implicit return's line.
     let i = em.insns.len()
@@ -119,9 +129,9 @@ pub fn emit_last_span(em: Emitter) -> Span {
     span_none()
 }
 
-pub fn emit_exc_push(mut em: Emitter, target: u32, depth_delta: i64,
-    lasti: bool) -> i32 {
-    let id = em.exc_regions.len().to_i32()
+pub fn Emitter.exc_push(mut em: Emitter, target: Label, depth_delta: i64,
+    lasti: bool) -> RegionId {
+    let id = RegionId { index: em.exc_regions.len().to_u32() }
     em.exc_regions.push(ExcRegion {
         target,
         start_ins: em.insns.len(),
@@ -133,45 +143,42 @@ pub fn emit_exc_push(mut em: Emitter, target: u32, depth_delta: i64,
     id
 }
 
-pub fn emit_exc_pop(mut em: Emitter) -> i32 {
-    let n = em.exc_stack.len()
-    if n == 0 { return NO_EXC }
-    let top = em.exc_stack[n - 1]
-    em.exc_stack.truncate(n - 1)
-    top
+pub fn Emitter.exc_pop(mut em: Emitter) -> Option<RegionId> {
+    match try em.exc_stack.pop() {
+        .Ok(id) => .Some(id),
+        .Err(_) => .None,
+    }
 }
 
-pub fn emit_exc_restore(mut em: Emitter, id: i32) {
-    em.exc_stack.push(id)
+pub fn Emitter.exc_restore(mut em: Emitter, previous: Option<RegionId>) {
+    if previous is .Some(id) { em.exc_stack.push(id) }
 }
 
-priv fn cur_exc(em: Emitter) -> i32 {
+pub fn Emitter.cur_exc(em: Emitter) -> Option<RegionId> {
     let n = em.exc_stack.len()
-    if n == 0 { NO_EXC } else { em.exc_stack[n - 1] }
+    if n == 0 { .None } else { .Some(em.exc_stack[n - 1]) }
 }
 
 // ---- emitting instructions ---------------------------------------------
 
-pub fn emit_op(mut em: Emitter, op: u64, arg: u64, sp: Span) {
-    let exc_id = cur_exc(em)
+pub fn Emitter.op(mut em: Emitter, op: u64, arg: u64, sp: Span) {
+    let exc_id = em.cur_exc()
     em.insns.push(Ins {
         op,
         arg,
-        has_target: false,
-        target: NO_LABEL,
+        target: .None,
         span: sp,
         exc_id,
         cold: em.cold_depth > 0,
     })
 }
 
-pub fn emit_jump(mut em: Emitter, op: u64, target: u32, sp: Span) {
-    let exc_id = cur_exc(em)
+pub fn Emitter.jump(mut em: Emitter, op: u64, target: Label, sp: Span) {
+    let exc_id = em.cur_exc()
     em.insns.push(Ins {
         op,
         arg: 0,
-        has_target: true,
-        target,
+        target: .Some(target),
         span: sp,
         exc_id,
         cold: em.cold_depth > 0,
@@ -231,13 +238,13 @@ pub fn const_key_eq(w: World, a: Val, b: Val) -> bool {
         let pos: u64 = 0
         loop {
             let (ka, next) = set_next(w, a.bits, pos)
-            if ka.bits == 0 { break }
+            if ka.is_null() { break }
             pos = next
             let found = false
             let bpos: u64 = 0
             loop {
                 let (kb, bnext) = set_next(w, b.bits, bpos)
-                if kb.bits == 0 { break }
+                if kb.is_null() { break }
                 bpos = bnext
                 if const_key_eq(w, ka, kb) {
                     found = true
@@ -251,16 +258,16 @@ pub fn const_key_eq(w: World, a: Val, b: Val) -> bool {
     a.bits == b.bits
 }
 
-/// Canonicalizes `val` (consuming an owned reference) through `pool` so equal
-/// constants share object identity across a compilation, recursively merging
-/// tuple and frozenset elements up to depth 32.
+// Hash the same payloads as const_key_eq, including boxed numbers.
+// Equality always settles collisions, including unordered frozen sets.
 priv fn const_hash(w: World, v: Val) -> u64 {
-    if !v.is_ptr() { return v.bits }
-    let tp = obj_type(w, v.bits)
-    if tp == T_INT {
-        if v.is_int() { return v.bits ^ 0x9e3779b97f4a7c15 }
-        return int_hash(w, v).to_u64()
+    let tp = type_of(w, v)
+    if tp == T_INT { return int_hash(w, v).to_u64() }
+    if tp == T_COMPLEX {
+        let (re, im) = complex_parts(w, v)
+        return re.to_bits().rotate_left(17) ^ im.to_bits()
     }
+    if tp == T_FROZENSET { return set_len(w, v.bits) }
     if tp == T_STR { return str_hash(w, v.bits).to_u64() }
     if tp == T_FLOAT { return float_val(w, v).to_bits() }
     if tp == T_BYTES { return bytes_hash(w, v.bits).to_u64() }
@@ -274,19 +281,28 @@ priv fn const_hash(w: World, v: Val) -> u64 {
     v.bits
 }
 
-priv fn const_index_grow(w: World, mut pool: Vec<Val>, mut index: Vec<u64>) {
-    let new_len = if index.len() == 0 { 16 } else { index.len() * 2 }
-    let ni: Vec<u64> = Vec.with_capacity(new_len)
-    for _ in 0..new_len { ni.push(0) }
-    for i in 0..pool.len() {
-        let slot = const_hash(w, pool[i]) & (new_len - 1)
-        while ni[slot] != 0 { slot = (slot + 1) & (new_len - 1) }
-        ni[slot] = i + 1
-    }
-    index = move ni
+// Vectors retain insertion order and own the references. Index entries
+// only borrow positions, so deduplication never runs a Python callback.
+priv fn index_position(mut index: Map<u64, Vec<u64>>, key: u64, pos: u64) {
+    let _ = index.update_or_insert(key, { => [pos] },
+        { mut positions => positions.push(pos) })
 }
 
-pub fn merge_const(w: World, mut t: Thread, mut pool: Vec<Val>, mut index: Vec<u64>, val: Val,
+priv fn const_position(w: World, pool: [Val], index: Map<u64, Vec<u64>>,
+    key: u64, value: Val) -> Option<u64> {
+    if index.get_view(key) is .Some(positions) {
+        for i in positions {
+            if const_key_eq(w, pool[i], value) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Canonicalizes `val` (consuming an owned reference) through `pool` so equal
+/// constants share object identity across a compilation, recursively merging
+/// tuple and frozenset elements up to depth 32.
+pub fn merge_const(w: World, mut t: Thread, mut pool: Vec<Val>,
+    mut index: Map<u64, Vec<u64>>, val: Val,
     depth: u64) -> Val needs { Sys } {
     if !val.is_ptr() { return val }
     let tp = obj_type(w, val.bits)
@@ -319,7 +335,7 @@ pub fn merge_const(w: World, mut t: Thread, mut pool: Vec<Val>, mut index: Vec<u
             let pos: u64 = 0
             loop {
                 let (orig, next) = set_next(w, v.bits, pos)
-                if orig.bits == 0 { break }
+                if orig.is_null() { break }
                 pos = next
                 let m = merge_const(w, mut t, mut pool, mut index, newref(w, t, orig),
                     depth + 1)
@@ -348,12 +364,12 @@ pub fn merge_const(w: World, mut t: Thread, mut pool: Vec<Val>, mut index: Vec<u
             }
         }
     }
-    for i in 0..pool.len() {
-        if const_key_eq(w, pool[i], v) {
-            decref(w, mut t, v)
-            return newref(w, t, pool[i])
-        }
+    let key = const_hash(w, v)
+    if const_position(w, pool, index, key, v) is .Some(i) {
+        decref(w, mut t, v)
+        return newref(w, t, pool[i])
     }
+    index_position(mut index, key, pool.len())
     pool.push(newref(w, t, v))
     v
 }
@@ -373,37 +389,33 @@ priv fn is_name_str(w: World, s: u64) -> bool {
 
 /// Adds `val` (consuming an owned reference) to the constant pool,
 /// deduplicating when `dedup` is true. Returns its index.
-pub fn emit_add_const(w: World, mut t: Thread, mut em: Emitter, val: Val,
+pub fn Emitter.add_const(mut em: Emitter, w: World, mut t: Thread,
+    val: Val,
     dedup: bool) -> u64 needs { Sys } {
     let v = if is_exact(w, val, T_STR) && is_name_str(w, val.bits) {
         intern(w, mut t, val)
     } else { val }
+    let key = const_hash(w, v)
     if dedup {
-        for i in 0..em.consts.len() {
-            if const_key_eq(w, em.consts[i], v) {
-                decref(w, mut t, v)
-                return i
-            }
+        if const_position(w, em.consts, em.const_index, key, v) is .Some(i) {
+            decref(w, mut t, v)
+            return i
         }
     }
     let idx = em.consts.len()
+    index_position(mut em.const_index, key, idx)
     em.consts.push(v)
     idx
 }
 
 /// Adds an interned identifier to `co_names` (deduplicated) and returns
 /// its index.
-pub fn emit_add_name(w: World, mut t: Thread, mut em: Emitter,
+pub fn Emitter.add_name(mut em: Emitter, w: World, mut t: Thread,
     name: str) -> u64 needs { Sys } {
-    let s = intern_new(w, mut t, name)
-    for i in 0..em.names.len() {
-        if em.names[i].bits == s.bits || str_eq(w, em.names[i].bits, s.bits) {
-            decref(w, mut t, s)
-            return i
-        }
-    }
+    if em.name_index.get_cloned(name) is .Some(i) { return i }
     let idx = em.names.len()
-    em.names.push(s)
+    em.name_index.insert(name.clone(), idx)
+    em.names.push(intern_new(w, mut t, name))
     idx
 }
 
@@ -543,7 +555,7 @@ priv fn op_terminates(op: u64) -> bool {
 
 /// Computes `co_stacksize` and the resolved restore depth for each
 /// `ExcRegion` using a worklist pass over the instruction sequence.
-priv fn compute_stack_and_exc(em: Emitter) -> (u64, Vec<i64>) {
+priv fn Emitter.compute_stack_and_exc(em: Emitter) -> (u64, Vec<i64>) {
     let n = em.insns.len()
     let nr = em.exc_regions.len()
     let exc_depths: Vec<i64> = Vec.with_capacity(nr)
@@ -552,6 +564,13 @@ priv fn compute_stack_and_exc(em: Emitter) -> (u64, Vec<i64>) {
 
     let depth_in: Vec<i64> = Vec.with_capacity(n)
     for _ in 0..n { depth_in.push(-1) }
+
+    // Compaction can give several nested regions the same start.
+    let starts: Map<u64, Vec<u64>> = Map.new()
+    for r in 0..nr {
+        let start = em.exc_regions[r].start_ins
+        index_position(mut starts, start, r)
+    }
 
     let wl: Vec<u64> = [0]
     depth_in[0] = 0
@@ -566,16 +585,17 @@ priv fn compute_stack_and_exc(em: Emitter) -> (u64, Vec<i64>) {
         let ins = em.insns[idx]
 
         // Record restore depth for any exception region starting at `idx`.
-        for r in 0..nr {
-            if em.exc_regions[r].start_ins == idx && exc_depths[r] < 0 {
+        if starts.get_view(idx) is .Some(regions) {
+            for r in regions {
+                if exc_depths[r] >= 0 { continue }
                 let rd = d + em.exc_regions[r].depth_delta
                 exc_depths[r] = if rd < 0 { 0 } else { rd }
             }
         }
 
         // Propagate into active exception handler if covering `idx`.
-        if ins.exc_id >= 0 {
-            let rid = ins.exc_id.to_u64()
+        if ins.exc_id is .Some(handler) {
+            let rid = handler.index.to_u64()
             let rd = exc_depths[rid]
             if rd < 0 {
                 let s = em.exc_regions[rid].start_ins
@@ -590,7 +610,7 @@ priv fn compute_stack_and_exc(em: Emitter) -> (u64, Vec<i64>) {
             }
             let hdepth = rd + (if em.exc_regions[rid].lasti { 2 } else { 1 })
             if hdepth > max_depth { max_depth = hdepth }
-            let hpos = em.labels[em.exc_regions[rid].target.to_u64()]
+            let hpos = em.labels[em.exc_regions[rid].target.index.to_u64()]
             if hpos >= 0 && hpos.to_u64() < n {
                 let hi = hpos.to_u64()
                 if depth_in[hi] < 0 {
@@ -601,8 +621,8 @@ priv fn compute_stack_and_exc(em: Emitter) -> (u64, Vec<i64>) {
         }
 
         // Jump target edge.
-        if ins.has_target && ins.target != NO_LABEL {
-            let tpos = em.labels[ins.target.to_u64()]
+        if ins.target is .Some(lbl) {
+            let tpos = em.labels[lbl.index.to_u64()]
             if tpos >= 0 && tpos.to_u64() < n {
                 let ti = tpos.to_u64()
                 let eff_j = op_stack_effect(ins.op, ins.arg, true)
@@ -641,11 +661,11 @@ priv fn ext_bytes_for(arg: u64) -> u64 {
     3
 }
 
-priv fn resolve_layout(mut em: Emitter) -> (Vec<u64>, Vec<u64>, u64) {
+priv fn Emitter.resolve_layout(mut em: Emitter) -> (Vec<u64>, Vec<u64>, u64) {
     let n = em.insns.len()
     let exts: Vec<u64> = Vec.with_capacity(n)
     for i in 0..n {
-        if em.insns[i].has_target {
+        if em.insns[i].target.is_some() {
             exts.push(0)
         } else {
             exts.push(ext_bytes_for(em.insns[i].arg))
@@ -656,8 +676,10 @@ priv fn resolve_layout(mut em: Emitter) -> (Vec<u64>, Vec<u64>, u64) {
 
     // Normalize unconditional jump directions after CFG layout/threading.
     for i in 0..n {
-        if !em.insns[i].has_target { continue }
-        let tpos = em.labels[em.insns[i].target.to_u64()]
+        let tpos = match em.insns[i].target {
+            .Some(lbl) => em.labels[lbl.index.to_u64()],
+            .None => continue,
+        }
         if tpos < 0 { continue }
         if em.insns[i].op == OP_JUMP_FORWARD && tpos.to_u64() <= i {
             em.insns[i].op = OP_JUMP_BACKWARD_NO_INTERRUPT
@@ -680,8 +702,10 @@ priv fn resolve_layout(mut em: Emitter) -> (Vec<u64>, Vec<u64>, u64) {
 
         let grew = false
         for i in 0..n {
-            if !em.insns[i].has_target { continue }
-            let tpos = em.labels[em.insns[i].target.to_u64()]
+            let tpos = match em.insns[i].target {
+                .Some(lbl) => em.labels[lbl.index.to_u64()],
+                .None => continue,
+            }
             let tcu = if tpos < 0 || tpos.to_u64() >= n {
                 total_cu
             } else {
@@ -710,7 +734,8 @@ priv fn resolve_layout(mut em: Emitter) -> (Vec<u64>, Vec<u64>, u64) {
     (ins_cu, exts, total_cu)
 }
 
-priv fn encode_bytecode(em: Emitter, exts: [u64], total_cu: u64) -> Vec<u8> {
+priv fn Emitter.encode_bytecode(em: Emitter, exts: [u64],
+    total_cu: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(total_cu * 2)
     for i in 0..em.insns.len() {
         let ins = em.insns[i]
@@ -813,7 +838,7 @@ priv fn same_span(a: Span, b: Span) -> bool {
         && a.col == b.col && a.end_col == b.end_col
 }
 
-priv fn encode_linetable(em: Emitter, ins_cu: [u64]) -> Vec<u8> {
+priv fn Emitter.encode_linetable(em: Emitter, ins_cu: [u64]) -> Vec<u8> {
     let out: Vec<u8> = []
     let n = em.insns.len()
     if n == 0 { return out }
@@ -858,30 +883,33 @@ priv fn write_exc_varint(mut out: Vec<u8>, val: u64, msb_in: u64) {
     out.push(((val & 63) | msb).to_u8())
 }
 
-priv fn encode_exctable(em: Emitter, ins_cu: [u64], exc_depths: [i64],
+priv fn Emitter.encode_exctable(em: Emitter, ins_cu: [u64], exc_depths: [i64],
     total_cu: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     let n = em.insns.len()
     let i: u64 = 0
     while i < n {
         let eid = em.insns[i].exc_id
-        if eid < 0 {
-            i += 1
-            continue
+        let region_idx = match eid {
+            .Some(id) => id.index.to_u64(),
+            .None => {
+                i += 1
+                continue
+            },
         }
         let j = i + 1
         while j < n && em.insns[j].exc_id == eid { j += 1 }
         let start = ins_cu[i]
         let end = ins_cu[j]
         if end > start {
-            let reg = em.exc_regions[eid.to_u64()]
-            let tpos = em.labels[reg.target.to_u64()]
+            let reg = em.exc_regions[region_idx]
+            let tpos = em.labels[reg.target.index.to_u64()]
             let target = if tpos < 0 || tpos.to_u64() >= n {
                 total_cu
             } else {
                 ins_cu[tpos.to_u64()]
             }
-            let d = exc_depths[eid.to_u64()]
+            let d = exc_depths[region_idx]
             let depth: u64 = if d < 0 { 0 } else { d.to_u64() }
             let dl = (depth << 1) | (if reg.lasti { 1u64 } else { 0u64 })
             write_exc_varint(mut out, start, 128)
@@ -918,7 +946,7 @@ priv fn line_only_span(sp: Span) -> Span {
 
 /// Drops the instructions marked in `dead`. A label or exception region
 /// that starts at one moves to the next instruction that stays.
-priv fn compact_insns(mut em: Emitter, dead: [bool]) {
+priv fn Emitter.compact_insns(mut em: Emitter, dead: [bool]) {
     let n = em.insns.len()
     let keep_idx: Vec<u64> = Vec.with_capacity(n + 1)
     let kept: Vec<Ins> = Vec.with_capacity(n)
@@ -941,7 +969,7 @@ priv fn compact_insns(mut em: Emitter, dead: [bool]) {
 }
 
 /// Which instructions a label points at, so that a basic block starts there.
-priv fn block_starts(em: Emitter) -> Vec<bool> {
+priv fn Emitter.block_starts(em: Emitter) -> Vec<bool> {
     let starts: Vec<bool> = Vec.filled(em.insns.len() + 1, false)
     for p in em.labels {
         if p >= 0 && p.to_u64() < starts.len() { starts[p.to_u64()] = true }
@@ -949,15 +977,27 @@ priv fn block_starts(em: Emitter) -> Vec<bool> {
     starts
 }
 
-/// Turns `LOAD_CONST; RETURN_VALUE` within a block into `RETURN_CONST`,
-/// leaving a NOP that keeps the line of the constant if it is another one.
-priv fn fold_const_returns(mut em: Emitter, starts: [bool]) {
+/// Fold adjacent instructions only when neither a jump nor an exception
+/// boundary can enter the pair. Keep line events through the NOP pass.
+priv fn Emitter.fold_pairs(mut em: Emitter, starts: [bool]) {
     for i in 1..em.insns.len() {
-        if em.insns[i].op != OP_RETURN_VALUE || starts[i]
-            || em.insns[i - 1].op != OP_LOAD_CONST
-            || em.insns[i - 1].exc_id != em.insns[i].exc_id { continue }
-        em.insns[i].op = OP_RETURN_CONST
-        em.insns[i].arg = em.insns[i - 1].arg
+        let op = em.insns[i].op
+        if op != OP_RETURN_VALUE && op != OP_UNPACK_SEQUENCE { continue }
+        if starts[i] || em.insns[i - 1].exc_id != em.insns[i].exc_id
+            || em.insns[i - 1].cold != em.insns[i].cold { continue }
+
+        let prev = em.insns[i - 1]
+        if op == OP_RETURN_VALUE && prev.op == OP_LOAD_CONST {
+            em.insns[i].op = OP_RETURN_CONST
+            em.insns[i].arg = prev.arg
+        } else if op == OP_UNPACK_SEQUENCE && prev.op == OP_BUILD_TUPLE
+            && em.insns[i].arg == prev.arg && (prev.arg == 2 || prev.arg == 3) {
+            // For two or three items, exchanging the ends reverses the
+            // stack into unpack order without changing reference ownership.
+            em.insns[i].op = OP_SWAP
+        } else {
+            continue
+        }
         em.insns[i - 1].op = OP_NOP
         em.insns[i - 1].arg = 0
     }
@@ -965,7 +1005,7 @@ priv fn fold_const_returns(mut em: Emitter, starts: [bool]) {
 
 /// Removes each NOP whose line a neighbour also has, so that no line event
 /// is lost: CPython's `remove_redundant_nops`.
-priv fn remove_redundant_nops(mut em: Emitter, starts: [bool]) {
+priv fn Emitter.remove_redundant_nops(mut em: Emitter, starts: [bool]) {
     let n = em.insns.len()
     let dead: Vec<bool> = Vec.filled(n, false)
     let any = false
@@ -990,13 +1030,13 @@ priv fn remove_redundant_nops(mut em: Emitter, starts: [bool]) {
         }
         prev_line = line
     }
-    if any { compact_insns(mut em, dead) }
+    if any { em.compact_insns(dead) }
 }
 
 /// Relocates cold exception-handler blocks after the hot path, threads
 /// chained unconditional jumps (preserving source spans), and removes
 /// zero-offset fall-through jumps.
-priv fn optimize_cfg(mut em: Emitter) {
+priv fn Emitter.optimize_cfg(mut em: Emitter) {
     let n = em.insns.len()
     if n == 0 { return }
 
@@ -1059,12 +1099,15 @@ priv fn optimize_cfg(mut em: Emitter) {
     let i = n2
     while i > 0 {
         i -= 1
-        if !em.insns[i].has_target || !is_uncond_jump(em.insns[i].op) {
+        if em.insns[i].target.is_none() || !is_uncond_jump(em.insns[i].op) {
             continue
         }
         let eid = em.insns[i].exc_id
         for _ in 0..n2 {
-            let tpos = em.labels[em.insns[i].target.to_u64()]
+            let tpos = match em.insns[i].target {
+                .Some(lbl) => em.labels[lbl.index.to_u64()],
+                .None => break,
+            }
             if tpos < 0 || tpos.to_u64() >= n2 { break }
             let ti = tpos.to_u64()
             if ti == i { break }
@@ -1079,14 +1122,13 @@ priv fn optimize_cfg(mut em: Emitter) {
                 em.insns[i].op = em.insns[ti].op
                 em.insns[i].arg = em.insns[ti].arg
                 em.insns[i].exc_id = em.insns[ti].exc_id
-                em.insns[i].has_target = false
-                em.insns[i].target = NO_LABEL
+                em.insns[i].target = .None
                 if !is_no_line(em.insns[ti].span) {
                     em.insns[i].span = em.insns[ti].span
                 }
                 break
             }
-            if !em.insns[ti].has_target || !is_uncond_jump(em.insns[ti].op)
+            if em.insns[ti].target.is_none() || !is_uncond_jump(em.insns[ti].op)
                 || em.insns[ti].exc_id != eid {
                 break
             }
@@ -1101,22 +1143,28 @@ priv fn optimize_cfg(mut em: Emitter) {
     let ci = n2
     while ci > 0 {
         ci -= 1
-        if !em.insns[ci].has_target || is_uncond_jump(em.insns[ci].op) {
+        if em.insns[ci].target.is_none() || is_uncond_jump(em.insns[ci].op) {
             continue
         }
         let eid = em.insns[ci].exc_id
         for _ in 0..n2 {
-            let tpos = em.labels[em.insns[ci].target.to_u64()]
+            let tpos = match em.insns[ci].target {
+                .Some(lbl) => em.labels[lbl.index.to_u64()],
+                .None => break,
+            }
             if tpos < 0 || tpos.to_u64() >= n2 { break }
             let ti = tpos.to_u64()
             if ti == ci { break }
-            if !em.insns[ti].has_target || !is_uncond_jump(em.insns[ti].op)
+            if em.insns[ti].target.is_none() || !is_uncond_jump(em.insns[ti].op)
                 || !is_no_line(em.insns[ti].span)
                 || em.insns[ti].exc_id != eid {
                 break
             }
             let next_lbl = em.insns[ti].target
-            let t2 = em.labels[next_lbl.to_u64()]
+            let t2 = match next_lbl {
+                .Some(lbl) => em.labels[lbl.index.to_u64()],
+                .None => break,
+            }
             if t2 <= ci.to_i64() || t2.to_u64() >= n2 { break }
             em.insns[ci].target = next_lbl
         }
@@ -1126,12 +1174,13 @@ priv fn optimize_cfg(mut em: Emitter) {
     let dead: Vec<bool> = Vec.with_capacity(n2)
     let any_dead = false
     for i in 0..n2 {
-        let is_d = em.insns[i].has_target && is_uncond_jump(em.insns[i].op)
-            && em.labels[em.insns[i].target.to_u64()] == (i + 1).to_i64()
+        let is_d = is_uncond_jump(em.insns[i].op)
+            && em.insns[i].target is .Some(lbl)
+            && em.labels[lbl.index.to_u64()] == (i + 1).to_i64()
         dead.push(is_d)
         if is_d { any_dead = true }
     }
-    if any_dead { compact_insns(mut em, dead) }
+    if any_dead { em.compact_insns(dead) }
 
     // 3b. Prune unreachable no-line RETURN_CONST / RETURN_VALUE instructions
     // left behind after jump-to-return threading (after label compaction so
@@ -1141,15 +1190,15 @@ priv fn optimize_cfg(mut em: Emitter) {
         let targ_cnt: Vec<u64> = Vec.with_capacity(n2b)
         for _ in 0..n2b { targ_cnt.push(0) }
         for i in 0..n2b {
-            if em.insns[i].has_target && em.insns[i].target != NO_LABEL {
-                let tpos = em.labels[em.insns[i].target.to_u64()]
+            if em.insns[i].target is .Some(lbl) {
+                let tpos = em.labels[lbl.index.to_u64()]
                 if tpos >= 0 && tpos.to_u64() < n2b {
                     targ_cnt[tpos.to_u64()] += 1
                 }
             }
         }
         for r in 0..em.exc_regions.len() {
-            let tpos = em.labels[em.exc_regions[r].target.to_u64()]
+            let tpos = em.labels[em.exc_regions[r].target.index.to_u64()]
             if tpos >= 0 && tpos.to_u64() < n2b {
                 targ_cnt[tpos.to_u64()] += 1
             }
@@ -1165,7 +1214,7 @@ priv fn optimize_cfg(mut em: Emitter) {
             dead_ret.push(is_dr)
             if is_dr { any_dr = true }
         }
-        if any_dr { compact_insns(mut em, dead_ret) }
+        if any_dr { em.compact_insns(dead_ret) }
     }
 
     // 4. Duplicate short (1..=4 op) no-line unwind+return exit tails reached
@@ -1186,18 +1235,18 @@ priv fn optimize_cfg(mut em: Emitter) {
         in_deg.push(d)
     }
     for i in 0..n3 {
-        if em.insns[i].has_target && em.insns[i].target != NO_LABEL {
-            let tpos = em.labels[em.insns[i].target.to_u64()]
+        if em.insns[i].target is .Some(lbl) {
+            let tpos = em.labels[lbl.index.to_u64()]
             if tpos >= 0 && tpos.to_u64() < n3 {
                 in_deg[tpos.to_u64()] += 1
             }
         }
     }
     for i in 0..n3 {
-        if !em.insns[i].has_target || em.insns[i].target == NO_LABEL {
-            continue
+        let tpos = match em.insns[i].target {
+            .Some(lbl) => em.labels[lbl.index.to_u64()],
+            .None => continue,
         }
-        let tpos = em.labels[em.insns[i].target.to_u64()]
         if tpos < 0 || tpos.to_u64() >= n3 { continue }
         let ti = tpos.to_u64()
         if in_deg[ti] <= 1 { continue }
@@ -1226,10 +1275,10 @@ priv fn optimize_cfg(mut em: Emitter) {
                 em.insns.push(em.insns[k])
                 in_deg.push(1)
             }
-            let new_lbl = em.labels.len().to_u32()
+            let new_lbl = Label { index: em.labels.len().to_u32() }
             em.labels.push(dup_start.to_i64())
             em.label_cold.push(em.insns[ti].cold)
-            em.insns[i].target = new_lbl
+            em.insns[i].target = .Some(new_lbl)
             in_deg[ti] -= 1
         }
     }
@@ -1256,8 +1305,8 @@ priv fn optimize_cfg(mut em: Emitter) {
             eff_span[k + 1] = ls
             wl.push(k + 1)
         }
-        if em.insns[k].has_target && em.insns[k].target != NO_LABEL {
-            let tpos = em.labels[em.insns[k].target.to_u64()]
+        if em.insns[k].target is .Some(lbl) {
+            let tpos = em.labels[lbl.index.to_u64()]
             if tpos >= 0 && tpos.to_u64() < n4 {
                 let ti = tpos.to_u64()
                 if is_no_line(eff_span[ti]) && in_deg[ti] == 1 {
@@ -1294,7 +1343,7 @@ priv fn is_localsplus_op(op: u64) -> bool {
 /// Reorders non-parameter, non-cell/free fast locals in `CO_OPTIMIZED` frames
 /// to match CPython 3.12's first-bytecode-use order and prunes unreferenced
 /// pure locals (such as bare `x: int` annotations inside a function).
-priv fn reorder_fast_locals(mut em: Emitter) {
+priv fn Emitter.reorder_fast_locals(mut em: Emitter) {
     if (em.flags & CO_OPTIMIZED) == 0 { return }
     let total = em.lpnames.len()
     if total == 0 { return }
@@ -1350,18 +1399,19 @@ priv fn reorder_fast_locals(mut em: Emitter) {
     em.lpkinds = move new_kinds
 }
 
-pub fn emitter_assemble_pooled(w: World, mut t: Thread, mut em: Emitter,
-    mut pool: Vec<Val>, mut index: Vec<u64>, use_pool: bool) -> Val needs { Sys } {
-    reorder_fast_locals(mut em)
-    let starts = block_starts(em)
-    fold_const_returns(mut em, starts)
-    remove_redundant_nops(mut em, starts)
-    optimize_cfg(mut em)
-    let (stacksize, exc_depths) = compute_stack_and_exc(em)
-    let (ins_cu, exts, total_cu) = resolve_layout(mut em)
-    let bc_vec = encode_bytecode(em, exts, total_cu)
-    let lt_vec = encode_linetable(em, ins_cu)
-    let et_vec = encode_exctable(em, ins_cu, exc_depths, total_cu)
+pub fn Emitter.assemble_pooled(mut em: Emitter, w: World, mut t: Thread,
+    mut pool: Vec<Val>, mut index: Map<u64, Vec<u64>>, use_pool: bool)
+    -> Val needs { Sys } {
+    em.reorder_fast_locals()
+    let starts = em.block_starts()
+    em.fold_pairs(starts)
+    em.remove_redundant_nops(starts)
+    em.optimize_cfg()
+    let (stacksize, exc_depths) = em.compute_stack_and_exc()
+    let (ins_cu, exts, total_cu) = em.resolve_layout()
+    let bc_vec = em.encode_bytecode(exts, total_cu)
+    let lt_vec = em.encode_linetable(ins_cu)
+    let et_vec = em.encode_exctable(ins_cu, exc_depths, total_cu)
 
     let code_v = bytes_new(w, mut t, bc_vec)
     defer decref(w, mut t, code_v)
@@ -1407,7 +1457,7 @@ pub fn emitter_assemble_pooled(w: World, mut t: Thread, mut em: Emitter,
     let qual_v = intern_new(w, mut t, em.qualname)
     defer decref(w, mut t, qual_v)
 
-    emitter_free(w, mut t, mut em)
+    em.free(w, mut t)
 
     code_new(w, mut t, CodeInit {
         argcount: em.argcount,
@@ -1429,9 +1479,9 @@ pub fn emitter_assemble_pooled(w: World, mut t: Thread, mut em: Emitter,
     })
 }
 
-pub fn emitter_assemble(w: World, mut t: Thread, mut em: Emitter) -> Val
+pub fn Emitter.assemble(mut em: Emitter, w: World, mut t: Thread) -> Val
     needs { Sys } {
     let empty: Vec<Val> = []
-    let empty_idx: Vec<u64> = []
-    emitter_assemble_pooled(w, mut t, mut em, mut empty, mut empty_idx, false)
+    let empty_idx: Map<u64, Vec<u64>> = Map.new()
+    em.assemble_pooled(w, mut t, mut empty, mut empty_idx, false)
 }

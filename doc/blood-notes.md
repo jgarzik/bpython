@@ -4,6 +4,22 @@ Idioms, tooling, and limits of Blood that shape this code base. The full
 language guide ships with the Blood repository; this page captures what
 bpython developers run into most often.
 
+## Runtime and compiler conventions
+
+- Add global words to `tools/globals.txt` and run `tools/gen.py`.
+  A dash reserves a word. Keep multiword groups contiguous because
+  runtime code uses offsets within them.
+- Keep the guard returned by a lock acquisition. Move it into the
+  unlock operation exactly once. Use `defer` when all exits share
+  the same release point. Wrap blocking host calls in `detached`
+  so the thread reattaches on every return.
+- Keep typed arena IDs through parsing, validation and emission.
+  Use `Option` for absent children and names. An empty string can be
+  a present value.
+- Add curses operations to the shared list in `tools/gen.py` so the
+  Blood enum and C switch use the same numbers. Keep window and panel
+  handles distinct across the service interface.
+
 ## Syntax and types
 
 - `let` bindings are mutable; there is no `let mut`.
@@ -33,8 +49,9 @@ bpython developers run into most often.
   verbatim and does not interpolate.
 - A slice of a `str` kept in a local needs `let s: view str = x[a..b]`.
   Copy out of a borrowed view with `"${x[a..b]}"`.
-- Every `fn` shares the package namespace `bpython`, so prefix helpers by
-  module or type.
+- Put helpers on the type they operate on. A private method is local to
+  its file. Free functions share the package namespace `bpython`, so
+  qualify them by subject when needed.
 - `const` integer arrays live in static data and type-check quickly even
   at tens of thousands of entries.
 - `for k in a..b` binds `u64`; convert with `k.to_i64()` when signed.

@@ -4,6 +4,7 @@
 #define _XOPEN_SOURCE 700
 #define _XOPEN_SOURCE_EXTENDED 1
 
+#include "curses_ops.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -344,63 +345,66 @@ int32_t bp_curses_simple(int32_t op, int32_t arg1) {
         pthread_mutex_unlock(&g_curses_mu);
         return -2;
     }
-    if (op == 28) {
+    if (op == BP_CURSES_NAP_MILLISECONDS) {
         pthread_mutex_unlock(&g_curses_mu);
         return napms(arg1);
     }
-    if (op == 29) {
+    if (op == BP_CURSES_DELAY_OUTPUT) {
         pthread_mutex_unlock(&g_curses_mu);
         return delay_output(arg1);
     }
     int32_t rc;
     switch (op) {
-    case 0: rc = doupdate(); break;
-    case 1: rc = cbreak(); break;
-    case 2: rc = nocbreak(); break;
-    case 3: rc = echo(); break;
-    case 4: rc = noecho(); break;
-    case 5: rc = raw(); break;
-    case 6: rc = noraw(); break;
-    case 7: rc = nl(); break;
-    case 8: rc = nonl(); break;
-    case 9: rc = start_color(); break;
-    case 10: rc = use_default_colors(); break;
-    case 11: rc = beep(); break;
-    case 12: rc = flash(); break;
-    case 13: rc = flushinp(); break;
-    case 14: rc = def_prog_mode(); break;
-    case 15: rc = def_shell_mode(); break;
-    case 16: rc = reset_prog_mode(); break;
-    case 17: rc = reset_shell_mode(); break;
-    case 18: rc = savetty(); break;
-    case 19: rc = resetty(); break;
-    case 20: rc = baudrate(); break;
-    case 21: rc = has_colors() ? 1 : 0; break;
-    case 22: rc = can_change_color() ? 1 : 0; break;
-    case 23: rc = has_ic() ? 1 : 0; break;
-    case 24: rc = has_il() ? 1 : 0; break;
-    case 25: rc = has_key(arg1) ? 1 : 0; break;
-    case 26: rc = curs_set(arg1); break;
-    case 27: rc = halfdelay(arg1); break;
-    case 30: rc = ungetch(arg1); break;
-    case 31: rc = typeahead(arg1); break;
-    case 32: rc = intrflush(stdscr, arg1 ? TRUE : FALSE); break;
-    case 33: rc = meta(stdscr, arg1 ? TRUE : FALSE); break;
-    case 34: rc = (int32_t)termattrs(); break;
-    case 35: rc = (int32_t)(unsigned char)erasechar(); break;
-    case 36: rc = (int32_t)(unsigned char)killchar(); break;
-    case 37: qiflush(); rc = OK; break;
-    case 38: noqiflush(); rc = OK; break;
-    case 39: rc = mouseinterval(arg1); break;
-    case 40: rc = get_escdelay(); break;
-    case 41: rc = set_escdelay(arg1); break;
-    case 42: rc = TABSIZE; break;
-    case 43: rc = set_tabsize(arg1); break;
-    case 44: rc = use_legacy_coding(arg1); break;
+    case BP_CURSES_DO_UPDATE: rc = doupdate(); break;
+    case BP_CURSES_CBREAK: rc = cbreak(); break;
+    case BP_CURSES_NO_CBREAK: rc = nocbreak(); break;
+    case BP_CURSES_ECHO: rc = echo(); break;
+    case BP_CURSES_NO_ECHO: rc = noecho(); break;
+    case BP_CURSES_RAW: rc = raw(); break;
+    case BP_CURSES_NO_RAW: rc = noraw(); break;
+    case BP_CURSES_NEWLINE: rc = nl(); break;
+    case BP_CURSES_NO_NEWLINE: rc = nonl(); break;
+    case BP_CURSES_START_COLOR: rc = start_color(); break;
+    case BP_CURSES_USE_DEFAULT_COLORS: rc = use_default_colors(); break;
+    case BP_CURSES_BEEP: rc = beep(); break;
+    case BP_CURSES_FLASH: rc = flash(); break;
+    case BP_CURSES_FLUSH_INPUT: rc = flushinp(); break;
+    case BP_CURSES_DEFINE_PROGRAM_MODE: rc = def_prog_mode(); break;
+    case BP_CURSES_DEFINE_SHELL_MODE: rc = def_shell_mode(); break;
+    case BP_CURSES_RESET_PROGRAM_MODE: rc = reset_prog_mode(); break;
+    case BP_CURSES_RESET_SHELL_MODE: rc = reset_shell_mode(); break;
+    case BP_CURSES_SAVE_TTY: rc = savetty(); break;
+    case BP_CURSES_RESET_TTY: rc = resetty(); break;
+    case BP_CURSES_BAUD_RATE: rc = baudrate(); break;
+    case BP_CURSES_HAS_COLORS: rc = has_colors() ? 1 : 0; break;
+    case BP_CURSES_CAN_CHANGE_COLOR: rc = can_change_color() ? 1 : 0; break;
+    case BP_CURSES_HAS_INSERT_CHARACTER: rc = has_ic() ? 1 : 0; break;
+    case BP_CURSES_HAS_INSERT_LINE: rc = has_il() ? 1 : 0; break;
+    case BP_CURSES_HAS_KEY: rc = has_key(arg1) ? 1 : 0; break;
+    case BP_CURSES_CURSOR_SET: rc = curs_set(arg1); break;
+    case BP_CURSES_HALF_DELAY: rc = halfdelay(arg1); break;
+    case BP_CURSES_UNGET_CHARACTER: rc = ungetch(arg1); break;
+    case BP_CURSES_TYPEAHEAD: rc = typeahead(arg1); break;
+    case BP_CURSES_INTERRUPT_FLUSH:
+        rc = intrflush(stdscr, arg1 ? TRUE : FALSE); break;
+    case BP_CURSES_META: rc = meta(stdscr, arg1 ? TRUE : FALSE); break;
+    case BP_CURSES_TERM_ATTRIBUTES: rc = (int32_t)termattrs(); break;
+    case BP_CURSES_ERASE_CHARACTER:
+        rc = (int32_t)(unsigned char)erasechar(); break;
+    case BP_CURSES_KILL_CHARACTER:
+        rc = (int32_t)(unsigned char)killchar(); break;
+    case BP_CURSES_QUEUE_FLUSH: qiflush(); rc = OK; break;
+    case BP_CURSES_NO_QUEUE_FLUSH: noqiflush(); rc = OK; break;
+    case BP_CURSES_MOUSE_INTERVAL: rc = mouseinterval(arg1); break;
+    case BP_CURSES_GET_ESCAPE_DELAY: rc = get_escdelay(); break;
+    case BP_CURSES_SET_ESCAPE_DELAY: rc = set_escdelay(arg1); break;
+    case BP_CURSES_GET_TAB_SIZE: rc = TABSIZE; break;
+    case BP_CURSES_SET_TAB_SIZE: rc = set_tabsize(arg1); break;
+    case BP_CURSES_USE_LEGACY_CODING: rc = use_legacy_coding(arg1); break;
 #ifdef NCURSES_EXT_COLORS
-    case 45: rc = 1; break;
+    case BP_CURSES_EXTENDED_COLORS: rc = 1; break;
 #else
-    case 45: rc = 0; break;
+    case BP_CURSES_EXTENDED_COLORS: rc = 0; break;
 #endif
     default: rc = ERR; break;
     }

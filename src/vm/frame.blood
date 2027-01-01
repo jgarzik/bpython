@@ -133,18 +133,38 @@ pub fn frame_new(w: World, mut t: Thread, func: Val, locals: Val) -> u64
     f
 }
 
-/// Combined fast-call frame allocation + link + register switch for exact
-/// positional Python calls. Avoids dead header stores and Store-To-Load
-/// Forwarding stalls from writing then re-reading `F_CODE`/`F_PC`/`F_SP`.
-pub fn frame_enter_fast(w: World, mut t: Thread, mut ev: Eval, func: Val,
-    code: u64, slot: u64, args_base: u64, argcount: u64)
-    needs { Sys } fails { PyErr } {
+/// Take the caller's positional arguments directly from its stack. Leave
+/// the stack unchanged when the general binder must handle the call.
+pub fn Eval.try_enter_positional(mut ev: Eval, w: World, mut t: Thread,
+    func: Val, slot: u64, args_base: u64, argcount: u64)
+    -> bool needs { Sys } fails { PyErr } {
+    let code = ld(w, func.bits + FN_CODE)
+    let params = ld(w, code + CODE_ARGCOUNT)
+    let nlp = ld(w, code + CODE_NLOCALSPLUS)
+    if argcount > params || params > nlp || ld(w, code + CODE_KWONLY) != 0
+        || (ld(w, code + CODE_FLAGS)
+            & (CO_VARARGS | CO_VARKEYWORDS | CO_OPTIMIZED)) != CO_OPTIMIZED {
+        return false
+    }
+
+    // Only borrow the current defaults when no other thread can replace
+    // them. An oversized __defaults__ tuple supplies its trailing values.
+    let missing = params - argcount
+    let defaults: u64 = 0
+    if missing != 0 {
+        if ld(w, G_THREADED) != 0 { return false }
+        let defs = ld(w, func.bits + FN_DEFAULTS)
+        if defs == 0 { return false }
+        let count = tuple_len(w, defs)
+        if count < missing { return false }
+        defaults = defs + TUPLE_ITEMS + count - missing
+    }
+
     if t.depth >= ld(w, G_RECURSION_LIMIT) {
         fail recursion_error(w, mut t, "")
     }
     ev.sp = slot
-    save_frame(w, ev)
-    let nlp = ld(w, code + CODE_NLOCALSPLUS)
+    ev.save_frame(w)
     let size = F_LOCALSPLUS + nlp + ld(w, code + CODE_STACKSIZE) + 4
     let stack: u64 = 0
     let f: u64 = 0
@@ -175,9 +195,10 @@ pub fn frame_enter_fast(w: World, mut t: Thread, mut ev: Eval, func: Val,
     for i in 0..argcount {
         st(w, lp + i, ld(w, args_base + i))
     }
-    if nlp > argcount {
-        mem_fill(w, lp + argcount, nlp - argcount, 0)
+    for i in 0..missing {
+        stv(w, lp + argcount + i, newref(w, t, ldv(w, defaults + i)))
     }
+    if nlp > params { mem_fill(w, lp + params, nlp - params, 0) }
     t.depth += 1
     t.frame = f
     if t.state_node != 0 { st(w, t.state_node + 1, f) }
@@ -196,6 +217,7 @@ pub fn frame_enter_fast(w: World, mut t: Thread, mut ev: Eval, func: Val,
             trace_call(w, mut t, f)?
         }
     }
+    true
 }
 
 /// Fast path for a Python-to-Python call with exact positional arguments and
@@ -277,7 +299,7 @@ pub fn frame_tp_clear(w: World, mut t: Thread, f: u64) needs { Sys } {
 priv fn frame_finish_slow(w: World, mut t: Thread, f: u64) needs { Sys } {
     if refcount(w, f) > 1 {
         let back = ldv(w, f + F_BACK)
-        if back.bits != 0 {
+        if !back.is_null() {
             incref(w, t, back)
             st(w, f + F_FLAGS, ld(w, f + F_FLAGS) | FF_BACK_OWNED)
         }
@@ -312,9 +334,9 @@ pub fn frame_finish(w: World, mut t: Thread, f: u64, sp: u64) needs { Sys } {
         i += 1
     }
     let tr = ldv(w, f + F_TRACE)
-    if tr.bits != 0 { st(w, f + F_TRACE, 0); decref(w, mut t, tr) }
+    if !tr.is_null() { st(w, f + F_TRACE, 0); decref(w, mut t, tr) }
     let loc = ldv(w, f + F_LOCALS)
-    if loc.bits != 0 { st(w, f + F_LOCALS, 0); decref(w, mut t, loc) }
+    if !loc.is_null() { st(w, f + F_LOCALS, 0); decref(w, mut t, loc) }
     let co = ldv(w, f + F_CODE)
     st(w, f + F_CODE, 0)
     decref(w, mut t, co)
@@ -385,7 +407,9 @@ priv fn too_many_positional(w: World, mut t: Thread, func: Val, f: u64,
         if ld(w, f + F_LOCALSPLUS + i) != 0 { kwonly_given += 1 }
     }
     let sig = if defcount != 0 {
-        "from ${argcount - defcount} to $argcount"
+        // CPython reports a negative lower bound for excess defaults.
+        let minimum = argcount.to_i64() - defcount.to_i64()
+        "from $minimum to $argcount"
     } else {
         "$argcount"
     }
@@ -455,7 +479,7 @@ priv fn bind_keywords(w: World, mut t: Thread, func: Val, f: u64, args: Args,
             stv(w, f + F_LOCALSPLUS + j, newref(w, t, value))
             continue
         }
-        if kwdict.bits == 0 {
+        if kwdict.is_null() {
             posonly_as_keyword(w, mut t, func, args)?
             fail type_error2(w, mut t, "${fn_qualname(w, func)}() got an ",
                 "unexpected keyword argument '${str_text(w, kw.bits)}'")
@@ -502,7 +526,7 @@ priv fn bind_kwdefaults(w: World, mut t: Thread, func: Val, f: u64)
         let d = if kwdefs == 0 { NULL } else {
             dict_get(w, mut t, kwdefs, local_name(w, code, i))?
         }
-        if d.bits == 0 { missing = true } else { stv(w, slot, d) }
+        if d.is_null() { missing = true } else { stv(w, slot, d) }
     }
     if missing {
         fail missing_arguments(w, mut t, func, f, argcount, total,
@@ -538,7 +562,7 @@ pub fn frame_bind(w: World, mut t: Thread, f: u64, func: Val, args: Args)
         NULL
     }
 
-    if args.kw.bits != 0 { bind_keywords(w, mut t, func, f, args, kwdict)? }
+    if !args.kw.is_null() { bind_keywords(w, mut t, func, f, args, kwdict)? }
     if n > argcount && (flags & CO_VARARGS) == 0 {
         fail too_many_positional(w, mut t, func, f, n)
     }
