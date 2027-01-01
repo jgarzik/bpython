@@ -9,6 +9,7 @@ REQUIRED_STR_VARS = (
     "CFLAGS",
     "CCSHARED",
     "LDSHARED",
+    "LIBPYTHON",
     "LDCXXSHARED",
     "SHLIB_SUFFIX",
     "AR",
