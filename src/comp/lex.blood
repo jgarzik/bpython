@@ -172,6 +172,16 @@ priv fn lex_find_coding_cookie(data: [u8]) -> (bool, str) {
 /// cookie conflict, codec errors, and embedded NUL bytes.
 pub fn lex_decode_source(w: World, mut t: Thread, raw: [u8], filename: str)
     -> str needs { Sys } fails { PyErr } {
+    lex_decode_input(w, mut t, raw, filename, false)?
+}
+
+priv fn lex_decode_memory(w: World, mut t: Thread, raw: [u8], filename: str)
+    -> str needs { Sys } fails { PyErr } {
+    lex_decode_input(w, mut t, raw, filename, true)?
+}
+
+priv fn lex_decode_input(w: World, mut t: Thread, raw: [u8], filename: str,
+    in_memory: bool) -> str needs { Sys } fails { PyErr } {
     if std.bytes.find_byte_opt(raw, 0).is_some() {
         fail comp_null_bytes_error(w, mut t)
     }
@@ -203,6 +213,10 @@ pub fn lex_decode_source(w: World, mut t: Thread, raw: [u8], filename: str)
             let msg = if err_is(w, t, T_LOOKUP_ERROR) {
                 "unknown encoding: $enc_name"
             } else if err_is(w, t, T_UNICODE_DECODE_ERROR) {
+                if in_memory && (!has_cookie || enc_name == "utf-8") {
+                    err_clear(w, mut t)
+                    return lex_invalid_utf8(w, mut t, body, filename)?
+                }
                 if has_cookie {
                     let exc_v = t.exc
                     let sv = try { obj_str(w, mut t, exc_v)? } catch {
@@ -376,6 +390,100 @@ pub fn lex_decode_source(w: World, mut t: Thread, raw: [u8], filename: str)
         fail comp_null_bytes_error(w, mut t)
     }
     text
+}
+
+// CPython decodes in-memory input token by token. Mask bad bytes
+// one-for-one for the raw lexer, preserving byte columns. Only comments
+// may contain a mask in the source handed to the compiler.
+priv fn lex_invalid_utf8(w: World, mut t: Thread, body: [u8], filename: str)
+    -> str needs { Sys } fails { PyErr } {
+    let masked = body.to_vec()
+    let i: u64 = 0
+    while i < body.len() {
+        let step = utf8_scan(body, i)
+        if step < UTF8_OK {
+            masked[i] = '_'
+            i += 1
+        } else {
+            i += step - UTF8_OK
+        }
+    }
+    let src = try { std.text.from_utf8(masked)? } catch {
+        std.Malformed { .. } => {
+            fail comp_syntax_error(w, mut t, T_SYNTAX_ERROR, "invalid UTF-8",
+                filename, Span.empty(), "")
+        }
+    }
+    let raw = lex_tokenize_raw(w, mut t, src, filename)?
+    // A deferred EOF error comes after the tokens we need to check.
+    // The compiler will diagnose it if all bad bytes were in comments.
+    decref(w, mut t, raw.deferred_exc)
+    let start: u64 = 0
+    let ln: u32 = 1
+    let ti: u64 = 0
+    while start < body.len() {
+        let (end, next) = lex_raw_line_end(body, start)
+        for pos in start..end {
+            if src.byte(pos) == body[pos] { continue }
+            let col = (pos - start).to_u32()
+            while ti < raw.tokens.len() {
+                let sp = raw.tokens[ti].span
+                if sp.end_lineno > ln
+                    || (sp.end_lineno == ln && sp.end_col > col) { break }
+                ti += 1
+            }
+            if ti < raw.tokens.len() {
+                let sp = raw.tokens[ti].span
+                if sp.lineno == ln && sp.col <= col && sp.end_lineno == ln {
+                    if raw.tokens[ti].kind == .Comment { break }
+                    if sp.end_col.to_u64() <= end - start {
+                        return lex_bad_token(w, mut t, body[start..end],
+                            filename, sp, raw.tokens[ti].kind == .Str)?
+                    }
+                }
+            }
+            fail comp_syntax_error(w, mut t, T_SYNTAX_ERROR, "invalid UTF-8",
+                filename, Span.new(ln, col, ln, 0xFFFF_FFFD),
+                std.text.from_utf8_lossy(body[start..end]))
+        }
+        start = next
+        ln += 1
+    }
+    src
+}
+
+priv fn lex_bad_token(w: World, mut t: Thread, line: [u8], filename: str,
+    sp: Span, quoted: bool) -> str needs { Sys } fails { PyErr } {
+    let lo = sp.col.to_u64()
+    let hi = sp.end_col.to_u64()
+    let text = std.text.from_utf8_lossy(line)
+    text.push("\n")
+    let span = if quoted && hi >= lo + 2 {
+        lo += 1
+        hi -= 1
+        sp
+    } else {
+        // Locate the last byte in the replacement-decoded line.
+        let count = comp_utf8_byte_to_cp(text, sp.end_col)
+        let col = if count > 0 { (count - 1).to_u32() } else { 0 }
+        Span.new(sp.lineno, col, sp.lineno, 0xFFFF_FFFD)
+    }
+    let v = try {
+        codec_decode(w, mut t, line[lo..hi], NULL, NULL)?
+    } catch {
+        PyErr { .. } => {
+            let exc = err_take(mut t)
+            defer decref(w, mut t, exc)
+            let desc = obj_str(w, mut t, exc)?
+            defer decref(w, mut t, desc)
+            let why = str_text(w, desc.bits)
+            fail comp_syntax_error_raw(w, mut t, T_SYNTAX_ERROR,
+                "(unicode error) $why", filename, span, text)
+        }
+    }
+    decref(w, mut t, v)
+    fail comp_syntax_error(w, mut t, T_SYNTAX_ERROR, "invalid UTF-8",
+        filename, span, text)
 }
 
 // ---- internal lexer state ----------------------------------------------
@@ -3189,7 +3297,12 @@ priv fn lex_tokenize_mode(w: World, mut t: Thread, src: str, filename: str,
         let top = lx.paren_stack[lx.paren_stack.len() - 1]
         let open_s = if top.ch == '(' { "(" }
             else if top.ch == '[' { "[" } else { "{" }
-        let span = Span.new(top.lineno, top.col, top.lineno, top.col + 1)
+        let end_col = if (lx.flags & 0x4000) != 0 {
+            top.col + 1
+        } else {
+            COMP_ZERO_END_OFFSET
+        }
+        let span = Span.new(top.lineno, top.col, top.lineno, end_col)
         let msg = if (lx.flags & 0x4000) != 0 {
             "incomplete input"
         } else {
