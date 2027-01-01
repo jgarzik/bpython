@@ -8,28 +8,27 @@ run.
 ## 1. Conformance burn-down
 
 The [conformance table](../README.md#conformance) separates Linux CI
-from the local CPython survey. At `16dbd87`, 34 runnable
+from the local CPython survey. At `58bf66f`, nine runnable
 cases differed from CPython in each CI configuration. The runner excludes
 cases that fail under the reference interpreter. See `tests/passing.txt` for
 the regression floor.
 
-The local CPython 3.12.3 comparison has 31 gaps outside the regression
-floor. Each file appears once under its primary subject. A file can
-exercise several defects.
+At `11b07bb`, the local CPython 3.12.3 comparison has four cases
+outside the regression floor.
 
-| Area | Files | Example |
-| --- | ---: | --- |
-| Compiler and tokenization | 9 | Named expressions in loop targets |
-| Builtins and descriptors | 7 | Method types and type attributes |
-| Tracing and diagnostics | 5 | Trace positions and exception reporting |
-| Native modules and serialization | 4 | Pickle reductions and CSV |
-| POSIX and subprocess | 1 | Fork arguments |
-| Memory limits | 3 | Allocation failure and heap growth |
-| Startup and streams | 1 | Syntax locations at startup |
-| Mixed regression tests | 1 | AST validation and filename decoding |
+| Test | Remaining work |
+| --- | --- |
+| `test_syntax_error_places` | Match diagnostic precedence and spans |
+| `test_perf_trampoline` | Map live native frames for Linux perf |
+| `test_memory_exhausted` | Recover after many small allocations |
+| `test_out_of_memory_growth` | Report allocation failures during growth |
+
+The upstream 3.12.16 CSV suite expects an escaped leading decimal
+point to allow numeric conversion under `QUOTE_NONNUMERIC`. The local
+3.12.3 reference treats that field as a string.
 
 Run `python3.12 tools/difftest.py --gaps DIR` to collect current differences
-in a new directory. Run `python3.12 tools/difftest.py test_walrus_places`
+in a new directory. Run `python3.12 tools/difftest.py test_syntax_error_places`
 to see the first differences. The local reference also differs on
 `math.acosh` rounding, executable location and the zlib version check.
 These three remain in the regression floor for CI.
