@@ -1282,7 +1282,7 @@ CLEAR(0x800e1057)
 CLEAR(0x800e1058)
 CLEAR(0x800e1059)
 CLEAR(0x800e105a)
-TRAVERSE(0x800f105b)
+CLEAR(0x800e105b)
 TRAVERSE(0x800f105c)
 TRAVERSE(0x800f105d)
 TRAVERSE(0x800f105e)
@@ -1441,6 +1441,8 @@ TRAVERSE(0x800f10f6)
 TRAVERSE(0x800f10f7)
 TRAVERSE(0x800f10f8)
 TRAVERSE(0x800f10f9)
+TRAVERSE(0x800f10fa)
+TRAVERSE(0x800f10fb)
 
 const uint64_t capi_slot_functions[] = {
     [1] = WORD(s0x80000001),
@@ -2733,7 +2735,7 @@ const uint64_t capi_slot_functions[] = {
     [4184] = WORD(s0x800e1058),
     [4185] = WORD(s0x800e1059),
     [4186] = WORD(s0x800e105a),
-    [4187] = WORD(s0x800f105b),
+    [4187] = WORD(s0x800e105b),
     [4188] = WORD(s0x800f105c),
     [4189] = WORD(s0x800f105d),
     [4190] = WORD(s0x800f105e),
@@ -2892,6 +2894,8 @@ const uint64_t capi_slot_functions[] = {
     [4343] = WORD(s0x800f10f7),
     [4344] = WORD(s0x800f10f8),
     [4345] = WORD(s0x800f10f9),
+    [4346] = WORD(s0x800f10fa),
+    [4347] = WORD(s0x800f10fb),
 };
 
 const size_t capi_slot_count =

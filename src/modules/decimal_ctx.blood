@@ -17,7 +17,9 @@ pub const DCTX_EMAX: u64 = OB_HEAD + 2
 pub const DCTX_META: u64 = OB_HEAD + 3  // rounding | (capitals << 8) | (clamp << 16)
 pub const DCTX_FLAGS: u64 = OB_HEAD + 4
 pub const DCTX_TRAPS: u64 = OB_HEAD + 5
-pub const DCTX_WORDS: u64 = OB_HEAD + 6
+priv const DCTX_FLAG_VIEW: u64 = OB_HEAD + 6
+priv const DCTX_TRAP_VIEW: u64 = OB_HEAD + 7
+pub const DCTX_WORDS: u64 = OB_HEAD + 8
 
 // T_DECIMAL_SIGDICT (PRE_GC, TPF_MAPPING)
 pub const DSD_CTX: u64 = OB_HEAD        // Val (Context, or NULL if uninitialized)
@@ -36,7 +38,7 @@ pub fn decimal_setup(w: World) {
     let ef = TPF_BASETYPE | TPF_BASE_EXC | TPF_MANAGED_DICT
         | TPF_WEAKREFABLE | TPF_DOTTED
     type_spec(w, T_DECIMAL, DEC_WORDS, PRE_PLAIN, TPF_BASETYPE | TPF_DOTTED)
-    type_spec(w, T_DECIMAL_CTX, DCTX_WORDS, PRE_PLAIN,
+    type_spec(w, T_DECIMAL_CTX, DCTX_WORDS, PRE_GC,
         TPF_BASETYPE | TPF_DOTTED)
     type_spec(w, T_DECIMAL_CTX_MGR, DCM_WORDS, PRE_GC,
         TPF_DOTTED | TPF_NO_INSTANCES)
@@ -102,6 +104,8 @@ pub fn dec_read(w: World, v: Val) -> DecVal {
 pub fn dctx_alloc_type(w: World, mut t: Thread, tp: u64, c: DecCtx) -> Val
     needs { Sys } {
     let a = type_alloc(w, mut t, tp, 0)
+    stv(w, a + DCTX_FLAG_VIEW, NULL)
+    stv(w, a + DCTX_TRAP_VIEW, NULL)
     dctx_write(w, a, c)
     ptr(a)
 }
@@ -602,12 +606,18 @@ pub fn dcm_exit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 
 // ---- SignalDict --------------------------------------------------------
 
-priv fn dsd_new(w: World, mut t: Thread, ctx: Val, kind: u64) -> Val
+// A context owns one live view per mask. Each view keeps its context
+// alive, so the collector must see both directions of this cycle.
+priv fn dctx_view(w: World, mut t: Thread, ctx: Val, field: u64) -> Val
     needs { Sys } {
+    let slot = ctx.bits + field
+    let cached = ld_acq(w, slot)
+    if cached != 0 { return newref(w, t, ptr(cached)) }
     let a = type_alloc(w, mut t, T_DECIMAL_SIGDICT, 0)
     stv(w, a + DSD_CTX, newref(w, t, ctx))
-    st(w, a + DSD_KIND, kind)
-    ptr(a)
+    st(w, a + DSD_KIND, if field == DCTX_FLAG_VIEW { 0 } else { 1 })
+    if !mem_cas(w, slot, 0, a) { decref(w, mut t, ptr(a)) }
+    newref(w, t, ptr(ld_acq(w, slot)))
 }
 
 priv fn dsd_check_valid(w: World, mut t: Thread, slf: Val) -> u64
@@ -913,8 +923,24 @@ pub fn dctx_setattro(w: World, mut t: Thread, obj: Val, name: Val, v: Val)
     generic_setattr(w, mut t, obj, name, v)?
 }
 
+// @slot T_DECIMAL_CTX.tp_traverse
+pub fn dctx_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    let flags = ld(w, a + DCTX_FLAG_VIEW)
+    let traps = ld(w, a + DCTX_TRAP_VIEW)
+    if flags != 0 { out.push(flags) }
+    if traps != 0 { out.push(traps) }
+}
+
+// @slot T_DECIMAL_CTX.tp_clear
+pub fn dctx_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + DCTX_FLAG_VIEW)
+    clear_slot(w, mut t, a + DCTX_TRAP_VIEW)
+}
+
 // @slot T_DECIMAL_CTX.tp_dealloc
 pub fn dctx_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    dctx_clear(w, mut t, a)
     obj_free(w, mut t, a)
 }
 
@@ -1156,7 +1182,7 @@ pub fn dctx_set_clamp(w: World, mut t: Thread, slf: Val, v: Val)
 // @getter T_DECIMAL_CTX.flags
 pub fn dctx_get_flags(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } {
-    dsd_new(w, mut t, slf, 0)
+    dctx_view(w, mut t, slf, DCTX_FLAG_VIEW)
 }
 
 // @setter T_DECIMAL_CTX.flags
@@ -1173,7 +1199,7 @@ pub fn dctx_set_flags(w: World, mut t: Thread, slf: Val, v: Val)
 // @getter T_DECIMAL_CTX.traps
 pub fn dctx_get_traps(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } {
-    dsd_new(w, mut t, slf, 1)
+    dctx_view(w, mut t, slf, DCTX_TRAP_VIEW)
 }
 
 // @setter T_DECIMAL_CTX.traps
@@ -2175,19 +2201,16 @@ pub fn DecVal.scaleb(a: DecVal, b: DecVal, c: DecCtx, mut sigs: u32) -> DecVal {
 // ---- Docstrings & text signatures setup --------------------------------
 
 priv fn dec_init_docs(w: World, mut t: Thread, d: u64) needs { Sys } {
-    // Type docstrings & __module__
+    // Type docstrings and __module__
     let dm = str_new(w, mut t, "decimal")
     type_dict_set(w, mut t, T_DECIMAL, SD_MODULE, dm)
     type_dict_set(w, mut t, T_DECIMAL_CTX, SD_MODULE, dm)
     decref(w, mut t, dm)
-    let ddoc = str_new(w, mut t,
-        "Construct a new Decimal object. 'value' can be an integer, string, tuple,\nfloat, or another Decimal object. If no value is given, return Decimal('0').\nThe context does not affect the conversion and is only passed to determine if\nthe InvalidOperation trap is active.")
-    type_dict_set(w, mut t, T_DECIMAL, SD_DOC, ddoc)
-    decref(w, mut t, ddoc)
-    let cdoc = str_new(w, mut t,
-        "The context for arithmetic is an environment specifying precision, rounding\nrules, limits on exponents, flags indicating the results of operations,\nand traps enabled which determine whether signals are treated as exceptions.")
-    type_dict_set(w, mut t, T_DECIMAL_CTX, SD_DOC, cdoc)
-    decref(w, mut t, cdoc)
+    for tp in [T_DECIMAL, T_DECIMAL_CTX] {
+        let doc = str_new(w, mut t, static_type_doc_body(w, tp))
+        type_dict_set(w, mut t, tp, SD_DOC, doc)
+        decref(w, mut t, doc)
+    }
 
     // Module functions: __module__ = "decimal" + signatures
     let f_get = dict_get_str(w, t, d, nm(w, S_GETCONTEXT))
@@ -2551,6 +2574,15 @@ priv fn dec_init_docs(w: World, mut t: Thread, d: u64) needs { Sys } {
 // @modinit _decimal
 pub fn decimal_mod_init(w: World, mut t: Thread, d: u64)
     needs { Sys } fails { PyErr } {
+    let numbers = import_module(w, mut t, "numbers")?
+    defer decref(w, mut t, numbers)
+    let name = str_new(w, mut t, "Number")
+    defer decref(w, mut t, name)
+    let number = obj_getattr(w, mut t, numbers, name)?
+    defer decref(w, mut t, number)
+    let result = call_method1(w, mut t, number, S_REGISTER, ptr(T_DECIMAL))?
+    decref(w, mut t, result)
+
     // Initialize exceptions (including 5 multiple-inheritance heap types)
     let ovf = dec_exc_overflow(w, mut t)?
     errdefer decref(w, mut t, ovf)

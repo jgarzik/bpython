@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Snapshot native built-in docstrings from the Python 3.12 reference."""
 
+import _decimal
 import builtins
 import json
 import sys
@@ -41,6 +42,11 @@ def generate():
     yield "namespace bpython"
     yield ""
     yield "pub fn builtin_type_doc(tp: u64) -> str {"
+    for key, cls in (("T_DECIMAL", _decimal.Decimal),
+                     ("T_DECIMAL_CTX", _decimal.Context)):
+        header = cls.__name__ + cls.__text_signature__
+        text = header + "\n--\n\n" + cls.__doc__
+        yield f"    if tp == {key} {{ return {literal(text)} }}"
     for key, cls in types.items():
         if cls.__doc__:
             yield f"    if tp == {key} {{ return {literal(cls.__doc__)} }}"
