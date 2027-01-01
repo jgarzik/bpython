@@ -715,7 +715,8 @@ def gen_frozen():
             const = "FROZEN_" + label.upper().replace(".", "_")
             blobs[source] = const
             filename = f"<frozen {source}>"
-            code = compile(src, filename, "exec", dont_inherit=True)
+            code = compile(src, filename, "exec", dont_inherit=True,
+                           optimize=0)
             digest = hashlib.sha256(src).digest()[:8]
             data = (b"\xcb\x0d\x0d\x0a" + b"\x03\x00\x00\x00" + digest
                     + marshal.dumps(code, 4))

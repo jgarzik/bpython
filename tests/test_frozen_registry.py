@@ -14,3 +14,7 @@ try:
     print(_imp._frozen_module_names())
 finally:
     _imp._override_frozen_modules_for_tests(0)
+
+for name in ("__hello_only__", "__hello_alias__", "__phello__.__init__"):
+    module = _imp.init_frozen(name)
+    assert module.__origname__ == _imp.find_frozen(name)[2]
