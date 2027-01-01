@@ -25,8 +25,8 @@ static uint64_t address_of(const void *p) { return (uint64_t)(uintptr_t)p; }
 /* From g_ranges_start on, each interpreter has a range of this many bytes for
  * its twins. Other memory may lie between them, so this has the size of what
  * is mapped in each. */
-#define RANGE_SHIFT 32
-#define MAX_RANGES 8192
+#define RANGE_SHIFT 35
+#define MAX_RANGES 1024
 
 static uint64_t g_ranges_start;
 static _Atomic uint64_t g_mapped[MAX_RANGES];

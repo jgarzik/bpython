@@ -58,7 +58,13 @@ table, and `id(x)` is the pointer, as in CPython.
   practice. If one is not, the first import of an extension fails with
   `ImportError`. Only addresses within the heap's size count as objects; any
   other is C memory, such as the struct of a number.
-- **Subinterpreters.** Each heap has a range of 4 GiB of its own. Static
+- **Heap size.** The main interpreter reserves up to 32 GiB each for word
+  memory and C objects. A finite address-space limit at startup caps each
+  reservation at one third of the remaining space. Subinterpreters start
+  with at most 1 GiB of word memory. Large lists can still require separate
+  allocations for their C item pointers and the snapshot used to reconcile
+  changes made during callbacks.
+- **Subinterpreters.** Each heap has a range of 32 GiB of its own. Static
   objects, such as `None` and the built-in types, are at the same place in all
   heaps. They have a range in common, and all interpreters see the same twins,
   as in CPython. The first interpreter that uses the C API makes them all.
