@@ -104,3 +104,20 @@ for invalid in (b"0\xff", b"\xff", b"1g", "é0"):
         print(type(exc).__name__, str(exc))
     else:
         raise AssertionError(invalid)
+
+# Fall back from strict RFC input to Python's permissive rules. Leading
+# padding, partial padding and embedded whitespace differ from RFC 4648.
+for data in (b"=YQ==", b"Y=Q==", b"Y Q==", b"YQ==junk", b"YR=="):
+    print(binascii.a2b_base64(data))
+for data in (b"=YQ==", b"Y Q==", b"YQ==junk", b"YQ"):
+    try:
+        binascii.a2b_base64(data, strict_mode=True)
+    except binascii.Error as exc:
+        print(str(exc))
+    else:
+        raise AssertionError(data)
+
+for size in range(65):
+    data = bytes(range(size))
+    for seed in (0, 1, 0xFFFFFFFF):
+        print(binascii.crc32(data, seed))
