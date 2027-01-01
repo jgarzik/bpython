@@ -20,8 +20,9 @@ def test_reentrant_signals():
         # Fire rapid 1ms SIGALRM interrupts across many lock enter/exit cycles
         # to hit any window between lock acquisition/release and owner tracking.
         for _ in range(30):
-            signal.setitimer(signal.ITIMER_REAL, 0.001)
             try:
+                # The alarm can fire before setitimer returns to Python.
+                signal.setitimer(signal.ITIMER_REAL, 0.001)
                 while True:
                     for _ in range(50):
                         wio.write(b"xy")
