@@ -86,6 +86,28 @@ priv fn Eval.op_call_monitored(mut ev: Eval, w: World, mut t: Thread, argc: u64,
     eval_breaker(w, mut t)?
 }
 
+/// Own the event argument through both callbacks, even after CALL
+/// drops the receiver. Invalid descriptors fail during the real call
+/// before entering native code, so they have no profile events.
+priv fn profile_c_target(w: World, mut t: Thread, func: Val, base: u64,
+    count: u64) -> Val needs { Sys } {
+    if t.profile_func.is_null() || t.trace_reenter { return NULL }
+    if is_exact(w, func, T_METHOD_DESCR) {
+        if count == 0 { return NULL }
+        let obj = ldv(w, base)
+        let owner = ld(w, func.bits + MD_TYPE)
+        if !type_is_subtype(w, type_of(w, obj), owner) { return NULL }
+        return method_descr_bind(w, mut t, func.bits, obj)
+    }
+    let target = if is_exact(w, func, T_METHOD) {
+        ldv(w, func.bits + M_FUNC)
+    } else { func }
+    if is_exact(w, target, T_BUILTIN) || is_exact(w, target, T_CMETHOD) {
+        return newref(w, t, target)
+    }
+    NULL
+}
+
 @cold
 priv fn Eval.op_call_slow(mut ev: Eval, w: World, mut t: Thread, callable: Val,
     argc: u64, base: u64, total: u64, kw: Val) needs { Sys } fails { PyErr } {
@@ -113,28 +135,17 @@ priv fn Eval.op_call_slow(mut ev: Eval, w: World, mut t: Thread, callable: Val,
             return
         }
     }
-    let prof_c = !t.profile_func.is_null() && !t.trace_reenter
-        && (is_exact(w, callable, T_BUILTIN)
-            || is_exact(w, callable, T_METHOD_DESCR)
-            || is_exact(w, callable, T_CLASSMETHOD_DESCR))
-    if prof_c {
-        incref(w, t, callable)
-        let ok_cc = try {
-            profile_c_event(w, mut t, ev.f, "c_call", callable)?
-            true
-        } catch { PyErr { .. } => false }
-        if !ok_cc {
-            decref(w, mut t, callable)
-            fail PyErr {}
-        }
+    let target = profile_c_target(w, mut t, callable, base, args.n)
+    if !target.is_null() {
+        defer decref(w, mut t, target)
+        profile_c_event(w, mut t, ev.f, "c_call", target)?
         let r = try { obj_call(w, mut t, callable, args)? } catch {
             PyErr { .. } => {
                 let saved = err_take(mut t)
                 let ok_ce = try {
-                    profile_c_event(w, mut t, ev.f, "c_exception", callable)?
+                    profile_c_event(w, mut t, ev.f, "c_exception", target)?
                     true
                 } catch { PyErr { .. } => false }
-                decref(w, mut t, callable)
                 if ok_ce {
                     let _ = err_restore(w, mut t, saved)
                 } else {
@@ -145,12 +156,7 @@ priv fn Eval.op_call_slow(mut ev: Eval, w: World, mut t: Thread, callable: Val,
         }
         ev.drop_n(w, mut t, argc + 2)
         ev.push(w, r)
-        let ok_cr = try {
-            profile_c_event(w, mut t, ev.f, "c_return", callable)?
-            true
-        } catch { PyErr { .. } => false }
-        decref(w, mut t, callable)
-        if !ok_cr { fail PyErr {} }
+        profile_c_event(w, mut t, ev.f, "c_return", target)?
         eval_breaker(w, mut t)?
         return
     }
@@ -367,19 +373,10 @@ pub fn Eval.op_call_ex(mut ev: Eval, w: World, mut t: Thread, arg: u64)
         ev.op_call_ex_monitored(w, mut t, func, pos, kwargs)?
         return
     }
-    let prof_c_obj = if !t.profile_func.is_null() && !t.trace_reenter {
-        if is_exact(w, func, T_BUILTIN)
-            || is_exact(w, func, T_METHOD_DESCR)
-            || is_exact(w, func, T_CLASSMETHOD_DESCR) {
-            func
-        } else if is_exact(w, func, T_METHOD)
-            && is_exact(w, ldv(w, func.bits + M_FUNC), T_BUILTIN) {
-            ldv(w, func.bits + M_FUNC)
-        } else {
-            NULL
-        }
-    } else { NULL }
+    let prof_c_obj = profile_c_target(w, mut t, func,
+        pos.bits + TUPLE_ITEMS, tuple_len(w, pos.bits))
     if !prof_c_obj.is_null() {
+        defer decref(w, mut t, prof_c_obj)
         profile_c_event(w, mut t, ev.f, "c_call", prof_c_obj)?
         let r = try { call_tuple_dict(w, mut t, func, pos, kwargs)? } catch {
             PyErr { .. } => {

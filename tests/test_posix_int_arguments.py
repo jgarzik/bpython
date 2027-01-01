@@ -67,3 +67,8 @@ os.close(0); os.open('/dev/null',os.O_RDWR)
 os.dup2(STDOUT,1)
 sys.stdout.write(OUT.getvalue())
 os.chdir('/'); import shutil; shutil.rmtree(d)
+
+# File-descriptor converters accept actual file objects, not just integers.
+with tempfile.TemporaryFile() as stream:
+    print(os.fsync(stream), os.fdatasync(stream))
+print(os.major(1 << 63), os.minor(1 << 63))

@@ -198,9 +198,11 @@ bpython includes a complete Python 3.12 compiler in safe Blood:
   cookies, indentation stacks, PEP 701 arbitrary f-strings,
   `PyCF_TYPE_COMMENTS`, and native `_tokenize`.
 - **Parser and AST (`parse.blood`, `ast.blood`, `pyast.blood`):** arena-
-  allocated AST nodes (`u32` ids), bidirectional conversion to Python
-  `_ast` objects, and full Python 3.12 grammar (pattern matching,
-  `except*`, PEP 695 type parameters).
+  allocated nodes use typed IDs. Optional expressions use `Option<ExprId>`.
+  Dictionaries and keyword-only arguments keep one slot per key or
+  default, including omitted entries. Conversion to and from Python
+  `_ast` objects preserves those positions. For malformed input, validation
+  checks the parent before reporting an invalid list element.
 - **Symtable (`symtable.blood`, `symtable_mod.blood`):** lexical scope
   analysis, cell/free closure classification, PEP 709 comprehension
   inlining, PEP 695 annotation/type-param scopes, and native `_symtable`.
@@ -344,8 +346,16 @@ CPython's unmodified `importlib._bootstrap`,
 populate `sys.meta_path`, `sys.path_hooks`, and standard `ModuleSpec`
 machinery, with PEP 578 `sys.audit` hooks active across startup, imports,
 compilation, and runtime events. Both `.py` source files (compiled by
-`src/comp/`) and up-to-date `__pycache__/*.cpython-312.pyc` files are
+`src/comp/`) and up-to-date `__pycache__/*.bpython-2-312.pyc` files are
 supported.
+
+`tools/gen.py` compiles frozen modules from the vendored sources.
+The generated registry supplies the names, package flags and marshalled
+code for `_imp` and the three `_PyImport_Frozen*` tables. The C API
+copies the entries into process-owned storage when an extension first
+needs them. The per-interpreter `-X frozen_modules=off` setting hides
+the standard library and test entries from imports. The bootstrap
+modules remain available.
 
 Strings (`src/pyo/str*.blood`) use canonical 1-, 2-, or 4-byte code-point
 arrays so indexing is `O(1)` and lone surrogates require no special

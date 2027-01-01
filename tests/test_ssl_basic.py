@@ -1,28 +1,23 @@
 # TLS end to end, in one process and with no network: a client and a server
 # talking through two MemoryBIOs (what asyncio's sslproto does), then through
 # a non-blocking socketpair (what an SSLSocket does).  Neither needs a thread.
-# The certificates are tests/ssldata: a throwaway CA and a localhost server
-# certificate it signed.
-
 import os
 import socket
 import ssl
+import tempfile
 import warnings
 
-# Run from the .py this is tests/, run from the .pyc it is tests/__pycache__/.
-HERE = os.path.dirname(os.path.abspath(__file__))
-if os.path.basename(HERE) == "__pycache__":
-    HERE = os.path.dirname(HERE)
-DATA = os.path.join(HERE, "ssldata")
-CA = os.path.join(DATA, "ca.pem")
-SERVER = os.path.join(DATA, "server.pem")
-SERVER_CERT = os.path.join(DATA, "server_cert.pem")
-SERVER_KEY_ENC = os.path.join(DATA, "server_key_encrypted.pem")
+from ssl_certs import gen_certs
+
+
+fixtures = tempfile.TemporaryDirectory()
+DATA = fixtures.name
+CA, SERVER_CERT, SERVER_KEY, SERVER_KEY_ENC = gen_certs(DATA)
 
 
 def server_context(**kw):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(SERVER)
+    ctx.load_cert_chain(SERVER_CERT, SERVER_KEY)
     for k, v in kw.items():
         setattr(ctx, k, v)
     return ctx
@@ -158,7 +153,7 @@ except OSError as e:
     print("missing", type(e).__name__, e.errno)
 
 srv = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-for pw in ("somepass", b"somepass", lambda: "somepass"):
+for pw in ("secretpw", b"secretpw", lambda: "secretpw"):
     srv.load_cert_chain(SERVER_CERT, SERVER_KEY_ENC, password=pw)
 print("password ok")
 try:
@@ -236,6 +231,12 @@ except ssl.SSLCertVerificationError as e:
     print("mismatch detail", e.verify_code, e.verify_message)
     print("mismatch text", str(e).split(" (_ssl.c")[0])
 
+p = Pair(client_context(), server_context(), hostname="127.0.0.2")
+try:
+    p.handshake()
+except ssl.SSLCertVerificationError as e:
+    print("IP mismatch", e.verify_code, e.verify_message)
+
 p = Pair(client_context(ca=False), server_context())
 try:
     p.handshake()
@@ -269,6 +270,22 @@ try:
     p.handshake()
 except ssl.SSLError as e:
     show_error("sni refused", e)
+
+# Deliver the server's fatal alert to the client after the callback fails.
+for alert in (ssl.ALERT_DESCRIPTION_HANDSHAKE_FAILURE,
+              ssl.ALERT_DESCRIPTION_BAD_CERTIFICATE,
+              ssl.ALERT_DESCRIPTION_UNKNOWN_CA):
+    sctx = server_context()
+    sctx.sni_callback = lambda obj, name, ctx: alert
+    p = Pair(client_context(), sctx)
+    try:
+        p.handshake()
+    except ssl.SSLError:
+        p.shuttle()
+        try:
+            p.client.do_handshake()
+        except ssl.SSLError as e:
+            show_error("client alert", e)
 
 # --- session reuse, over TLS 1.2 so the session exists after the handshake ---
 
@@ -331,3 +348,5 @@ except TimeoutError as e:
     print("timeout", str(e).split(": ", 1)[-1])
 cs.close()
 b.close()
+
+fixtures.cleanup()

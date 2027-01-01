@@ -9,7 +9,7 @@
 #   bpython-<ver>-1.<rpm-arch>.rpm      rpmbuild package
 #
 # Layout: /usr/bin/bpython, /usr/lib/bpython/stdlib,
-# /usr/share/doc/bpython/{LICENSE,README.md}, /usr/share/man/man1.
+# /usr/share/doc/bpython/{LICENSE,LICENSE.python,README.md}, /usr/share/man/man1.
 set -eu
 
 VER=${1:?usage: tools/package.sh <version> <outdir>}
@@ -37,7 +37,7 @@ chmod 755 "$STAGE/usr/bin/bpython"
 cp -a stdlib "$STAGE/usr/lib/bpython/stdlib"
 find "$STAGE/usr/lib/bpython/stdlib" -type d -name __pycache__ \
     -exec rm -rf {} + 2>/dev/null || true
-cp LICENSE README.md "$STAGE/usr/share/doc/bpython/"
+cp LICENSE LICENSE.python README.md "$STAGE/usr/share/doc/bpython/"
 cp man/bpython.1 "$STAGE/usr/share/man/man1/bpython.1"
 chmod 644 "$STAGE/usr/share/doc/bpython/"* "$STAGE/usr/share/man/man1/bpython.1"
 
@@ -91,6 +91,7 @@ cp ${STAGE}/usr/bin/bpython %{buildroot}/usr/bin/bpython
 chmod 755 %{buildroot}/usr/bin/bpython
 cp -a ${STAGE}/usr/lib/bpython/stdlib %{buildroot}/usr/lib/bpython/stdlib
 cp ${STAGE}/usr/share/doc/bpython/LICENSE \\
+   ${STAGE}/usr/share/doc/bpython/LICENSE.python \\
    ${STAGE}/usr/share/doc/bpython/README.md \\
    %{buildroot}/usr/share/doc/bpython/
 cp ${STAGE}/usr/share/man/man1/bpython.1 \\

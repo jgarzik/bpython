@@ -251,11 +251,13 @@ def read_data(path):
 
 def type_slot_table(slots):
     """The slot word and the struct offset for each number of a PyType_Slot."""
-    out = ["/// For each number of a `PyType_Slot` the word of a type object, "
-           "or 0 if\n/// there is none, and the offset in a "
-           "`PyHeapTypeObject`.",
-           f"pub const C_TYPE_SLOTS: [u64; {2 * len(TYPE_SLOTS) + 2}] = [",
-           "    0, 0,"]
+    out = [
+        "/// For each number of a `PyType_Slot` the word of a type object,"
+        + " or 0 if",
+        "/// there is none, and the offset in a `PyHeapTypeObject`.",
+        f"pub const C_TYPE_SLOTS: [u64; {2 * len(TYPE_SLOTS) + 2}] = [",
+        "    0, 0,",
+    ]
     for name in TYPE_SLOTS:
         word = slots.get(TEXT_SLOTS.get(name, name), ("0",))[0]
         out.append(f"    {word}, {24 + 8 * TYPE_FIELDS.index(name)},")

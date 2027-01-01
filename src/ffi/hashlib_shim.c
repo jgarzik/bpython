@@ -334,6 +334,21 @@ int32_t bp_hl_hmac_oneshot(int32_t algo, const uint8_t *key, size_t key_len,
 
 /* ---- PBKDF2-HMAC & scrypt KDFs ----------------------------------------- */
 
+/* The provider's default SHAKE size can differ from the legacy EVP
+ * descriptor. Python uses the fetched size when dklen is omitted. */
+int32_t bp_hl_provider_size(int32_t algo) {
+    const char *name = bp_hl_evp_name(algo);
+    if (!name) return -1;
+    EVP_MD *md = EVP_MD_fetch(NULL, name, NULL);
+    if (!md) {
+        ERR_clear_error();
+        return -1;
+    }
+    int size = EVP_MD_get_size(md);
+    EVP_MD_free(md);
+    return size;
+}
+
 int32_t bp_hl_pbkdf2_hmac(int32_t algo, const uint8_t *pw, size_t pw_len,
                           const uint8_t *salt, size_t salt_len,
                           int32_t iters, uint8_t *dst, size_t dklen) {

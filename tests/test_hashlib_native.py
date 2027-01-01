@@ -23,6 +23,11 @@ t(h.openssl_md5,1); t(h.openssl_md5,b"",1); t(h.openssl_md5,string=b"a"); t(h.op
 t(h.HASH); t(h.HMAC); t(h.HASHXOF,"a"); t(type,"X",(h.HMAC,),{}); X=type("X",(h.HASH,),{}); t(X)
 for a in ((),(1,),("md5",),("md5",b"a",b"b",1),("md5","a",b"b",1),("md5",b"a",b"b",0),("md5",b"a",b"b",1<<31),("md5",b"a",b"b",1<<70),("md5",b"a",b"b",1.5),("md5",b"a",b"b",1,0),("md5",b"a",b"b",1,1<<31),("md5",b"a",b"b",1,1<<70),("md5",b"a",b"b",1,"a"),("zz",b"a",b"b",1),("md5",b"a",b"b",1,4),("md5",b"a",b"b",1,None,3),(b"md5",b"a",b"b",1),("a\0",b"a",b"b",1),("md5",5,b"b",1),("shake_128",b"a",b"b",1)): t(h.pbkdf2_hmac,*a)
 K=dict(salt=b"s",n=2,r=8,p=1)
+# Provider defaults and explicit length errors precede XOF rejection.
+for name in ("shake_128", "shake_256"):
+    for rounds, length in ((1, None), (1, 0), (0, 16)):
+        t(h.pbkdf2_hmac, name, b"p", b"s", rounds, length)
+
 t(h.scrypt); t(h.scrypt,b"p"); t(h.scrypt,b"p",b"s")
 for k in (K,{**K,"n":3},{**K,"n":1},{**K,"n":None},{**K,"n":-2},{**K,"n":1.0},{**K,"r":-1},{**K,"r":0},{**K,"p":-1},{**K,"p":0},{**K,"maxmem":-1},{**K,"maxmem":1<<31},{**K,"maxmem":1},{**K,"dklen":0},{**K,"dklen":1<<31},{**K,"salt":None},{**K,"salt":"a"},{**K,"dklen":"a"},{"n":2,"r":1,"p":1},{"salt":b"a","r":1,"p":1},{"salt":b"a","n":2,"p":1},{"salt":b"a","n":2,"r":1},{**K,"n":1<<70}): t(h.scrypt,b"p",**k)
 t(h.hmac_digest); t(h.hmac_digest,b"k",b"m","md5"); t(h.hmac_digest,b"k",b"m","zz"); t(h.hmac_digest,b"k",b"m",len); t(h.hmac_digest,b"k",b"m",h.openssl_md5); t(h.hmac_digest,b"k",b"m",None);t(h.hmac_digest,b"k",b"m",[]);t(h.hmac_digest,"k",b"m",1);t(h.hmac_digest,b"k",5,"md5"); t(h.hmac_digest,b"k",b"m","shake_128")

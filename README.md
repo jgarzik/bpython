@@ -45,23 +45,26 @@ See [doc/user-guide.md](doc/user-guide.md) for the command line,
 
 ## Conformance
 
-[Linux CI at `0afc2bd`][ci] used Blood `0.0.29`. Both architectures
+[Linux CI at `f61b663`][ci] used Blood `0.0.29`. Both architectures
 passed lint and reported zero regressions against the differential
 test floor.
 
-[ci]: https://github.com/jgarzik/bpython/actions/runs/53102201190
+[ci]: https://github.com/jgarzik/bpython/actions/runs/53157718519
 
 | Check | x86-64 | AArch64 |
 |-------|-------:|--------:|
-| Blood unit tests | 458 / 458 | 458 / 458 |
+| Blood unit tests | 467 / 467 | 467 / 467 |
 | Stdlib modules compiled | 755 / 755 | 755 / 755 |
-| Differential, default | 1,423 / 1,471 | 1,423 / 1,471 |
-| Differential, `--no-pyc` | 1,423 / 1,471 | 1,421 / 1,469 |
+| Differential, default | 1,454 / 1,500 | 1,453 / 1,499 |
+| Differential, `--no-pyc` | 1,454 / 1,500 | 1,452 / 1,498 |
 
-The local Ubuntu 26.04 x86-64 run of `python3.12 tools/run_cpython_tests.py`
-covered 413 suites. It recorded 36,002 passes, 2,217 skips, 13 failures
-and 10 errors. See the [roadmap](doc/roadmap.md#1-conformance-burn-down)
-for outstanding cases and host dependencies.
+At `f61b663`, a local Ubuntu 26.04 x86-64 run of
+`python3.12 tools/run_cpython_tests.py --jobs 6` covered 414 suites.
+It recorded 36,735 passes, 2,232 skips, three failures and eight errors.
+Two process pool tests passed on retry. The TLS 1.3 certificate test
+again received a connection reset before it could read the alert.
+See the [roadmap](doc/roadmap.md#1-conformance-burn-down) for remaining
+differences and host dependencies.
 
 ## Performance
 

@@ -8,39 +8,67 @@ run.
 ## 1. Conformance burn-down
 
 The [conformance table](../README.md#conformance) separates Linux CI
-from the local CPython survey. In each CI configuration, 48 runnable
-differential cases still differ from CPython. The runner excludes cases
-that fail under the reference interpreter. See `tests/passing.txt` for
+from the local CPython survey. At `f61b663`, 46 runnable
+cases differed from CPython in each CI configuration. The runner excludes
+cases that fail under the reference interpreter. See `tests/passing.txt` for
 the regression floor.
 
-The local CPython survey at `0afc2bd` has three unexpected TLS cases.
-`test_poplib.TestPOP3Class.test_stls_context` and the `test_ssl` cases
-`test_sni_callback_raising` and `test_wrong_cert_tls13` also fail on
-`18461a1` on the same host. Investigate these alongside the known
-failures in `tests/cpython_known_failures.txt`.
+The local CPython 3.12.3 comparison has 34 gaps outside the regression
+floor. Each file appears once under its primary subject. A file can
+exercise several defects.
 
+| Area | Files | Example |
+| --- | ---: | --- |
+| Compiler and tokenization | 10 | Named expressions in loop targets |
+| Builtins and descriptors | 8 | Keyword names and type attributes |
+| Tracing and diagnostics | 5 | Trace positions and exception reporting |
+| Native modules and serialization | 4 | Pickle reductions and CSV |
+| POSIX and subprocess | 2 | Fork arguments and audit events |
+| Memory limits | 3 | Allocation failure and heap growth |
+| Startup and streams | 1 | Syntax locations at startup |
+| Mixed regression tests | 1 | AST validation and filename decoding |
+
+Run `python3.12 tools/difftest.py --gaps DIR` to collect current differences
+in a new directory. Run `python3.12 tools/difftest.py test_walrus_places`
+to see the first differences. The local reference also differs on
+`math.acosh` rounding, executable location and the zlib version check.
+These three remain in the regression floor for CI.
+
+The TLS 1.3 test `test_ssl.ThreadedTests.test_wrong_cert_tls13` can
+receive a connection reset before the client reads the certificate
+alert. When the peer closes before the first write, bpython and
+CPython 3.12.16 both raise `ConnectionResetError`. The upstream test
+expects an alert or EOF. Keep checking both orders with that test and
+`tests/test_ssl_reset.py`.
+See `tests/cpython_known_failures.txt` for other outstanding cases.
+
+- Allocation failure still reaches the fatal heap path during container
+  growth. A recoverable failure must leave the original object usable.
+  Test recovery under address-space limits as well as large single requests.
+- Marshal can restore tuple cycles through list items and dictionary
+  values. Check nested immutable containers and streamed cycles beyond
+  the early allocation budget separately.
 - Bytecode: about 40% of stdlib functions compile to exactly CPython's
   code. The largest gaps are `LOAD_FAST` for locals known to be assigned
   (bpython emits `LOAD_FAST_CHECK`), jumps on `not x` and `x is None`, and
   the unreachable handler of `try: pass` with a `finally`.
 - Static type dicts: many attributes that CPython exposes as member
-  descriptors are getset descriptors here, and most built-in types lack
-  their `__doc__`. Extend `tools/members.txt` for the former.
-- `test_zoneinfo`: five `test_folds_and_gaps` cases get `LMT` where `GMT`
-  is expected.
-- `test_sys_settrace`: `test_try_in_try` sees other line events, in four
-  classes.
-- `test_doctest`: `test_DocTestFinder.non_Python_modules` fails.
+  descriptors are getset descriptors here. Extend `tools/members.txt`
+  to cover them.
+- `test_idle_thread_reuse` can submit another task after the future
+  publishes its result and before the worker signals that it is idle.
+  Holding workers at that point produces three threads on both runtimes.
 - Five tests in `RACY_TESTS` of the runner fail now and then. They depend on
   the GIL to order two threads, and CPython fails them too if one is delayed.
-- Six `test_sqlite3` errors, all `_testcapi` imports, and one `test_ioctl`
-  crash needing `/dev/tty`.
+- Six `test_sqlite3` suites import `_testcapi` through `test_dbapi`.
+  They need `INT_MAX` and `ULLONG_MAX` for blob boundary tests. Supplying
+  those constants in an isolated run exposed further differences in
+  transaction rollback, tracing and callbacks. Keep the cursor reentry
+  check in `test_sqlite3_reentry` independent of that extension.
 - 13 audited `_testcapi` methods skipped by the runner.
   `test__xxsubinterpreters` and `test__xxinterpchannels` import
   `_testcapi`, for `get_crossinterp_data` and `restore_crossinterp_data`.
-- `test_ctypes`: one case of `test_values` needs the C tables of frozen
-  modules (`_PyImport_FrozenBootstrap`) and `_imp._frozen_module_names`.
-  `test_threading` needs `PyThreadState_SetAsyncExc` and
+- `test_threading` needs `PyThreadState_SetAsyncExc` and
   `PyGILState_Ensure` for two cases.
 - `test_io`, which the runner does not include: about 40 failures in the
   tests of the C classes, most of them in the `Buffered*` classes and
@@ -49,8 +77,13 @@ failures in `tests/cpython_known_failures.txt`.
 - `threading.active_count()` grows with every C thread that calls Python
   back. CPython reuses thread idents, so a new `_DummyThread` replaces the
   one of a finished thread; bpython idents are never reused.
+- `test_pickle_native_engine` still differs on cyclic objects in fast
+  mode, persistent IDs, invalid reductions and file reads.
+- In `test_marshal`, `InstancingTestCase.testInt` and `testFloat` expect
+  version 2 to decode equal numbers as distinct objects. Equal immediate
+  values share identity in bpython. See [the value layout](../DESIGN.md).
 - Unrun `regrtest` candidates: `test_capi`, `test_cext`, `test_cppext`,
-  `test_embed`, `test_xxlimited`, `test_decimal`, `test_io`, `test_import`, `test_dis`, `test_marshal`,
+  `test_embed`, `test_xxlimited`, `test_io`, `test_import`, `test_dis`,
   `test_monitoring`, `test_faulthandler`, `test_gdb`, `test_idle`,
   `test_tkinter`, `test_ttk`, `test_turtle`, `test_dtrace`,
   `test_lltrace`, `test_peepholer`, `test_perfmaps`, `test_asdl_parser`,
@@ -59,14 +92,11 @@ failures in `tests/cpython_known_failures.txt`.
   `test_math_property`, `test_bytes`, `test_call`, `test_fileutils`,
   `test_devpoll`, `test_kqueue`, `test_launcher`, `test_sysconfig`, plus
   Windows and legacy suites.
-- Most native functions, methods and types have no `__doc__`. A table made
-  from CPython could fill them all, as `socket_docs.blood` does for one
-  module.
+- Extend the generated built-in and socket documentation to other native
+  modules. Check why `DocTestFinder` includes `builtins.open` here.
 - Opt-in local tiers: `--network` (live-network suites) and
   `--bigmem` (multi-GB `test_bigmem`, `test_largefile`,
   `test_bigaddrspace`, `test_zipfile64`), never enabled in CI.
-- Unit tests for pure-Blood helpers (`Val`, allocator,
-  `decimal_core`, `math_special`, `hashlib_core`).
 
 ### Missing modules and subsystems
 
@@ -127,11 +157,6 @@ and write the words of a `bytes` object directly.
 - Make heap exhaustion recoverable. The 1 GiB heap still ends the
   process when full. Raising `MemoryError` requires a fallible path
   from `heap_grow` through callers and room to report the error.
-- Replace the reserved `AST_NONE` expression ID in optional fields
-  and sparse lists. Preserve the position of missing dictionary keys
-  and keyword defaults when converting to and from Python.
-- Extend the pickle reader's linear ownership checks to other modules
-  with error exits. Measure each change on the affected workload.
 - Continue separating opaque host handles from integer values at
   native boundaries. Keep raw conversions in service implementations.
 

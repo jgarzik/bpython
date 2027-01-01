@@ -78,6 +78,11 @@ cases in `tests/test_binascii_native.py`.
 
 ## Ownership
 
+- Use `OwnedRef.retain` to pin a borrowed callback across Python calls.
+  Use `OwnedRef.adopt` when the caller already owns the reference.
+  Pair both with `defer OwnedRef.release(move ref, w, mut t)`. The
+  `Val` from `ref.borrow()` needs its own reference if it escapes.
+
 - Parameters are read borrows unless marked `mut` or `move`; call sites
   repeat `mut` or `move` (`f(w, mut t)`).
 - A call taking `mut t` cannot nest another call taking `mut t` in its

@@ -792,6 +792,27 @@ static const char *bp_ssl_short_lib(unsigned long e, char *tmp, size_t tcap) {
     return raw;
 }
 
+/* OpenSSL 3.5 changed the text prefix from "sslv3" to "ssl/tls".
+ * Python exposes the stable symbolic reason even when the message changes. */
+static const char *bp_ssl_v3_alert(int reason) {
+#define ALERT(name) case SSL_R_SSLV3_ALERT_##name: return "SSLV3_ALERT_" #name
+    switch (reason) {
+        ALERT(BAD_CERTIFICATE);
+        ALERT(BAD_RECORD_MAC);
+        ALERT(CERTIFICATE_EXPIRED);
+        ALERT(CERTIFICATE_REVOKED);
+        ALERT(CERTIFICATE_UNKNOWN);
+        ALERT(DECOMPRESSION_FAILURE);
+        ALERT(HANDSHAKE_FAILURE);
+        ALERT(ILLEGAL_PARAMETER);
+        ALERT(NO_CERTIFICATE);
+        ALERT(UNEXPECTED_MESSAGE);
+        ALERT(UNSUPPORTED_CERTIFICATE);
+        default: return NULL;
+    }
+#undef ALERT
+}
+
 static void bp_ssl_format_err(unsigned long e,
                               char *lib_out, size_t lib_cap,
                               char *reason_out, size_t reason_cap,
@@ -808,6 +829,14 @@ static void bp_ssl_format_err(unsigned long e,
     if (lib_out && lib_cap) {
         snprintf(lib_out, lib_cap, "%s", lib);
     }
+    /* Common library errors have no entry in Python's reason table. */
+    if (ERR_GET_REASON(e) == ERR_R_PEM_LIB) {
+        if (reason_out && reason_cap) reason_out[0] = 0;
+        if (msg_out && msg_cap) {
+            snprintf(msg_out, msg_cap, "[%s] %s", lib, rsn ? rsn : "PEM lib");
+        }
+        return;
+    }
     char up_rsn[128];
     size_t ui = 0;
     if (rsn) {
@@ -819,13 +848,16 @@ static void bp_ssl_format_err(unsigned long e,
         }
     }
     up_rsn[ui] = '\0';
+    const char *symbol = ERR_GET_LIB(e) == ERR_LIB_SSL
+        ? bp_ssl_v3_alert(ERR_GET_REASON(e)) : NULL;
+    if (!symbol) symbol = up_rsn;
     if (reason_out && reason_cap) {
-        snprintf(reason_out, reason_cap, "%s", up_rsn);
+        snprintf(reason_out, reason_cap, "%s", symbol);
     }
     if (msg_out && msg_cap) {
         snprintf(msg_out, msg_cap, "[%s: %s] %s",
                  lib,
-                 ui ? up_rsn : "UNKNOWN",
+                 *symbol ? symbol : "UNKNOWN",
                  rsn ? rsn : "unknown error");
     }
 }
@@ -1688,7 +1720,7 @@ int32_t bp_ssl_ctx_load_verify(uint64_t ch,
                         /* After the last certificate, no further start line
                          * is the normal end of the data. */
                         unsigned long pe = ERR_peek_last_error();
-                        if (loaded > 0 && ERR_GET_LIB(pe) == ERR_LIB_PEM &&
+                        if (ERR_GET_LIB(pe) == ERR_LIB_PEM &&
                             ERR_GET_REASON(pe) == PEM_R_NO_START_LINE) {
                             ERR_clear_error();
                         } else if (loaded == 0 || pe != 0) {
@@ -1918,8 +1950,18 @@ static int32_t bp_ssl_classify_err(bp_ssl_obj_t *so, int ret) {
     if (err == SSL_ERROR_WANT_READ) return BP_SSL_WANT_READ;
     if (err == SSL_ERROR_WANT_WRITE) return BP_SSL_WANT_WRITE;
     if (err == SSL_ERROR_ZERO_RETURN) return BP_SSL_ZERO_RETURN;
+
+    /* OpenSSL can queue the transport errno under either error class.
+       The last queue entry takes precedence over ambient errno. */
+    unsigned long e = ERR_peek_last_error();
+    if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_SSL) &&
+        ERR_GET_LIB(e) == ERR_LIB_SYS) {
+        so->last_verify_code = ERR_GET_REASON(e);
+        ERR_clear_error();
+        return BP_SSL_ERR_OS;
+    }
     if (err == SSL_ERROR_SYSCALL) {
-        if (ERR_peek_error() == 0) {
+        if (e == 0) {
             if (ret == 0 || saved_errno == 0) {
                 return BP_SSL_EOF;
             }
@@ -1933,7 +1975,6 @@ static int32_t bp_ssl_classify_err(bp_ssl_obj_t *so, int ret) {
     }
     /* SSL_ERROR_SSL */
     long vres = SSL_get_verify_result(so->ssl);
-    unsigned long e = ERR_peek_error();
 #ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
     if (ERR_GET_LIB(e) == ERR_LIB_SSL &&
         ERR_GET_REASON(e) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
@@ -2547,7 +2588,7 @@ int32_t bp_ssl_getpeercert(uint64_t soh, int32_t binary_form,
 
 int32_t bp_ssl_channel_binding(uint64_t soh, uint8_t *buf, size_t cap) {
     bp_ssl_obj_t *so = (bp_ssl_obj_t *)(uintptr_t)soh;
-    if (SSL_version(so->ssl) == TLS1_3_VERSION) return -1;
+    /* CPython exposes the first Finished message here even on TLS 1.3. */
     int reused = SSL_session_reused(so->ssl);
     size_t n = 0;
     if ((so->server_side && !reused) || (!so->server_side && reused)) {

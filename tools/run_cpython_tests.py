@@ -135,6 +135,7 @@ DEFAULT_SUITES = [
     "test.test_dbm_dumb",
     "test.test_dbm_gnu",
     "test.test_dbm_ndbm",
+    "test.test_decimal",
     "test.test_decorators",
     "test.test_defaultdict",
     "test.test_deque",
@@ -531,6 +532,7 @@ EXTENSION_DIR = Path("/usr/lib/python3.12/lib-dynload")
 # Extra test.support resources required by individual suites, on top of
 # the global resources selected by --network / --bigmem.
 SUITE_RESOURCES = {
+    "test.test_decimal": ["decimal"],
     "test.test_eintr": ["walltime"],
     "test.test_socketserver": ["network"],
     "test.test_curses": ["curses"],
@@ -615,8 +617,18 @@ def run_one(bpython: Path, mod: str, timeout: int, resources: list[str] | None =
         if extra not in res_list:
             res_list = res_list + [extra]
     skip_ids = CAPI_SKIP_TESTS.get(mod, [])
+    # Each child is a session leader. Give ioctl its own controlling
+    # terminal and keep both ends open until the child exits.
+    terminal = ""
+    if mod == "test.test_ioctl":
+        terminal = (
+            "import fcntl, os, termios\n"
+            "_master, _slave = os.openpty()\n"
+            "fcntl.ioctl(_slave, termios.TIOCSCTTY, 0)\n"
+        )
     runner = (
         "import sys, test.support as _s, unittest\n"
+        f"{terminal}"
         f"_s.use_resources = {res_list!r}\n"
         "_s.has_no_debug_ranges = lambda: False\n"
         f"_skip_ids = set({skip_ids!r})\n"

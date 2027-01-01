@@ -36,11 +36,16 @@ CI also fails on lint advice, which leaves the exit status of `blood lint`
 at 0. Fix the finding; a type that must not be copied goes under `affine`
 in `blood-lint.json`.
 
+The built-in and Decimal type docstrings come from CPython 3.12 under the
+[Python license](LICENSE.python). Run `python3.12 tools/gen_builtin_docs.py`
+after changing built-in registrations or Decimal constructor signatures.
+
 Run long builds and test suites under `nice`. Verify all generated tables
 and C11 shims before committing:
 
 ```sh
 python3.12 tools/gen.py --check
+python3.12 tools/gen_builtin_docs.py --check
 python3.12 tools/gen_opcodes.py --check
 python3.12 tools/gen_unicode.py --check
 python3.12 tools/gen_unicodedata.py --check
@@ -93,6 +98,7 @@ output and exit status must match.
 ```sh
 python3.12 tools/difftest.py              # all tests, enforce floor
 python3.12 tools/difftest.py test_name    # named tests, with diffs
+python3.12 tools/difftest.py --gaps DIR   # report unlisted differences
 python3.12 tools/difftest.py --update     # rewrite tests/passing.txt
 python3.12 tools/run_cpython_tests.py     # unmodified CPython Lib/test suites
 python3.12 tools/bench.py --rounds 5      # A/B release benchmarks vs CPython
@@ -100,6 +106,16 @@ python3.12 tools/bench.py --rounds 5      # A/B release benchmarks vs CPython
 
 `tests/passing.txt` lists the tests that must pass. Any listed test that
 fails is a regression and fails the run.
+
+For a conformance pass, choose a new directory outside the checkout for
+`--gaps DIR`. The runner selects files outside `tests/passing.txt` and
+writes each failing file's first differences to `DIR/test_name` as soon
+as it finishes. It reports unusable reference cases and newly passing
+files separately. Unlisted differences do not change the exit status.
+
+Group the reports by implementation area. Run named tests while editing,
+then verify the combined changes with the full suite in both cache modes.
+Add confirmed passes to the floor. Remove the report directory when done.
 
 `tests/cpython_known_failures.txt` is the reverse for the CPython suites: it
 lists the tests that may fail, and any other failure fails the run.

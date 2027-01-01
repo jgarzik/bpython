@@ -5,6 +5,91 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
 24 cores, release builds unless noted (Blood pinned at
 0.0.25 for older entries, 0.0.20 for the earliest ones).
 
+## Decimal arithmetic and exponent limits
+
+Can we preserve rounding signals without slowing common arithmetic by
+more than 2%? At `716f856`, the full upstream Decimal suite ran 718 tests
+with 15 skips and no failures. Run
+`python3.12 tools/run_cpython_tests.py test_decimal` to enable all IBM
+arithmetic vectors. Without the decimal resource, the suite samples them.
+
+We compared plain release builds of `1879b45` and `716f856` on Ubuntu
+26.04 x86-64 with Blood 0.0.29. Both ran on core 8 with bytecode caching
+off. Each process timed 150,000 iterations after constructing the
+operands. The table shows the median change in elapsed time across
+14 pairs with alternating order. Negative values indicate less time.
+
+| Decimal expression | Change |
+|---|---:|
+| `1234.56 + 7` | -10.30% |
+| `1234.56 // 7` | +1.14% |
+| `1234.56 / 7` | -19.78% |
+| `1234.56 / 8` | -54.15% |
+| `((123.4 + 9.87) * 123.4 / 9.87).quantize(0.01)` | -14.77% |
+
+Division keeps guard digits until the rounding position is known. Blood's
+wide multiplication forms powers through 10^38 in at most two limbs.
+Same-sign addition aligns small scale differences directly. These
+measurements cover only the five expressions above.
+
+## Compiler and native module costs
+
+Do the optional AST fields, callback guards and native conversions stay
+within the 2% elapsed time budget? We compared plain release builds of
+`a6fbacc` and `4617376` with Blood 0.0.29 on Ubuntu 26.04 x86-64.
+Both ran on core 0. Each process ran its workload once before timing.
+Order alternated within pairs. We discarded the first two pairs and
+report the median of the next 30 ratios. Negative values mean less time.
+
+| Work per sample | Change |
+|---|---:|
+| Compile 100 simple functions 30 times | -5.22% |
+| 5,000 Decimal additions, multiplies, divides and quantizes | -42.24% |
+| 50,000 integer dumps through one file-backed Pickler | -58.60% |
+| 5,000 SQLite queries with trace and progress callbacks | +0.20% |
+| 20 local TLS handshakes with a client message callback | -0.23% |
+| 80 pairs of BLAKE2b and BLAKE2s digests of 64 KiB | -14.05% |
+
+The Decimal loop evaluated `((a + b) * a / b).quantize(c)` with inputs
+`123.4`, `9.87` and `0.01`. Counting digits from bit length avoided many
+temporary strings. The Pickler used an in-memory file. Looking up its
+optional reducer directly avoids constructing an exception for every
+missing hook. These measurements cover only the operations listed.
+
+At `d2391ac` we also compared 41 pyperformance variants with
+`a6fbacc`. Eight alternating pairs per variant flagged four slowdowns
+above 2%. We confirmed those four with 20 pairs and repeated them with
+20 pairs at `4617376`. Both builds in each pair used the same core and
+loop count. Each worker warmed up once and supplied the median of three
+timed values. The table reports the median of paired elapsed time ratios.
+
+| Variant | Before | After |
+|---|---:|---:|
+| `base16_small` | +3.32% | -1.47% |
+| `base64_small` | +22.80% | -10.96% |
+| `urlsafe_base64_small` | +16.27% | -3.62% |
+| `telco` | +11.13% | -5.55% |
+
+Exact bytes now bypass buffer acquisition. Decimal addition can skip
+alignment for equal scales and signs. Finalization returns early when
+the context needs no rounding, clamping or exponent adjustment.
+
+## Linear callback references
+
+Does pinning callback references with a linear guard stay within the
+2% budget? Against `284fb1d`, release builds with Blood 0.0.29 on
+Ubuntu 26.04 on core 0 gave these median changes in elapsed time.
+
+| Work per sample | Change |
+|---|---:|
+| 50,000 integer dumps through one file-backed Pickler | +0.50% |
+| 5,000 SQLite queries with trace and progress callbacks | -0.15% |
+| 20 local TLS handshakes with a client message callback | +0.16% |
+
+Each process warmed up once before timing. We discarded two pairs,
+then alternated interpreter order for 30 pairs per workload. The median
+of the paired ratios stayed within budget for all three workloads.
+
 ## Interpreter specialization and standard codecs
 
 Can bpython reduce the cost of recursive calls and method dispatch while

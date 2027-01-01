@@ -402,9 +402,9 @@ priv fn mv_do_release(w: World, mut t: Thread, a: u64, check_exports: bool)
 
 // ---- construction ------------------------------------------------------
 
-priv fn mv_from_object(w: World, mut t: Thread, obj: Val, flags: u64,
-    explicit_flags: bool) -> Val needs { Sys } fails { PyErr } {
-    if !explicit_flags && is_exact(w, obj, T_MEMORYVIEW) {
+priv fn mv_from_object(w: World, mut t: Thread, obj: Val, flags: u64)
+    -> Val needs { Sys } fails { PyErr } {
+    if is_exact(w, obj, T_MEMORYVIEW) {
         mv_check_released(w, mut t, obj.bits)?
         mv_check_no_copy(w, mut t, obj.bits)?
         let shape = mv_shape_vec(w, obj.bits)
@@ -425,7 +425,7 @@ pub fn mv_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
     let names: Vec<u64> = [S_OBJECT]
     let got: Vec<Val> = [NULL]
     unpack_args(w, mut t, args, "memoryview", names, 0, 1, 1, mut got)?
-    mv_from_object(w, mut t, got[0], PYBUF_FULL_RO, false)?
+    mv_from_object(w, mut t, got[0], PYBUF_FULL_RO)?
 }
 
 // @meth T_MEMORYVIEW._from_flags class
@@ -438,7 +438,7 @@ pub fn mv_from_flags(w: World, mut t: Thread, cls: Val, args: Args) -> Val
     if flags < 0 {
         fail value_error(w, mut t, "flags must be non-negative")
     }
-    mv_from_object(w, mut t, got[0], flags.to_u64(), true)?
+    mv_from_object(w, mut t, got[0], flags.to_u64())?
 }
 
 // ---- GC & dealloc ------------------------------------------------------
@@ -505,6 +505,13 @@ pub fn memoryview_bf_getbuffer(w: World, mut t: Thread, a: Val,
         fail raise_msg(w, mut t, T_BUFFER_ERROR,
             "memoryview: underlying buffer is not C-contiguous")
     }
+    let simple = (flags & PYBUF_ND) == 0
+    let formatted = (flags & PYBUF_FORMAT) != 0
+    if simple && formatted {
+        let msg = "memoryview: cannot cast to unsigned bytes"
+        fail raise_msg(w, mut t, T_BUFFER_ERROR,
+            "$msg if the format flag is present")
+    }
     let _ = mem_add(w, a.bits + MV_EXPORTS, 1)
     buf.obj = newref(w, t, a)
     buf.base = ld(w, a.bits + MV_BASE)
@@ -512,10 +519,18 @@ pub fn memoryview_bf_getbuffer(w: World, mut t: Thread, a: Val,
     buf.len = ld(w, a.bits + MV_LEN)
     buf.itemsize = ld(w, a.bits + MV_ITEMSIZE)
     buf.readonly = ro
-    buf.ndim = ld(w, a.bits + MV_NDIM)
-    buf.format = newref(w, t, ldv(w, a.bits + MV_FORMAT))
-    buf.shape = mv_shape_vec(w, a.bits)
-    buf.strides = mv_strides_vec(w, a.bits)
+    buf.format = if formatted {
+        newref(w, t, ldv(w, a.bits + MV_FORMAT))
+    } else { NULL }
+    if simple {
+        buf.ndim = 1
+        buf.shape = [(buf.len / buf.itemsize).to_i64()]
+        buf.strides = [buf.itemsize.to_i64()]
+    } else {
+        buf.ndim = ld(w, a.bits + MV_NDIM)
+        buf.shape = mv_shape_vec(w, a.bits)
+        buf.strides = mv_strides_vec(w, a.bits)
+    }
     buf.internal = NULL
 }
 
@@ -802,20 +817,12 @@ priv fn mv_parse_cast_shape(w: World, mut t: Thread, v: Val, itemsize: u64,
         shape.push(dim)
     }
     if has_zero {
-        if nd > 1 {
-            if nbytes == 0 {
-                fail type_error(w, mut t,
-                    "memoryview: cannot cast view with zeros in shape or strides")
-            }
-            fail value_error(w, mut t,
-                "memoryview.cast(): elements of shape must be integers > 0")
-        }
-        if nbytes != 0 {
+        if nbytes == 0 {
             fail type_error(w, mut t,
-                "memoryview: product(shape) * itemsize != buffer size")
+                "memoryview: cannot cast view with zeros in shape or strides")
         }
-        let strides: Vec<i64> = [itemsize.to_i64()]
-        return (shape, strides)
+        fail value_error(w, mut t,
+            "memoryview.cast(): elements of shape must be integers > 0")
     }
     for i in 0..nd {
         let d = shape[i]
@@ -1130,23 +1137,26 @@ priv fn mv_tuple_offset(w: World, mut t: Thread, a: u64, key: Val) -> i64
     off
 }
 
-priv fn mv_slice_1d(w: World, mut t: Thread, a: u64, key: Val) -> Val
+// A huge step can wrap the reported stride of a singleton or empty slice.
+@overflow(wrap)
+priv fn mv_slice_stride(stride: i64, step: i64) -> i64 {
+    stride * step
+}
+
+priv fn mv_slice_outer(w: World, mut t: Thread, a: u64, key: Val) -> Val
     needs { Sys } fails { PyErr } {
     let nd = ld(w, a + MV_NDIM)
     if nd == 0 {
         fail type_error(w, mut t, "invalid indexing of 0-dim memory")
-    }
-    if nd > 1 {
-        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
-            "multi-dimensional sub-views are not implemented")
     }
     // Pin the managed buffer and snapshot view metadata before slice_unpack(),
     // so if key.__index__() releases `a`, the sub-view remains safely backed.
     let mb = ld(w, a + MV_MBUF)
     let base = ld(w, a + MV_BASE)
     let cur_off = ldi(w, a + MV_OFF)
-    let dim = ldi(w, ld(w, a + MV_SHAPE))
-    let old_stride = ldi(w, ld(w, a + MV_STRIDES))
+    let shape = mv_shape_vec(w, a)
+    let strides = mv_strides_vec(w, a)
+    let nbytes = ld(w, a + MV_LEN)
     let itemsize = ld(w, a + MV_ITEMSIZE)
     let ro = (ld(w, a + MV_FLAGS) & MVF_READONLY) != 0
     let fmt = newref(w, t, ldv(w, a + MV_FORMAT))
@@ -1157,13 +1167,15 @@ priv fn mv_slice_1d(w: World, mut t: Thread, a: u64, key: Val) -> Val
         decref(w, mut t, ptr(mb))
         decref(w, mut t, fmt)
     }
+    let dim = shape[0]
     let (start, _, step, slen) = slice_unpack(w, mut t, key, dim)?
-    let new_off = if slen == 0 { cur_off } else { cur_off + start * old_stride }
-    let new_stride = old_stride * step
-    let new_len = slen.to_u64() * itemsize
-    let shape: Vec<i64> = [slen]
-    let strides: Vec<i64> = [new_stride]
-    let mv = mv_alloc_view(w, mut t, mb, base, new_off, new_len, itemsize, 1,
+    let new_off = if slen == 0 { cur_off } else { cur_off + start * strides[0] }
+    // The logical row size excludes gaps between strided rows.
+    let row_bytes = if dim == 0 { 0 } else { nbytes / dim.to_u64() }
+    let new_len = slen.to_u64() * row_bytes
+    shape[0] = slen
+    strides[0] = mv_slice_stride(strides[0], step)
+    let mv = mv_alloc_view(w, mut t, mb, base, new_off, new_len, itemsize, nd,
         fmt, ro, shape, strides)
     decref(w, mut t, fmt)
     ptr(mv)
@@ -1192,7 +1204,7 @@ pub fn mv_mp_subscript(w: World, mut t: Thread, v: Val, key: Val) -> Val
     }
     if is_exact(w, key, T_SLICE) {
         mv_check_no_copy(w, mut t, a)?
-        return mv_slice_1d(w, mut t, a, key)?
+        return mv_slice_outer(w, mut t, a, key)?
     }
     if is_exact(w, key, T_TUPLE) {
         let ch = mv_item_code(w, mut t, a)?
