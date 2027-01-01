@@ -299,6 +299,8 @@ hooks (`sys.monitoring`, `sys.settrace`, `_tracemalloc`) and slow
 paths are outlined with `@cold` so the hot dispatch loop stays
 compact, with inline fast paths for immediate arithmetic, fused
 compare-jump, built-in calls, formatting, and generator `sum()` loops.
+Every opcode handler (`op_*`) is `@inline(never)`: left to the optimizer,
+handlers that only `run` calls land inside it and slow every opcode.
 Native-to-Python callbacks start an entry frame, capped to raise
 `RecursionError` before exhausting the OS stack. On failure,
 `eval_frame` consults the frame's exception table, records traceback

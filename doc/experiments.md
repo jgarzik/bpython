@@ -1151,3 +1151,26 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
 - **Limitation:** arm64 ran under `qemu`, with a plain C callback instead of
   `libffi`. A callback from a thread that C started is not covered; it has
   no interpreter waiting on it and needs a thread of its own.
+
+## Opcode handlers must be kept out of `run` by name (2027-01-01)
+
+- **Hypothesis:** the 2 to 3% that Blood 0.0.29 cost on `tools/bench.py`
+  comes from more inlining into `run`, the dispatch loop.
+- **Method:** the same source built by 0.0.28 and 0.0.29 (`--release`),
+  compared by `perf stat`, by disassembly of `run`, and by `bench.py
+  --rounds 21` with each binary in either position, because the first of a
+  pair runs slightly slower.
+- **Result:** 0.0.29 inlined 39 more functions into `run`, all but a few
+  of them opcode handlers with one caller:
+
+  | Build | Instructions in `run` | Compute geomean against 0.0.28 |
+  | --- | --- | --- |
+  | 0.0.28 | 1,939 | 1.00x |
+  | 0.0.29 | 4,796 | 0.98x |
+  | 0.0.29, handlers `@inline(never)` | 2,127 | 0.99x to 1.01x |
+
+  An integer loop ran 2.8% more instructions before the change and 0.7%
+  more after it. PGO builds lost about 3% as well; only the plain release
+  build was measured again after the change.
+- **Conclusion:** mark every `op_*` handler `@inline(never)`. The loop
+  was compact before only because the inliner happened to leave them out.
