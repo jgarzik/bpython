@@ -2,6 +2,7 @@
 """Snapshot native built-in docstrings from the Python 3.12 reference."""
 
 import _asyncio
+import _csv
 import _decimal
 import _io
 import _pickle
@@ -9,7 +10,9 @@ import _queue
 import _thread
 import array
 import builtins
+import collections
 import importlib
+import io
 import json
 import posix
 import re
@@ -35,6 +38,10 @@ def method_receivers():
         "T_SRE_MATCH": pattern.match(""),
         "T_SRE_SCANNER": pattern.scanner(""),
         "T_DIR_ENTRY": entry,
+        "T_DEFAULTDICT": collections.defaultdict(),
+        "T_CSV_READER": _csv.reader([]),
+        "T_CSV_WRITER": _csv.writer(io.StringIO()),
+        "T_CSV_DIALECT": _csv.reader([]).dialect,
         "T_LOCK": _thread.allocate_lock(),
         "T_ARRAY": array.array("i"),
         "T_BYTES_IO": _io.BytesIO(),
