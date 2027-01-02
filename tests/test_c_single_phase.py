@@ -39,8 +39,13 @@ if sys.argv[1:] == ["again"]:
     sys.exit()
 
 print("import")
-sys.path.append(LIB)
-import _testsinglephase as first
+# A separate reference installation may contain another copy. The
+# ordinary import and create_dynamic must use the same shared object.
+sys.path.insert(0, LIB)
+try:
+    import _testsinglephase as first
+finally:
+    sys.path.pop(0)
 print(first is sys.modules[NAME], first.__file__ == PATH, first.__doc__)
 print(first.__spec__.origin == PATH, type(first.__loader__).__name__)
 print(list(vars(first)))
