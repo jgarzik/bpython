@@ -26,7 +26,7 @@ import sys
 import tarfile
 from pathlib import Path
 
-TAG = "v3.12.12"
+TAG = "v3.12.16"
 ROOT = Path(__file__).resolve().parent.parent
 STDLIB = ROOT / "stdlib"
 

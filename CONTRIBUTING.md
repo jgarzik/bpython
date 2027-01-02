@@ -24,6 +24,12 @@ sudo apt-get install -y \
 
 ## Build and test
 
+Use CPython 3.12.16 for `tools/gen.py`. It compiles the frozen modules
+from the bundled 3.12.16 standard library, and the marshalled bytecode
+varies across patch releases. To refresh the library, run
+`python3.12 tools/vendor_stdlib.py /path/to/cpython` against a checkout
+with the `v3.12.16` tag, then regenerate the tables.
+
 ```sh
 python3.12 tools/gen.py             # regenerate src/gen/ after adding a native
 blood check                         # type-check everything
