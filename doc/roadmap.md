@@ -25,8 +25,7 @@ to inspect the remaining case. Local comparisons also depend on whether
 the interpreter is installed under its prefix, the zlib headers used
 at build time, the extension search path and optional socket features.
 
-- Broaden bytecode comparisons beyond the monitoring suite. High local
-  slots and saved comprehension slots still use conservative checks.
+- Broaden bytecode comparisons beyond the monitoring suite.
   Upstream `test_dis` imports private compiler hooks through
   `test.support.bytecode_helper`.
 - Static type dicts: many attributes that CPython exposes as member
