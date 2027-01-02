@@ -72,17 +72,21 @@ priv const CTP_BYTES: u64 = TYPE_WORDS * 8
 /// The twin of the heap object `a`, made if there is none yet. For a static
 /// type of an extension it is the struct that the extension has.
 priv fn twin_of(w: World, mut t: Thread, a: u64) -> u64 needs { Sys } {
-    let at = object_id(w, a)
-    if (ld(w, a + OB_SHARED) & OBF_TWIN) != 0 { return at }
+    let at = object_address(w, a)
+    if (ld(w, a + OB_SHARED) & (OBF_TWIN | OBF_EXTERNAL)) != 0 { return at }
     if (ld(w, a + OB_SHARED) & OBF_C_STATIC) != 0 {
         return ld(w, a + TP_C_STRUCT)
     }
+    twin_header(w, mut t, a, at)
+    twin_fill(w, mut t, a, at)
+    at
+}
+
+priv fn twin_header(w: World, mut t: Thread, a: u64, at: u64) needs { Sys } {
     // Set first, since a type is its own type.
     let _ = mem_or(w, a + OB_SHARED, OBF_TWIN)
     ct_store_ptr(at + CO_REFS, if is_immortal(w, a) { C_IMMORTAL } else { 1 })
     ct_store_ptr(at + CO_TYPE, twin_of(w, mut t, obj_type(w, a)))
-    twin_fill(w, mut t, a, at)
-    at
 }
 
 priv fn twin_fill(w: World, mut t: Thread, a: u64, at: u64) needs { Sys } {
@@ -92,15 +96,36 @@ priv fn twin_fill(w: World, mut t: Thread, a: u64, at: u64) needs { Sys } {
     } else if (flags & TPF_INT) != 0 {
         twin_fill_int(w, a, at)
     } else if (flags & TPF_TUPLE) != 0 {
-        twin_fill_tuple(w, mut t, a, at)
+        container_twins(w, mut t, a)
     } else if (flags & TPF_BYTES) != 0 {
         twin_fill_bytes(w, a, at)
     } else if (flags & TPF_FLOAT) != 0 {
         ct_store_ptr(at + CF_VALUE, ld(w, a + FLOAT_VALUE))
+    } else if is_complex(w, ptr(a)) {
+        ct_store_ptr(at + 16, ld(w, a + COMPLEX_REAL))
+        ct_store_ptr(at + 24, ld(w, a + COMPLEX_IMAG))
+    } else if (flags & TPF_DICT) != 0 {
+        dict_publish_version(w, a)
     } else if (flags & TPF_LIST) != 0 {
-        ct_store_ptr(at + CO_SIZE, list_len(w, a))
+        CapiHost.clear(at + CO_SIZE, 24)
+        container_twins(w, mut t, a)
     } else if (flags & TPF_TYPE) != 0 {
         twin_fill_type(w, mut t, a, at)
+    } else {
+        if obj_type(w, a) == T_STRUCT {
+            ct_store_ptr(at + 16, ld(w, a + ST_SIZE))
+            ct_store_ptr(at + 24, ld(w, a + ST_NARGS))
+            return
+        }
+        if obj_type(w, a) == T_MEMORYVIEW {
+            let saved = err_take(mut t)
+            try { memoryview_twin(w, mut t, a, at)? }
+            catch { PyErr { .. } => { err_clear(w, mut t) } }
+            let _ = err_restore(w, mut t, saved)
+            return
+        }
+        twin_definition(w, mut t, a, at)
+        calendar_twin(w, mut t, a, at)
     }
 }
 
@@ -162,27 +187,50 @@ priv fn twin_fill_str(w: World, a: u64, at: u64) needs { Sys } {
         }
     }
     ct_store_ptr(at + CS_LENGTH, n)
-    ct_store_ptr(at + CS_HASH, 0xFFFF_FFFF_FFFF_FFFF)
+    let filling = (ld(w, a + OB_SHARED) & OBF_C_FILLS) != 0
+    let hash = if filling { std.u64.MAX } else { str_hash(w, a).to_u64() }
+    ct_store_ptr(at + CS_HASH, hash)
     ct_store_ptr(at + CS_STATE, state)
     c_copy_words(w, data, a + STR_DATA, n * kind)
     CtypesHost.store(data + n * kind, kind.to_u32(), 0)
 }
 
-priv fn twin_fill_tuple(w: World, mut t: Thread, a: u64, at: u64)
-    needs { Sys } {
-    let n = tuple_len(w, a)
-    ct_store_ptr(at + CO_SIZE, n)
-    for i in 0..n {
-        let item = twin_item(w, mut t, tuple_get(w, a, i))
-        ct_store_ptr(at + CT_ITEMS + i * 8, item)
+// A nested sequence can be much deeper than the native stack. Publish
+// each header before scheduling its children so cycles need no extra work.
+priv fn container_twins(w: World, mut t: Thread, root: u64) needs { Sys } {
+    let pending: Vec<u64> = []
+    let a = root
+    while a != 0 {
+        if has_flag(w, ptr(a), TPF_LIST) {
+            list_twin_fill(w, mut t, a, mut pending)
+        } else {
+            let at = object_address(w, a)
+            let n = tuple_len(w, a)
+            ct_store_ptr(at + CO_SIZE, n)
+            for i in 0..n {
+                let v = tuple_get(w, a, i)
+                let item = twin_item(w, mut t, v, mut pending)
+                ct_store_ptr(at + CT_ITEMS + i * 8, item)
+            }
+        }
+        a = pending.pop() ?? 0
     }
 }
 
-/// What the twin of a container has for the item `v`. The object keeps heap
-/// objects alive, but the twin owns the struct of a number.
-priv fn twin_item(w: World, mut t: Thread, v: Val) -> u64 needs { Sys } {
+priv fn twin_item(w: World, mut t: Thread, v: Val, mut pending: Vec<u64>)
+    -> u64 needs { Sys } {
     if v.is_null() { return 0 }
-    if v.is_ptr() { twin_of(w, mut t, v.bits) } else { c_number(w, mut t, v) }
+    if !v.is_ptr() { return c_number(w, mut t, v) }
+    let a = v.bits
+    if (ld(w, a + OB_SHARED) & (OBF_TWIN | OBF_EXTERNAL)) == 0
+        && (type_flags(w, obj_type(w, a)) & (TPF_TUPLE | TPF_LIST)) != 0 {
+        let at = object_address(w, a)
+        twin_header(w, mut t, a, at)
+        if has_flag(w, v, TPF_LIST) { CapiHost.clear(at + CO_SIZE, 24) }
+        pending.push(a)
+        return at
+    }
+    twin_of(w, mut t, a)
 }
 
 priv fn twin_fill_type(w: World, mut t: Thread, a: u64, at: u64) needs { Sys } {
@@ -228,7 +276,11 @@ priv fn c_block(text: str) -> u64 needs { Sys } {
 /// Shows C the flags of a type and its slots. A static type may lack some of
 /// the tables of slots.
 priv fn twin_fill_slots(w: World, a: u64, at: u64) needs { Sys } {
-    ct_store_ptr(at + CTP_FLAGS, type_c_flags(w, a))
+    // A zero offset would make native callers invoke ob_refcnt. Use
+    // the regular call slot until a type supplies a vectorcall field.
+    let flags = type_c_flags(w, a)
+    if ct_load_ptr(at + CTP_VECTORCALL_OFFSET) == 0 { flags &= ~PYF_VECTORCALL }
+    ct_store_ptr(at + CTP_FLAGS, flags)
     for i in 1..C_TYPE_SLOTS.len() / 2 {
         let word = C_TYPE_SLOTS[i * 2]
         if word == 0 { continue }
@@ -329,14 +381,25 @@ pub fn twin_str_utf8(w: World, mut t: Thread, a: u64) -> (u64, u64)
 /// Leaves the content of the new object `a` to C, which writes it into the
 /// twin before it passes the object to anybody.
 pub fn twin_let_c_fill(w: World, mut t: Thread, a: u64) needs { Sys } {
-    let _ = twin_of(w, mut t, a)
     let _ = mem_or(w, a + OB_SHARED, OBF_C_FILLS)
+    let _ = twin_of(w, mut t, a)
 }
 
 /// Copies what C wrote into the twin of `a`.
 @cold
 priv fn twin_finish(w: World, mut t: Thread, a: u64) needs { Sys } {
     let _ = mem_and(w, a + OB_SHARED, ~OBF_C_FILLS)
+    if is_str(w, ptr(a)) {
+        let data = capi_text_data(object_id(w, a))
+        let n = str_len(w, a) * str_kind(w, a)
+        bytes_in(w, a + STR_DATA, 0, ct_read(data, n))
+        ct_store_ptr(object_id(w, a) + CS_HASH, str_hash(w, a).to_u64())
+        return
+    }
+    if has_flag(w, ptr(a), TPF_LIST) {
+        list_twin_finish(w, mut t, a)
+        return
+    }
     if (type_flags(w, obj_type(w, a)) & TPF_TUPLE) != 0 {
         twin_finish_tuple(w, mut t, a)
         return
@@ -390,7 +453,7 @@ pub fn twin_settle(w: World, mut t: Thread, a: u64) -> bool needs { Sys } {
 @cold
 pub fn twin_release(w: World, mut t: Thread, a: u64) -> bool
     needs { Sys } {
-    let at = object_id(w, a)
+    let at = object_address(w, a)
     let refs = ct_load_ptr(at + CO_REFS)
     if refs > 1 {
         ct_store_ptr(at + CO_REFS, refs - 1)
@@ -399,12 +462,25 @@ pub fn twin_release(w: World, mut t: Thread, a: u64) -> bool
         return false
     }
     let _ = mem_and(w, a + OB_SHARED, ~(OBF_TWIN | OBF_C_OWNED))
-    twin_empty(w, mut t, a, at)
+    if (ld(w, a + OB_SHARED) & OBF_EXTERNAL) != 0 {
+        if !is_c_slot(ld(w, obj_type(w, a) + TP_DEALLOC)) {
+            external_unlink(w, a)
+            CtypesHost.free(at)
+        }
+    } else { twin_empty(w, mut t, a, at) }
     true
 }
 
 /// Frees what a twin owns.
 priv fn twin_empty(w: World, mut t: Thread, a: u64, at: u64) needs { Sys } {
+    let tp = obj_type(w, a)
+    if tp == T_METHOD || tp == T_BUILTIN || tp == T_CMETHOD {
+        method_clear_fields(w, mut t, a)
+        if tp == T_BUILTIN && ld(w, a + BF_KIND) != MK_C {
+            CapiHost.free_builtin(ct_load_ptr(at + 16))
+        }
+        return
+    }
     let flags = type_flags(w, obj_type(w, a))
     if (flags & TPF_STR) != 0 {
         let state = ct_load_ptr(at + CS_STATE)
@@ -415,6 +491,8 @@ priv fn twin_empty(w: World, mut t: Thread, a: u64, at: u64) needs { Sys } {
         if (state & CSS_COMPACT) == 0 {
             CtypesHost.free(ct_load_ptr(at + CS_DATA))
         }
+    } else if (flags & TPF_LIST) != 0 {
+        list_twin_free(w, mut t, at)
     } else if (flags & TPF_TUPLE) != 0 {
         // Until the tuple is finished, all references are those of C.
         let unfinished = (ld(w, a + OB_SHARED) & OBF_C_FILLS) != 0
@@ -473,7 +551,7 @@ priv fn twin_check_owner(w: World, address: u64) needs { Sys } {
 @inline
 pub fn twin_refs(w: World, a: u64) -> u64 needs { Sys } {
     if (ld(w, a + OB_SHARED) & OBF_TWIN) == 0 { return 0 }
-    let refs = ct_load_ptr(object_id(w, a) + CO_REFS)
+    let refs = ct_load_ptr(object_address(w, a) + CO_REFS)
     if refs == C_IMMORTAL { 0 } else { refs - 1 }
 }
 
@@ -491,7 +569,7 @@ priv fn c_number(w: World, mut t: Thread, v: Val) -> u64 needs { Sys } {
 pub fn c_new(w: World, mut t: Thread, v: Val) -> u64 needs { Sys } {
     if v.is_null() { return 0 }
     if !v.is_ptr() { return c_number(w, mut t, v) }
-    let at = twin_of(w, mut t, v.bits)
+    let at = export_twin(w, mut t, v.bits)
     let refs = ct_load_ptr(at + CO_REFS)
     if refs != C_IMMORTAL { ct_store_ptr(at + CO_REFS, refs + 1) }
     decref(w, mut t, v)
@@ -502,7 +580,7 @@ pub fn c_new(w: World, mut t: Thread, v: Val) -> u64 needs { Sys } {
 /// lives until the C function that runs now returns.
 pub fn c_borrow(w: World, mut t: Thread, v: Val) -> u64 needs { Sys } {
     if v.is_null() { return 0 }
-    if v.is_ptr() { return twin_of(w, mut t, v.bits) }
+    if v.is_ptr() { return export_twin(w, mut t, v.bits) }
     let at = c_number(w, mut t, v)
     t.c_numbers.push(at)
     at
@@ -515,6 +593,14 @@ pub fn c_val(w: World, mut t: Thread, address: u64) -> Val needs { Sys } {
         let a = object_with_id(address)
         if (ld(w, a + OB_SHARED) & OBF_C_FILLS) != 0 {
             twin_finish(w, mut t, a)
+        }
+        // Extension factories can fill the scalar body after tp_alloc.
+        let flags = type_flags(w, obj_type(w, a))
+        if (flags & (TPF_C_DEFINED | TPF_FLOAT)) == (TPF_C_DEFINED | TPF_FLOAT) {
+            st(w, a + FLOAT_VALUE, ct_load_ptr(address + CF_VALUE))
+        } else if (flags & TPF_C_DEFINED) != 0 && is_complex(w, ptr(a)) {
+            st(w, a + COMPLEX_REAL, ct_load_ptr(address + 16))
+            st(w, a + COMPLEX_IMAG, ct_load_ptr(address + 24))
         }
         return ptr(a)
     }
@@ -542,7 +628,7 @@ pub fn c_drop(w: World, mut t: Thread, address: u64) needs { Sys } {
     ct_store_ptr(address + CO_REFS, refs - 1)
     if refs != 1 { return }
     if is_twin_place(address) { twin_dropped(w, mut t, address) }
-    else { CtypesHost.free(address) }
+    else if !external_drop(w, mut t, address) { CtypesHost.free(address) }
 }
 
 /// A new str from the C string at `address`, which must be UTF-8.

@@ -177,6 +177,7 @@ print("wrong definitions")
 attempt(create2, byref(definition(b"slots", 0, slots=1)), 1013)
 with warnings.catch_warnings(record=True) as seen:
     warnings.simplefilter("always")
+    print(create2(byref(d2), 3).__name__)
     print(create2(byref(d2), 1012).__name__)
     print([(w.category.__name__, str(w.message)) for w in seen])
     warnings.simplefilter("error")

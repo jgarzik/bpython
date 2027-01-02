@@ -79,8 +79,7 @@ CLASSES = {
 
 # The classes of slots that may hold the address of a C function. Such an id
 # is no native's, and `c_slot_CLASS` in src/capi/slots.blood makes the call.
-C_SLOT_CLASSES = CLASSES.keys() - {"meth0", "meth1", "meth", "getbuffer",
-                                   "releasebuffer"}
+C_SLOT_CLASSES = CLASSES.keys() - {"meth0", "meth1", "meth"}
 
 METH_KINDS = {"meth": "MK_VAR", "meth0": "MK_NOARGS", "meth1": "MK_ONE"}
 
@@ -447,7 +446,7 @@ class Natives:
         self.members = []        # (type, name, offset expr)
         self.setups = []         # functions that declare static types
         self.modinits = {}       # module -> (fn, has_fails)
-        self.capi = []           # (signature, fn, has_fails)
+        self.capi = []           # (signature, fn, effects)
 
     def collect(self, names):
         for annots, fn, effects, path in scan_annotations(
@@ -462,7 +461,7 @@ class Natives:
                 self.setups.append(fn)
                 continue
             if all(k == "capi" for k, _ in annots):
-                self.capi += [(arg, fn, has_fails) for _, arg in annots]
+                self.capi += [(arg, fn, effects) for _, arg in annots]
                 continue
             if all(k == "member" for k, _ in annots):
                 for _, arg in annots:

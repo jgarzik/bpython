@@ -1,8 +1,14 @@
+#define _GNU_SOURCE
 /* Types and their instances: the functions behind tp_alloc, tp_new and
  * tp_free, and a visitor that notes what a tp_traverse shows it. */
 #include "capi.h"
 #include "capi_slots.h"
 
+#include <errno.h>
+#include <ffi.h>
+#include <limits.h>
+#include <locale.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +38,57 @@ void *capi_PyMem_Calloc(size_t n, size_t width) {
 
 void *capi_PyObject_Calloc(size_t n, size_t width) {
     return allocate(n, width, 1);
+}
+
+void *capi_PyMem_RawRealloc(void *p, size_t n) {
+    if (n > PTRDIFF_MAX) return NULL;
+    return realloc(p, n ? n : 1);
+}
+
+void *capi_PyMem_Realloc(void *p, size_t n) {
+    return capi_PyMem_RawRealloc(p, n);
+}
+
+/* Inspect the twin directly. C may still be filling the allocation made
+ * by PyBytes_FromStringAndSize(NULL, n) when it asks for the buffer. */
+struct bytes_object {
+    PyObject head;
+    Py_ssize_t size, hash;
+    char data[];
+};
+
+_Static_assert(offsetof(struct bytes_object, data) == 32, "bytes data");
+
+static struct bytes_object *as_bytes(PyObject *v) {
+    if (v && capi_is(v, CAPI_FLAG_BYTES)) return (struct bytes_object *)v;
+    char msg[256];
+    snprintf(msg, sizeof(msg), "expected bytes, %.200s found",
+             v ? v->type->name : "NULL");
+    capi__PyBp_TypeError(msg);
+    return NULL;
+}
+
+Py_ssize_t capi_PyBytes_Size(PyObject *v) {
+    struct bytes_object *b = as_bytes(v);
+    return b ? b->size : -1;
+}
+
+char *capi_PyBytes_AsString(PyObject *v) {
+    struct bytes_object *b = as_bytes(v);
+    return b ? b->data : NULL;
+}
+
+int capi_PyBytes_AsStringAndSize(PyObject *v, char **out, Py_ssize_t *size) {
+    struct bytes_object *b = as_bytes(v);
+    if (!b) return -1;
+    *out = b->data;
+    if (size) {
+        *size = b->size;
+    } else if (memchr(b->data, 0, (size_t)b->size)) {
+        capi__PyBp_ValueError("embedded null byte");
+        return -1;
+    }
+    return 0;
 }
 
 void capi_PyMem_RawFree(void *p) { free(p); }
@@ -306,3 +363,172 @@ void bp_capi_visit(uint64_t visitor, uint64_t item) {
 }
 
 void bp_capi_visited(void) { pthread_mutex_unlock(&g_visitor_lock); }
+
+PyObject *capi_PyTuple_Pack(Py_ssize_t n, ...) {
+    PyObject *result = capi_PyTuple_New(n);
+    if (!result) return NULL;
+    struct tuple *tuple = (struct tuple *)result;
+    va_list args;
+    va_start(args, n);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *item = va_arg(args, PyObject *);
+        capi_Py_IncRef(item);
+        tuple->items[i] = item;
+    }
+    va_end(args);
+    return result;
+}
+
+PyObject *capi_PyObject_Init(PyObject *obj, PyTypeObject *type) {
+    if (!obj) return capi_PyErr_NoMemory();
+    obj->type = type;
+    obj->refs = 1;
+    if (type->flags & (1u << 9)) capi_Py_IncRef(&type->head);
+    return obj;
+}
+
+/* Capture errno before switching stacks. */
+PyObject *capi_PyErr_SetFromErrno(PyObject *type) {
+    return capi__PyBp_FromErrno(type, errno);
+}
+
+/* Python accepts 0b and 0o, but no implicit octal or sign on unsigned
+ * input. The callers use the stop position even when a prefix is empty. */
+static const char *skip_space(const char *s) {
+    return s + strspn(s, " \t\r\n\v\f");
+}
+
+uint64_t capi_PyOS_strtoul(const char *s, char **end, int base) {
+    s = skip_space(s);
+    if (*s == '0') {
+        int marker = s[1] | 32;
+        int radix = marker == 'b' ? 2 : marker == 'o' ? 8 :
+                    marker == 'x' ? 16 : 0;
+        if (radix && (!base || base == radix)) {
+            base = radix;
+            s += 2;
+            int c = (unsigned char)*s;
+            if (!(c >= '0' && c < '0' + (base < 10 ? base : 10)) &&
+                !(base == 16 && (c | 32) >= 'a' && (c | 32) <= 'f')) {
+                if (end) *end = (char *)s - 1;
+                return 0;
+            }
+        } else if (!base) {
+            if (end) *end = (char *)skip_space(s + strspn(s, "0"));
+            return 0;
+        }
+    }
+    if (*s == '+' || *s == '-' || base == 1 || base < 0 || base > 36) {
+        if (end) *end = (char *)s;
+        return 0;
+    }
+    return strtoul(s, end, base ? base : 10);
+}
+
+int64_t capi_PyOS_strtol(const char *s, char **end, int base) {
+    s = skip_space(s);
+    int negative = *s == '-';
+    if (negative || *s == '+') s++;
+    uint64_t n = capi_PyOS_strtoul(s, end, base);
+    if (n <= INT64_MAX) return negative ? -(int64_t)n : (int64_t)n;
+    if (negative && n == (UINT64_C(1) << 63)) return INT64_MIN;
+    errno = ERANGE;
+    return INT64_MAX;
+}
+
+/* Keep the caller's locale intact, including on concurrent imports. */
+double capi_PyOS_string_to_double(const char *s, char **end, PyObject *exc) {
+    locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    if (!loc) {
+        if (end) *end = (char *)s;
+        capi_PyErr_NoMemory();
+        return -1;
+    }
+    const char *digits = s + (*s == '+' || *s == '-');
+    double value = 0;
+    char *stop = (char *)s;
+    errno = 0;
+    if (digits[0] == '0' && (digits[1] | 32) == 'x') {
+        stop = (char *)digits + 1;
+        if (*s == '-') value = -0.0;
+    } else if (skip_space(s) == s) {
+        value = strtod_l(s, &stop, loc);
+        if (isnan(value)) stop = (char *)digits + 3;
+    }
+    int overflow = errno == ERANGE && isinf(value);
+    freelocale(loc);
+    if (end) *end = stop;
+    char message[256];
+    if (stop == s || (!end && *stop)) {
+        snprintf(message, sizeof(message),
+                 "could not convert string to float: '%.200s'", s);
+        capi__PyBp_ValueError(message);
+        return -1;
+    }
+    if (overflow && exc) {
+        snprintf(message, sizeof(message),
+                 "value too large to convert to float: '%.200s'", s);
+        capi_PyErr_SetString(exc, message);
+        return -1;
+    }
+    return value;
+}
+
+void capi__Py_FatalErrorFunc(const char *func, const char *message) {
+    fprintf(stderr, "Fatal Python error: %s: %s\n",
+            func ? func : "<unknown>", message ? message : "<no message>");
+    abort();
+}
+/* A Blood builtin has no PyMethodDef of its own. Direct callers pass
+ * only the receiver, so bind the callable in a libffi closure. */
+struct builtin_def {
+    char *name;
+    void *entry;
+    int flags;
+    char *doc;
+    char *owned_doc;
+    ffi_closure *closure;
+    ffi_cif cif;
+};
+
+static void invoke_builtin(ffi_cif *cif, void *result, void **args, void *fn) {
+    (void)cif;
+    *(PyObject **)result = capi_PyObject_Call(fn, *(PyObject **)args[1],
+                                              *(PyObject **)args[2]);
+}
+
+void bp_capi_builtin(uint64_t address, uint64_t name, uint64_t doc) {
+    static ffi_type *args[] = {
+        &ffi_type_pointer, &ffi_type_pointer, &ffi_type_pointer
+    };
+    struct builtin_def *def = calloc(1, sizeof(*def));
+    if (!def) abort();
+    def->name = (char *)(uintptr_t)name;
+    def->owned_doc = def->doc = (char *)(uintptr_t)doc;
+    def->flags = 3; /* METH_VARARGS | METH_KEYWORDS */
+    def->closure = ffi_closure_alloc(sizeof(ffi_closure), &def->entry);
+    void *fn = (void *)(uintptr_t)address;
+    if (!def->closure ||
+        ffi_prep_cif(&def->cif, FFI_DEFAULT_ABI, 3, &ffi_type_pointer,
+                     args) != FFI_OK ||
+        ffi_prep_closure_loc(def->closure, &def->cif, invoke_builtin,
+                             fn, def->entry) != FFI_OK) {
+        abort();
+    }
+    memcpy((char *)fn + 16, &def, sizeof(def));
+    PyObject *(*vector)(PyObject *, const void *, uint64_t, PyObject *) =
+        capi_PyObject_Vectorcall;
+    memcpy((char *)fn + 48, &vector, sizeof(vector));
+}
+
+void bp_capi_free_builtin(uint64_t address) {
+    struct builtin_def *def = (struct builtin_def *)(uintptr_t)address;
+    ffi_closure_free(def->closure);
+    free(def->name);
+    free(def->owned_doc);
+    free(def);
+}
+
+uint64_t bp_capi_vector_adapter(void) {
+    return (uint64_t)(uintptr_t)capi_PyVectorcall_Call;
+}

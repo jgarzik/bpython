@@ -1,0 +1,130 @@
+/// Extension descriptors keep the address of the original definition.
+/// An extension may install a docstring there after module creation.
+namespace bpython
+
+priv fn c_definition(w: World, a: u64) -> u64 {
+    let tp = obj_type(w, a)
+    if (tp == T_BUILTIN || tp == T_CMETHOD) && ld(w, a + BF_KIND) == MK_C {
+        return ld(w, a + BF_NATIVE)
+    }
+    if (tp == T_METHOD_DESCR || tp == T_CLASSMETHOD_DESCR)
+        && ld(w, a + MD_KIND) == MK_C {
+        return ld(w, a + MD_NATIVE)
+    }
+    if tp == T_MEMBER_DESCR {
+        let offset = ld(w, a + MB_OFFSET)
+        if (offset & MB_C) != 0 { return offset & C_ADDRESS }
+    }
+    if tp == T_GETSET_DESCR {
+        let def = ld(w, a + GS_GET) | ld(w, a + GS_SET)
+        if (def & C_GETSET) != 0 { return def & C_ADDRESS }
+    }
+    0
+}
+
+pub fn c_definition_doc(w: World, mut t: Thread, a: u64) -> Val needs { Sys } {
+    let def = c_definition(w, a)
+    if def == 0 { return NONE }
+    let tp = obj_type(w, a)
+    let offset = if tp == T_MEMBER_DESCR { MBD_DOC } else { ML_DOC }
+    let raw = c_word(def + offset)
+    if raw == 0 { return NONE }
+    if tp == T_MEMBER_DESCR || tp == T_GETSET_DESCR {
+        return str_new(w, mut t, c_text(raw))
+    }
+    let (text, _) = c_doc_split(raw, c_text(c_word(def)))
+    if text.is_empty() { NONE } else { str_new(w, mut t, text) }
+}
+
+// Immediate numbers need storage for the lifetime of the method.
+priv fn method_field(w: World, mut t: Thread, value: Val) -> u64 needs { Sys } {
+    if value.is_ptr() || value.is_null() { c_borrow(w, mut t, value) }
+    else { c_number(w, mut t, value) }
+}
+
+pub fn method_replace(w: World, mut t: Thread, a: u64, field: u64,
+    offset: u64, value: Val) needs { Sys } {
+    let slot = object_id(w, a) + offset
+    let old = ldv(w, a + field)
+    if !old.is_ptr() && !old.is_null() { c_drop(w, mut t, ct_load_ptr(slot)) }
+    ct_store_ptr(slot, method_field(w, mut t, value))
+}
+
+pub fn method_clear_fields(w: World, mut t: Thread, a: u64) needs { Sys } {
+    if obj_type(w, a) == T_METHOD {
+        method_replace(w, mut t, a, M_FUNC, 16, NULL)
+        method_replace(w, mut t, a, M_SELF, 24, NULL)
+    } else {
+        method_replace(w, mut t, a, BF_SELF, 24, NULL)
+        method_replace(w, mut t, a, BF_MODULE, 32, NULL)
+    }
+}
+
+priv fn twin_definition(w: World, mut t: Thread, a: u64, at: u64)
+    needs { Sys } {
+    let def = c_definition(w, a)
+    let tp = obj_type(w, a)
+    if tp == T_METHOD {
+        ct_store_ptr(at + 16, method_field(w, mut t, ldv(w, a + M_FUNC)))
+        ct_store_ptr(at + 24, method_field(w, mut t, ldv(w, a + M_SELF)))
+        CapiHost.clear(at + 32, 16)
+        return
+    }
+    if def == 0 && tp != T_BUILTIN { return }
+    if tp == T_BUILTIN || tp == T_CMETHOD {
+        ct_store_ptr(at + 16, def)
+        ct_store_ptr(at + 24, method_field(w, mut t, ldv(w, a + BF_SELF)))
+        ct_store_ptr(at + 32, method_field(w, mut t, ldv(w, a + BF_MODULE)))
+        // Clear stale weakref and vectorcall pointers on reused twins.
+        CapiHost.clear(at + 40, 16)
+        if def == 0 {
+            let name = c_block(str_text(w, ld(w, a + BF_NAME)))
+            let doc = builtin_get_doc(w, mut t, ptr(a))
+            let text = if is_str(w, doc) { c_block(str_text(w, doc.bits)) }
+                else { 0 }
+            decref(w, mut t, doc)
+            CapiHost.builtin(at, name, text)
+        }
+        if tp == T_CMETHOD {
+            ct_store_ptr(at + 56, c_borrow(w, mut t, ldv(w, a + BF_CLASS)))
+        }
+    } else {
+        // All three descriptors start with PyDescr_COMMON.
+        ct_store_ptr(at + 16, c_borrow(w, mut t, ldv(w, a + MD_TYPE)))
+        ct_store_ptr(at + 24, c_borrow(w, mut t, ldv(w, a + MD_NAME)))
+        ct_store_ptr(at + 32, 0)
+        ct_store_ptr(at + 40, def)
+    }
+}
+
+/// An extension can install a signature after creating its method.
+pub fn c_definition_signature(w: World, mut t: Thread, a: u64) -> Val
+    needs { Sys } {
+    let def = c_definition(w, a)
+    if def == 0 { return NONE }
+    let (_, signature) = c_doc_split(c_word(def + ML_DOC), c_text(c_word(def)))
+    if signature.is_empty() { NONE } else { str_new(w, mut t, signature) }
+}
+
+priv fn capi_function_def(w: World, mut t: Thread, f: Val)
+    -> u64 needs { Sys } fails { PyErr } {
+    if !is_exact(w, f, T_BUILTIN) && !is_exact(w, f, T_CMETHOD) {
+        fail bad_internal_call(w, mut t)
+    }
+    ct_load_ptr(twin_of(w, mut t, f.bits) + 16)
+}
+
+// @capi pointer PyCFunction_GetFunction(object)
+pub fn capi_function_pointer(w: World, mut t: Thread, f: Val)
+    -> u64 needs { Sys } fails { PyErr } {
+    let def = capi_function_def(w, mut t, f)?
+    ct_load_ptr(def + ML_FUNCTION)
+}
+
+// @capi pointer PyCFunction_GetSelf(object)
+pub fn capi_function_self(w: World, mut t: Thread, f: Val)
+    -> u64 needs { Sys } fails { PyErr } {
+    let def = capi_function_def(w, mut t, f)?
+    if (CtypesHost.load(def + ML_FLAGS, 4) & ML_STATIC) != 0 { return 0 }
+    ct_load_ptr(twin_of(w, mut t, f.bits) + 24)
+}

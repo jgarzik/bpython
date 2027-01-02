@@ -163,3 +163,171 @@ pub fn capi_err_matches(w: World, mut t: Thread, wanted: Val) -> bool {
     let raised = capi_err_occurred(w, mut t)
     capi_err_given_matches(w, mut t, raised, wanted)
 }
+
+// ---- exception state ---------------------------------------------------
+
+// @capi object PyErr_GetRaisedException()
+pub fn capi_get_raised(w: World, mut t: Thread) -> Val {
+    err_take(mut t)
+}
+
+// @capi void PyErr_SetRaisedException(stolen)
+pub fn capi_set_raised(w: World, mut t: Thread, exc: Val) needs { Sys } {
+    let _ = err_restore(w, mut t, exc)
+}
+
+// @capi object PyErr_GetHandledException()
+pub fn capi_get_handled(w: World, mut t: Thread) -> Val needs { Sys } {
+    let exc = handled_top(t)
+    if exc.is_null() || exc.bits == NONE.bits { return NULL }
+    newref(w, t, exc)
+}
+
+// @capi void PyErr_SetHandledException(object)
+pub fn capi_set_handled(w: World, mut t: Thread, exc: Val) needs { Sys } {
+    let old = t.handled
+    t.handled = if exc.is_null() { NULL } else { newref(w, t, exc) }
+    if t.state_node != 0 { st(w, t.state_node + 2, t.handled.bits) }
+    decref(w, mut t, old)
+}
+
+// @capi void PyException_SetCause(object, stolen)
+pub fn capi_set_cause(w: World, mut t: Thread, exc: Val, cause: Val)
+    needs { Sys } {
+    exc_set_cause(w, mut t, exc, cause)
+}
+
+// @capi void PyException_SetContext(object, stolen)
+pub fn capi_set_context(w: World, mut t: Thread, exc: Val, context: Val)
+    needs { Sys } {
+    set_slot(w, mut t, exc.bits + EXC_CONTEXT, context)
+}
+
+// @capi int PyException_SetTraceback(object, object)
+pub fn capi_set_traceback(w: World, mut t: Thread, exc: Val, tb: Val)
+    -> i64 needs { Sys } fails { PyErr } {
+    exc_set_traceback(w, mut t, exc, tb)?
+    0
+}
+
+/// The legacy API passes three owned references. The interpreter keeps
+/// just the exception instance, which owns its traceback.
+// @capi void PyErr_Fetch(pointer, pointer, pointer)
+pub fn capi_fetch(w: World, mut t: Thread, tp: u64, value: u64, tb: u64)
+    needs { Sys } {
+    let exc = err_take(mut t)
+    if exc.is_null() {
+        ct_store_ptr(tp, 0)
+        ct_store_ptr(value, 0)
+        ct_store_ptr(tb, 0)
+        return
+    }
+    let cls = ptr(type_of(w, exc))
+    let trace = ldv(w, exc.bits + EXC_TB)
+    ct_store_ptr(tp, c_new(w, mut t, newref(w, t, cls)))
+    ct_store_ptr(tb, c_new(w, mut t, newref(w, t, trace)))
+    ct_store_ptr(value, c_new(w, mut t, exc))
+}
+
+// @capi void PyErr_Restore(stolen, stolen, stolen)
+pub fn capi_restore(w: World, mut t: Thread, tp: Val, value: Val, tb: Val)
+    needs { Sys } fails { PyErr } {
+    defer decref(w, mut t, tp)
+    defer decref(w, mut t, value)
+    defer decref(w, mut t, tb)
+    err_clear(w, mut t)
+    if tp.is_null() { return }
+    let exc = c_make_error(w, mut t, tp, value)?
+    errdefer decref(w, mut t, exc)
+    exc_set_traceback(w, mut t, exc, if tb.is_null() { NONE } else { tb })?
+    let _ = err_restore(w, mut t, exc)
+}
+
+// @capi void PyErr_NormalizeException(pointer, pointer, pointer)
+pub fn capi_normalize(w: World, mut t: Thread, tp: u64, value: u64, tb: u64)
+    needs { Sys } {
+    if ct_load_ptr(tp) == 0 { return }
+    let cls = c_take(w, mut t, ct_load_ptr(tp))
+    defer decref(w, mut t, cls)
+    let arg = c_take(w, mut t, ct_load_ptr(value))
+    defer decref(w, mut t, arg)
+    let exc = try { c_make_error(w, mut t, cls, arg)? } catch {
+        PyErr { .. } => {
+            // A constructor failure replaces the original triple.
+            let previous = ct_load_ptr(tb)
+            capi_fetch(w, mut t, tp, value, tb)
+            if ct_load_ptr(tb) == 0 { ct_store_ptr(tb, previous) }
+            else { c_drop(w, mut t, previous) }
+            return
+        }
+    }
+    let actual = ptr(type_of(w, exc))
+    ct_store_ptr(tp, c_new(w, mut t, newref(w, t, actual)))
+    ct_store_ptr(value, c_new(w, mut t, exc))
+}
+
+/// Cython reads PyException_HEAD directly when adding a traceback.
+/// The exception owns the fields. Use twin_of for linked exceptions
+/// so cycles in __context__ and __cause__ cannot recurse on export.
+priv fn exception_twin(w: World, mut t: Thread, a: u64, at: u64) needs { Sys } {
+    let slot = dict_slot(w, ptr(a))
+    let dict = if slot == 0 { 0 } else { ld(w, slot) }
+    ct_store_ptr(at + 16, if dict == 0 { 0 } else { twin_of(w, mut t, dict) })
+    ct_store_ptr(at + 24, c_borrow(w, mut t, ldv(w, a + EXC_ARGS)))
+    ct_store_ptr(at + 32, 0)
+    for field in EXC_TB..EXC_CAUSE + 1 {
+        let value = ld(w, a + field)
+        let address = if value == 0 { 0 } else { twin_of(w, mut t, value) }
+        ct_store_ptr(at + 40 + 8 * (field - EXC_TB), address)
+    }
+    CtypesHost.store(at + 64, 1, ld(w, a + EXC_SUPPRESS))
+}
+
+// @capi object PyUnicodeDecodeError_Create(text, pointer, ssize, ssize, ssize, text)
+pub fn capi_decode_error(w: World, mut t: Thread, encoding: str, data: u64,
+    length: i64, start: i64, end: i64, reason: str) -> Val
+    needs { Sys } fails { PyErr } {
+    let raw = capi_bytes_from_memory(w, mut t, data, length)?
+    let enc = str_new(w, mut t, encoding)
+    let why = str_new(w, mut t, reason)
+    codec_make_exc(w, mut t, T_UNICODE_DECODE_ERROR, enc, raw,
+        start.to_u64(), end.to_u64(), why)
+}
+
+// @capi int PyTraceBack_Print(object, object)
+pub fn capi_traceback_print(w: World, mut t: Thread, tb: Val, file: Val)
+    -> i64 needs { Sys } fails { PyErr } {
+    if tb.is_null() { return 0 }
+    if !is_exact(w, tb, T_TRACEBACK) { fail bad_internal_call(w, mut t) }
+    let text = traceback_display(w, mut t, tb)
+    if text.view_of().len() == 0 { return 0 }
+    let value = str_from_utf8(w, mut t, text.view_of())
+    defer decref(w, mut t, value)
+    let result = call_method1(w, mut t, file, S_WRITE, value)?
+    decref(w, mut t, result)
+    0
+}
+
+// @capi void PyErr_GetExcInfo(pointer, pointer, pointer)
+pub fn capi_exc_info(w: World, mut t: Thread, tp: u64, value: u64, tb: u64)
+    needs { Sys } {
+    let info = sys_exc_info(w, mut t, NULL)
+    defer decref(w, mut t, info)
+    let dest: Vec<u64> = [tp, value, tb]
+    for i in 0..3 {
+        if dest[i] != 0 {
+            let item = newref(w, t, tuple_get(w, info.bits, i))
+            ct_store_ptr(dest[i], c_new(w, mut t, item))
+        }
+    }
+}
+
+// @capi void PyErr_SetExcInfo(stolen, stolen, stolen)
+pub fn capi_restore_info(w: World, mut t: Thread, tp: Val, value: Val, tb: Val)
+    needs { Sys } {
+    // Python 3.12 derives the type and traceback from the handled value.
+    capi_set_handled(w, mut t, value)
+    decref(w, mut t, tp)
+    decref(w, mut t, value)
+    decref(w, mut t, tb)
+}

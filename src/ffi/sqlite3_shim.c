@@ -1,10 +1,11 @@
+#include "c_stack.h"
 #include <pthread.h>
 #include <sqlite3.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* Event kinds yielded from C worker pthread to Blood */
+/* Events from a suspended SQLite call */
 #define SEV_DONE       0
 #define SEV_FUNC       1
 #define SEV_AGG_STEP   2
@@ -15,12 +16,6 @@
 #define SEV_TRACE      7
 #define SEV_AUTHORIZER 8
 #define SEV_PROGRESS   9
-
-/* Worker op kinds sent from Blood to C worker pthread */
-#define SOP_NONE    0
-#define SOP_PREPARE 1
-#define SOP_STEP    2
-#define SOP_QUIT    3
 
 /* Value serialization tags */
 #define SVAL_NULL   0
@@ -42,35 +37,14 @@ struct bp_sql_conn {
     sqlite3 *db;
     int refcnt; /* protected by mu; 1 for Connection + 1 per live stmt/blob */
     int has_callbacks;
-    int in_op;  /* 1 while a worker op is active */
     uint64_t next_agg_key;
 
     /* Callback metadata list to free on close */
     bp_sql_cb_t *cbs;
 
-    /* Persistent worker pthread (started lazily on first callback-enabled op) */
-    pthread_t worker;
-    int worker_started;
     pthread_mutex_t mu;
-    pthread_cond_t cv_to_blood;
-    pthread_cond_t cv_to_c;
-
-    /* Handshake state: 0=idle, 1=c_running, 2=ev_ready, 3=reply_ready, 4=op_done */
-    int state;
-    int op_kind;
-
-    /* Prepare / Step inputs & outputs */
-    char *prep_sql;
-    size_t prep_sql_len;
-    sqlite3_stmt *prep_out_stmt;
-    int32_t prep_out_rc;
-    int64_t prep_out_tail;
-
-    sqlite3_stmt *step_stmt;
-    int32_t step_out_rc;
 
     /* Event buffer (C -> Blood) */
-    int32_t ev_kind;
     uint8_t *ev_buf;
     size_t ev_cap;
     size_t ev_len;
@@ -91,6 +65,7 @@ struct bp_sql_conn {
 typedef struct {
     bp_sql_conn_t *conn;
     sqlite3_stmt *stmt;
+    int32_t step_rc;
 } bp_sql_stmt_t;
 
 typedef struct {
@@ -184,27 +159,63 @@ static void sev_put_sqlval(bp_sql_conn_t *c, sqlite3_value *v) {
     }
 }
 
-/* Yield from worker pthread to Blood and wait for reply.
- * Returns 1 if yielded to Blood, 0 if invoked off the worker thread
- * (e.g. teardown/direct call) to avoid self-deadlock. */
+/* SQLite holds a recursive connection mutex while calling user functions.
+ * Run it on the interpreter thread's alternate C stack so a Python callback
+ * can use a second cursor on that same thread. Each suspended call owns its
+ * continuation on its own stack, including recursive calls on the same db. */
+int32_t bp_ct_call_words(uint64_t, const uint64_t *, size_t,
+                         uint64_t *, size_t);
+int32_t bp_ct_resume(uint64_t, uint64_t *, size_t);
+
+struct sql_pending {
+    bp_sql_conn_t *conn;
+    uint64_t handle;
+    struct sql_pending *parent;
+};
+
+static _Thread_local struct sql_pending *pending;
+static _Thread_local bp_sql_conn_t *active;
+
+/* Prevent a Python callback from invalidating its suspended statements,
+ * even when another nested connection is at the top of the stack. */
+int32_t bp_sql_callback_active(uint64_t conn_h) {
+    for (struct sql_pending *op = pending; op; op = op->parent) {
+        if (op->conn == (bp_sql_conn_t *)(uintptr_t)conn_h) return 1;
+    }
+    return 0;
+}
+
 static int bp_sql_yield(bp_sql_conn_t *c, int32_t ev_kind) {
-    if (!c->worker_started || !pthread_equal(pthread_self(), c->worker)) {
+    if (active != c) {
+        /* Teardown can invoke callbacks outside a resumable operation. */
         c->reply_tag = SVAL_NULL;
         c->reply_i64 = 0;
         c->reply_f64 = 0.0;
         c->reply_len = 0;
         return 0;
     }
-    pthread_mutex_lock(&c->mu);
-    c->ev_kind = ev_kind;
-    c->state = 2; /* ev_ready */
-    pthread_cond_signal(&c->cv_to_blood);
-    while (c->state == 2) {
-        pthread_cond_wait(&c->cv_to_c, &c->mu);
-    }
-    c->state = 1; /* c_running */
-    pthread_mutex_unlock(&c->mu);
+    struct sql_pending op = { .conn = c, .parent = pending };
+    /* Both stacks share this thread. The frame stays live while the
+     * interpreter runs the callback, including any nested SQL. */
+    pending = &op;
+    c_stack_callback((uint64_t)ev_kind, NULL, NULL);
+    pending = op.parent;
     return 1;
+}
+
+static int32_t sql_resume(bp_sql_conn_t *c, uint64_t fn, uint64_t arg) {
+    uint64_t out[4];
+    active = c;
+    int32_t rc;
+    if (fn) {
+        rc = bp_ct_call_words(fn, &arg, 1, out, 4);
+    } else {
+        rc = bp_ct_resume(pending->handle, out, 4);
+    }
+    active = NULL;
+    if (rc <= 0) return rc;
+    pending->handle = out[0];
+    return (int32_t)out[1];
 }
 
 static void bp_sql_apply_result(bp_sql_conn_t *c, sqlite3_context *ctx) {
@@ -229,6 +240,15 @@ static void bp_sql_apply_result(bp_sql_conn_t *c, sqlite3_context *ctx) {
                 (sqlite3_uint64)c->reply_len, SQLITE_TRANSIENT);
             break;
         case SVAL_ERROR:
+            if (c->reply_i64 == SQLITE_NOMEM) {
+                sqlite3_result_error_nomem(ctx);
+                break;
+            }
+            if (c->reply_i64 == SQLITE_TOOBIG) {
+                sqlite3_result_error_toobig(ctx);
+                break;
+            }
+            /* fall through */
         default: {
             int elen = (c->reply_buf && c->reply_len > 0)
                 ? ((c->reply_len > (size_t)0x7FFFFFFF) ? 0x7FFFFFFF : (int)c->reply_len)
@@ -343,6 +363,7 @@ static int cb_sql_trace(unsigned mask, void *ud, void *p, void *x) {
     char *expanded = sqlite3_expanded_sql(stmt);
     const char *sql = expanded ? expanded : sqlite3_sql(stmt);
     sev_reset(c);
+    sev_put_i32(c, expanded != NULL);
     sev_put_cstr(c, sql ? sql : "");
     if (expanded) sqlite3_free(expanded);
     bp_sql_yield(c, SEV_TRACE);
@@ -371,67 +392,6 @@ static int cb_sql_progress(void *ud) {
     sev_reset(c);
     bp_sql_yield(c, SEV_PROGRESS);
     return c->reply_i64 ? 1 : 0;
-}
-
-/* ---- Worker pthread loop ----------------------------------------------- */
-
-static void *bp_sql_worker(void *arg) {
-    bp_sql_conn_t *c = (bp_sql_conn_t *)arg;
-    pthread_mutex_lock(&c->mu);
-    for (;;) {
-        while (c->state != 1) {
-            pthread_cond_wait(&c->cv_to_c, &c->mu);
-        }
-        int op = c->op_kind;
-        pthread_mutex_unlock(&c->mu);
-
-        if (op == SOP_QUIT) {
-            break;
-        }
-        if (op == SOP_PREPARE) {
-            sqlite3_stmt *st = NULL;
-            const char *tail = NULL;
-            int rc = sqlite3_prepare_v2(c->db, c->prep_sql,
-                (int)c->prep_sql_len, &st, &tail);
-            c->prep_out_stmt = st;
-            c->prep_out_rc = (int32_t)rc;
-            c->prep_out_tail = (tail && c->prep_sql)
-                ? (int64_t)(tail - c->prep_sql) : (int64_t)c->prep_sql_len;
-        } else if (op == SOP_STEP) {
-            c->step_out_rc = (int32_t)sqlite3_step(c->step_stmt);
-        }
-
-        pthread_mutex_lock(&c->mu);
-        c->ev_kind = SEV_DONE;
-        c->state = 4; /* op_done */
-        pthread_cond_signal(&c->cv_to_blood);
-    }
-    return NULL;
-}
-
-static int bp_sql_ensure_worker(bp_sql_conn_t *c) {
-    if (c->worker_started) return 1;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
-    int r = pthread_create(&c->worker, &attr, bp_sql_worker, c);
-    pthread_attr_destroy(&attr);
-    if (r != 0) return 0;
-    c->worker_started = 1;
-    return 1;
-}
-
-static int32_t bp_sql_wait_worker(bp_sql_conn_t *c) {
-    pthread_mutex_lock(&c->mu);
-    while (c->state != 2 && c->state != 4) {
-        pthread_cond_wait(&c->cv_to_blood, &c->mu);
-    }
-    int32_t ev = c->ev_kind;
-    if (c->state == 4) {
-        c->state = 0;
-    }
-    pthread_mutex_unlock(&c->mu);
-    return ev;
 }
 
 /* ---- Module info & constants ------------------------------------------- */
@@ -709,8 +669,6 @@ uint64_t bp_sql_open(const uint8_t *path, size_t path_len, int32_t uri,
     sqlite3_extended_result_codes(c->db, 1);
     c->refcnt = 1;
     pthread_mutex_init(&c->mu, NULL);
-    pthread_cond_init(&c->cv_to_blood, NULL);
-    pthread_cond_init(&c->cv_to_c, NULL);
     if (out_rc) *out_rc = SQLITE_OK;
     return (uint64_t)(uintptr_t)c;
 }
@@ -728,10 +686,7 @@ static void bp_sql_conn_destroy_unlocked(bp_sql_conn_t *c) {
         free(cb);
         cb = nxt;
     }
-    pthread_cond_destroy(&c->cv_to_c);
-    pthread_cond_destroy(&c->cv_to_blood);
     pthread_mutex_destroy(&c->mu);
-    free(c->prep_sql);
     free(c->ev_buf);
     free(c->reply_buf);
     if (c->ser_buf) sqlite3_free(c->ser_buf);
@@ -747,26 +702,9 @@ static void bp_sql_conn_unref(bp_sql_conn_t *c) {
     if (dead) bp_sql_conn_destroy_unlocked(c);
 }
 
-static void bp_sql_stop_worker(bp_sql_conn_t *c) {
-    if (!c->worker_started) return;
-    pthread_mutex_lock(&c->mu);
-    if (c->in_op) {
-        /* Called re-entrantly while worker is paused in a callback; defer join. */
-        pthread_mutex_unlock(&c->mu);
-        return;
-    }
-    c->op_kind = SOP_QUIT;
-    c->state = 1;
-    pthread_cond_signal(&c->cv_to_c);
-    pthread_mutex_unlock(&c->mu);
-    pthread_join(c->worker, NULL);
-    c->worker_started = 0;
-}
-
 void bp_sql_close(uint64_t conn_h) {
     if (!conn_h) return;
     bp_sql_conn_t *c = (bp_sql_conn_t *)(uintptr_t)conn_h;
-    bp_sql_stop_worker(c);
     if (c->db) {
         sqlite3_close_v2(c->db);
         c->db = NULL;
@@ -845,56 +783,61 @@ int32_t bp_sql_exec_simple(uint64_t conn_h, const uint8_t *sql, size_t len) {
     return (int32_t)rc;
 }
 
-/* ---- Prepare & Step (fast direct path or callback worker path) --------- */
+/* ---- Prepare and step -------------------------------------------------- */
+
+/* Results are read immediately after the last resume. A nested prepare
+ * consumes its own result before the outer sqlite3_prepare_v2 returns. */
+struct sql_prepared {
+    sqlite3_stmt *stmt;
+    int32_t rc;
+    int64_t tail;
+};
+
+static _Thread_local struct sql_prepared prepared;
+
+struct sql_input {
+    sqlite3 *db;
+    size_t len;
+    char text[];
+};
+
+static uint64_t sql_prepare(uint64_t arg) {
+    struct sql_input *in = (struct sql_input *)(uintptr_t)arg;
+    sqlite3_stmt *stmt = NULL;
+    const char *tail = NULL;
+    int rc = sqlite3_prepare_v2(in->db, in->text, (int)in->len, &stmt, &tail);
+    prepared.stmt = stmt;
+    prepared.rc = rc;
+    prepared.tail = tail ? (int64_t)(tail - in->text) : (int64_t)in->len;
+    free(in);
+    return 0;
+}
 
 int32_t bp_sql_prepare_start(uint64_t conn_h, const uint8_t *sql, size_t len) {
     if (!conn_h) return SEV_DONE;
     bp_sql_conn_t *c = (bp_sql_conn_t *)(uintptr_t)conn_h;
-    if (!c->db || c->in_op) {
-        c->prep_out_stmt = NULL;
-        c->prep_out_rc = SQLITE_MISUSE;
-        c->prep_out_tail = (int64_t)len;
-        return SEV_DONE;
-    }
-    free(c->prep_sql);
-    c->prep_sql = (char *)malloc(len + 1);
-    if (!c->prep_sql) {
-        c->prep_out_stmt = NULL;
-        c->prep_out_rc = SQLITE_NOMEM;
-        c->prep_out_tail = (int64_t)len;
-        return SEV_DONE;
-    }
-    if (len > 0 && sql) memcpy(c->prep_sql, sql, len);
-    c->prep_sql[len] = '\0';
-    c->prep_sql_len = len;
-
+    /* Keep the connection alive across an authorizer callback. On success,
+     * ownership transfers directly to the statement in prepare_finish. */
+    bp_sql_conn_ref(c);
+    prepared = (struct sql_prepared){ .rc = SQLITE_MISUSE };
+    if (!c->db) return SEV_DONE;
+    prepared.rc = SQLITE_NOMEM;
+    if (len > SIZE_MAX - sizeof(struct sql_input) - 1) return SEV_DONE;
+    struct sql_input *in = malloc(sizeof(*in) + len + 1);
+    if (!in) return SEV_DONE;
+    in->db = c->db;
+    in->len = len;
+    if (len) memcpy(in->text, sql, len);
+    in->text[len] = '\0';
+    uint64_t arg = (uint64_t)(uintptr_t)in;
     if (!c->has_callbacks) {
-        sqlite3_stmt *st = NULL;
-        const char *tail = NULL;
-        int rc = sqlite3_prepare_v2(c->db, c->prep_sql, (int)len, &st, &tail);
-        c->prep_out_stmt = st;
-        c->prep_out_rc = (int32_t)rc;
-        c->prep_out_tail = tail ? (int64_t)(tail - c->prep_sql) : (int64_t)len;
+        sql_prepare(arg);
         return SEV_DONE;
     }
-    if (!bp_sql_ensure_worker(c)) {
-        c->prep_out_stmt = NULL;
-        c->prep_out_rc = SQLITE_NOMEM;
-        return SEV_DONE;
-    }
-    pthread_mutex_lock(&c->mu);
-    c->in_op = 1;
-    c->op_kind = SOP_PREPARE;
-    c->state = 1;
-    pthread_cond_signal(&c->cv_to_c);
-    pthread_mutex_unlock(&c->mu);
-    int32_t ev = bp_sql_wait_worker(c);
-    if (ev == SEV_DONE) {
-        pthread_mutex_lock(&c->mu);
-        c->in_op = 0;
-        pthread_mutex_unlock(&c->mu);
-    }
-    return ev;
+    int32_t ev = sql_resume(c, (uint64_t)(uintptr_t)sql_prepare, arg);
+    if (ev >= 0) return ev;
+    free(in);
+    return SEV_DONE;
 }
 
 uint64_t bp_sql_prepare_finish(uint64_t conn_h, int32_t *out_rc, size_t out_rc_n,
@@ -902,94 +845,73 @@ uint64_t bp_sql_prepare_finish(uint64_t conn_h, int32_t *out_rc, size_t out_rc_n
     (void)out_rc_n; (void)out_tail_n;
     if (!conn_h) return 0;
     bp_sql_conn_t *c = (bp_sql_conn_t *)(uintptr_t)conn_h;
-    if (out_rc) *out_rc = c->prep_out_rc;
-    if (out_tail) *out_tail = c->prep_out_tail;
-    sqlite3_stmt *st = c->prep_out_stmt;
-    c->prep_out_stmt = NULL;
-    if (!st) return 0;
-    bp_sql_stmt_t *wrap = (bp_sql_stmt_t *)calloc(1, sizeof(bp_sql_stmt_t));
-    if (!wrap) {
+    if (out_rc) *out_rc = prepared.rc;
+    if (out_tail) *out_tail = prepared.tail;
+    sqlite3_stmt *st = prepared.stmt;
+    prepared.stmt = NULL;
+    if (st) {
+        bp_sql_stmt_t *wrap = calloc(1, sizeof(*wrap));
+        if (wrap) {
+            wrap->conn = c;
+            wrap->stmt = st;
+            return (uint64_t)(uintptr_t)wrap;
+        }
         sqlite3_finalize(st);
         if (out_rc) *out_rc = SQLITE_NOMEM;
-        return 0;
     }
-    bp_sql_conn_ref(c);
-    wrap->conn = c;
-    wrap->stmt = st;
-    return (uint64_t)(uintptr_t)wrap;
+    bp_sql_conn_unref(c);
+    return 0;
+}
+
+static uint64_t sql_step(uint64_t stmt_h) {
+    bp_sql_stmt_t *s = (bp_sql_stmt_t *)(uintptr_t)stmt_h;
+    s->step_rc = sqlite3_step(s->stmt);
+    return 0;
 }
 
 int32_t bp_sql_step_start(uint64_t stmt_h) {
     if (!stmt_h) return SEV_DONE;
     bp_sql_stmt_t *s = (bp_sql_stmt_t *)(uintptr_t)stmt_h;
-    bp_sql_conn_t *c = s->conn;
-    if (!c->db || c->in_op) {
-        c->step_out_rc = SQLITE_MISUSE;
+    if (!s->conn->has_callbacks) {
+        sql_step(stmt_h);
         return SEV_DONE;
     }
-    if (!c->has_callbacks) {
-        c->step_out_rc = (int32_t)sqlite3_step(s->stmt);
-        return SEV_DONE;
-    }
-    if (!bp_sql_ensure_worker(c)) {
-        c->step_out_rc = SQLITE_NOMEM;
-        return SEV_DONE;
-    }
-    pthread_mutex_lock(&c->mu);
-    c->in_op = 1;
-    c->step_stmt = s->stmt;
-    c->op_kind = SOP_STEP;
-    c->state = 1;
-    pthread_cond_signal(&c->cv_to_c);
-    pthread_mutex_unlock(&c->mu);
-    int32_t ev = bp_sql_wait_worker(c);
-    if (ev == SEV_DONE) {
-        pthread_mutex_lock(&c->mu);
-        c->in_op = 0;
-        pthread_mutex_unlock(&c->mu);
-    }
-    return ev;
+    int32_t ev = sql_resume(s->conn, (uint64_t)(uintptr_t)sql_step, stmt_h);
+    if (ev >= 0) return ev;
+    s->step_rc = SQLITE_NOMEM;
+    return SEV_DONE;
 }
 
 int32_t bp_sql_op_continue(uint64_t conn_h) {
-    if (!conn_h) return SEV_DONE;
-    bp_sql_conn_t *c = (bp_sql_conn_t *)(uintptr_t)conn_h;
-    pthread_mutex_lock(&c->mu);
-    c->state = 3; /* reply_ready */
-    pthread_cond_signal(&c->cv_to_c);
-    pthread_mutex_unlock(&c->mu);
-    int32_t ev = bp_sql_wait_worker(c);
-    if (ev == SEV_DONE) {
-        pthread_mutex_lock(&c->mu);
-        c->in_op = 0;
-        pthread_mutex_unlock(&c->mu);
-    }
-    return ev;
+    if (!pending || !conn_h) return SEV_DONE;
+    return sql_resume(pending->conn, 0, 0);
 }
 
-int32_t bp_sql_step_result(uint64_t conn_h) {
-    if (!conn_h) return SQLITE_MISUSE;
-    bp_sql_conn_t *c = (bp_sql_conn_t *)(uintptr_t)conn_h;
-    return c->step_out_rc;
+int32_t bp_sql_step_result(uint64_t stmt_h) {
+    if (!stmt_h) return SQLITE_MISUSE;
+    bp_sql_stmt_t *s = (bp_sql_stmt_t *)(uintptr_t)stmt_h;
+    return s->step_rc;
 }
 
+/* A cursor can outlive Connection.__init__ replacing the database.
+ * Its suspended statement owns the event buffer and receives the reply. */
 uint64_t bp_sql_ev_len(uint64_t conn_h) {
-    if (!conn_h) return 0;
-    bp_sql_conn_t *c = (bp_sql_conn_t *)(uintptr_t)conn_h;
+    if (!conn_h || !pending) return 0;
+    bp_sql_conn_t *c = pending->conn;
     return (uint64_t)c->ev_len;
 }
 
 void bp_sql_copy_ev(uint64_t conn_h, uint8_t *dst, size_t len) {
-    if (!conn_h || !dst || len == 0) return;
-    bp_sql_conn_t *c = (bp_sql_conn_t *)(uintptr_t)conn_h;
+    if (!conn_h || !pending || !dst || len == 0) return;
+    bp_sql_conn_t *c = pending->conn;
     size_t n = (len < c->ev_len) ? len : c->ev_len;
     if (n > 0 && c->ev_buf) memcpy(dst, c->ev_buf, n);
 }
 
 void bp_sql_set_reply(uint64_t conn_h, int32_t tag, int64_t i64, double f64,
                       const uint8_t *bytes, size_t len) {
-    if (!conn_h) return;
-    bp_sql_conn_t *c = (bp_sql_conn_t *)(uintptr_t)conn_h;
+    if (!conn_h || !pending) return;
+    bp_sql_conn_t *c = pending->conn;
     c->reply_tag = tag;
     c->reply_i64 = i64;
     c->reply_f64 = f64;

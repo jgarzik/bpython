@@ -5,6 +5,103 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
 24 cores, release builds unless noted (Blood pinned at
 0.0.25 for older entries, 0.0.20 for the earliest ones).
 
+## NumPy extension loading
+
+Can a stock NumPy 2.6.0 wheel load its core extension? Install the Linux
+x86-64 wheel in a CPython 3.12 virtual environment. From the repository
+root, set `VIRTUAL_ENV` by activating that environment and run
+
+```sh
+export PYTHONPATH="$VIRTUAL_ENV/lib/python3.12/site-packages"
+python tools/check_numpy.py --symbols
+./bpython tools/check_numpy.py --symbols
+```
+
+The probe uses GNU `nm` to count distinct Python symbols imported by
+`_multiarray_umath` and checks their visibility in the running process.
+It also imports NumPy and checks array creation, slicing, addition and
+reduction. An import failure exits with a nonzero status.
+
+| Interpreter | Symbols resolved | Import and array checks |
+|-------------|-----------------:|-------------------------|
+| CPython 3.12.16 | 325/325 | pass |
+| bpython `5ee06bf` | 110/325 | import fails |
+| bpython `a27004a` | 273/325 | import fails |
+| bpython `ab41f89` | 283/325 | import fails |
+| bpython `bd7c1d2` | 325/325 | pass |
+
+The checks exercise an integer array, a reshape, a negative stride,
+addition, conversion to nested lists and a reduction. Since `fee050d`,
+the runtime also passes the extended probe for writable reversed views,
+floating-point scalars and seeded output from both `default_rng` and
+the legacy random generator on the same wheel. The symbol count covers
+only `_multiarray_umath`. A separate scan found no unresolved Python
+imports across all 20 shared objects in the wheel.
+
+### NumPy test outcomes
+
+On Linux x86-64, bpython `13f91dd` and CPython 3.12.16 agreed on every
+test ID in the unmodified cp312 wheel. Each interpreter ran all 55,320
+collected tests in one pytest invocation, with no selection filters.
+The table counts pytest outcomes separately, including the two tests
+marked as expected failures that passed on both interpreters.
+
+| Interpreter | Passed | Skipped | XFAIL | XPASS | Failed or errored |
+|-------------|-------:|--------:|------:|------:|------------------:|
+| CPython 3.12.16 | 53,021 | 2,247 | 50 | 2 | 0 |
+| bpython | 53,021 | 2,247 | 50 | 2 | 0 |
+
+The comparison used pytest 9.2.0, Hypothesis 6.179.0, Meson 1.13.1,
+Ninja 1.13.2 and the same CPython 3.12 development headers and
+`_testbuffer` extension. The headers and pkg-config metadata must be
+visible to the native compiler and Meson. Run from a clean temporary
+directory with the virtual environment active and `BPYTHON` set to the
+absolute path of the release binary. Put the directory containing
+`_testbuffer` on the search path for both interpreters.
+
+```sh
+site="$VIRTUAL_ENV/lib/python3.12/site-packages"
+export PYTHONPATH="$site:$TESTBUFFER_DIR"
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+for exe in "$VIRTUAL_ENV/bin/python" "$BPYTHON"; do
+    "$exe" -m pytest -c /dev/null --rootdir=. -p no:cacheprovider \
+        --disable-warnings --tb=short -v "$site/numpy"
+done
+```
+
+The largest iterator case builds a list with 2³¹ entries. The bpython
+process reached about 50 GiB resident memory on this host. Available
+memory, CPU features and optional packages affect which tests run.
+For example, adding Cython 3.3.2 and the C++ headers enabled 28 more
+cases across `_core/tests/test_cython.py` and `random/tests/test_extending.py`.
+Both interpreters passed all 28 in a separate run. Three cases still
+required a newer Python, CFFI or Numba. With Cython available,
+`_core/tests/test_limited_api.py` also passed all 56 subtests covering
+C and Cython builds for different Python and NumPy API targets. Pytest
+counts these under one test ID in the table above.
+
+## Marshal numeric identity
+
+Can data loads preserve independent numeric objects without slowing code
+loading? Eight alternating pairs on one pinned core compared release
+builds before and after the decoder change. Each probe timed repeated
+`marshal.loads` calls on a fixed payload with `time.process_time()`.
+The table shows median CPU time relative to the original decoder.
+
+| Payload | Loads per run | CPU time ratio |
+|---------|--------------:|---------------:|
+| Compiled `tools/gen.py`, without the pyc header | 1,200 | 0.94 |
+| Version 4, `(257, 1.25) * 100` | 12,000 | 0.71 |
+| Version 2, `(10, 1, 4, 55) * 40` | 12,000 | 0.70 |
+| Version 2, `(257, 1.2345, -50000) * 200` | 4,000 | 2.53 |
+| Version 1, `(1.25, -400.5) * 60` | 4,000 | 1.42 |
+
+Code constants keep immediate values. The slow cases allocate a distinct
+object for each uncached number. Version 4 can share a box through a
+backreference. A stream with many independent values still pays the
+allocation cost, regardless of format version.
+
 ## Decimal arithmetic and exponent limits
 
 Can we preserve rounding signals without slowing common arithmetic by

@@ -134,6 +134,12 @@ Use module outcomes for the headline. Unselected modules have no case
 totals, and `unittest` can report multiple skipped subtests for a single
 test method. The skip column includes those subtests.
 
+The SQLite survey needs a C compiler and the reference interpreter's
+development headers. It builds `tests/capi/limits.c` in the suite's
+temporary extension directory. That module provides only `INT_MAX` and
+`ULLONG_MAX` under the `_testcapi` name used by the upstream blob tests.
+Other suites and the interpreter installation never see this fixture.
+
 Run `python3.12 tools/run_cpython_tests.py --network` for live network
 tests or use `--bigmem` for multi-gigabyte memory and file tests. Both
 tiers are opt-in and run outside CI.

@@ -94,15 +94,18 @@ flags (`G_INTERP_LIMITS`) in each heap.
 
 ## Values
 
-A Python value is one NaN-boxed 64-bit word (`Val`, `src/core/val.blood`):
-a heap pointer is stored raw, a non-NaN IEEE 754 `f64` is offset by `2^48`,
-and signed integers in `[-2^50, 2^50)` are immediates. A `NaN` carries
-object identity and is heap-allocated.
+A Python value occupies one NaN-boxed 64-bit word (`Val` in
+`src/core/val.blood`). Heap pointers are raw addresses. The usual
+representations for non-NaN floats and signed integers in
+`[-2^50, 2^50)` are immediate values. The float encoding adds `2^48`
+to the IEEE 754 bits. A NaN always has a heap object.
 
-Equal immediate bit patterns share identity: two separately constructed
-equal floats, or ints outside CPython's cached range (-5..256), compare
-`is` and `id()` equal, unlike CPython 3.12, where each construction is a
-distinct object. This is a deliberate trade for immediate arithmetic.
+Equal immediate bit patterns share identity. Ordinary arithmetic can
+therefore return equal values with the same `id()` where CPython creates
+distinct objects. The marshal reader allocates separate objects for
+independently encoded floats and integers outside CPython's cached
+range of -5 through 256. Backreferences preserve sharing. Code constants
+keep their usual immediate representation for bytecode execution.
 
 ## Objects
 

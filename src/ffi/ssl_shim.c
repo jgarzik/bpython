@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 /* Return status codes for SSL operations */
@@ -1995,6 +1996,21 @@ static int32_t bp_ssl_classify_err(bp_ssl_obj_t *so, int ret) {
         snprintf(so->last_msg, sizeof(so->last_msg),
                  "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: %s",
                  vmsg ? vmsg : "verify failed");
+        /* TLS 1.3 clients send CertificateVerify and Finished alongside
+         * Certificate. Once the server rejects the chain, a fatal alert
+         * has gone out and this connection cannot be reused. Drain the
+         * buffered tail of that flight so close does not reset the peer
+         * before it sees the alert. Never wait for more bytes. */
+        if (so->server_side && so->is_socket &&
+            SSL_version(so->ssl) == TLS1_3_VERSION) {
+            unsigned char discard[1024];
+            for (size_t n = 0; n < SSL3_RT_MAX_PACKET_SIZE;
+                 n += sizeof(discard)) {
+                ssize_t got = recv(so->fd, discard, sizeof(discard),
+                                   MSG_DONTWAIT);
+                if (got < (ssize_t)sizeof(discard)) break;
+            }
+        }
         return BP_SSL_ERR_CERT;
     }
     return BP_SSL_ERR_SSL;

@@ -25,11 +25,28 @@ static uint64_t address_of(const void *p) { return (uint64_t)(uintptr_t)p; }
 /* From g_ranges_start on, each interpreter has a range of this many bytes for
  * its twins. Other memory may lie between them, so this has the size of what
  * is mapped in each. */
-#define RANGE_SHIFT 32
-#define MAX_RANGES 8192
+#define RANGE_SHIFT 35
+#define MAX_RANGES 1024
 
 static uint64_t g_ranges_start;
 static _Atomic uint64_t g_mapped[MAX_RANGES];
+
+/* The first mapping holds the runtime's shared static objects. */
+int capi_Py_IsInitialized(void) {
+    return atomic_load(&g_mapped[0]) != 0;
+}
+
+void *capi_PyInterpreterState_Main(void) {
+    return &g_mapped[1];
+}
+
+/* The interpreter identity is its entry in the mapping table. */
+void *capi_PyThreadState_Get(void) {
+    if (!c_stack_attached()) abort();
+    uint64_t index = capi__PyBp_InterpreterIndex();
+    if (!index || index >= MAX_RANGES) abort();
+    return c_stack_state(&g_mapped[index]);
+}
 
 void bp_capi_set_ranges(uint64_t start) { g_ranges_start = start; }
 
@@ -76,6 +93,14 @@ int32_t bp_capi_in_heap(uint64_t address) {
 }
 
 /* ---- into the interpreter ------------------------------------------------ */
+
+int capi_PyGILState_Ensure(void) {
+    return c_stack_ensure_gil();
+}
+
+void capi_PyGILState_Release(int previous) {
+    c_stack_release_gil(previous);
+}
 
 /* Marks the number of an API function, as against a ctypes callback. */
 #define API_CALL (UINT64_C(1) << 63)
@@ -179,10 +204,25 @@ int32_t bp_capi_add_frozen(uint32_t group, const uint8_t *name, size_t len,
 
 static void make_small_numbers(uint64_t type);
 
+/* Py_UNICODE_ISSPACE uses this table directly for ASCII. */
+static const unsigned long python_version = 0x030C0CF0UL;
+static char bytearray_empty[1];
+static const unsigned char ascii_space[128] = {
+    [9] = 1, [10] = 1, [11] = 1, [12] = 1, [13] = 1,
+    [28] = 1, [29] = 1, [30] = 1, [31] = 1, [32] = 1,
+};
+
 /* Offers all functions and the data symbols added before to the extensions
  * that are loaded from now on. */
 int32_t bp_capi_publish(uint64_t int_type) {
     make_small_numbers(int_type);
+    if (!add_symbol("Py_Version", address_of(&python_version), 1) ||
+        !add_symbol("_PyByteArray_empty_string", address_of(bytearray_empty), 1)) {
+        return 0;
+    }
+    if (!add_symbol("_Py_ascii_whitespace", address_of(ascii_space), 1)) {
+        return 0;
+    }
     size_t count = sizeof(frozen_groups) / sizeof(*frozen_groups);
     for (size_t i = 0; i < count; ++i) {
         struct frozen_group *g = &frozen_groups[i];
@@ -280,7 +320,7 @@ void bp_capi_def_start(uint64_t address, uint64_t type) {
 void capi__Py_Dealloc(PyObject *v) {
     if (capi_in_heap(v)) {
         capi__PyBp_Dealloc(v);
-    } else if (capi_in_heap(v->type)) {
+    } else if (!capi__PyBp_DropExternal(v) && capi_in_heap(v->type)) {
         free(v);
     }
 }
@@ -311,4 +351,218 @@ int capi_PyOS_snprintf(char *out, size_t size, const char *format, ...) {
     int n = capi_PyOS_vsnprintf(out, size, format, args);
     va_end(args);
     return n;
+}
+
+Py_complex capi_PyComplex_AsCComplex(PyObject *value) {
+    Py_complex result = {-1.0, 0.0};
+    capi__PyBp_ComplexParts(value, &result);
+    return result;
+}
+
+/* ---- native message formatting ------------------------------------------ */
+
+/* Shared with PctArg in strpercent.blood. */
+enum { FMT_LEFT = 1, FMT_ZERO = 16 };
+
+static int read_dimension(const char **cursor, va_list *args,
+    Py_ssize_t *value, const char *error) {
+    const char *s = *cursor;
+    if (*s == '*') {
+        *value = va_arg(*args, int);
+        *cursor = s + 1;
+        return 1;
+    }
+    *value = -1;
+    while (*s >= '0' && *s <= '9') {
+        int digit = *s++ - '0';
+        if (*value == -1) *value = 0;
+        if (*value > (INT64_MAX - digit) / 10) {
+            capi__PyBp_ValueError(error);
+            return 0;
+        }
+        *value = *value * 10 + digit;
+    }
+    *cursor = s;
+    return 1;
+}
+
+/* 'L' stands for ll. Keep the bit pattern of negative signed integers. */
+static uint64_t read_integer(va_list *args, char size, int negative_ok) {
+    if (negative_ok) {
+        switch (size) {
+        case 'L': return (uint64_t)va_arg(*args, long long);
+        case 'l': return (uint64_t)va_arg(*args, long);
+        case 'z': return (uint64_t)va_arg(*args, Py_ssize_t);
+        case 't': return (uint64_t)va_arg(*args, ptrdiff_t);
+        case 'j': return (uint64_t)va_arg(*args, intmax_t);
+        default: return (uint64_t)va_arg(*args, int);
+        }
+    }
+    switch (size) {
+    case 'L': return va_arg(*args, unsigned long long);
+    case 'l': return va_arg(*args, unsigned long);
+    case 'z': case 't': return va_arg(*args, size_t);
+    case 'j': return va_arg(*args, uintmax_t);
+    default: return va_arg(*args, unsigned int);
+    }
+}
+
+static PyObject *format_field(const char **cursor, va_list *args) {
+    const char *s = *cursor + 1;
+    if (*s == '%') {
+        *cursor = s + 1;
+        return capi_PyUnicode_FromString("%");
+    }
+    unsigned flags = 0;
+    while (*s == '-' || *s == '0')
+        flags |= *s++ == '-' ? FMT_LEFT : FMT_ZERO;
+
+    Py_ssize_t width, prec = -1;
+    int dynamic = *s == '*';
+    if (!read_dimension(&s, args, &width, "width too big")) return NULL;
+    if (dynamic && width < 0) {
+        flags |= FMT_LEFT;
+        width = -width;
+    }
+    if (*s == '.') {
+        s++;
+        if (!read_dimension(&s, args, &prec, "precision too big")) return NULL;
+        if (prec < 0) prec = -1;
+    }
+
+    char size = 0;
+    if (*s && strchr("lztj", *s)) {
+        size = *s++;
+        if (size == 'l' && *s == 'l') {
+            size = 'L';
+            s++;
+        }
+    }
+    const char *spec = *cursor;
+    char ch = *s;
+    if (!ch) goto invalid;
+    *cursor = s + 1;
+    if (strchr("diouxX", ch)) {
+        uint64_t bits = read_integer(args, size, ch == 'd' || ch == 'i');
+        return capi__PyBp_FormatNumber(ch, bits, width, prec, flags);
+    }
+    if (size && (size != 'l' || (ch != 's' && ch != 'V'))) goto invalid;
+    if ((ch == 'p' || ch == 'c') && (width >= 0 || prec >= 0)) goto invalid;
+    if (ch == 'p') {
+        char buf[32];
+        void *p = va_arg(*args, void *);
+        snprintf(buf, sizeof(buf), "%p", p);
+        if (buf[1] != 'x') {
+            memmove(buf + 2, buf, strlen(buf) + 1);
+            memcpy(buf, "0x", 2);
+        }
+        return capi_PyUnicode_FromString(buf);
+    }
+    if (ch == 'c') {
+        unsigned c = (unsigned)va_arg(*args, int);
+        return capi__PyBp_FormatText(ch, c, width, prec, flags);
+    }
+    if (!strchr("sVUSRA", ch)) goto invalid;
+    PyObject *obj = ch == 's' ? NULL : va_arg(*args, PyObject *);
+    const void *data = obj;
+    if (ch == 's' || ch == 'V') {
+        /* %V always consumes its fallback, even for a non-NULL object. */
+        const void *fallback;
+        if (size) fallback = va_arg(*args, const wchar_t *);
+        else fallback = va_arg(*args, const char *);
+        if (!obj) {
+            ch = size ? 'w' : 's';
+            data = fallback;
+        }
+    }
+    return capi__PyBp_FormatText(ch, address_of(data), width, prec, flags);
+
+invalid:
+    capi__PyBp_FormatInvalid(spec);
+    return NULL;
+}
+
+static PyObject *format_literal(const char **cursor) {
+    const char *s = *cursor;
+    while (*s && *s != '%') {
+        if ((unsigned char)*s > 127) {
+            char buf[128];
+            snprintf(buf, sizeof(buf),
+                "PyUnicode_FromFormatV() expects an ASCII-encoded format "
+                "string, got a non-ASCII byte: 0x%02x", (unsigned char)*s);
+            capi__PyBp_ValueError(buf);
+            return NULL;
+        }
+        s++;
+    }
+    const char *start = *cursor;
+    *cursor = s;
+    return capi_PyUnicode_FromStringAndSize(start, s - start);
+}
+
+PyObject *capi_PyUnicode_FromFormatV(const char *fmt, va_list args) {
+    PyObject *fields = capi_PyList_New(0);
+    if (!fields) return NULL;
+    va_list copy;
+    va_copy(copy, args);
+    PyObject *result = NULL;
+    while (*fmt) {
+        PyObject *field = *fmt == '%' ? format_field(&fmt, &copy)
+                                       : format_literal(&fmt);
+        if (!field) goto done;
+        int rc = capi_PyList_Append(fields, field);
+        capi_Py_DecRef(field);
+        if (rc < 0) goto done;
+    }
+    result = capi__PyBp_FormatJoin(fields);
+done:
+    va_end(copy);
+    capi_Py_DecRef(fields);
+    return result;
+}
+
+PyObject *capi_PyUnicode_FromFormat(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    PyObject *text = capi_PyUnicode_FromFormatV(fmt, args);
+    va_end(args);
+    return text;
+}
+
+PyObject *capi_PyErr_Format(PyObject *exc, const char *fmt, ...) {
+    capi_PyErr_Clear();
+    va_list args;
+    va_start(args, fmt);
+    PyObject *text = capi_PyUnicode_FromFormatV(fmt, args);
+    va_end(args);
+    if (text) {
+        capi_PyErr_SetObject(exc, text);
+        capi_Py_DecRef(text);
+    }
+    return NULL;
+}
+
+int capi_PyErr_WarnFormat(PyObject *category, Py_ssize_t level,
+    const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    PyObject *text = capi_PyUnicode_FromFormatV(fmt, args);
+    va_end(args);
+    if (!text) return -1;
+    int rc = capi__PyBp_Warn(category, text, level);
+    capi_Py_DecRef(text);
+    return rc;
+}
+
+/* Limited API clients use these out-of-line versions of the macros. */
+void capi__Py_IncRef(PyObject *obj) {
+    capi_Py_IncRef(obj);
+}
+
+void capi__Py_DecRef(PyObject *obj) {
+    capi_Py_DecRef(obj);
+}
+
+Py_ssize_t capi_PyVectorcall_NARGS(uint64_t nargsf) {
+    return (Py_ssize_t)(nargsf & (UINT64_MAX >> 1));
 }

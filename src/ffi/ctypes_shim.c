@@ -246,8 +246,31 @@ static void *first_frame(char *top, void (*fn)(void *), void *arg) {
 /* The most arguments of a call of words. */
 #define MAX_WORDS 5u
 
+/* CPython 3.12 exposes the interpreter pointer at byte 16. Preserve
+ * the identity of the thread state across nested and successive calls. */
+struct exception_item {
+    void *value;
+    struct exception_item *previous;
+};
+
+struct thread_handle {
+    void *prev, *next, *interpreter;
+    uint64_t reserved[9];
+    void *raised;
+    struct exception_item *handled;
+    struct exception_item root;
+    struct thread_handle *other;
+};
+
+_Static_assert(offsetof(struct thread_handle, raised) == 96, "raised");
+_Static_assert(offsetof(struct thread_handle, handled) == 104, "handled");
+
 /* Stacks of finished calls, kept for the next ones. */
-struct stack_pool { int count; void *stacks[SPARE_STACKS]; };
+struct stack_pool {
+    int count;
+    void *stacks[SPARE_STACKS];
+    struct thread_handle *states;
+};
 
 static pthread_key_t g_pool_key;
 static pthread_once_t g_pool_once = PTHREAD_ONCE_INIT;
@@ -255,6 +278,11 @@ static pthread_once_t g_pool_once = PTHREAD_ONCE_INIT;
 static void free_pool(void *arg) {
     struct stack_pool *pool = arg;
     while (pool->count > 0) { munmap(pool->stacks[--pool->count], STACK_SIZE); }
+    while (pool->states) {
+        struct thread_handle *state = pool->states;
+        pool->states = state->other;
+        free(state);
+    }
     free(pool);
 }
 
@@ -275,28 +303,40 @@ static struct stack_pool *thread_pool(void) {
     return pool;
 }
 
-static void *take_stack(void) {
+static void *take_stack(size_t *size) {
+    *size = STACK_SIZE;
     struct stack_pool *pool = thread_pool();
     if (pool != NULL && pool->count > 0) { return pool->stacks[--pool->count]; }
     void *stack = mmap(NULL, STACK_SIZE, PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_NORESERVE, -1, 0);
+    /* RLIMIT_AS can tighten after startup. Keep the guard even when
+     * only a smaller, single-use stack fits the remaining address space. */
+    if (stack == MAP_FAILED && errno == ENOMEM) {
+        *size = (size_t)512 << 10;
+        stack = mmap(NULL, *size, PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_NORESERVE, -1, 0);
+    }
     if (stack == MAP_FAILED) { return NULL; }
-    (void)mprotect(stack, GUARD_SIZE, PROT_NONE);
+    if (mprotect(stack, GUARD_SIZE, PROT_NONE) != 0) {
+        munmap(stack, *size);
+        return NULL;
+    }
     return stack;
 }
 
-static void give_stack(void *stack) {
+static void give_stack(void *stack, size_t size) {
     struct stack_pool *pool = thread_pool();
-    if (pool != NULL && pool->count < SPARE_STACKS) {
+    if (size == STACK_SIZE && pool != NULL && pool->count < SPARE_STACKS) {
         pool->stacks[pool->count++] = stack;
     } else {
-        munmap(stack, STACK_SIZE);
+        munmap(stack, size);
     }
 }
 
 /* ---- calls -------------------------------------------------------------- */
 
 /* The FUNCFLAG_* values of _ctypes. */
+#define FLAG_PYTHONAPI 0x4u
 #define FLAG_USE_ERRNO 0x8u
 
 /* ctypes' own copy of errno, which get_errno and set_errno see. */
@@ -330,6 +370,11 @@ struct call {
     uint64_t word;
     uint32_t flags;
     int done;
+    int attached;
+    int reports_state;
+    void *thread_state;
+    int transition;
+    size_t stack_size;
     void *stack, *c_side, *python_side;
     struct call *outer;
     struct callback callback;
@@ -339,6 +384,68 @@ struct call {
 
 /* The innermost call of this thread that runs C code on a second stack. */
 static _Thread_local struct call *t_call;
+
+static struct thread_handle *state_handle(void *interpreter) {
+    struct stack_pool *pool = thread_pool();
+    if (!pool) abort();
+    for (struct thread_handle *h = pool->states; h; h = h->other) {
+        if (h->interpreter == interpreter) return h;
+    }
+    struct thread_handle *h = calloc(1, sizeof(*h));
+    if (!h) abort();
+    h->interpreter = interpreter;
+    h->handled = &h->root;
+    h->other = pool->states;
+    pool->states = h;
+    return h;
+}
+
+void *c_stack_state(void *interpreter) {
+    struct call *c = t_call;
+    if (!c->thread_state) {
+        c->thread_state = state_handle(interpreter);
+        /* Expose owned references only while the extension is running. */
+        c->transition = 4;
+        bp_ct_switch(&c->c_side, c->python_side);
+    }
+    return c->thread_state;
+}
+
+int c_stack_attached(void) {
+    return t_call && t_call->attached;
+}
+
+static void change_attachment(struct call *c, int attached) {
+    c->attached = attached;
+    c->transition = attached ? 2 : 3;
+    bp_ct_switch(&c->c_side, c->python_side);
+}
+
+void *c_stack_detach(void *state) {
+    if (!c_stack_attached() || !state) abort();
+    /* A nested Ensure may save and restore this same thread again. */
+    t_call->thread_state = state;
+    change_attachment(t_call, 0);
+    return state;
+}
+
+void c_stack_restore(void *state) {
+    if (!t_call || !state || t_call->thread_state != state ||
+        t_call->attached) abort();
+    change_attachment(t_call, 1);
+}
+
+/* A foreign pthread has no suspended interpreter stack here. Its
+ * callbacks still use queue_callback independently for each callback. */
+int c_stack_ensure_gil(void) {
+    if (c_stack_attached()) return 0;
+    if (t_call) change_attachment(t_call, 1);
+    return 1;
+}
+
+void c_stack_release_gil(int previous) {
+    if (previous == 1 && c_stack_attached()) change_attachment(t_call, 0);
+}
 
 /* Set for good by the first closure. Before that C cannot call back, so
  * calls run on the interpreter's stack. */
@@ -379,19 +486,26 @@ static void call_main(void *arg) {
 
 /* Runs C until it returns or calls back. Returns 0 when the call is over,
  * and frees it, with the result of a call of words in out; or 1, with the
- * callback in out: call, user, result, args. */
+ * callback in out: call, user, result, args. A detached call can also
+ * request attachment (2) or detachment (3) on its interpreter stack. */
 static int32_t enter_c(struct call *c, uint64_t *out) {
     c->outer = t_call;
     t_call = c;
     bp_ct_switch(&c->python_side, c->c_side);
     t_call = c->outer;
+    if (c->reports_state) out[4] = address_of(c->thread_state);
     if (c->done) {
         out[0] = c->word;
-        give_stack(c->stack);
+        give_stack(c->stack, c->stack_size);
         free(c);
         return 0;
     }
     out[0] = address_of(c);
+    if (c->transition) {
+        int transition = c->transition;
+        c->transition = 0;
+        return transition;
+    }
     out[1] = c->callback.user;
     out[2] = address_of(c->callback.result);
     out[3] = address_of(c->callback.args);
@@ -399,7 +513,9 @@ static int32_t enter_c(struct call *c, uint64_t *out) {
 }
 
 int32_t bp_ct_resume(uint64_t call, uint64_t *out, size_t out_len) {
-    return out_len < 4 ? -2 : enter_c(ptr_of(call), out);
+    struct call *c = ptr_of(call);
+    return out_len < 4 || (c->reports_state && out_len < 5)
+        ? -2 : enter_c(c, out);
 }
 
 static struct call *new_call(const uint64_t *types, size_t n,
@@ -417,12 +533,14 @@ static struct call *new_call(const uint64_t *types, size_t n,
 
 /* Starts a call on a stack of its own. */
 static int32_t start_call(struct call *c, uint64_t *out) {
-    c->stack = take_stack();
+    c->attached = c->of_words || (c->flags & FLAG_PYTHONAPI);
+    c->stack = take_stack(&c->stack_size);
     if (c->stack == NULL) {
         free(c);
         return -2;
     }
-    c->c_side = first_frame((char *)c->stack + STACK_SIZE, call_main, c);
+    c->c_side = first_frame((char *)c->stack + c->stack_size,
+        call_main, c);
     return enter_c(c, out);
 }
 
@@ -456,6 +574,7 @@ int32_t bp_ct_call(uint64_t fn, uint64_t result_type, uint64_t result,
         free(c);
         return 0;
     }
+    c->reports_state = out_len >= 5;
     return start_call(c, out);
 }
 
@@ -469,6 +588,7 @@ int32_t bp_ct_call_words(uint64_t fn, const uint64_t *args, size_t n,
     c->fn = (void (*)(void))(uintptr_t)fn;
     c->of_words = 1;
     c->count = (unsigned)n;
+    c->reports_state = out_len >= 5;
     return start_call(c, out);
 }
 

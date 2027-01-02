@@ -1,0 +1,163 @@
+/// PyListObject.ob_item is followed by private copies of the word values.
+/// Only unboxed numbers own separate C references. Keeping the old values
+/// lets a refresh release them even after Python changes the list.
+namespace bpython
+
+priv const CL_ITEMS: u64 = 24
+priv const CL_ALLOCATED: u64 = 32
+
+priv fn list_twin_free(w: World, mut t: Thread, at: u64) needs { Sys } {
+    let items = ct_load_ptr(at + CL_ITEMS)
+    if items == 0 { return }
+    let n = ct_load_ptr(at + CL_ALLOCATED)
+    for i in 0..n {
+        let old = Val { bits: ct_load_ptr(items + (n + i) * 8) }
+        if !old.is_ptr() || old.is_null() {
+            c_drop(w, mut t, ct_load_ptr(items + i * 8))
+        }
+    }
+    CtypesHost.free(items)
+}
+
+priv fn list_twin_fill(w: World, mut t: Thread, a: u64, mut pending: Vec<u64>)
+    needs { Sys } {
+    let at = object_id(w, a)
+    let n = list_len(w, a)
+    let items = ct_load_ptr(at + CL_ITEMS)
+    if n != ct_load_ptr(at + CL_ALLOCATED) {
+        list_twin_free(w, mut t, at)
+        items = if n == 0 { 0 } else { CtypesHost.alloc(n * 16) }
+        if n != 0 && items == 0 { fatal("no memory for C list items") }
+        ct_store_ptr(at + CL_ITEMS, items)
+        ct_store_ptr(at + CL_ALLOCATED, n)
+        ct_store_ptr(at + CO_SIZE, n)
+    }
+    for i in 0..n {
+        let slot = items + i * 8
+        let previous = slot + n * 8
+        let old = Val { bits: ct_load_ptr(previous) }
+        let v = list_get(w, a, i)
+        if old.bits == v.bits { continue }
+        if !old.is_ptr() && !old.is_null() {
+            c_drop(w, mut t, ct_load_ptr(slot))
+        }
+        ct_store_ptr(slot, twin_item(w, mut t, v, mut pending))
+        ct_store_ptr(previous, v.bits)
+    }
+}
+
+priv fn export_twin(w: World, mut t: Thread, a: u64) -> u64 needs { Sys } {
+    if (ld(w, a + OB_SHARED) & OBF_TWIN) != 0 && has_flag(w, ptr(a), TPF_LIST) {
+        container_twins(w, mut t, a)
+    }
+    let at = twin_of(w, mut t, a)
+    if has_flag(w, ptr(a), TPF_BASE_EXC) {
+        exception_twin(w, mut t, a, at)
+    }
+    at
+}
+
+/// PyList_SET_ITEM transfers references into empty slots. Keep checking
+/// for writes until every slot has been filled, including across callbacks.
+priv fn list_twin_finish(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let at = object_id(w, a)
+    let n = ct_load_ptr(at + CL_ALLOCATED)
+    let items = ct_load_ptr(at + CL_ITEMS)
+    let buf = list_buf(w, a)
+    let pending = false
+    for i in 0..n {
+        if !ldv(w, buf + i).is_null() { continue }
+        let raw = ct_load_ptr(items + 8 * i)
+        if raw == 0 {
+            pending = true
+            continue
+        }
+        let v = c_val(w, mut t, raw)
+        stv(w, buf + i, newref(w, t, v))
+        ct_store_ptr(items + 8 * (i + n), v.bits)
+        if v.is_ptr() { c_drop(w, mut t, raw) }
+    }
+    if pending { let _ = mem_or(w, a + OB_SHARED, OBF_C_FILLS) }
+}
+
+// @capi pointer PyList_GetItem(object, ssize)
+pub fn capi_list_item(w: World, mut t: Thread, v: Val, i: i64)
+    -> u64 needs { Sys } fails { PyErr } {
+    let n = capi_list_size(w, mut t, v)?
+    if i < 0 || i >= n { fail index_error(w, mut t, "list index out of range") }
+    let at = export_twin(w, mut t, v.bits)
+    ct_load_ptr(ct_load_ptr(at + CL_ITEMS) + i.to_u64() * 8)
+}
+
+// @capi int PySequence_SetItem(object, ssize, object)
+pub fn capi_seq_set(w: World, mut t: Thread, v: Val, index: i64, item: Val)
+    -> i64 needs { Sys } fails { PyErr } {
+    if v.is_null() { fail bad_internal_call(w, mut t) }
+    let tp = type_of(w, v)
+    let assign = ld(w, tp + SQ_ASS_ITEM)
+    if assign == 0 {
+        fail type_error(w, mut t, "'${tname(w, v)}' object does not support item assignment")
+    }
+    let i = index
+    if i < 0 && ld(w, tp + SQ_LENGTH) != 0 { i += seq_size(w, mut t, v)? }
+    call_ssizeobjarg(w, mut t, assign, v, i, item)?
+    if has_flag(w, v, TPF_LIST) { container_twins(w, mut t, v.bits) }
+    0
+}
+
+// @capi object PySequence_List(object)
+pub fn capi_seq_list(w: World, mut t: Thread, v: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    seq_to_list(w, mut t, v)?
+}
+
+// @capi int PyList_SetSlice(object, ssize, ssize, object)
+pub fn capi_list_slice_set(w: World, mut t: Thread, v: Val, lo: i64, hi: i64,
+    items: Val) -> i64 needs { Sys } fails { PyErr } {
+    let n = capi_list_size(w, mut t, v)?
+    let start = if lo < 0 { 0 } else if lo > n { n } else { lo }
+    let stop = if hi < start { start } else if hi > n { n } else { hi }
+    let key = slice_new(w, mut t, imm(start), imm(stop), NONE)
+    defer decref(w, mut t, key)
+    list_ass_subscript(w, mut t, v, key, items)?
+    container_twins(w, mut t, v.bits)
+    0
+}
+
+/// Cython can permute PyListObject.ob_item in place. The mirror owns
+/// unboxed numbers, so keep those allocations with their new positions.
+/// Retain every replacement before releasing any displaced item.
+priv fn list_native_order(w: World, mut t: Thread, a: u64) needs { Sys } {
+    let at = object_id(w, a)
+    let n = ct_load_ptr(at + CL_ALLOCATED)
+    if n != list_len(w, a) { return }
+    let items = ct_load_ptr(at + CL_ITEMS)
+    let buf = list_buf(w, a)
+    let displaced: Vec<Val> = []
+    for i in 0..n {
+        let previous = items + 8 * (n + i)
+        let old = ldv(w, buf + i)
+        // A Python callback may have changed this entry in the meantime.
+        if old.bits != ct_load_ptr(previous) { continue }
+        let raw = ct_load_ptr(items + 8 * i)
+        if raw == 0 || (old.is_ptr() && raw == object_address(w, old.bits)) {
+            continue
+        }
+        let value = c_val(w, mut t, raw)
+        if value.bits == old.bits { continue }
+        stv(w, buf + i, newref(w, t, value))
+        ct_store_ptr(previous, value.bits)
+        displaced.push(old)
+    }
+    for value in displaced { decref(w, mut t, value) }
+}
+
+priv fn list_native_arguments(w: World, mut t: Thread, args: Args)
+    needs { Sys } {
+    for i in 0..args.n + args_nkw(w, args) {
+        let v = ldv(w, args.base + i)
+        if is_exact(w, v, T_LIST) && (ld(w, v.bits + OB_SHARED) & OBF_TWIN) != 0 {
+            list_native_order(w, mut t, v.bits)
+        }
+    }
+}

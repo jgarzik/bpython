@@ -15,6 +15,11 @@ Run `.py` source and CPython 3.12 `.pyc` bytecode directly, use a
 native REPL, and run CPython's unmodified `stdlib/` on several OS
 threads with no GIL.
 
+The Linux x86-64 [NumPy 2.6.0 wheel](doc/experiments.md#numpy-extension-loading)
+matched CPython 3.12.16 on all 55,320 collected tests. Both passed
+53,021, skipped 2,247, recorded 50 expected failures and had two
+unexpected passes. The native C API is still incomplete.
+
 ## Goals
 
 - Conformance with CPython 3.12.x, judged by CPython's own test suite.
@@ -54,17 +59,16 @@ of Python features that work.
 | CPython module outcome | Modules |
 |------------------------|--------:|
 | Passed without skips | 239 |
-| Completed with skips and no failures | 169 |
-| Failed or errored | 5 |
+| Completed with skips and no failures | 174 |
+| Failed or errored | 0 |
 | Outside the offline selection | 79 |
 | **Total** | **492** |
 
 The [offline survey](CONTRIBUTING.md#differential-tests-and-benchmarks)
-ran 413 modules on Ubuntu 26.04 x86-64 with bpython `b049592`. The
-five modules with failures or errors were `test_csv`, `test_marshal`,
-`test_sqlite3`, `test_ssl` and `test_threading`. The table includes
-[known issues](tests/cpython_known_failures.txt) and counts a module with
-every test skipped in the second row.
+ran 413 modules on Ubuntu 26.04 x86-64 with bpython `1d2eb3b`.
+All completed without failures or errors. The second row includes
+modules where every test was skipped. The SQLite suite uses an isolated
+C extension that exports the two integer limits it needs from `_testcapi`.
 See the [roadmap](doc/roadmap.md#1-conformance-burn-down) for remaining gaps.
 
 ### Project regression checks

@@ -58,7 +58,13 @@ table, and `id(x)` is the pointer, as in CPython.
   practice. If one is not, the first import of an extension fails with
   `ImportError`. Only addresses within the heap's size count as objects; any
   other is C memory, such as the struct of a number.
-- **Subinterpreters.** Each heap has a range of 4 GiB of its own. Static
+- **Heap size.** The main interpreter reserves up to 32 GiB each for word
+  memory and C objects. Each reservation is capped at two thirds of host
+  RAM and one third of the remaining address space. Subinterpreters start
+  with at most 1 GiB of word memory. Large lists can still require separate
+  allocations for their C item pointers and the snapshot used to reconcile
+  changes made during callbacks.
+- **Subinterpreters.** Each heap has a range of 32 GiB of its own. Static
   objects, such as `None` and the built-in types, are at the same place in all
   heaps. They have a range in common, and all interpreters see the same twins,
   as in CPython. The first interpreter that uses the C API makes them all.
@@ -89,14 +95,34 @@ Content follows the type:
 |------|------------|
 | `str`, `bytes`, `float`, `int`, `complex` | a copy, made with the twin |
 | `tuple` | twins of its items; C fills a new one |
-| `list` | twins of its items, compared again on the way into C |
-| `dict`, `set` and others | the header and the length |
+| `list` | length and a separate array of item pointers |
+| `dict` | item count and version tag for native lookup caches |
 | type | a `PyTypeObject`, whose slots lead back into the interpreter |
 | instance of an extension type | the only copy of its C fields |
 
 C code fills a new `tuple` or `bytes` through macros, and the object copies the
 content when C passes it on. C may also keep a tuple to itself, in a field of a
 struct. The collector then reads the items from the twin.
+
+C can read the list item array and fill empty slots in a new list with
+`PyList_SET_ITEM`. Use the API functions to replace existing items.
+`PyTuple_SetItem` takes ownership of its item,
+including on failure. A capsule borrows its name until destruction, so the
+caller must keep that string alive.
+
+Extension-owned objects can live outside the mapped address ranges.
+Each interpreter indexes these instances by their native address. The
+word object keeps that address and a link in two extra words. Native
+code and Python see one identity even when the extension allocates the
+storage before calling `PyObject_Init`.
+
+## Buffer consumers
+
+`PyObject_GetBuffer` exports bytes through their twin and pins mutable
+storage so writes reach existing aliases. A private reference in
+`Py_buffer.internal` keeps the view, shape and strides alive when a consumer
+moves the descriptor. Call `PyBuffer_Release` once per successful export.
+Direct calls through native buffer slots remain unsupported.
 
 ## Calls
 
@@ -202,6 +228,15 @@ can do without. A thread holds it exactly as long as it is attached. So it
 gives the lock up in `Py_BEGIN_ALLOW_THREADS`, wherever the interpreter detaches
 a thread that may block, and at the eval breaker when another thread waits.
 Programs that never use the C API never take it.
+
+`PyGILState_Ensure` and `PyGILState_Release` support nested calls from
+extensions and reattach a detached `ctypes` call until the outer release.
+A foreign pthread still delegates each callback separately. It cannot
+hold the interpreter lock across a sequence of calls.
+
+`PyThreadState_SetAsyncExc` stores an exception class on the target
+thread. The target consumes it at an evaluation checkpoint. A null
+argument cancels an undelivered request.
 
 An isolated interpreter has a GIL of its own. All others share one, since their
 extensions may use the same static variables. A thread that waits for the
