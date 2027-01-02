@@ -926,10 +926,6 @@ INIT(0x800c052d)
 INIT(0x800c052e)
 INIT(0x800c052f)
 INIT(0x800c0530)
-DEALLOC(0x800d0eff)
-DEALLOC(0x800d0f00)
-DEALLOC(0x800d0f01)
-DEALLOC(0x800d0f02)
 DEALLOC(0x800d0f03)
 DEALLOC(0x800d0f04)
 DEALLOC(0x800d0f05)
@@ -1126,10 +1122,10 @@ DEALLOC(0x800d0fc3)
 DEALLOC(0x800d0fc4)
 DEALLOC(0x800d0fc5)
 DEALLOC(0x800d0fc6)
-CLEAR(0x800e0fc7)
-CLEAR(0x800e0fc8)
-CLEAR(0x800e0fc9)
-CLEAR(0x800e0fca)
+DEALLOC(0x800d0fc7)
+DEALLOC(0x800d0fc8)
+DEALLOC(0x800d0fc9)
+DEALLOC(0x800d0fca)
 CLEAR(0x800e0fcb)
 CLEAR(0x800e0fcc)
 CLEAR(0x800e0fcd)
@@ -1287,10 +1283,10 @@ CLEAR(0x800e1064)
 CLEAR(0x800e1065)
 CLEAR(0x800e1066)
 CLEAR(0x800e1067)
-TRAVERSE(0x800f1068)
-TRAVERSE(0x800f1069)
-TRAVERSE(0x800f106a)
-TRAVERSE(0x800f106b)
+CLEAR(0x800e1068)
+CLEAR(0x800e1069)
+CLEAR(0x800e106a)
+CLEAR(0x800e106b)
 TRAVERSE(0x800f106c)
 TRAVERSE(0x800f106d)
 TRAVERSE(0x800f106e)
@@ -1447,6 +1443,10 @@ TRAVERSE(0x800f1104)
 TRAVERSE(0x800f1105)
 TRAVERSE(0x800f1106)
 TRAVERSE(0x800f1107)
+TRAVERSE(0x800f1108)
+TRAVERSE(0x800f1109)
+TRAVERSE(0x800f110a)
+TRAVERSE(0x800f110b)
 
 const uint64_t capi_slot_functions[] = {
     [1] = WORD(s0x80000001),
@@ -2383,10 +2383,6 @@ const uint64_t capi_slot_functions[] = {
     [1326] = WORD(s0x800c052e),
     [1327] = WORD(s0x800c052f),
     [1328] = WORD(s0x800c0530),
-    [3839] = WORD(s0x800d0eff),
-    [3840] = WORD(s0x800d0f00),
-    [3841] = WORD(s0x800d0f01),
-    [3842] = WORD(s0x800d0f02),
     [3843] = WORD(s0x800d0f03),
     [3844] = WORD(s0x800d0f04),
     [3845] = WORD(s0x800d0f05),
@@ -2583,10 +2579,10 @@ const uint64_t capi_slot_functions[] = {
     [4036] = WORD(s0x800d0fc4),
     [4037] = WORD(s0x800d0fc5),
     [4038] = WORD(s0x800d0fc6),
-    [4039] = WORD(s0x800e0fc7),
-    [4040] = WORD(s0x800e0fc8),
-    [4041] = WORD(s0x800e0fc9),
-    [4042] = WORD(s0x800e0fca),
+    [4039] = WORD(s0x800d0fc7),
+    [4040] = WORD(s0x800d0fc8),
+    [4041] = WORD(s0x800d0fc9),
+    [4042] = WORD(s0x800d0fca),
     [4043] = WORD(s0x800e0fcb),
     [4044] = WORD(s0x800e0fcc),
     [4045] = WORD(s0x800e0fcd),
@@ -2744,10 +2740,10 @@ const uint64_t capi_slot_functions[] = {
     [4197] = WORD(s0x800e1065),
     [4198] = WORD(s0x800e1066),
     [4199] = WORD(s0x800e1067),
-    [4200] = WORD(s0x800f1068),
-    [4201] = WORD(s0x800f1069),
-    [4202] = WORD(s0x800f106a),
-    [4203] = WORD(s0x800f106b),
+    [4200] = WORD(s0x800e1068),
+    [4201] = WORD(s0x800e1069),
+    [4202] = WORD(s0x800e106a),
+    [4203] = WORD(s0x800e106b),
     [4204] = WORD(s0x800f106c),
     [4205] = WORD(s0x800f106d),
     [4206] = WORD(s0x800f106e),
@@ -2904,6 +2900,10 @@ const uint64_t capi_slot_functions[] = {
     [4357] = WORD(s0x800f1105),
     [4358] = WORD(s0x800f1106),
     [4359] = WORD(s0x800f1107),
+    [4360] = WORD(s0x800f1108),
+    [4361] = WORD(s0x800f1109),
+    [4362] = WORD(s0x800f110a),
+    [4363] = WORD(s0x800f110b),
 };
 
 const size_t capi_slot_count =

@@ -1,4 +1,6 @@
+#include <expat_config.h>
 #include <expat.h>
+#include <math.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -712,6 +714,40 @@ int32_t bp_expat_get_base(uint64_t handle, uint8_t *buf, size_t cap) {
     size_t cpy = (n < cap) ? n : cap;
     if (cpy > 0 && buf) memcpy(buf, b, cpy);
     return (int32_t)n;
+}
+
+#define BP_EXPAT_VERSION \
+    (XML_MAJOR_VERSION * 10000 + XML_MINOR_VERSION * 100 + XML_MICRO_VERSION)
+
+int32_t bp_expat_set_threshold(uint64_t handle, int32_t alloc, uint64_t n) {
+    bp_expat_ctx_t *ctx = (bp_expat_ctx_t *)(uintptr_t)handle;
+    if (!ctx) return 0;
+#if BP_EXPAT_VERSION >= 20702
+    if (alloc) return XML_SetAllocTrackerActivationThreshold(ctx->parser, n);
+#endif
+#if BP_EXPAT_VERSION >= 20400
+    if (!alloc)
+        return XML_SetBillionLaughsAttackProtectionActivationThreshold(
+            ctx->parser, n);
+#endif
+    return 0;
+}
+
+int32_t bp_expat_set_factor(uint64_t handle, int32_t alloc, double value) {
+    bp_expat_ctx_t *ctx = (bp_expat_ctx_t *)(uintptr_t)handle;
+    float factor = (float)value;
+    if (isnan(factor) || factor < 1.0f) return -1;
+    if (!ctx) return 0;
+#if BP_EXPAT_VERSION >= 20702
+    if (alloc)
+        return XML_SetAllocTrackerMaximumAmplification(ctx->parser, factor);
+#endif
+#if BP_EXPAT_VERSION >= 20400
+    if (!alloc)
+        return XML_SetBillionLaughsAttackProtectionMaximumAmplification(
+            ctx->parser, factor);
+#endif
+    return 0;
 }
 
 int32_t bp_expat_set_param_entity(uint64_t handle, int32_t flag) {
