@@ -10,8 +10,7 @@ def show_loads(func, minimum):
 
 
 args = ", ".join(f"a{i}" for i in range(65))
-namespace = {}
-exec(
+module = compile(
     f"""def wide({args}):
     x = a64
     y = a64
@@ -21,9 +20,10 @@ exec(
     del x
     return x + x
 """,
-    namespace,
+    "<wide>",
+    "exec",
 )
-show_loads(namespace["wide"], 64)
+show_loads(module.co_consts[0], 64)
 
 
 def restored(seq):
