@@ -32,10 +32,12 @@ the C API, is on the [roadmap](doc/roadmap.md).
 
 ## Quick start
 
-Install the Blood toolchain pinned in `package.blood`, then build:
+Install the [build dependencies](CONTRIBUTING.md#prerequisites) and the
+Blood toolchain pinned in `package.blood`. Linux ARM64 requires Clang 18
+or newer.
 
 ```sh
-blood toolchain install 0.0.29
+blood toolchain install 0.0.30
 blood build --release -o bpython
 ./bpython script.py
 ./bpython -c "import re; print(re.findall(r'\w+', 'hello bpython'))"

@@ -113,7 +113,7 @@ cases in `tests/test_binascii_native.py`.
 
 ## Tooling
 
-- Pin the compiler in `package.blood` (`toolchain: "0.0.29"`).
+- Pin the compiler in `package.blood` (`toolchain: "0.0.30"`).
 - Gate changes with `blood check`, `blood lint` (configured via
   `blood-lint.json`; warnings exit non-zero), and `blood test`.
 - Profile hot paths with `blood profile ENTRY --lines`, `--fn NAME --asm`,
