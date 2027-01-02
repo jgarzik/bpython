@@ -5,11 +5,11 @@ import dis
 
 def caught():
     try:
-        line = 2
+        _line = 2
         raise KeyError
-    except:
-        line = 5
-    line = 6
+    except:  # noqa: E722 - exercise the bare handler layout
+        _line = 5
+    _line = 6
 
 
 def cleanup():
@@ -35,10 +35,12 @@ def definite(flag):
 
 class Child:
     def method(self, x):
+        # fmt: off
         return super(
         ).method(
             x
         )
+        # fmt: on
 
 
 for function in (caught, cleanup, branch, definite, Child.method):
