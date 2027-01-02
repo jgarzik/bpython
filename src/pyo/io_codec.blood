@@ -1,0 +1,167 @@
+/// Registry codecs retain their incremental state between text chunks.
+namespace bpython
+
+priv fn tio_codec(w: World, mut t: Thread, entry: Val, name: str,
+    errors: Val) -> Val needs { Sys } fails { PyErr } {
+    let key = intern_new(w, mut t, name)
+    defer decref(w, mut t, key)
+    let factory = obj_getattr(w, mut t, entry, key)?
+    defer decref(w, mut t, factory)
+    call1(w, mut t, factory, errors)?
+}
+
+priv fn tio_install_codecs(w: World, mut t: Thread, a: u64, readable: bool,
+    writable: bool) needs { Sys } fails { PyErr } {
+    clear_slot(w, mut t, a + TIO_ENCODER)
+    clear_slot(w, mut t, a + TIO_DECODER)
+    let nld = ld(w, a + TIO_NLDEC)
+    if nld != 0 { set_slot(w, mut t, nld + NLD_DECODER, NONE) }
+    if ld(w, a + TIO_CODEC_ID) != CODEC_NONE { return }
+
+    let name = str_text(w, ld(w, a + TIO_ENCODING))
+    let entry = codec_registry_lookup(w, mut t, name)?
+    defer decref(w, mut t, entry)
+    let errors = newref(w, t, ldv(w, a + TIO_ERRORS))
+    defer decref(w, mut t, errors)
+    if readable {
+        let dec = tio_codec(w, mut t, entry, "incrementaldecoder", errors)?
+        let wrapper = ld(w, a + TIO_NLDEC)
+        if wrapper != 0 {
+            set_slot(w, mut t, wrapper + NLD_DECODER, dec)
+            set_slot(w, mut t, a + TIO_DECODER, newref(w, t, ptr(wrapper)))
+        } else {
+            set_slot(w, mut t, a + TIO_DECODER, dec)
+        }
+    }
+    if writable {
+        let enc = tio_codec(w, mut t, entry, "incrementalencoder", errors)?
+        set_slot(w, mut t, a + TIO_ENCODER, enc)
+    }
+}
+
+priv fn tio_decoder_state(w: World, mut t: Thread, dec: Val,
+    mut pending: std.bytes.Bytes) -> u64 needs { Sys } fails { PyErr } {
+    let state = call_method0(w, mut t, dec, S_GETSTATE)?
+    defer decref(w, mut t, state)
+    if !has_flag(w, state, TPF_TUPLE) || tuple_len(w, state.bits) != 2
+        || !is_bytes(w, tuple_get(w, state.bits, 0)) {
+        fail type_error(w, mut t, "illegal decoder state")
+    }
+    bytes_out_all(w, tuple_get(w, state.bits, 0).bits, mut pending)
+    let flags = as_ssize(w, mut t, tuple_get(w, state.bits, 1),
+        T_OVERFLOW_ERROR)?
+    flags.to_u64()
+}
+
+priv fn tio_registry_chunk(w: World, mut t: Thread, a: u64, dec: Val,
+    data: [u8], eof: bool) -> Val needs { Sys } fails { PyErr } {
+    let raw = std.bytes.Bytes.new()
+    let seekable = (ld(w, a + TIO_FLAGS) & TIO_F_SEEKABLE) != 0
+    let flags = if seekable {
+        tio_decoder_state(w, mut t, dec, mut raw)?
+    } else { 0 }
+    let data_v = bytes_new(w, mut t, data)
+    defer decref(w, mut t, data_v)
+    let text = call_method2(w, mut t, dec, S_DECODE, data_v, bool_val(eof))?
+    if !is_str(w, text) {
+        decref(w, mut t, text)
+        fail type_error(w, mut t, "decoder should return a string result")
+    }
+    if seekable {
+        raw.push_bytes(data)
+        let snap = bytes_new(w, mut t, raw.view_of())
+        set_slot(w, mut t, a + TIO_SNAP_RAW, snap)
+        st(w, a + TIO_SNAP_FLAGS, flags)
+        st(w, a + TIO_SNAP_EOF, if eof { 1 } else { 0 })
+    }
+    text
+}
+
+/// CPython's little-endian text cookie records a safe byte position,
+/// decoder flags, bytes to replay, decoded characters to skip and EOF.
+priv fn tio_registry_tell(w: World, mut t: Thread, a: u64, dec: Val,
+    end: i64) -> Val needs { Sys } fails { PyErr } {
+    let raw = ld(w, a + TIO_SNAP_RAW)
+    let used = ld(w, a + TIO_DECODED_USED)
+    let flags = ld(w, a + TIO_SNAP_FLAGS)
+    let feed = 0u64
+    let rewind = 0u64
+    if raw != 0 && ld(w, a + TIO_DECODED) != 0 {
+        rewind = bytes_len(w, raw)
+        feed = rewind
+    } else {
+        let pending = std.bytes.Bytes.new()
+        flags = tio_decoder_state(w, mut t, dec, mut pending)?
+        rewind = pending.len()
+    }
+    if end < 0 || end.to_u64() < rewind {
+        fail raise_msg(w, mut t, T_OS_ERROR, "invalid stream position")
+    }
+    if feed > std.u32.MAX.to_u64() || used > std.u32.MAX.to_u64() {
+        fail overflow_error(w, mut t, "text position does not fit in cookie")
+    }
+    let cookie = std.bytes.Bytes.new()
+    cookie.push_u64_le(end.to_u64() - rewind)
+    cookie.push_u32_le(flags.to_u32())
+    cookie.push_u32_le(feed.to_u32())
+    cookie.push_u32_le(used.to_u32())
+    if used > 0 { cookie.push_byte(ld(w, a + TIO_SNAP_EOF).to_u8()) }
+    int_from_byte_array(w, mut t, cookie.view_of(), true, false)
+}
+
+priv fn tio_registry_seek(w: World, mut t: Thread, a: u64, dec: Val,
+    cookie: Val) -> Val needs { Sys } fails { PyErr } {
+    let data = int_as_bytes(w, mut t, cookie, 21, true, false)?
+    let pos = int_from_u64(w, mut t, std.bytes.load_u64_le(data, 0))
+    defer decref(w, mut t, pos)
+    let flags = std.bytes.load_u32_le(data, 8).to_u64()
+    let feed = std.bytes.load_u32_le(data, 12).to_u64()
+    let skip = std.bytes.load_u32_le(data, 16).to_u64()
+    tio_writeflush(w, mut t, a)?
+    let buf = newref(w, t, ldv(w, a + TIO_BUF))
+    defer decref(w, mut t, buf)
+    let moved = call_method2(w, mut t, buf, S_SEEK, pos, imm(IO_SEEK_SET))?
+    decref(w, mut t, moved)
+    tio_reset_decoded(w, mut t, a)
+    st_rel(w, a + TIO_TELLING_DISABLED, 0)
+    let state = tuple2(w, mut t, bytes_empty(w), imm(flags.to_i64()))
+    defer decref(w, mut t, state)
+    let restored = call_method1(w, mut t, dec, S_SETSTATE, state)?
+    decref(w, mut t, restored)
+    if skip > 0 {
+        let chunk = call_method1(w, mut t, buf, S_READ, imm(feed.to_i64()))?
+        defer decref(w, mut t, chunk)
+        let raw = bytes_like_vec(w, mut t, chunk)?
+        let text = tio_registry_chunk(w, mut t, a, dec, raw, data[20] != 0)?
+        if str_len(w, text.bits) < skip {
+            decref(w, mut t, text)
+            fail raise_msg(w, mut t, T_OS_ERROR,
+                "can't restore logical file position")
+        }
+        if str_len(w, text.bits) == skip {
+            decref(w, mut t, text)
+        } else {
+            set_slot(w, mut t, a + TIO_DECODED, text)
+            st(w, a + TIO_DECODED_USED, skip)
+        }
+    }
+    tio_encoder_position(w, mut t, a, newref(w, t, cookie))?
+}
+
+/// Discard any pending combining characters after a successful seek.
+/// Only a seek to the start of the stream should re-enable a BOM.
+priv fn tio_encoder_position(w: World, mut t: Thread, a: u64, pos: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    errdefer decref(w, mut t, pos)
+    let enc = newref(w, t, ldv(w, a + TIO_ENCODER))
+    if !enc.is_null() {
+        defer decref(w, mut t, enc)
+        let r = if obj_eq(w, mut t, pos, imm(0))? {
+            call_method0(w, mut t, enc, S_RESET)?
+        } else {
+            call_method1(w, mut t, enc, S_SETSTATE, imm(0))?
+        }
+        decref(w, mut t, r)
+    }
+    pos
+}
