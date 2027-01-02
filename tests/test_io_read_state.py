@@ -1,6 +1,7 @@
 """Buffered read boundaries and independent duplex streams."""
 
 import io
+import sys
 
 
 class Blocked(io.RawIOBase):
@@ -34,3 +35,25 @@ text.read(1)
 text.write("d")
 text.flush()
 print(storage.getvalue())
+
+for cls in (io.BufferedReader, io.BufferedWriter, io.BufferedRandom):
+    for step in ("close", "detach", "raw"):
+        stream = cls(io.BytesIO(), 4096)
+        size = sys.getsizeof(stream)
+        if step == "raw":
+            stream.raw.close()
+            stream.close()
+        else:
+            getattr(stream, step)()
+        print(cls.__name__, step, size - sys.getsizeof(stream))
+
+# Early 3.12 releases can crash restoring None (gh-127182).
+if sys.implementation.name != "cpython" or sys.version_info >= (3, 12, 10):
+    for value in (1, None, ""):
+        target = io.StringIO()
+        try:
+            target.__setstate__((value, "", 0, {}))
+        except TypeError as exc:
+            assert str(exc) == "initial_value must be str or None, not int"
+        else:
+            assert value != 1 and target.getvalue() == ""
