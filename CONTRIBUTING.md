@@ -117,6 +117,13 @@ python3.12 tools/bench.py --rounds 5      # A/B release benchmarks vs CPython
 `tests/passing.txt` lists the tests that must pass. Any listed test that
 fails is a regression and fails the run.
 
+When building the Linux reference interpreter from source, install the
+BlueZ headers (`libbluetooth-dev` on Debian) before configuring CPython.
+Otherwise `test_socket_names` can report missing Bluetooth constants.
+If CPython times out in `test_core_review_fixes` at the runner's 3 GiB
+address-space limit, try `MALLOC_ARENA_MAX=2` on glibc to limit the
+virtual memory reserved by allocator arenas.
+
 For a conformance pass, choose a new directory outside the checkout for
 `--gaps DIR`. The runner selects files outside `tests/passing.txt` and
 writes each failing file's first differences to `DIR/test_name` as soon

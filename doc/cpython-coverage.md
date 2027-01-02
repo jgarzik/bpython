@@ -6,7 +6,16 @@ default. The other 75 are grouped below by the first barrier to testing them
 on Linux. A test dependency can block an entire suite even when most of its
 cases use only Python.
 
-## Added to the offline selection
+## Offline survey
+
+On Ubuntu 26.04 x86-64, bpython `1d2eb3b` completed 413 modules without
+failures or errors. Of these, 239 passed without skips and 174 had skips,
+including modules where every test was skipped. The SQLite suite used an
+isolated extension to supply two integer limits from `_testcapi`.
+
+The following four modules ran separately from that survey.
+
+### Added to the offline selection
 
 | Module | Passed | Skipped | Failed or errored |
 |---|---:|---:|---:|
