@@ -65,11 +65,6 @@ def generate():
     names = gen.read_names()
     natives.collect(names)
     docs = {}
-    for name, key, _ in natives.funcs["builtins"]:
-        obj = vars(builtins).get(name)
-        if obj and obj.__doc__:
-            docs[key] = obj.__doc__
-
     signatures = {}
     for name, key, _ in natives.funcs["posix"]:
         if name in {"posix_spawn", "posix_spawnp"}:
@@ -79,7 +74,8 @@ def generate():
 
     for module in (
         "_bisect", "_codecs", "_imp", "_io", "_signal", "_socket",
-        "_posixsubprocess", "_string", "_thread", "audioop", "fcntl", "resource",
+        "_posixsubprocess", "_string", "_thread", "audioop",
+        "builtins", "fcntl", "resource",
         "select",
         "sys", "termios", "time", "zlib",
     ):
@@ -99,12 +95,14 @@ def generate():
             continue
         receiver = receivers[owner]
         method = vars(type(receiver)).get(name)
-        if isinstance(method, MethodDescriptorType):
-            if type(getattr(receiver, name)) is bound_type:
-                class_methods.add(key)
-        if sig := getattr(method, "__text_signature__", None):
-            if signatures.setdefault(key, sig) != sig:
-                raise ValueError(f"conflicting signatures for {key}")
+        if (
+            isinstance(method, MethodDescriptorType)
+            and type(getattr(receiver, name)) is bound_type
+        ):
+            class_methods.add(key)
+        sig = getattr(method, "__text_signature__", None)
+        if sig and signatures.setdefault(key, sig) != sig:
+            raise ValueError(f"conflicting signatures for {key}")
         if method and method.__doc__:
             docs[key] = method.__doc__
 
@@ -112,6 +110,10 @@ def generate():
         **types,
         **{owner: type(obj) for owner, obj in receivers.items()},
         "T_CODE": pytypes.CodeType,
+        "T_ASYNC_GEN": pytypes.AsyncGeneratorType,
+        "T_COROUTINE": pytypes.CoroutineType,
+        "T_METHOD_WRAPPER": pytypes.MethodWrapperType,
+        "T_UNION": pytypes.UnionType,
         "T_FUNCTION": pytypes.FunctionType,
         "T_METHOD": pytypes.MethodType,
         "T_BUILTIN": pytypes.BuiltinFunctionType,
@@ -130,6 +132,9 @@ def generate():
         if owner not in types:
             continue
         method = getattr(types[owner], name, None)
+        sig = getattr(method, "__text_signature__", None)
+        if sig and signatures.setdefault(key, sig) != sig:
+            raise ValueError(f"conflicting signatures for {key}")
         if method is not None and method.__doc__:
             methods.setdefault(key, {})[owner] = method.__doc__
 
@@ -143,15 +148,12 @@ def generate():
         header = cls.__name__ + cls.__text_signature__
         text = header + "\n--\n\n" + cls.__doc__
         yield f"    if tp == {key} {{ return {literal(text)} }}"
-    for key, receiver in receivers.items():
-        cls = type(receiver)
+    receiver_types = {key: type(obj) for key, obj in receivers.items()}
+    for key, cls in (receiver_types | types).items():
         if doc := cls.__doc__:
             if sig := cls.__text_signature__:
                 doc = cls.__name__ + sig + "\n--\n\n" + doc
             yield f"    if tp == {key} {{ return {literal(doc)} }}"
-    for key, cls in types.items():
-        if cls.__doc__:
-            yield f"    if tp == {key} {{ return {literal(cls.__doc__)} }}"
     yield '    ""'
     yield "}"
     yield ""

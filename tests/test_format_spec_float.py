@@ -3,6 +3,9 @@
 # values, then a wider set of values and specs.
 
 
+import sys
+
+
 def fmt(v, spec):
     try:
         return repr(f"{v:{spec}}")
@@ -94,7 +97,7 @@ SPECS = {
     119: "030,.3e", 120: "030,g", 121: "#030_.0f", 122: ",n", 123: "_n",
     124: ",d", 125: "d", 126: "x", 127: "b", 128: "c", 129: "s", 130: "r",
     131: "10.3s", 132: ".f", 133: "10.", 134: ".", 135: "ff", 136: "1f1",
-    137: "#.2147483648g", 138: ".2147483648f", 139: ".2147483647",
+    137: "#.2147483648g", 138: ".2147483648f", 139: ".2147482623",
     140: ".99999999999999999999f", 141: "\u0665.2f", 142: ".\u0662f",
     143: "\u20ac>12.1f", 144: "\U0001f600^+13.2e", 145: "\x00<8.1f",
     146: "40", 147: "<40", 148: "040", 149: "040,", 150: "+040_.4f",
@@ -139,3 +142,8 @@ class Meters(float):
 
 
 print(fmt(Meters(1.5), ""), fmt(Meters(1.5), ".2f"), fmt(Meters(1.5), "8"))
+
+# The default presentation type also observes the 3.12.15 precision cap.
+if sys.implementation.name != "cpython" or sys.version_info >= (3, 12, 15):
+    for value in VALUES.values():
+        assert fmt(value, ".2147483647") == "ValueError: precision too big"

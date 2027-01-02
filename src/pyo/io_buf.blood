@@ -19,6 +19,7 @@ priv const BUF_S_DETACHED: u64 = 1 << 1
 priv const BUF_S_READABLE: u64 = 1 << 2
 priv const BUF_S_WRITABLE: u64 = 1 << 3
 priv const BUF_S_FINALIZING: u64 = 1 << 4
+priv const BUF_S_RELEASED: u64 = 1 << 5
 
 // ---- BufferedRWPair layout ---------------------------------------------
 
@@ -134,16 +135,16 @@ priv fn buf_reset_read(w: World, mut t: Thread, a: u64)
 /// Writes `data` completely to `raw.write(...)`, handling short writes.
 /// Updates `done` with the number of bytes accepted by `raw.write(...)` so
 /// callers can preserve `data[done..]` on any error or signal interrupt.
-priv fn buf_raw_write_all(w: World, mut t: Thread, raw: Val, data: [u8],
-    mut done: u64) needs { Sys } fails { PyErr } {
+priv fn buf_raw_write(w: World, mut t: Thread, raw: Val, data: [u8],
+    keep: u64, mut done: u64) needs { Sys } fails { PyErr } {
     done = 0
-    while done < data.len() {
+    while data.len() - done > keep {
         let slice = bytes_new(w, mut t, data[done..])
         defer decref(w, mut t, slice)
         let r = call_method1(w, mut t, raw, S_WRITE, slice)?
         if r.bits == NONE.bits {
             fail io_os_error_errno(w, mut t, ERRNO_EAGAIN,
-                "write could not complete without blocking", NULL)
+                "write could not complete without blocking", imm(0))
         }
         defer decref(w, mut t, r)
         let n = as_ssize(w, mut t, r, T_OVERFLOW_ERROR)?
@@ -210,7 +211,7 @@ priv fn buf_flush_write(w: World, mut t: Thread, a: u64)
     defer decref(w, mut t, raw)
     let done: u64 = 0
     let ok = try {
-        buf_raw_write_all(w, mut t, raw, data, mut done)?
+        buf_raw_write(w, mut t, raw, data, 0, mut done)?
         true
     } catch {
         PyErr { .. } => false
@@ -254,7 +255,7 @@ priv fn buf_raw_read_once(w: World, mut t: Thread, raw: Val, n: u64) -> Val
 /// Refills the empty read buffer with one raw read of `buffer_size` bytes.
 /// Uses `raw.readinto(buf)` when available (matching CPython `_io`), falling
 /// back to `raw.read(buffer_size)` otherwise.
-priv fn buf_fill_read(w: World, mut t: Thread, a: u64) -> u64
+priv fn buf_fill_read(w: World, mut t: Thread, a: u64) -> Option<u64>
     needs { Sys } fails { PyErr } {
     buf_reset_read(w, mut t, a)?
     let bsz = ld(w, a + BUF_SIZE)
@@ -267,7 +268,7 @@ priv fn buf_fill_read(w: World, mut t: Thread, a: u64) -> u64
         let tmp_v = ptr(tmp)
         defer decref(w, mut t, tmp_v)
         let r = call1(w, mut t, ri_fn, tmp_v)?
-        if r.bits == NONE.bits { return 0 }
+        if r.bits == NONE.bits { return .None }
         defer decref(w, mut t, r)
         let n_res: Result<i64, PyErr> = try {
             .Ok(as_ssize(w, mut t, r, T_OVERFLOW_ERROR)?)
@@ -302,7 +303,7 @@ priv fn buf_fill_read(w: World, mut t: Thread, a: u64) -> u64
                 "raw readinto() returned invalid length $n_i (should have been between 0 and $max_n)")
         }
         let n = n_i.to_u64()
-        if n == 0 { return 0 }
+        if n == 0 { return .Some(0) }
         buf_check_init(w, mut t, a)?
         let rb = ld(w, a + BUF_RBUF)
         if rb == 0 { fail io_detached_err(w, mut t) }
@@ -311,13 +312,13 @@ priv fn buf_fill_read(w: World, mut t: Thread, a: u64) -> u64
         let src = bytearray_view(w, tmp)
         bytes_data_copy(w, dst.base, dst.off, src.base, src.off, n)
         st(w, a + BUF_RPOS, 0)
-        return n
+        return .Some(n)
     }
     let chunk = buf_raw_read_once(w, mut t, raw, bsz)?
-    if chunk.bits == NONE.bits { return 0 }
+    if chunk.bits == NONE.bits { return .None }
     defer decref(w, mut t, chunk)
     let n = bytes_len(w, chunk.bits)
-    if n == 0 { return 0 }
+    if n == 0 { return .Some(0) }
     buf_check_init(w, mut t, a)?
     let rb = ld(w, a + BUF_RBUF)
     if rb == 0 { fail io_detached_err(w, mut t) }
@@ -325,7 +326,7 @@ priv fn buf_fill_read(w: World, mut t: Thread, a: u64) -> u64
     let bv = bytearray_view(w, rb)
     bytes_data_copy(w, bv.base, bv.off, chunk.bits + BYTES_DATA, 0, n)
     st(w, a + BUF_RPOS, 0)
-    n
+    .Some(n)
 }
 
 @derive(Copy)
@@ -339,6 +340,7 @@ priv fn buf_init_common(w: World, mut t: Thread, a: u64, raw: Val, bsz: i64,
     if bsz <= 0 {
         fail value_error(w, mut t, "buffer size must be strictly positive")
     }
+    bytes_check_room(w, mut t, bsz.to_u64())?
     if want_r {
         let r = call_method0(w, mut t, raw, S_READABLE)?
         defer decref(w, mut t, r)
@@ -618,11 +620,28 @@ pub fn buf_flush(w: World, mut t: Thread, slf: Val) -> Val
         if obj_truth(w, mut t, sk)? { buf_rewind_read(w, mut t, a)? }
     }
     buf_check_init(w, mut t, a)?
+    // Writers flush their own pending bytes. Calling raw.flush() here
+    // exposes a window for writes before raw.close() acquires the lock.
+    if (ld(w, a + BUF_STATE) & BUF_S_WRITABLE) != 0 { return NONE }
     let raw = newref(w, t, ldv(w, a + BUF_RAW))
     defer decref(w, mut t, raw)
     let r = call_method0(w, mut t, raw, S_FLUSH)?
     decref(w, mut t, r)
     NONE
+}
+
+/// Report one logical buffer even though reads and writes use
+/// separate, lazily grown bytearrays. Detaching retains the capacity.
+// @meth0 T_BUFFERED_READER.__sizeof__
+// @meth0 T_BUFFERED_WRITER.__sizeof__
+// @meth0 T_BUFFERED_RANDOM.__sizeof__
+pub fn buf_sizeof(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    let base = block_capacity(w, slf.bits) * 8
+    let size = if (ld(w, slf.bits + BUF_STATE) & BUF_S_RELEASED) == 0 {
+        ld(w, slf.bits + BUF_SIZE)
+    } else { 0 }
+    int_from_u64(w, mut t, base + size)
 }
 
 // @meth0 T_BUFFERED_READER.close
@@ -658,9 +677,19 @@ pub fn buf_close(w: World, mut t: Thread, slf: Val) -> Val
             PyErr { .. } => false
         }
     }
+    // A raw close attempt releases the buffer even when it raises.
+    // Keep valid empty arrays for custom streams that remain open.
+    if ld(w, a + BUF_RAW) == raw.bits && !raw.is_null() {
+        st(w, a + BUF_STATE, ld(w, a + BUF_STATE) | BUF_S_RELEASED)
+        st(w, a + BUF_RPOS, 0)
+        let rb = bytearray_alloc(w, mut t, 0)
+        set_slot(w, mut t, a + BUF_RBUF, ptr(rb))
+        let wb = bytearray_alloc(w, mut t, 0)
+        set_slot(w, mut t, a + BUF_WBUF, ptr(wb))
+    }
     if !flush_exc.is_null() {
         if close_ok { fail err_restore(w, mut t, flush_exc) }
-        decref(w, mut t, flush_exc)
+        err_chain_saved(w, mut t, flush_exc)
         fail PyErr {}
     }
     if !close_ok { fail PyErr {} }
@@ -701,6 +730,10 @@ pub fn buf_tell(w: World, mut t: Thread, slf: Val) -> Val
     let rpos_v = call_method0(w, mut t, raw, S_TELL)?
     defer decref(w, mut t, rpos_v)
     let rpos = as_ssize(w, mut t, rpos_v, T_OVERFLOW_ERROR)?
+    if rpos < 0 {
+        fail raise_msg(w, mut t, T_OS_ERROR,
+            "Raw stream returned invalid position")
+    }
     let unread = buf_unread(w, a).to_i64()
     let unflushed = buf_unflushed(w, a).to_i64()
     if rpos < std.i64.MIN + unread {
@@ -759,7 +792,14 @@ pub fn buf_seek(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     defer decref(w, mut t, raw)
     let adj_v = int_from_i64(w, mut t, adj)
     defer decref(w, mut t, adj_v)
-    call_method2(w, mut t, raw, S_SEEK, adj_v, imm(whence))?
+    let pos = call_method2(w, mut t, raw, S_SEEK, adj_v, imm(whence))?
+    defer decref(w, mut t, pos)
+    let n = as_ssize(w, mut t, pos, T_OVERFLOW_ERROR)?
+    if n < 0 {
+        fail raise_msg(w, mut t, T_OS_ERROR,
+            "Raw stream returned invalid position")
+    }
+    int_from_i64(w, mut t, n)
 }
 
 // @meth T_BUFFERED_READER.truncate
@@ -768,6 +808,9 @@ pub fn buf_seek(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn buf_truncate(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "truncate", 0, 1)?
+    if (ld(w, slf.bits + BUF_STATE) & BUF_S_WRITABLE) == 0 {
+        fail io_unsupported(w, mut t, "truncate")
+    }
     let a = slf.bits
     let blk = buf_enter(w, mut t, a)?
     defer buf_leave(w, mut t, a, blk)
@@ -805,6 +848,9 @@ pub fn buf_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     check_args(w, mut t, args, "read", 0, 1)?
     let size = io_opt_size(w, mut t, arg_or_null(w, args, 0), -1)?
+    if size < -1 {
+        fail value_error(w, mut t, "read length must be non-negative or -1")
+    }
     let a = slf.bits
     let blk = buf_enter(w, mut t, a)?
     defer buf_leave(w, mut t, a, blk)
@@ -822,6 +868,7 @@ pub fn buf_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         if !rall.is_null() {
             defer decref(w, mut t, rall)
             let rest = call0(w, mut t, rall)?
+            if rest.bits == NONE.bits && out.is_empty() { return NONE }
             if rest.bits != NONE.bits {
                 defer decref(w, mut t, rest)
                 if !is_bytes(w, rest) {
@@ -834,7 +881,10 @@ pub fn buf_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         let bsz = ld(w, a + BUF_SIZE)
         loop {
             let chunk = buf_raw_read_once(w, mut t, raw, bsz)?
-            if chunk.bits == NONE.bits { break }
+            if chunk.bits == NONE.bits {
+                if out.is_empty() { return NONE }
+                break
+            }
             defer decref(w, mut t, chunk)
             if bytes_len(w, chunk.bits) == 0 { break }
             bytes_out_all(w, chunk.bits, mut out)
@@ -856,12 +906,18 @@ pub fn buf_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         let need = want - out.len()
         if need >= bsz {
             let chunk = buf_raw_read_once(w, mut t, raw, need)?
-            if chunk.bits == NONE.bits { break }
+            if chunk.bits == NONE.bits {
+                if out.is_empty() { return NONE }
+                break
+            }
             defer decref(w, mut t, chunk)
             if bytes_len(w, chunk.bits) == 0 { break }
             bytes_out_all(w, chunk.bits, mut out)
         } else {
-            let got = buf_fill_read(w, mut t, a)?
+            let .Some(got) = buf_fill_read(w, mut t, a)? else {
+                if out.is_empty() { return NONE }
+                break
+            }
             if got == 0 { break }
             let take = if need < got { need } else { got }
             buf_take_rbuf(w, mut t, a, take, mut out)?
@@ -878,6 +934,11 @@ pub fn buf_read1(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let size: i64 = if args.n == 0 { -1 } else {
         as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
     }
+    buf_read_once(w, mut t, slf, size, false)?
+}
+
+priv fn buf_read_once(w: World, mut t: Thread, slf: Val, size: i64,
+    into: bool) -> Val needs { Sys } fails { PyErr } {
     let a = slf.bits
     let blk = buf_enter(w, mut t, a)?
     defer buf_leave(w, mut t, a, blk)
@@ -892,6 +953,14 @@ pub fn buf_read1(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         }
         let out = std.bytes.Bytes.with_capacity(take)
         buf_take_rbuf(w, mut t, a, take, mut out)?
+        // readinto1 can also make one direct read into a large tail.
+        if into && size.to_u64() - take > ld(w, a + BUF_SIZE) {
+            let raw = newref(w, t, ldv(w, a + BUF_RAW))
+            defer decref(w, mut t, raw)
+            let rest = buf_raw_read_once(w, mut t, raw, size.to_u64() - take)?
+            defer decref(w, mut t, rest)
+            if rest.bits != NONE.bits { bytes_out_all(w, rest.bits, mut out) }
+        }
         return bytes_new(w, mut t, out.view_of())
     }
     let bsz = ld(w, a + BUF_SIZE)
@@ -899,10 +968,13 @@ pub fn buf_read1(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         let raw = newref(w, t, ldv(w, a + BUF_RAW))
         defer decref(w, mut t, raw)
         let chunk = buf_raw_read_once(w, mut t, raw, size.to_u64())?
-        if chunk.bits == NONE.bits { return bytes_empty(w) }
+        if !into && chunk.bits == NONE.bits { return bytes_empty(w) }
         return chunk
     }
-    let got = buf_fill_read(w, mut t, a)?
+    let .Some(got) = buf_fill_read(w, mut t, a)? else {
+        if into { return NONE }
+        return bytes_empty(w)
+    }
     if got == 0 { return bytes_empty(w) }
     let take = if size < 0 || size.to_u64() > got { got } else {
         size.to_u64()
@@ -926,7 +998,7 @@ pub fn buf_peek(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     buf_check_closed(w, mut t, a)?
     buf_flush_write(w, mut t, a)?
     if buf_unread(w, a) == 0 {
-        let _ = buf_fill_read(w, mut t, a)?
+        let _ = buf_fill_read(w, mut t, a)? ?? 0
     }
     let avail = buf_unread(w, a)
     if avail == 0 { return bytes_empty(w) }
@@ -955,7 +1027,7 @@ pub fn buf_readline(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     while limit < 0 || out.len().to_i64() < limit {
         let avail = buf_unread(w, a)
         if avail == 0 {
-            avail = buf_fill_read(w, mut t, a)?
+            avail = buf_fill_read(w, mut t, a)? ?? 0
             if avail == 0 { break }
         }
         let rem = if limit < 0 { avail } else {
@@ -997,43 +1069,49 @@ pub fn buf_write(w: World, mut t: Thread, slf: Val, b: Val) -> Val
     if n == 0 { return imm(0) }
 
     let bsz = ld(w, a + BUF_SIZE)
+    let done: u64 = 0
+    if buf_unflushed(w, a) + n > bsz {
+        let ok = try {
+            buf_flush_write(w, mut t, a)?
+            buf_check_init(w, mut t, a)?
+            if n > bsz {
+                let raw = newref(w, t, ldv(w, a + BUF_RAW))
+                defer decref(w, mut t, raw)
+                buf_raw_write(w, mut t, raw, data, bsz, mut done)?
+            }
+            true
+        } catch {
+            PyErr { .. } => false
+        }
+        if !ok {
+            if !err_is(w, t, T_BLOCKING_IO_ERROR) { fail PyErr {} }
+            err_clear(w, mut t)
+            buf_check_init(w, mut t, a)?
+        }
+    }
+
+    // Only retain the prefix reported to the caller. The caller owns
+    // the remainder and will retry it after the stream becomes writable.
     let wb = ld(w, a + BUF_WBUF)
     if wb == 0 { fail io_detached_err(w, mut t) }
-    let wlen = bytearray_len(w, wb)
-    if wlen + n >= bsz {
-        buf_flush_write(w, mut t, a)?
-        buf_check_init(w, mut t, a)?
-        if n >= bsz {
-            let raw = newref(w, t, ldv(w, a + BUF_RAW))
-            defer decref(w, mut t, raw)
-            let done: u64 = 0
-            let ok = try {
-                buf_raw_write_all(w, mut t, raw, data, mut done)?
-                true
-            } catch {
-                PyErr { .. } => false
-            }
-            if !ok {
-                if done < data.len() {
-                    buf_prepend_wbuf(w, mut t, a, data[done..])
-                }
-                fail PyErr {}
-            }
-            return int_from_u64(w, mut t, n)
-        }
-        wb = ld(w, a + BUF_WBUF)
-        if wb == 0 { fail io_detached_err(w, mut t) }
-        wlen = bytearray_len(w, wb)
-    }
-    {
+    if done < n {
         let lk = obj_lock(w, mut t, wb)
         defer ObjectGuard.release(move lk, w, mut t)
         let cur = bytearray_len(w, wb)
-        bytearray_resize(w, mut t, wb, cur + n)?
+        let room = bsz - std.num.min(bsz, cur)
+        let take = std.num.min(room, n - done)
+        bytearray_resize(w, mut t, wb, cur + take)?
         let bv = bytearray_view(w, wb)
-        bytes_in(w, bv.base, bv.off + cur, data)
+        bytes_in(w, bv.base, bv.off + cur, data[done..done + take])
+        done += take
     }
-    int_from_u64(w, mut t, n)
+    let accepted = int_from_u64(w, mut t, done)
+    if done < n {
+        defer decref(w, mut t, accepted)
+        fail io_os_error_errno(w, mut t, ERRNO_EAGAIN,
+            "write could not complete without blocking", accepted)
+    }
+    accepted
 }
 
 /// Fast non-blocking in-memory write directly into `BufferedWriter` /
@@ -1285,7 +1363,7 @@ pub fn rwpair_close(w: World, mut t: Thread, slf: Val) -> Val
     }
     if !exc.is_null() {
         if ok { fail err_restore(w, mut t, exc) }
-        decref(w, mut t, exc)
+        err_chain_saved(w, mut t, exc)
         fail PyErr {}
     }
     if !ok { fail PyErr {} }

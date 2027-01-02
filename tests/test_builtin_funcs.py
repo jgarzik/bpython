@@ -1,5 +1,7 @@
 # sorted, sum, min, max, all, any, chr, ord, bin/oct/hex, divmod, pow,
 # round, globals, locals, vars and iter() with a sentinel.
+import sys
+
 print(sorted([3, 1, 2]), sorted("bca"), sorted((2, 1), reverse=True))
 print(sorted(["bb", "a", "ccc"], key=len), sorted([], key=None))
 try:
@@ -107,4 +109,9 @@ print(list(iter(box.pop, 1)), box)
 try:
     iter(5, 1)
 except TypeError as e:
-    print(e)
+    if sys.implementation.name == "cpython" and sys.version_info < (3, 12, 10):
+        assert str(e) == "iter(object, sentinel): object must be callable"
+    else:
+        assert str(e) == "iter(v, w): v must be callable"
+else:
+    raise AssertionError("iter accepted a non-callable")

@@ -18,7 +18,13 @@ def attempt(name, f, *args):
         f(*args)
         print(name, "ok")
     except Exception as e:
-        print(name, type(e).__name__, re.sub(" at 0x[0-9a-f]+", "", str(e)))
+        message = re.sub(" at 0x[0-9a-f]+", "", str(e))
+        if (sys.implementation.name == "cpython"
+                and sys.version_info < (3, 12, 5)):
+            message = message.replace(
+                "Can't pickle local object", "Can't get local object"
+            )
+        print(name, type(e).__name__, message)
 
 
 def make_local():
@@ -56,6 +62,8 @@ for protocol in 0, 2, 4:
     for name in "no.where", "a.<locals>.b", "<locals>":
         moved.__qualname__ = name
         attempt(protocol, pickle.dumps, moved, protocol)
+    moved.__qualname__ = "a.<locals>.b'c"
+    attempt(protocol, pickle.dumps, moved, protocol)
     moved.__qualname__ = "moved"
 
 

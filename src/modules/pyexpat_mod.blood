@@ -17,6 +17,10 @@ priv shareable extern service ExpatRaw {
     fn parser_free(handle: u64) = "bp_expat_free"
     fn set_base(handle: u64, base: [u8]) -> i32 = "bp_expat_set_base"
     fn get_base(handle: u64, mut buf: [u8]) -> i32 = "bp_expat_get_base"
+    fn set_threshold(handle: u64, alloc: i32, n: u64) -> i32
+        = "bp_expat_set_threshold"
+    fn set_factor(handle: u64, alloc: i32, value: f64) -> i32
+        = "bp_expat_set_factor"
     fn set_param_entity(handle: u64, flag: i32) -> i32
         = "bp_expat_set_param_entity"
     fn use_foreign_dtd(handle: u64, flag: i32) -> i32
@@ -53,6 +57,8 @@ pub shareable service ExpatHost default ExpatHost.Live {
     fn parser_free(handle: u64)
     fn set_base(handle: u64, base: [u8]) -> i32
     fn get_base(handle: u64, mut buf: [u8]) -> i32
+    fn set_threshold(handle: u64, alloc: i32, n: u64) -> i32
+    fn set_factor(handle: u64, alloc: i32, value: f64) -> i32
     fn set_param_entity(handle: u64, flag: i32) -> i32
     fn use_foreign_dtd(handle: u64, flag: i32) -> i32
     fn set_return_ns_triplet(handle: u64, flag: i32)
@@ -94,6 +100,12 @@ pub layer ExpatHost.Live: ExpatHost needs { ExpatRaw } {
     }
     fn get_base(handle: u64, mut buf: [u8]) -> i32 {
         ExpatRaw.get_base(handle, mut buf)
+    }
+    fn set_threshold(handle: u64, alloc: i32, n: u64) -> i32 {
+        ExpatRaw.set_threshold(handle, alloc, n)
+    }
+    fn set_factor(handle: u64, alloc: i32, value: f64) -> i32 {
+        ExpatRaw.set_factor(handle, alloc, value)
     }
     fn set_param_entity(handle: u64, flag: i32) -> i32 {
         ExpatRaw.set_param_entity(handle, flag)
@@ -298,6 +310,20 @@ pub fn pyexpat_mod_init(w: World, mut t: Thread, d: u64)
     tuple_put(w, vtup, 2, imm(vi[2].to_i64()))
     dict_put_text(w, mut t, d, "version_info", ptr(vtup))
 
+    let version = vi[0] * 10000 + vi[1] * 100 + vi[2]
+    if version >= 20400 {
+        type_def_method(w, mut t, T_XML_PARSER, S_XMLP_ENTITY_THRESHOLD,
+            N_XMLP_ENTITY_THRESHOLD, MK_ONE, MF_PLAIN)
+        type_def_method(w, mut t, T_XML_PARSER, S_XMLP_ENTITY_FACTOR,
+            N_XMLP_ENTITY_FACTOR, MK_ONE, MF_PLAIN)
+    }
+    if version >= 20702 {
+        type_def_method(w, mut t, T_XML_PARSER, S_XMLP_ALLOCATION_THRESHOLD,
+            N_XMLP_ALLOCATION_THRESHOLD, MK_ONE, MF_PLAIN)
+        type_def_method(w, mut t, T_XML_PARSER, S_XMLP_ALLOCATION_FACTOR,
+            N_XMLP_ALLOCATION_FACTOR, MK_ONE, MF_PLAIN)
+    }
+
     let nat_enc = str_new(w, mut t, "UTF-8")
     dict_put_text(w, mut t, d, "native_encoding", nat_enc)
 
@@ -383,6 +409,11 @@ pub fn pyexpat_mod_init(w: World, mut t: Thread, d: u64)
 priv fn expat_raise_error(w: World, mut t: Thread, h: u64,
     force_code: i32) -> PyErr
     needs { Sys } {
+    expat_error_detail(w, mut t, h, force_code, "")
+}
+
+priv fn expat_error_detail(w: World, mut t: Thread, h: u64,
+    force_code: i32, detail: str) -> PyErr needs { Sys } {
     let pos: [i64; 7] = [0i64; 7]
     ExpatHost.get_positions(h, mut pos)
     let code = if force_code > 0 { force_code } else { pos[0].to_i32() }
@@ -392,7 +423,9 @@ priv fn expat_raise_error(w: World, mut t: Thread, h: u64,
         .Some(s) => s,
         .None => "unknown error",
     }
-    let msg = "${es}: line ${lineno}, column ${offset}"
+    let msg = if detail.len() > 0 { detail.clone() } else {
+        "${es}: line ${lineno}, column ${offset}"
+    }
     let msg_v = str_new(w, mut t, msg)
     let exc = try { call1(w, mut t, ptr(T_EXPAT_ERROR), msg_v)? } catch {
         PyErr { .. } => {
@@ -1453,6 +1486,78 @@ pub fn xmlp_get_base(w: World, mut t: Thread, slf: Val) -> Val
     }
     let view: [u8] = bb.view_of()
     str_new(w, mut t, std.text.from_utf8_lossy(view[0..nu]))
+}
+
+priv fn xmlp_set_protection(w: World, mut t: Thread, slf: Val, v: Val,
+    alloc: i32, threshold: bool) -> Val needs { Sys } fails { PyErr } {
+    let n = 0u64
+    let factor = 0.0
+    if threshold {
+        if !is_int(w, v) {
+            fail type_error(w, mut t, "an integer is required")
+        }
+        if int_sign(w, v) < 0 {
+            fail value_error(w, mut t, "value must be positive")
+        }
+        let (value, fits) = int_as_u64(w, v)
+        if !fits {
+            fail raise_msg(w, mut t, T_OVERFLOW_ERROR, "int too big to convert")
+        }
+        n = value
+    } else {
+        factor = as_f64(w, mut t, v)?
+    }
+
+    // Conversion can run Python. Claim the parser only for the native
+    // update, allowing calls from a handler on the parsing thread.
+    let addr = slf.bits + XMLP_PARSING
+    let tag = t.tid + 1
+    let claimed = mem_cas(w, addr, 0, tag)
+    if !claimed && ld_acq(w, addr) != tag {
+        fail raise_msg(w, mut t, T_RUNTIME_ERROR,
+            "parser is currently parsing on another thread")
+    }
+    defer { if claimed { st_rel(w, addr, 0) } }
+    let h = ld(w, slf.bits + XMLP_HANDLE)
+    let rc = if threshold {
+        ExpatHost.set_threshold(h, alloc, n)
+    } else {
+        ExpatHost.set_factor(h, alloc, factor)
+    }
+    if rc <= 0 {
+        let detail = if rc < 0 { "'max_factor' must be at least 1.0" }
+            else { "parser must be a root parser" }
+        fail expat_error_detail(w, mut t, h, 41, detail)
+    }
+    NONE
+}
+
+/// Sets the entity threshold on a root parser.
+// @native meth1
+pub fn xmlp_entity_threshold(w: World, mut t: Thread, slf: Val, v: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    xmlp_set_protection(w, mut t, slf, v, 0, true)?
+}
+
+/// Sets the entity factor on a root parser.
+// @native meth1
+pub fn xmlp_entity_factor(w: World, mut t: Thread, slf: Val, v: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    xmlp_set_protection(w, mut t, slf, v, 0, false)?
+}
+
+/// Sets the allocation threshold on a root parser.
+// @native meth1
+pub fn xmlp_allocation_threshold(w: World, mut t: Thread, slf: Val, v: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    xmlp_set_protection(w, mut t, slf, v, 1, true)?
+}
+
+/// Sets the allocation factor on a root parser.
+// @native meth1
+pub fn xmlp_allocation_factor(w: World, mut t: Thread, slf: Val, v: Val)
+    -> Val needs { Sys } fails { PyErr } {
+    xmlp_set_protection(w, mut t, slf, v, 1, false)?
 }
 
 // @meth1 T_XML_PARSER.SetParamEntityParsing

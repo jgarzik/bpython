@@ -1,5 +1,6 @@
 """Comprehensive differential tests for the native `time` module."""
 
+import sys
 import time
 
 
@@ -281,9 +282,20 @@ for label, args in (
     ("mismatch", ("nope", "%Y")),
     ("bad dir", ("2024", "%Q")),
     ("trailing", ("2024-01-15", "%Y-%m")),
-    ("stray pct", ("2024", "%")),
     ("bad leap", ("2023-02-29", "%Y-%m-%d")),
 ):
     check_err(f"strptime {label}", time.strptime, *args)
+
+# A final unmatched percent is literal in the updated _strptime.
+if sys.implementation.name != "cpython" or sys.version_info >= (3, 12, 8):
+    for suffix in ("%", "%%", "%%%"):
+        data = "2024" + ("%%" if suffix == "%%%" else "%")
+        assert time.strptime(data, "%Y" + suffix).tm_year == 2024
+    try:
+        time.strptime("2024", "%")
+    except ValueError as exc:
+        assert str(exc) == "time data '2024' does not match format '%'"
+    else:
+        raise AssertionError("expected a mismatch")
 
 print("ALL DONE")

@@ -25,13 +25,12 @@ to inspect the remaining case. Local comparisons also depend on whether
 the interpreter is installed under its prefix, the zlib headers used
 at build time, the extension search path and optional socket features.
 
-- Bytecode differences include `LOAD_FAST_CHECK` for locals known to
-  be assigned and the unreachable handler of `try: pass` with a
-  `finally`. The upstream `test_dis` suite imports compiler hooks from
-  `_testinternalcapi` through `test.support.bytecode_helper`.
-- Static type dicts: many attributes that CPython exposes as member
-  descriptors are getset descriptors here. Extend `tools/members.txt`
-  to cover them.
+- Broaden bytecode comparisons beyond the monitoring suite.
+  Upstream `test_dis` imports private compiler hooks through
+  `test.support.bytecode_helper`.
+- Audit member descriptors on extension types outside the built-ins and
+  `types`. Map native getters in `tools/gen_builtin_docs.py` and direct
+  fields in `tools/members.txt`.
 - `test_idle_thread_reuse` can submit another task after the future
   publishes its result and before the worker signals that it is idle.
   Holding workers at that point produces three threads on both runtimes.
@@ -40,23 +39,13 @@ at build time, the extension search path and optional socket features.
 - 13 audited `_testcapi` methods skipped by the runner.
   `test__xxsubinterpreters` and `test__xxinterpchannels` import
   `_testcapi`, for `get_crossinterp_data` and `restore_crossinterp_data`.
-- `test_io`, which the runner does not include: about 40 failures in the
-  tests of the C classes, most of them in the `Buffered*` classes and
-  `TextIOWrapper`. In `CSignalsTest`, an alarm of one test can arrive after
-  it and end the run.
 - `threading.active_count()` grows with every C thread that calls Python
   back. CPython reuses thread idents, so a new `_DummyThread` replaces the
   one of a finished thread; bpython idents are never reused.
-- Unrun `regrtest` candidates: `test_capi`, `test_cext`, `test_cppext`,
-  `test_embed`, `test_xxlimited`, `test_io`, `test_import`,
-  `test_monitoring`, `test_faulthandler`, `test_gdb`, `test_idle`,
-  `test_tkinter`, `test_ttk`, `test_turtle`, `test_dtrace`,
-  `test_lltrace`, `test_peepholer`, `test_perfmaps`, `test_asdl_parser`,
-  `test_peg_generator`, `test_regrtest`, `test_crashers`,
-  `test_dict_version`, `test_type_cache`, `test_types`,
-  `test_math_property`, `test_bytes`, `test_call`, `test_fileutils`,
-  `test_devpoll`, `test_kqueue`, `test_launcher`, `test_sysconfig`, plus
-  Windows and legacy suites.
+- [Remaining upstream modules](cpython-coverage.md#outside-the-selection)
+  include mixed suites blocked by private test hooks. Separate loader
+  failures from individual behavioral differences when reviewing
+  `tools/compare_cpython.py` results.
 - Extend the generated built-in and socket documentation to other native
   modules. Check why `DocTestFinder` includes `builtins.open` here.
 
