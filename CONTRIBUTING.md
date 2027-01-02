@@ -134,6 +134,31 @@ Use module outcomes for the headline. Unselected modules have no case
 totals, and `unittest` can report multiple skipped subtests for a single
 test method. The skip column includes those subtests.
 
+For an independent comparison, use a CPython 3.12 executable and its
+matching source tree. Supply a new output directory for each run.
+
+```sh
+python3.12 tools/compare_cpython.py --lib "$CPYTHON/Lib" --output results
+python3.12 tools/compare_cpython.py --output focused test_io test_monitoring
+```
+
+Without named modules the comparison uses the offline selection. Both
+interpreters load the same test package. With `--lib`, CPython also uses
+the specified library. The candidate uses its own standard library.
+Each module runs in separate working directories with only the CPU
+resource enabled. The comparison applies no skip list, race filters,
+test support overrides or extension fixtures.
+
+Inspect `summary.json` for counts and each module's JSON for case IDs,
+outcomes, reasons and tracebacks. The two difference lists contain
+reference-only and candidate-only pairs of case ID and status. Order and
+diagnostic text do not affect equality. Repeated IDs count separately.
+The worker logs completed cases before a crash or timeout. A difference,
+failure, error, unexpected success, empty suite or incomplete run makes the
+command exit nonzero. Matching skips count as matches, including suites
+with only skips. Keep raw results local because they can include paths and
+environment details.
+
 The SQLite survey needs a C compiler and the reference interpreter's
 development headers. It builds `tests/capi/limits.c` in the suite's
 temporary extension directory. That module provides only `INT_MAX` and
