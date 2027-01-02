@@ -769,6 +769,10 @@ priv fn tio_set_newline(w: World, mut t: Thread, a: u64, nl: Val, who: str)
 priv fn tio_set_encoding(w: World, mut t: Thread, a: u64, enc: Val, errs: Val,
     who: str) needs { Sys } fails { PyErr } {
     let enc_s = if enc.is_null() || enc.bits == NONE.bits {
+        if (ld(w, G_CLI_FLAGS) & CLIF_WARN_DEF_ENC) != 0 {
+            warn_simple(w, mut t, "'encoding' argument not specified",
+                T_ENCODING_WARNING)?
+        }
         str_new(w, mut t, "UTF-8")
     } else if is_str(w, enc) {
         if str_is(w, enc.bits, "locale") {
@@ -784,6 +788,9 @@ priv fn tio_set_encoding(w: World, mut t: Thread, a: u64, enc: Val, errs: Val,
     codec_check_text(w, mut t, enc_s.bits)?
     for i in 0..str_len(w, enc_s.bits) {
         if str_char(w, enc_s.bits, i) == 0 {
+            if who == "reconfigure" {
+                fail raise_msg(w, mut t, T_LOOKUP_ERROR, "unknown encoding")
+            }
             fail value_error(w, mut t, "embedded null character")
         }
     }
@@ -799,6 +806,13 @@ priv fn tio_set_encoding(w: World, mut t: Thread, a: u64, enc: Val, errs: Val,
     let err_s = if errs.is_null() || errs.bits == NONE.bits {
         str_new(w, mut t, "strict")
     } else if is_str(w, errs) {
+        codec_check_text(w, mut t, errs.bits)?
+        for i in 0..str_len(w, errs.bits) {
+            if str_char(w, errs.bits, i) == 0 {
+                fail value_error(w, mut t, "embedded null character")
+            }
+        }
+        codec_dev_validate(w, mut t, NULL, errs)?
         newref(w, t, errs)
     } else {
         fail type_error2(w, mut t, "$who() argument 'errors' ",
@@ -819,6 +833,7 @@ priv fn tio_buffer_cap(w: World, mut t: Thread, buffer: Val, meth: u64)
 priv fn tio_init_impl(w: World, mut t: Thread, a: u64, buffer: Val, enc: Val,
     errs: Val, nl: Val, line_buf: bool, write_through: bool)
     needs { Sys } fails { PyErr } {
+    st(w, a + TIO_FLAGS, 0)
     tio_set_encoding(w, mut t, a, enc, errs, "TextIOWrapper")?
     tio_set_newline(w, mut t, a, nl, "TextIOWrapper")?
     set_slot(w, mut t, a + TIO_BUF, newref(w, t, buffer))
@@ -885,19 +900,14 @@ priv fn tio_read_chunk(w: World, mut t: Thread, a: u64) -> bool
         defer decref(w, mut t, csz_v)
         let chunk = call_method1(w, mut t, buf, method, csz_v)?
         defer decref(w, mut t, chunk)
-        if !is_bytes(w, chunk) {
-            fail type_error(w, mut t,
-                "underlying read() should have returned a bytes object")
-        }
-        let eof = bytes_len(w, chunk.bits) == 0
+        let raw_v = bytes_like_vec(w, mut t, chunk)?
+        let eof = raw_v.is_empty()
         let raw_snap = std.bytes.Bytes.new()
         let pin = ld(w, a + TIO_PENDING_IN)
         if pin != 0 && bytearray_len(w, pin) > 0 {
             bv_out(w, bytearray_view(w, pin), mut raw_snap)
         }
-        bytes_out_all(w, chunk.bits, mut raw_snap)
-
-        let raw_v = bytes_like_vec(w, mut t, chunk)?
+        raw_snap.push_bytes(raw_v)
         let text = tio_decode_bytes(w, mut t, a, raw_v, eof)?
         let nld = ld(w, a + TIO_NLDEC)
         if nld != 0 {
@@ -1090,6 +1100,9 @@ pub fn textio_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
 pub fn textio_repr(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
+    if (ld(w, a + TIO_FLAGS) & TIO_F_DETACHED) == 0 {
+        tio_check_init(w, mut t, a)?
+    }
     let tnm = type_full_name(w, mut t, obj_type(w, a))
     let out: str = "<$tnm"
     let name = try { lookup_attr_id(w, mut t, slf, S_NAME)? } catch {
@@ -1556,7 +1569,14 @@ pub fn textio_tell(w: World, mut t: Thread, slf: Val) -> Val
     let dec = ld(w, a + TIO_DECODED)
     let snap = ld(w, a + TIO_SNAP_RAW)
     let used = ld(w, a + TIO_DECODED_USED)
-    if dec == 0 || snap == 0 || used >= str_len(w, dec) { return end_v }
+    if dec == 0 || snap == 0 || used >= str_len(w, dec) {
+        // The last chunk can end part way through a multibyte character.
+        let pending = bytearray_len(w, ld(w, a + TIO_PENDING_IN))
+        if pending == 0 { return end_v }
+        let end = as_ssize(w, mut t, end_v, T_OVERFLOW_ERROR)?
+        decref(w, mut t, end_v)
+        return int_from_i64(w, mut t, end - pending.to_i64())
+    }
 
     // The snapshot ends where the stream is now.
     let raw = bytes_like_vec(w, mut t, ptr(snap))?
@@ -1669,33 +1689,30 @@ pub fn textio_reconfigure(w: World, mut t: Thread, slf: Val, args: Args)
     unpack_args(w, mut t, args, "reconfigure", names, 0, 0, 0, mut got)?
     let a = slf.bits
     tio_check_closed(w, mut t, a)?
-    if (!got[0].is_null() && got[0].bits != NONE.bits) || !got[2].is_null() {
+    let change_enc = !got[0].is_null() && got[0].bits != NONE.bits
+    let change_err = !got[1].is_null() && got[1].bits != NONE.bits
+    if change_enc || change_err || !got[2].is_null() {
         if ld(w, a + TIO_DECODED) != 0 {
             let msg = "It is not possible to set the encoding or newline "
             msg.push("of stream after the first read")
             fail io_unsupported(w, mut t, msg)
         }
     }
-    tio_writeflush(w, mut t, a)?
-    let cur_enc = newref(w, t, ldv(w, a + TIO_ENCODING))
-    defer decref(w, mut t, cur_enc)
-    let cur_err = newref(w, t, ldv(w, a + TIO_ERRORS))
-    defer decref(w, mut t, cur_err)
-    let new_enc = if got[0].is_null() || got[0].bits == NONE.bits {
-        cur_enc
-    } else {
-        got[0]
+    io_validate_newline(w, mut t, got[2], "reconfigure")?
+    let flushed = call_method0(w, mut t, slf, S_FLUSH)?
+    decref(w, mut t, flushed)
+    tio_check_closed(w, mut t, a)?
+    if change_enc || change_err {
+        let enc = if change_enc { got[0] } else { ldv(w, a + TIO_ENCODING) }
+        tio_set_encoding(w, mut t, a, enc, got[1], "reconfigure")?
     }
-    let new_err = if got[1].is_null() || got[1].bits == NONE.bits {
-        cur_err
-    } else {
-        got[1]
-    }
-    tio_set_encoding(w, mut t, a, new_enc, new_err, "reconfigure")?
     if !got[2].is_null() {
         tio_set_newline(w, mut t, a, got[2], "reconfigure")?
     }
     let flags = ld(w, a + TIO_FLAGS)
+    if change_enc && (flags & TIO_F_SEEKABLE) == 0 {
+        flags |= TIO_F_ENC_START
+    }
     if !got[3].is_null() && got[3].bits != NONE.bits {
         let lb = as_ssize(w, mut t, got[3], T_OVERFLOW_ERROR)?
         if lb != 0 {
