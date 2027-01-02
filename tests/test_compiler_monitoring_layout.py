@@ -1,6 +1,7 @@
 """Bytecode exposed by exception and multiline super monitoring."""
 
 import dis
+import sys
 
 
 def caught():
@@ -47,3 +48,27 @@ for function in (caught, cleanup, branch, definite, Child.method):
     print(function.__name__)
     for op in dis.get_instructions(function):
         print(op.offset, op.opname, op.positions.lineno)
+
+
+def nested():
+    try:
+        raise ValueError
+    except* ValueError:
+        try:
+            raise TypeError
+        except* TypeError:
+            pass
+    return 0
+
+
+def trace(frame, event, arg):
+    if frame.f_code is nested.__code__ and event == "line":
+        print(frame.f_lineno - frame.f_code.co_firstlineno)
+    return trace
+
+
+sys.settrace(trace)
+try:
+    nested()
+finally:
+    sys.settrace(None)
