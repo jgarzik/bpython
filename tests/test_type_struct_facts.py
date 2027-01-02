@@ -7,13 +7,19 @@ import io
 import itertools
 import os
 import sys
+import time
 import types
 
 VALID_VERSION_TAG = 1 << 19
 
 
 def show(cls):
-    print(cls.__qualname__, cls.__basicsize__, cls.__itemsize__,
+    size = cls.__basicsize__
+    if (cls is os.stat_result and sys.implementation.name == "cpython"
+            and sys.version_info < (3, 12, 6)):
+        # Earlier references omit fields outside the visible tuple.
+        size += (cls.n_fields - cls.n_sequence_fields) * cls.__itemsize__
+    print(cls.__qualname__, size, cls.__itemsize__,
           cls.__dictoffset__, cls.__weakrefoffset__,
           hex(cls.__flags__ & ~VALID_VERSION_TAG))
 
@@ -56,4 +62,10 @@ class Color(enum.Enum):
 show(Color)
 show(collections.namedtuple("Point", "x y"))
 show(os.stat_result)
+if sys.implementation.name != "cpython" or sys.version_info >= (3, 12, 6):
+    for cls in (os.stat_result, time.struct_time, type(sys.version_info)):
+        hidden = cls.n_fields - cls.n_sequence_fields
+        expected = tuple.__basicsize__ + hidden * cls.__itemsize__
+        assert cls.__basicsize__ == expected
+
 print(make("Big", int)(5).__sizeof__(), (2**70).__sizeof__())
