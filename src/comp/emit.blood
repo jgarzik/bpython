@@ -934,6 +934,12 @@ priv fn Emitter.compact_insns(mut em: Emitter, dead: [bool]) {
         if !dead[i] { kept.push(em.insns[i]) }
     }
     keep_idx.push(kept.len())
+    em.replace_insns(move kept, keep_idx)
+}
+
+priv fn Emitter.replace_insns(mut em: Emitter, move kept: Vec<Ins>,
+    keep_idx: [u64]) {
+    let n = em.insns.len()
     for l in 0..em.labels.len() {
         let p = em.labels[l]
         if p >= 0 && p.to_u64() <= n {
@@ -954,6 +960,69 @@ priv fn Emitter.block_starts(em: Emitter) -> Vec<bool> {
         if p >= 0 && p.to_u64() < starts.len() { starts[p.to_u64()] = true }
     }
     starts
+}
+
+priv fn merge_bound(mut states: Vec<Option<u64>>, mut work: Vec<u64>,
+    index: u64, bound: u64) {
+    if index >= states.len() { return }
+    let merged = (states[index] ?? std.u64.MAX) & bound
+    if states[index] is .Some(old) && old == merged { return }
+    states[index] = .Some(merged)
+    work.push(index)
+}
+
+/// A local must be bound along every incoming edge before LOAD_FAST
+/// can replace LOAD_FAST_CHECK. Exception edges see the pre-store state.
+/// Keep checks for high slots and comprehension save/restore slots.
+priv fn Emitter.resolve_fast_loads(mut em: Emitter) {
+    let checked = em.insns.any { ins => ins.op == OP_LOAD_FAST_CHECK }
+    if !checked { return }
+    let params = em.argcount + em.kwonly
+        + (if (em.flags & CO_VARARGS) != 0 { 1u64 } else { 0u64 })
+        + (if (em.flags & CO_VARKEYWORDS) != 0 { 1u64 } else { 0u64 })
+    let initial = if params >= 64 { std.u64.MAX } else { (1u64 << params) - 1 }
+    let states: Vec<Option<u64>> = Vec.filled(em.insns.len(), .None)
+    let work: Vec<u64> = [0]
+    states[0] = .Some(initial)
+    let cleared = 0u64
+    while work.len() > 0 {
+        let i = work.pop() ?? 0
+        let ins = em.insns[i]
+        let bound = states[i] ?? 0
+        if ins.exc_id is .Some(handler_id) {
+            let handler = em.exc_regions[handler_id.index.to_u64()].target
+            let pos = em.labels[handler.index.to_u64()]
+            if pos >= 0 {
+                merge_bound(mut states, mut work, pos.to_u64(), bound)
+            }
+        }
+        if ins.arg < 64 {
+            let bit = 1u64 << ins.arg
+            if ins.op == OP_STORE_FAST || ins.op == OP_LOAD_FAST_CHECK {
+                bound |= bit
+            } else if ins.op == OP_DELETE_FAST
+                || ins.op == OP_LOAD_FAST_AND_CLEAR {
+                bound &= ~bit
+                if ins.op == OP_LOAD_FAST_AND_CLEAR { cleared |= bit }
+            }
+        }
+        if ins.target is .Some(label) {
+            let pos = em.labels[label.index.to_u64()]
+            if pos >= 0 {
+                merge_bound(mut states, mut work, pos.to_u64(), bound)
+            }
+        }
+        if !op_terminates(ins.op) {
+            merge_bound(mut states, mut work, i + 1, bound)
+        }
+    }
+    for i in 0..em.insns.len() {
+        let ins = em.insns[i]
+        if ins.op == OP_LOAD_FAST_CHECK && ins.arg < 64
+            && ((states[i] ?? 0) & ~cleared & (1u64 << ins.arg)) != 0 {
+            em.insns[i].op = OP_LOAD_FAST
+        }
+    }
 }
 
 /// Fold adjacent instructions only when neither a jump nor an exception
@@ -1010,6 +1079,41 @@ priv fn Emitter.remove_redundant_nops(mut em: Emitter, starts: [bool]) {
         prev_line = line
     }
     if any { em.compact_insns(dead) }
+}
+
+/// Folding fallthrough jumps can expose short return blocks. Copying
+/// the exit onto the incoming edge avoids an extra monitoring event.
+priv fn Emitter.inline_returns(mut em: Emitter) {
+    let n = em.insns.len()
+    let positions: Vec<u64> = Vec.with_capacity(n + 1)
+    let code: Vec<Ins> = Vec.with_capacity(n)
+    for i in 0..n {
+        positions.push(code.len())
+        let ins = em.insns[i]
+        if ins.op == OP_JUMP_FORWARD && ins.target is .Some(label) {
+            let target = em.labels[label.index.to_u64()]
+            if target > i.to_i64() && target.to_u64() < n {
+                let j = target.to_u64()
+                let first = em.insns[j]
+                if first.op == OP_RETURN_CONST && ins.span.is_unlocated() {
+                    code.push(first)
+                    continue
+                }
+                if (first.op == OP_LOAD_FAST || first.op == OP_LOAD_FAST_CHECK)
+                    && j + 1 < n && em.insns[j + 1].op == OP_RETURN_VALUE
+                    && first.exc_id == ins.exc_id && first.exc_id.is_none()
+                    && (ins.span.is_unlocated() || (i > 0
+                        && ins.span.lineno == em.insns[i - 1].span.lineno)) {
+                    code.push(first)
+                    code.push(em.insns[j + 1])
+                    continue
+                }
+            }
+        }
+        code.push(ins)
+    }
+    positions.push(code.len())
+    em.replace_insns(move code, positions)
 }
 
 /// Relocates cold exception-handler blocks after the hot path, threads
@@ -1111,10 +1215,8 @@ priv fn Emitter.optimize_cfg(mut em: Emitter) {
                 || em.insns[ti].exc_id != eid {
                 break
             }
-            let same_or_noline = em.insns[ti].span.is_unlocated()
-                || (!em.insns[i].span.is_unlocated()
-                    && em.insns[i].span.lineno == em.insns[ti].span.lineno)
-            if !same_or_noline { break }
+            // A located jump is observable through sys.monitoring.
+            if !em.insns[ti].span.is_unlocated() { break }
             em.insns[i].op = em.insns[ti].op
             em.insns[i].target = em.insns[ti].target
         }
@@ -1169,6 +1271,8 @@ priv fn Emitter.optimize_cfg(mut em: Emitter) {
         }
     }
     if any_dead { em.compact_insns(dead) }
+
+    em.inline_returns()
 
     // 3b. Prune unreachable no-line RETURN_CONST / RETURN_VALUE instructions
     // left behind after jump-to-return threading (after label compaction so
@@ -1395,6 +1499,7 @@ pub fn Emitter.assemble_pooled(mut em: Emitter, w: World, mut t: Thread,
     em.fold_pairs(starts)
     em.remove_redundant_nops(starts)
     em.optimize_cfg()
+    em.resolve_fast_loads()
     let (stacksize, exc_depths) = em.compute_stack_and_exc()
     let (ins_cu, exts, total_cu) = em.resolve_layout()
     let bc_vec = em.encode_bytecode(exts, total_cu)

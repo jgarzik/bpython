@@ -1958,10 +1958,19 @@ priv fn compile_try_except(w: World, mut t: Thread, arena: AstArena,
     c.pop_fblock()
     let _ = c.units[ui].em.exc_pop()
 
-    compile_stmts(w, mut t, arena, mut c, orelse)?
-    c.units[ui].em.jump(OP_JUMP_FORWARD, end_lbl, Span.unlocated())
+    // When the try suite raises unconditionally, a bare handler is
+    // the only path to the continuation. Lay them out together.
+    let raised = !body.is_empty() && orelse.is_empty()
+        && arena.stmts.at_view(body[body.len() - 1]).kind is .Raise { .. }
+    let inline_handler = raised && c.units[ui].em.cold_depth == 0
+        && handlers.len() == 1
+        && handlers[0].typ.is_none()
+    if !raised {
+        compile_stmts(w, mut t, arena, mut c, orelse)?
+        c.units[ui].em.jump(OP_JUMP_FORWARD, end_lbl, Span.unlocated())
+    }
 
-    c.units[ui].em.cold_depth += 1
+    if !inline_handler { c.units[ui].em.cold_depth += 1 }
     c.units[ui].em.label(except_lbl)
     let clean_exc = c.units[ui].em.exc_push(cleanup_lbl, 0, true)
     c.units[ui].em.op(OP_PUSH_EXC_INFO, 0, Span.unlocated())
@@ -2039,15 +2048,19 @@ priv fn compile_try_except(w: World, mut t: Thread, arena: AstArena,
             c.pop_fblock()
             let outer = c.units[ui].em.exc_pop()
             c.units[ui].em.op(OP_POP_EXCEPT, 0, h_end_sp)
-            c.units[ui].em.jump(OP_JUMP_FORWARD, end_lbl,
-                h_end_sp)
+            if !inline_handler {
+                c.units[ui].em.jump(OP_JUMP_FORWARD, end_lbl, h_end_sp)
+            }
             c.units[ui].em.exc_restore(outer)
         }
         c.units[ui].em.label(next_lbl)
     }
 
     c.pop_fblock()
-    c.units[ui].em.op(OP_RERAISE, 0, last_h_sp)
+    if handlers[handlers.len() - 1].typ.is_some() {
+        c.units[ui].em.op(OP_RERAISE, 0, last_h_sp)
+    }
+    if inline_handler { c.units[ui].em.cold_depth += 1 }
     let _ = c.units[ui].em.exc_pop()
 
     c.units[ui].em.label(cleanup_lbl)
@@ -2082,7 +2095,10 @@ priv fn compile_try_star_except(w: World, mut t: Thread, arena: AstArena,
     compile_stmts(w, mut t, arena, mut c, body)?
     c.pop_fblock()
     let _ = c.units[ui].em.exc_pop()
-    c.units[ui].em.jump(OP_JUMP_FORWARD, orelse_lbl, Span.unlocated())
+    if body.is_empty()
+        || !(arena.stmts.at_view(body[body.len() - 1]).kind is .Raise { .. }) {
+        c.units[ui].em.jump(OP_JUMP_FORWARD, orelse_lbl, Span.unlocated())
+    }
 
     c.units[ui].em.label(except_lbl)
     let _ = c.units[ui].em.exc_push(cleanup_lbl, 0, true)
@@ -2140,12 +2156,15 @@ priv fn compile_try_star_except(w: World, mut t: Thread, arena: AstArena,
         compile_stmts(w, mut t, arena, mut c, h.body)?
         c.pop_fblock()
         let _ = c.units[ui].em.exc_pop()
-        if h.name is .Some(handler_name) {
-            c.load_const_val(w, mut t, NONE, Span.unlocated())
-            c.name_op(w, mut t, handler_name, .Store, Span.unlocated())
-            c.name_op(w, mut t, handler_name, .Del, Span.unlocated())
+        let end_sp = if h.body.is_empty() { h.span } else {
+            arena.stmts.at_view(h.body[h.body.len() - 1]).span
         }
-        c.units[ui].em.jump(OP_JUMP_FORWARD, next_lbl, Span.unlocated())
+        if h.name is .Some(handler_name) {
+            c.load_const_val(w, mut t, NONE, end_sp)
+            c.name_op(w, mut t, handler_name, .Store, end_sp)
+            c.name_op(w, mut t, handler_name, .Del, end_sp)
+        }
+        c.units[ui].em.jump(OP_JUMP_FORWARD, next_lbl, end_sp)
 
         c.units[ui].em.label(c_end)
         if h.name is .Some(handler_name) {
@@ -2159,9 +2178,7 @@ priv fn compile_try_star_except(w: World, mut t: Thread, arena: AstArena,
             Span.unlocated())
 
         c.units[ui].em.label(next_lbl)
-        c.units[ui].em.op(OP_NOP, 0, Span.unlocated())
-        c.units[ui].em.jump(OP_JUMP_FORWARD, exc_err_lbl,
-            Span.unlocated())
+        c.units[ui].em.jump(OP_JUMP_FORWARD, exc_err_lbl, end_sp)
 
         c.units[ui].em.label(no_match_lbl)
         c.units[ui].em.op(OP_POP_TOP, 0, h.span)
@@ -2228,7 +2245,6 @@ priv fn compile_try_finally(w: World, mut t: Thread, arena: AstArena,
         finalbody: move fcopy,
         span: sp,
     }, sp)?
-    let body_start = c.units[ui].em.insns.len()
     if handlers.len() > 0 {
         if is_star {
             compile_try_star_except(w, mut t, arena, mut c, body, handlers,
@@ -2242,36 +2258,6 @@ priv fn compile_try_finally(w: World, mut t: Thread, arena: AstArena,
     }
     c.pop_fblock()
     let _ = c.units[ui].em.exc_pop()
-
-    let body_only_nops = for bi in body_start..c.units[ui].em.insns.len() {
-        if c.units[ui].em.insns[bi].op != OP_NOP {
-            break false
-        }
-    } else { true }
-    if handlers.len() == 0 && body_only_nops {
-        // A `try:` body containing only NOPs cannot raise; restore those
-        // NOPs' exc_id to the enclosing handler so encode_exctable does not
-        // emit an entry targeting the unemitted `fin_lbl`, and emit
-        // `finalbody` once while still enforcing CPython's CO_MAXBLOCKS depth.
-        let parent_exc = c.units[ui].em.cur_exc()
-        for bi in body_start..c.units[ui].em.insns.len() {
-            c.units[ui].em.insns[bi].exc_id = parent_exc
-        }
-        push_fblock(w, mut t, arena, mut c, FBlock {
-            kind: .ExceptCleanup,
-            start_lbl: .None,
-            end_lbl: .None,
-            exc_id: .None,
-            is_async: false,
-            name: .None,
-            finalbody: [],
-            span: Span.unlocated(),
-        }, sp)?
-        c.tail = false
-        compile_stmts(w, mut t, arena, mut c, finalbody)?
-        c.pop_fblock()
-        return
-    }
 
     // Inline finally copy: normal path runs it (with spans); the
     // exception path runs the handler copy below instead. Tail
@@ -4063,7 +4049,7 @@ priv fn AstArena.is_super_call_node(arena: AstArena, eid: ExprId) -> bool {
 /// Attempts `LOAD_SUPER_ATTR` optimization for `super().attr` /
 /// `super(cls, self).attr` (both attribute load and method call).
 priv fn try_compile_super_attr(w: World, mut t: Thread, arena: AstArena,
-    mut c: CompCtx, obj: ExprId, attr: str, is_method: bool, sp: Span) -> bool
+    mut c: CompCtx, obj: ExprId, attr: str, is_method: bool) -> bool
     needs { Sys } fails { PyErr } {
     let oe = arena.exprs.at_view(obj)
     match oe.kind {
@@ -4088,7 +4074,7 @@ priv fn try_compile_super_attr(w: World, mut t: Thread, arena: AstArena,
             let m = mangle_name(blk.class_name, attribute)
             let aidx = c.units[ui].em.add_name(w, mut t, m)
             let sidx = c.units[ui].em.add_name(w, mut t, "super")
-            let attr_sp = attr_load_span(sp, attr)
+            let attr_sp = oe.span
             if args.len() == 0 {
                 let cslot = blk.slot("__class__")
                 if cslot < 0 || c.units[ui].em.argcount == 0 {
@@ -4132,10 +4118,11 @@ priv fn compile_call(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             .Attribute { value: obj, attr, .. } => {
                 let attribute = attr.clone()
                 if try_compile_super_attr(w, mut t, arena, mut c, obj,
-                    attribute,
-                    true, sp)? {
+                    attribute, true)? {
+                    let call_sp = attr_load_span(fe.span, attr)
+                    c.units[ui].em.op(OP_NOP, 0, call_sp)
                     compile_call_tail(w, mut t, arena, mut c, 0, args,
-                        keywords, false, sp)?
+                        keywords, false, call_sp)?
                     return
                 }
                 compile_expr(w, mut t, arena, mut c, obj)?
@@ -4144,7 +4131,9 @@ priv fn compile_call(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                 c.units[ui].em.op(OP_LOAD_ATTR, (nidx << 1) | 1,
                     attr_load_span(fe.span, attr))
                 compile_call_tail(w, mut t, arena, mut c, 0, args, keywords,
-                    false, sp)?
+                    false, if fe.span.lineno == fe.span.end_lineno { sp } else {
+                        attr_load_span(fe.span, attr)
+                    })?
                 return
             },
             .Name { id, .. } => {
@@ -4896,7 +4885,8 @@ priv fn compile_expr_one(w: World, mut t: Thread, arena: AstArena,
         .Attribute { value, attr, .. } => {
             let attribute = attr.clone()
             if try_compile_super_attr(w, mut t, arena, mut c, value, attribute,
-                false, sp)? {
+                false)? {
+                c.units[ui].em.op(OP_NOP, 0, attr_load_span(sp, attr))
                 return
             }
             compile_expr(w, mut t, arena, mut c, value)?
