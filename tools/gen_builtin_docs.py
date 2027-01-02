@@ -99,12 +99,14 @@ def generate():
             continue
         receiver = receivers[owner]
         method = vars(type(receiver)).get(name)
-        if isinstance(method, MethodDescriptorType):
-            if type(getattr(receiver, name)) is bound_type:
-                class_methods.add(key)
-        if sig := getattr(method, "__text_signature__", None):
-            if signatures.setdefault(key, sig) != sig:
-                raise ValueError(f"conflicting signatures for {key}")
+        if (
+            isinstance(method, MethodDescriptorType)
+            and type(getattr(receiver, name)) is bound_type
+        ):
+            class_methods.add(key)
+        sig = getattr(method, "__text_signature__", None)
+        if sig and signatures.setdefault(key, sig) != sig:
+            raise ValueError(f"conflicting signatures for {key}")
         if method and method.__doc__:
             docs[key] = method.__doc__
 
@@ -112,6 +114,10 @@ def generate():
         **types,
         **{owner: type(obj) for owner, obj in receivers.items()},
         "T_CODE": pytypes.CodeType,
+        "T_ASYNC_GEN": pytypes.AsyncGeneratorType,
+        "T_COROUTINE": pytypes.CoroutineType,
+        "T_METHOD_WRAPPER": pytypes.MethodWrapperType,
+        "T_UNION": pytypes.UnionType,
         "T_FUNCTION": pytypes.FunctionType,
         "T_METHOD": pytypes.MethodType,
         "T_BUILTIN": pytypes.BuiltinFunctionType,

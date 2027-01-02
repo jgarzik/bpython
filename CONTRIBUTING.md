@@ -24,10 +24,11 @@ sudo apt-get install -y \
 
 ## Build and test
 
-Use CPython 3.12.16 for `tools/gen.py`. It compiles the frozen modules
-from the bundled 3.12.16 standard library, and the marshalled bytecode
-varies across patch releases. To refresh the library, run
-`python3.12 tools/vendor_stdlib.py /path/to/cpython` against a checkout
+Use CPython 3.12.16 for `tools/gen_builtin_docs.py` and `tools/gen.py`.
+The former records docstrings, signatures and member descriptors.
+The latter compiles the frozen modules from the bundled library.
+Marshalled bytecode varies across patch releases. To refresh the library,
+run `python3.12 tools/vendor_stdlib.py /path/to/cpython` against a checkout
 with the `v3.12.16` tag, then regenerate the tables.
 
 ```sh

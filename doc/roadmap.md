@@ -28,9 +28,9 @@ at build time, the extension search path and optional socket features.
 - Broaden bytecode comparisons beyond the monitoring suite.
   Upstream `test_dis` imports private compiler hooks through
   `test.support.bytecode_helper`.
-- Static type dicts: many attributes that CPython exposes as member
-  descriptors are getset descriptors here. Extend `tools/members.txt`
-  to cover them.
+- Audit member descriptors on extension types outside the built-ins and
+  `types`. Map native getters in `tools/gen_builtin_docs.py` and direct
+  fields in `tools/members.txt`.
 - `test_idle_thread_reuse` can submit another task after the future
   publishes its result and before the worker signals that it is idle.
   Holding workers at that point produces three threads on both runtimes.
