@@ -21,6 +21,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "distrusted_spki.h"
+
 /* Return status codes for SSL operations */
 #define BP_SSL_OK          0
 #define BP_SSL_WANT_READ   2
@@ -1038,6 +1040,34 @@ static void bp_ssl_ignore_sigpipe(void) {
     signal(SIGPIPE, SIG_IGN);
 }
 
+/* Inspect each verified certificate, including intermediates. Hash the
+ * entire DER SubjectPublicKeyInfo so cross-signs share the same policy. */
+static int bp_ssl_verify_chain(int ok, X509_STORE_CTX *store) {
+    if (!ok) return 0;
+    X509 *cert = X509_STORE_CTX_get_current_cert(store);
+    if (!cert) return 1;
+
+    X509_PUBKEY *spki = X509_get_X509_PUBKEY(cert);
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int len = 0;
+    if (!spki ||
+        !ASN1_item_digest(ASN1_ITEM_rptr(X509_PUBKEY), EVP_sha256(),
+                          spki, digest, &len) ||
+        len != sizeof(_distrusted_spki[0])) {
+        X509_STORE_CTX_set_error(store, X509_V_ERR_UNSPECIFIED);
+        return 0;
+    }
+
+    size_t count = sizeof(_distrusted_spki) / sizeof(_distrusted_spki[0]);
+    for (size_t i = 0; i < count; ++i) {
+        if (memcmp(digest, _distrusted_spki[i], len) == 0) {
+            X509_STORE_CTX_set_error(store, X509_V_ERR_CERT_REJECTED);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 uint64_t bp_ssl_ctx_new(int32_t protocol) {
     pthread_once(&g_ssl_sigpipe_once, bp_ssl_ignore_sigpipe);
     const SSL_METHOD *meth = NULL;
@@ -1080,11 +1110,11 @@ uint64_t bp_ssl_ctx_new(int32_t protocol) {
     if (protocol == PY_PROTO_TLS_CLIENT) {
         wrap->verify_mode = 2; /* CERT_REQUIRED */
         wrap->check_hostname = 1;
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, bp_ssl_verify_chain);
     } else {
         wrap->verify_mode = 0; /* CERT_NONE */
         wrap->check_hostname = 0;
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, bp_ssl_verify_chain);
     }
     if (protocol == PY_PROTO_TLSv1) {
         SSL_CTX_set_min_proto_version(ctx, TLS1_VERSION);
@@ -1116,7 +1146,7 @@ static void bp_ssl_ctx_apply_verify(bp_ssl_ctx_t *c) {
         vm |= SSL_VERIFY_POST_HANDSHAKE;
     }
 #endif
-    SSL_CTX_set_verify(c->ctx, vm, NULL);
+    SSL_CTX_set_verify(c->ctx, vm, bp_ssl_verify_chain);
 }
 
 int32_t bp_ssl_ctx_set_verify_mode(uint64_t ch, int32_t mode) {
