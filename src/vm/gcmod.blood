@@ -1,9 +1,8 @@
 /// Cycle collector (PEP 442) and the `gc` module.
 ///
 /// Tracks containers in three generations (0, 1, 2). Collection detaches
-/// generations 0..=gen, uses each object's `PRE_GC_PREV` word as a
-/// temporary index during refcount subtraction and reachability
-/// propagation, then restores every surviving object to a generation
+/// generations 0..=gen, reuses each object's two GC links for trial
+/// deletion and reachability, then restores each tracked object to a
 /// ring before running any Python code (weakref callbacks, `__del__`
 /// finalizers, `tp_clear`).
 namespace bpython
@@ -14,9 +13,10 @@ priv const GC_DEBUG_UNCOLLECTABLE: i64 = 4
 priv const GC_DEBUG_SAVEALL: i64 = 32
 priv const GC_DEBUG_LEAK: i64 = 38
 
-/// Sentinel placed in `PRE_GC_NEXT` while an object is in the active
-/// partition array (no real heap address is 1).
-priv const GC_IN_SET: u64 = 1
+// Heap indices fit below the high bit. Mark candidates in their forward
+// links until reachable. Use a nonzero terminator so the tail stays tracked.
+priv const GC_CANDIDATE: u64 = 1u64 << 63
+priv const GC_END: u64 = 1
 
 priv fn gc_ensure_list(w: World, mut t: Thread,
     g_slot: u64) -> u64 needs { Sys } {
@@ -39,37 +39,44 @@ priv fn gc_traverse_obj(w: World, mut t: Thread, a: u64, mut out: Vec<u64>)
     }
 }
 
-/// True when `x` is a heap object currently indexed in the partition
-/// array. Checks `TPF_HAVE_GC` before reading the GC prefix word so
-/// non-GC objects are never dereferenced behind their header.
-priv fn gc_in_set(w: World, x: u64) -> bool {
+/// Only tracked containers have a GC prefix. Ignore references outside
+/// this collection and nodes already queued for traversal.
+priv fn gc_candidate(w: World, x: u64) -> bool {
     let v = Val { bits: x }
     if !v.is_ptr() || x < HEAP_BASE || is_immortal(w, x) { return false }
     if (type_flags(w, obj_type(w, x)) & TPF_HAVE_GC) == 0 { return false }
-    ld(w, x - PRE_GC_NEXT) == GC_IN_SET
+    (gc_next(w, x) & GC_CANDIDATE) != 0
 }
 
-/// Detaches every live node from `head`, appending its address to `out`.
-/// Nodes with `refcount == 0` are deferred in `t.trash` and stay linked.
-priv fn gc_detach_ring(w: World, head: u64, mut out: Vec<u64>) {
-    let cur = gc_next(w, head)
+/// Prepend a generation in its original order so finalizers retain their
+/// ordering. Leave deferred zero-refcount objects on their original ring.
+priv fn gc_detach_ring(w: World, head: u64, rest: u64) -> u64 needs { Sys } {
+    let first = rest
+    let cur = gc_prev(w, head)
     while cur != head {
-        let next = gc_next(w, cur)
-        if refcount(w, cur) != 0 {
-            let prev = gc_prev(w, cur)
+        let prev = gc_prev(w, cur)
+        let refs = refcount(w, cur)
+        if refs != 0 {
+            let next = gc_next(w, cur)
             st(w, prev - PRE_GC_NEXT, next)
             st(w, next - PRE_GC_PREV, prev)
-            st(w, cur - PRE_GC_NEXT, 0)
-            st(w, cur - PRE_GC_PREV, 0)
-            out.push(cur)
+            st(w, cur - PRE_GC_NEXT, first | GC_CANDIDATE)
+            st(w, cur - PRE_GC_PREV, refs + twin_refs(w, cur))
+            first = cur
         }
-        cur = next
+        cur = prev
     }
+    first
 }
 
-/// Partitions `objs` into reachable (linked into `live_head`) and
-/// unreachable (linked into `dead_head` with `OBF_GC_REACHABLE` set).
-/// Runs no Python code, so no refcount or ring can mutate mid-pass.
+/// Mark once on discovery. The trial refcount is no longer needed, so
+/// its word can hold the next address on the traversal stack.
+priv fn gc_mark_live(w: World, a: u64, work: u64) -> u64 {
+    st(w, a - PRE_GC_NEXT, gc_next(w, a) & ~GC_CANDIDATE)
+    st(w, a - PRE_GC_PREV, work)
+    a
+}
+
 priv fn gc_can_untrack(w: World, a: u64) -> bool {
     let tp = obj_type(w, a)
     if tp == T_DICT {
@@ -95,63 +102,57 @@ priv fn gc_can_untrack(w: World, a: u64) -> bool {
     false
 }
 
-priv fn gc_partition(w: World, mut t: Thread, objs: [u64], live_head: u64,
-    dead_head: u64) -> u64 needs { Sys } {
-    let n = objs.len()
-    if n == 0 { return 0 }
-    let survivors: u64 = 0
-    let refs: Vec<i64> = []
-    let state: Vec<u8> = []
-    for i in 0..n {
-        let a = objs[i]
-        st(w, a - PRE_GC_PREV, i + 1)
-        st(w, a - PRE_GC_NEXT, GC_IN_SET)
-        refs.push((refcount(w, a) + twin_refs(w, a)).to_i64())
-        state.push(0u8)
-    }
-
+/// Under stop-the-world protection, subtract internal edges and mark
+/// everything reachable from external roots. Scratch space depends on the
+/// largest traversal, not the number of objects in the generations.
+priv fn gc_mark_roots(w: World, mut t: Thread, first: u64) needs { Sys } {
     let children: Vec<u64> = []
-    for i in 0..n {
+    let cur = first
+    while cur != GC_END {
         children.truncate(0)
-        gc_traverse_obj(w, mut t, objs[i], mut children)
+        gc_traverse_obj(w, mut t, cur, mut children)
         for c in children {
-            if gc_in_set(w, c) {
-                let j = ld(w, c - PRE_GC_PREV) - 1
-                refs[j] -= 1
+            if gc_candidate(w, c) {
+                let refs = gc_prev(w, c).to_i64()
+                st(w, c - PRE_GC_PREV, (refs - 1).to_u64())
             }
         }
+        cur = gc_next(w, cur) & ~GC_CANDIDATE
     }
 
-    let work: Vec<u64> = []
-    for i in 0..n {
-        if refs[i] > 0 {
-            state[i] = 1
-            work.push(i)
+    let work = GC_END
+    cur = first
+    while cur != GC_END {
+        if gc_prev(w, cur).to_i64() > 0 {
+            work = gc_mark_live(w, cur, work)
         }
+        cur = gc_next(w, cur) & ~GC_CANDIDATE
     }
-    let wi: u64 = 0
-    while wi < work.len() {
-        let idx = work[wi]
-        wi += 1
+    while work != GC_END {
+        let a = work
+        work = gc_prev(w, a)
         children.truncate(0)
-        gc_traverse_obj(w, mut t, objs[idx], mut children)
+        gc_traverse_obj(w, mut t, a, mut children)
         for c in children {
-            if gc_in_set(w, c) {
-                let j = ld(w, c - PRE_GC_PREV) - 1
-                if state[j] == 0 {
-                    state[j] = 1
-                    work.push(j)
-                }
-            }
+            if gc_candidate(w, c) { work = gc_mark_live(w, c, work) }
         }
     }
+}
 
+priv fn gc_partition(w: World, mut t: Thread, first: u64, live_head: u64,
+    dead_head: u64) -> u64 needs { Sys } {
+    if first == GC_END { return 0 }
+    gc_mark_roots(w, mut t, first)
+    let survivors = 0u64
     let clear_mask = 0xFFFF_FFFF_FFFF_FFFF ^ OBF_GC_REACHABLE
-    for i in 0..n {
-        let a = objs[i]
+    let cur = first
+    while cur != GC_END {
+        let a = cur
+        let link = gc_next(w, a)
+        cur = link & ~GC_CANDIDATE
         st(w, a - PRE_GC_NEXT, 0)
         st(w, a - PRE_GC_PREV, 0)
-        if state[i] != 0 {
+        if (link & GC_CANDIDATE) == 0 {
             let _ = mem_and(w, a + OB_SHARED, clear_mask)
             if !gc_can_untrack(w, a) {
                 gc_link_into(w, live_head, a)
@@ -338,9 +339,11 @@ pub fn gc_collect_gen(w: World, mut t: Thread, gen: u64) -> i64
         let nxt = G_GC_COUNT0 + gen + 1
         st(w, nxt, ld(w, nxt) + 1)
     }
-    let objs: Vec<u64> = []
-    for g in 0..(gen + 1) {
-        gc_detach_ring(w, ld(w, G_GC_GEN0 + g), mut objs)
+    let objs = GC_END
+    let g = gen + 1
+    while g > 0 {
+        g -= 1
+        objs = gc_detach_ring(w, ld(w, G_GC_GEN0 + g), objs)
     }
     let survivors = gc_partition(w, mut t, objs, next_head, unreach)
     let has_unreach = !gc_list_empty(w, unreach)
@@ -365,8 +368,7 @@ pub fn gc_collect_gen(w: World, mut t: Thread, gen: u64) -> i64
         gc_finalize_garbage(w, mut t, unreach, seen)
         // Re-check reachability in case a finalizer resurrected anything.
         let stw2 = stw_enter(w, mut t)
-        let post: Vec<u64> = []
-        gc_detach_ring(w, unreach, mut post)
+        let post = gc_detach_ring(w, unreach, GC_END)
         survivors += gc_partition(w, mut t, post, next_head, unreach)
         stw_leave(w, stw2)
         let (c, u) = gc_delete_garbage(w, mut t, unreach, next_head)
