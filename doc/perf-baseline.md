@@ -6,7 +6,7 @@ see the [README](../README.md#performance) and the
 The new regression checks compare two bpython revisions. The tables
 below compare bpython with CPython.
 
-[protocol]: experiments.md#interpreter-specialization-and-standard-codecs
+[protocol]: experiments.md#blood-0030-benchmarks
 
 Measured 2026-12-29 on Intel Core Ultra 9 285K, Blood 0.0.26,
 CPython 3.12.3, pinned to core 0. pyperformance 1.14.0 / pyperf 2.11.
