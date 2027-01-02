@@ -20,6 +20,7 @@
 # comparison against CPython's own compressor are different claims and both
 # are made below.
 import _bz2
+import sys
 
 TEXT = (b"When Mr. Bilbo Baggins of Bag End announced that he would shortly "
         b"be celebrating his eleventy-first birthday with a party of special "
@@ -162,6 +163,28 @@ try:
     _bz2.BZ2Decompressor().decompress(b"this is not a bzip2 stream at all")
 except OSError as e:
     print("bad data: %s: %s" % (type(e).__name__, e))
+
+# Older CPython releases cannot safely retry a failed decoder.
+if sys.implementation.name != "cpython" or sys.version_info >= (3, 12, 16):
+    failed = _bz2.BZ2Decompressor()
+    try:
+        failed.decompress(b"invalid")
+    except OSError:
+        assert not failed.needs_input and not failed.eof
+        assert failed.unused_data == b""
+    else:
+        raise AssertionError("invalid stream accepted")
+    for chunk in (b"", blob):
+        try:
+            failed.decompress(chunk)
+        except ValueError as exc:
+            assert str(exc) == "Decompressor is unusable after a previous error"
+        else:
+            raise AssertionError("failed decoder accepted input")
+    failed.__init__()
+    assert not failed.needs_input
+    fresh = _bz2.BZ2Decompressor.__new__(_bz2.BZ2Decompressor)
+    assert fresh.decompress(blob) == DATA
 
 try:
     _bz2.BZ2Decompressor().decompress(blob[:30])

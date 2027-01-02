@@ -11,6 +11,7 @@
 #define BP_BZ2_ERR_FLUSHED 4
 #define BP_BZ2_ERR_EOF     5
 #define BP_BZ2_ERR_OTHER   6
+#define BP_BZ2_ERR_FAILED  7
 
 typedef struct {
     bz_stream strm;
@@ -18,6 +19,7 @@ typedef struct {
     int active;
     int flushed;
     int eof;
+    int failed;
     int needs_input;
 
     /* Parked unconsumed input (for capped decompress) or unused_data after EOF */
@@ -265,6 +267,10 @@ int32_t bp_bz2_decompress(uint64_t handle, const uint8_t *data, size_t len,
         return BP_BZ2_ERR_EOF;
     }
 
+    if (ctx->failed) {
+        return BP_BZ2_ERR_FAILED;
+    }
+
     /* Combine any parked input with incoming data. */
     size_t parked_rem = ctx->in_len - ctx->in_off;
     const uint8_t *src = NULL;
@@ -353,7 +359,9 @@ int32_t bp_bz2_decompress(uint64_t handle, const uint8_t *data, size_t len,
             return BP_BZ2_OK;
         }
         if (ret != BZ_OK) {
-            /* Clear parked input on stream error to match CPython behavior. */
+            /* libbz2 must never be re-entered after a decoder error. */
+            ctx->failed = 1;
+            ctx->needs_input = 0;
             ctx->in_off = 0;
             ctx->in_len = 0;
             return bp_bz2_map_err(ret);
