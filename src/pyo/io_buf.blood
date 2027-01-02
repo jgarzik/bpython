@@ -134,16 +134,16 @@ priv fn buf_reset_read(w: World, mut t: Thread, a: u64)
 /// Writes `data` completely to `raw.write(...)`, handling short writes.
 /// Updates `done` with the number of bytes accepted by `raw.write(...)` so
 /// callers can preserve `data[done..]` on any error or signal interrupt.
-priv fn buf_raw_write_all(w: World, mut t: Thread, raw: Val, data: [u8],
-    mut done: u64) needs { Sys } fails { PyErr } {
+priv fn buf_raw_write(w: World, mut t: Thread, raw: Val, data: [u8],
+    keep: u64, mut done: u64) needs { Sys } fails { PyErr } {
     done = 0
-    while done < data.len() {
+    while data.len() - done > keep {
         let slice = bytes_new(w, mut t, data[done..])
         defer decref(w, mut t, slice)
         let r = call_method1(w, mut t, raw, S_WRITE, slice)?
         if r.bits == NONE.bits {
             fail io_os_error_errno(w, mut t, ERRNO_EAGAIN,
-                "write could not complete without blocking", NULL)
+                "write could not complete without blocking", imm(0))
         }
         defer decref(w, mut t, r)
         let n = as_ssize(w, mut t, r, T_OVERFLOW_ERROR)?
@@ -210,7 +210,7 @@ priv fn buf_flush_write(w: World, mut t: Thread, a: u64)
     defer decref(w, mut t, raw)
     let done: u64 = 0
     let ok = try {
-        buf_raw_write_all(w, mut t, raw, data, mut done)?
+        buf_raw_write(w, mut t, raw, data, 0, mut done)?
         true
     } catch {
         PyErr { .. } => false
@@ -339,6 +339,7 @@ priv fn buf_init_common(w: World, mut t: Thread, a: u64, raw: Val, bsz: i64,
     if bsz <= 0 {
         fail value_error(w, mut t, "buffer size must be strictly positive")
     }
+    bytes_check_room(w, mut t, bsz.to_u64())?
     if want_r {
         let r = call_method0(w, mut t, raw, S_READABLE)?
         defer decref(w, mut t, r)
@@ -618,6 +619,9 @@ pub fn buf_flush(w: World, mut t: Thread, slf: Val) -> Val
         if obj_truth(w, mut t, sk)? { buf_rewind_read(w, mut t, a)? }
     }
     buf_check_init(w, mut t, a)?
+    // Writers flush their own pending bytes. Calling raw.flush() here
+    // exposes a window for writes before raw.close() acquires the lock.
+    if (ld(w, a + BUF_STATE) & BUF_S_WRITABLE) != 0 { return NONE }
     let raw = newref(w, t, ldv(w, a + BUF_RAW))
     defer decref(w, mut t, raw)
     let r = call_method0(w, mut t, raw, S_FLUSH)?
@@ -660,7 +664,7 @@ pub fn buf_close(w: World, mut t: Thread, slf: Val) -> Val
     }
     if !flush_exc.is_null() {
         if close_ok { fail err_restore(w, mut t, flush_exc) }
-        decref(w, mut t, flush_exc)
+        err_chain_saved(w, mut t, flush_exc)
         fail PyErr {}
     }
     if !close_ok { fail PyErr {} }
@@ -701,6 +705,10 @@ pub fn buf_tell(w: World, mut t: Thread, slf: Val) -> Val
     let rpos_v = call_method0(w, mut t, raw, S_TELL)?
     defer decref(w, mut t, rpos_v)
     let rpos = as_ssize(w, mut t, rpos_v, T_OVERFLOW_ERROR)?
+    if rpos < 0 {
+        fail raise_msg(w, mut t, T_OS_ERROR,
+            "Raw stream returned invalid position")
+    }
     let unread = buf_unread(w, a).to_i64()
     let unflushed = buf_unflushed(w, a).to_i64()
     if rpos < std.i64.MIN + unread {
@@ -759,7 +767,14 @@ pub fn buf_seek(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     defer decref(w, mut t, raw)
     let adj_v = int_from_i64(w, mut t, adj)
     defer decref(w, mut t, adj_v)
-    call_method2(w, mut t, raw, S_SEEK, adj_v, imm(whence))?
+    let pos = call_method2(w, mut t, raw, S_SEEK, adj_v, imm(whence))?
+    defer decref(w, mut t, pos)
+    let n = as_ssize(w, mut t, pos, T_OVERFLOW_ERROR)?
+    if n < 0 {
+        fail raise_msg(w, mut t, T_OS_ERROR,
+            "Raw stream returned invalid position")
+    }
+    int_from_i64(w, mut t, n)
 }
 
 // @meth T_BUFFERED_READER.truncate
@@ -1013,43 +1028,49 @@ pub fn buf_write(w: World, mut t: Thread, slf: Val, b: Val) -> Val
     if n == 0 { return imm(0) }
 
     let bsz = ld(w, a + BUF_SIZE)
+    let done: u64 = 0
+    if buf_unflushed(w, a) + n > bsz {
+        let ok = try {
+            buf_flush_write(w, mut t, a)?
+            buf_check_init(w, mut t, a)?
+            if n > bsz {
+                let raw = newref(w, t, ldv(w, a + BUF_RAW))
+                defer decref(w, mut t, raw)
+                buf_raw_write(w, mut t, raw, data, bsz, mut done)?
+            }
+            true
+        } catch {
+            PyErr { .. } => false
+        }
+        if !ok {
+            if !err_is(w, t, T_BLOCKING_IO_ERROR) { fail PyErr {} }
+            err_clear(w, mut t)
+            buf_check_init(w, mut t, a)?
+        }
+    }
+
+    // Only retain the prefix reported to the caller. The caller owns
+    // the remainder and will retry it after the stream becomes writable.
     let wb = ld(w, a + BUF_WBUF)
     if wb == 0 { fail io_detached_err(w, mut t) }
-    let wlen = bytearray_len(w, wb)
-    if wlen + n >= bsz {
-        buf_flush_write(w, mut t, a)?
-        buf_check_init(w, mut t, a)?
-        if n >= bsz {
-            let raw = newref(w, t, ldv(w, a + BUF_RAW))
-            defer decref(w, mut t, raw)
-            let done: u64 = 0
-            let ok = try {
-                buf_raw_write_all(w, mut t, raw, data, mut done)?
-                true
-            } catch {
-                PyErr { .. } => false
-            }
-            if !ok {
-                if done < data.len() {
-                    buf_prepend_wbuf(w, mut t, a, data[done..])
-                }
-                fail PyErr {}
-            }
-            return int_from_u64(w, mut t, n)
-        }
-        wb = ld(w, a + BUF_WBUF)
-        if wb == 0 { fail io_detached_err(w, mut t) }
-        wlen = bytearray_len(w, wb)
-    }
-    {
+    if done < n {
         let lk = obj_lock(w, mut t, wb)
         defer ObjectGuard.release(move lk, w, mut t)
         let cur = bytearray_len(w, wb)
-        bytearray_resize(w, mut t, wb, cur + n)?
+        let room = bsz - std.num.min(bsz, cur)
+        let take = std.num.min(room, n - done)
+        bytearray_resize(w, mut t, wb, cur + take)?
         let bv = bytearray_view(w, wb)
-        bytes_in(w, bv.base, bv.off + cur, data)
+        bytes_in(w, bv.base, bv.off + cur, data[done..done + take])
+        done += take
     }
-    int_from_u64(w, mut t, n)
+    let accepted = int_from_u64(w, mut t, done)
+    if done < n {
+        defer decref(w, mut t, accepted)
+        fail io_os_error_errno(w, mut t, ERRNO_EAGAIN,
+            "write could not complete without blocking", accepted)
+    }
+    accepted
 }
 
 /// Fast non-blocking in-memory write directly into `BufferedWriter` /
@@ -1301,7 +1322,7 @@ pub fn rwpair_close(w: World, mut t: Thread, slf: Val) -> Val
     }
     if !exc.is_null() {
         if ok { fail err_restore(w, mut t, exc) }
-        decref(w, mut t, exc)
+        err_chain_saved(w, mut t, exc)
         fail PyErr {}
     }
     if !ok { fail PyErr {} }
