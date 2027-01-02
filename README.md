@@ -50,9 +50,12 @@ See [doc/user-guide.md](doc/user-guide.md) for the command line,
 
 ## Conformance
 
-**239 of 492 CPython test modules passed without reported skips.** The
-denominator includes every module in CPython 3.12.16's `--list-tests`
-output, including platform-specific and opt-in tests. Each module counts
+The [offline selection](doc/cpython-coverage.md) covers **417 of 492**
+CPython 3.12.16 modules. The four additions ran 955 cases with 929 passes,
+26 skips and no failures. The table below records the earlier survey of
+413 modules at `1d2eb3b`. The denominator includes every module in
+CPython 3.12.16's `--list-tests` output, including platform-specific and
+opt-in tests. Each module counts
 once regardless of size, so these results cannot quantify the fraction
 of Python features that work.
 
@@ -70,6 +73,8 @@ All completed without failures or errors. The second row includes
 modules where every test was skipped. The SQLite suite uses an isolated
 C extension that exports the two integer limits it needs from `_testcapi`.
 See the [roadmap](doc/roadmap.md#1-conformance-burn-down) for remaining gaps.
+The [case comparison](CONTRIBUTING.md#differential-tests-and-benchmarks)
+also reports differences in skips, expected failures and test collection.
 
 ### Project regression checks
 
