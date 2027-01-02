@@ -7,11 +7,10 @@ run.
 
 ## 1. Conformance burn-down
 
-The [conformance table](../README.md#conformance) counts all modules
-in CPython's test inventory. The separate
-[project checks](../README.md#project-regression-checks) show one
-runnable difference in each Linux CI configuration at `b049592`. See
-`tests/passing.txt` for the regression floor.
+The [coverage report](cpython-coverage.md) groups the CPython test modules
+outside the offline selection by what blocks them. The separate
+[project checks](../README.md#project-regression-checks) compare scripts on
+both interpreters. See `tests/passing.txt` for the regression floor.
 
 `test_memory_exhausted` checks whether the interpreter recovers after
 many small allocations, including cycles and allocations in a worker
@@ -84,10 +83,9 @@ Every one of these is part of Python 3.12 and wanted. In order:
 - Check instance dispatch with changing receiver types and descriptors.
   The module-level loop approached parity, but `oop_dispatch_fn` reached
   only 0.90x in plain release.
-- Measure thread scaling across physical cores. The
-  [README](../README.md#performance) pins the benchmark to one core.
-  Use the same affinity, training inputs and reference interpreter when
-  comparing builds.
+- Measure thread scaling when workers mutate shared objects. The
+  [four-thread benchmark](experiments.md#four-threads-on-one-and-four-cores)
+  measures independent loops with a single result per worker.
 
 [calls]: experiments.md#interpreter-specialization-and-standard-codecs
 

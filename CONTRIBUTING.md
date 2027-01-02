@@ -8,9 +8,12 @@ idioms and limits relevant to this code base.
 
 ## Prerequisites
 
-- **Blood toolchain:** pinned in `package.blood` (`toolchain: "0.0.29"`).
-  Install with `blood toolchain install 0.0.29` (or fetch the release
+- **Blood toolchain:** pinned in `package.blood` (`toolchain: "0.0.30"`).
+  Install with `blood toolchain install 0.0.30` (or fetch the release
   archive from `anomalyco/blood`).
+- **Clang** 16 or newer on Linux x86-64 and 18 or newer on Linux ARM64.
+  On Debian 12 ARM64 install `clang-19` and `lld-19`. Set `BLOOD_CC`
+  to select a specific Clang binary.
 - **Python 3.12:** used by code generators and as the oracle for
   differential tests.
 - **Native C libraries (Ubuntu/Debian):**
@@ -113,6 +116,13 @@ python3.12 tools/bench.py --rounds 5      # A/B release benchmarks vs CPython
 
 `tests/passing.txt` lists the tests that must pass. Any listed test that
 fails is a regression and fails the run.
+
+When building the Linux reference interpreter from source, install the
+BlueZ headers (`libbluetooth-dev` on Debian) before configuring CPython.
+Otherwise `test_socket_names` can report missing Bluetooth constants.
+If CPython times out in `test_core_review_fixes` at the runner's 3 GiB
+address-space limit, try `MALLOC_ARENA_MAX=2` on glibc to limit the
+virtual memory reserved by allocator arenas.
 
 For a conformance pass, choose a new directory outside the checkout for
 `--gaps DIR`. The runner selects files outside `tests/passing.txt` and

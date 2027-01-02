@@ -149,10 +149,11 @@ iteratively without overflowing the native stack.
 ## Allocator and cycle collector
 
 `src/core/alloc.blood` is a size-class allocator with per-thread free
-stacks and per-thread bump regions carved from `G_HEAP_TOP`. When
-multi-threaded, oversized per-thread free stacks spill back to
-`G_GLOBAL_FREE`, and exiting workers flush all cached blocks and unused
-bump extents via `alloc_flush_thread`. Block headers carry a live/free
+stacks and per-thread bump regions carved from `G_HEAP_TOP`. Each free
+stack spills half its blocks to `G_GLOBAL_FREE` at 4,096 entries.
+Multi-threaded operation uses lower thresholds to share blocks sooner.
+Exiting workers flush all cached blocks and unused bump extents via
+`alloc_flush_thread`. Block headers carry a live/free
 state tag so double frees abort immediately. Unused bump extents in
 `G_BUMP_FREE` can be reused across threads. The allocator does not
 unmap committed pages when it frees blocks.
@@ -167,6 +168,12 @@ mark-and-sweep cycle collector modeled on CPython's `gc` module:
   Word locks (`_thread.LockType`/`RLock`) park waiters in an `O(1)`
   circular doubly-linked FIFO queue to prevent starvation under heavy
   contention.
+- While threads are parked, the collector borrows the two GC links on
+  each container. The forward link preserves collection order and its
+  high bit marks candidates. The backward link holds the trial reference
+  count, then links reachable objects into a work stack. The collector
+  restores the rings before callbacks and repeats the scan after
+  finalizers to account for resurrection.
 - Unreachable cycles run PEP 442 finalizers (`__del__`), clear weakrefs,
   and break cycles via `tp_clear`. Small tuples (lengths `1..=20`, capped
   per size) recycle through a single-threaded free list drained on

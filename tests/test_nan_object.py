@@ -94,3 +94,10 @@ x = y = a
 x += 1.0
 print("aug", y is a, x is a, math.isnan(x))
 print("const", (lambda: 1e999 - 1e999)() is (lambda: 1e999 - 1e999)(), a.__class__, a.__eq__(a), a.__eq__("x"), a.__hash__() == hash(a))
+
+# Components supplied by real arguments must survive without arithmetic.
+for word in ("7ff0000000000001", "fff0000000000001", "8000000000000000"):
+    x = make(word)
+    print("real pair", bits(complex(x, 2).real), bits(complex(2, x).imag))
+    print("mixed pair", bits(complex(complex(x), 2).real),
+          bits(complex(2, complex(x)).imag))

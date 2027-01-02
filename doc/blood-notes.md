@@ -22,6 +22,14 @@ bpython developers run into most often.
 
 ## Standard library APIs at Python boundaries
 
+Use `into_str()` on a finished byte buffer to transfer its storage.
+Use `to_str()` when the caller still needs the bytes. Reserve
+`into_str_lossy()` for boundaries that permit replacement characters.
+
+Use `push_scalar` for Unicode scalars. Python strings can also contain
+lone surrogates. `str_utf8` preserves their three-byte encoding for
+internal use and `str_utf8_backslash` escapes them for error output.
+
 Search `blood map --sig 'std.enc.*'` before adding a codec. For example,
 `std.enc.hex_nibble` returns an option. The Python codec adapter maps
 a missing digit to 16 so its callers can distinguish it from 0 through 15.
@@ -113,7 +121,7 @@ cases in `tests/test_binascii_native.py`.
 
 ## Tooling
 
-- Pin the compiler in `package.blood` (`toolchain: "0.0.29"`).
+- Pin the compiler in `package.blood` (`toolchain: "0.0.30"`).
 - Gate changes with `blood check`, `blood lint` (configured via
   `blood-lint.json`; warnings exit non-zero), and `blood test`.
 - Profile hot paths with `blood profile ENTRY --lines`, `--fn NAME --asm`,

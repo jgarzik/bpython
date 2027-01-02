@@ -5,6 +5,81 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
 24 cores, release builds unless noted (Blood pinned at
 0.0.25 for older entries, 0.0.20 for the earliest ones).
 
+## Blood 0.0.30 benchmarks
+
+How does bpython compare with an optimized CPython 3.12.16 build, and
+does the same four-thread program finish sooner on four physical cores?
+
+We tested bpython `d7fe16d` on Ubuntu 26.04.1 x86-64 with an Intel Core
+Ultra 9 285K. We built CPython from tag `v3.12.16` with GCC 15.2 and
+`./configure --enable-optimizations`. Both bpython builds used Blood 0.0.30
+and LLVM 21. The profile-guided optimization (PGO) build used the standard
+training snippet in `tools/pgo.sh` without a virtual environment. LLVM
+reported 1,462 live functions without profiles and no stale functions.
+
+Run from the repository root with that CPython on `PATH`. Choose CPU IDs
+that correspond to distinct performance cores on your host.
+
+```sh
+blood build --release -o bpython
+sh tools/pgo.sh bpython-pgo
+for cores in 2 2-5; do
+    for exe in bpython bpython-pgo; do
+        taskset -c "$cores" python3.12 tools/bench.py --rounds 21 \
+            --bpython "./$exe"
+    done
+done
+```
+
+The runner warms up each interpreter once per workload, then alternates
+bpython and CPython for 21 rounds. Times include process startup and
+`import site`. Each ratio divides median CPython time by median bpython
+time. Values above 1.00x favor bpython. The earlier [comparison][old-bench]
+used a launcher linked to Ubuntu's CPython 3.12.3 library on another core.
+The change of reference prevents attributing differences to Blood alone.
+
+[old-bench]: #interpreter-specialization-and-standard-codecs
+
+### One core
+
+The compute mean covers the seven workloads from `dict_list` through
+`fib_rec`. Startup, compilation and threading appear separately.
+
+| Workload | Release | PGO |
+|----------|--------:|----:|
+| `startup_py` | 0.74x | 0.79x |
+| `startup_pyc` | 0.75x | 0.81x |
+| `compile_100fn` | 0.78x | 0.84x |
+| `mt_4threads` | 0.84x | 0.85x |
+| `dict_list` | 0.90x | 0.94x |
+| `str_fmt` | 0.79x | 0.86x |
+| `gen_itertools` | 0.91x | 0.93x |
+| `int_loop` | 1.25x | 1.26x |
+| `oop_dispatch` | 0.71x | 0.73x |
+| `float_math` | 0.94x | 0.95x |
+| `fib_rec` | 0.67x | 0.71x |
+| **Compute geometric mean** | 0.86x | 0.90x |
+
+### Four threads on one and four cores
+
+Each of four Python threads sums 300,000 masked integers into a local
+variable. The program checks the combined result after joining the threads.
+The plain release completed this fixed amount of work 1.86x as fast
+on four cores as on one. The CPython columns give the separate reference
+medians for each comparison. All times are in milliseconds.
+
+| Cores | Release | CPython | PGO | CPython |
+|------:|--------:|--------:|----:|--------:|
+| 1 | 30.41 | 25.59 | 29.78 | 25.29 |
+| 4 | 16.38 | 25.89 | 20.11 | 26.04 |
+
+We repeated just `mt_4threads` on four cores, then one, rotating the order
+of all three executables for 63 rounds after a warmup. Four-core medians
+were 16.28 ms for release, 15.51 ms for PGO and 25.89 ms for CPython.
+The parallel speedup held, but the ranking of the two bpython builds
+reversed. This workload gives no consistent advantage to either build.
+It spends little time updating shared objects.
+
 ## NumPy extension loading
 
 Can a stock NumPy 2.6.0 wheel load its core extension? Install the Linux
@@ -196,7 +271,7 @@ Intel Core Ultra 9 285K, with turbo and frequency scaling enabled.
 
 ### Comparison with CPython
 
-The [README table](../README.md#performance) uses the ratio of median
+This comparison uses the ratio of median
 whole-process times, CPython divided by bpython. The reference is a
 launcher calling `Py_BytesMain` in Ubuntu's CPython 3.12.3 shared library.
 The following commands use a compatible Python 3.12 executable on Linux.
